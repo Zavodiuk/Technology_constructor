@@ -62,12 +62,16 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #if defined(__has_include)
     #if __has_include("13.11_zvd_datacenter_node_v28_lite.c")
     #define ZVD_HAS_DATACENTER_CORE 1
+    #ifdef _OPENMP
+      #include <omp.h>
+    #endif
     #define alignas(x) __attribute__((aligned(x)))
     extern "C" {
       #include "13.11_zvd_datacenter_node_v28_lite.c"
     }
     #undef alignas
   #endif
+
 
 #endif
 #if defined(ZVD_HAS_DATACENTER_CORE)
