@@ -1226,7 +1226,7 @@ inline bool zvd_nested_encode_macro_cell(
     }
 
     out_cell.active_micro_count = dir_idx;
-    zvd_pack_layer_lukasiewicz(folded_500.data(), out_cell.root_monolith.face_packed);
+    zvd_pack_layer_lukasiewicz(folded_500.data();
 
     std::array<int8_t, ZVD_CELLS_PER_LAYER> topo_500{};
     for (size_t i = 0; i < ZVD_CELLS_PER_LAYER; ++i) {
@@ -1239,7 +1239,7 @@ inline bool zvd_nested_encode_macro_cell(
         }
         topo_500[i] = zvd_lukasiewicz_clamp(val);
     }
-    zvd_pack_layer_lukasiewicz(topo_500.data(), out_cell.root_monolith.vertex_packed);
+    zvd_pack_layer_lukasiewicz(topo_500.data();
 
     int8_t vec120[ZVD_DIM_120];
     for (int i = 0; i < ZVD_DIM_120; ++i) {
