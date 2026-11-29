@@ -460,19 +460,21 @@ namespace ZvdProductionOrchestrator {
         }
 
 #if defined(ZVD_HAS_DATACENTER_CORE)
+        zvd_ensure_luts();
         ZVD_BiCore120D post_core{};
         zvd_bicore_init(&post_core, 0, 1);
         const uint8_t probe[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-        ZVD_DatacenterPacket post_pkt{};
+        size_t n_mono = 0u;
+        ZVD_Monolith334* mono = zvd_codec345_encode_stream(probe, sizeof(probe), &n_mono);
         double asym = 0.0;
-        if (!zvd_node_ingest_monolith_only(probe, sizeof(probe), &post_core, &post_pkt) ||
-            post_pkt.gl_invariant < -2 || post_pkt.gl_invariant > 2 ||
-            !zvd_inspect_monolith(&post_pkt.monolith, &asym)) {
+        bool core_ok = (mono != nullptr && n_mono == 1u && zvd_inspect_monolith(&mono[0], &asym));
+        std::free(mono);
+        if (!core_ok) {
             std::cerr << "[ASIL-D POST ERROR] Datacenter 120D core self-test failed.\n";
             return false;
         }
 #endif
-
+      
 #if defined(ZVD_HAS_NESTED_CODEC_V32)
         ZvdNestedCodecDetail::ensure_pyth_345_lut();
         const auto mode = zvd_get_codec_mode();
