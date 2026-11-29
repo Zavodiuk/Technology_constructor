@@ -664,17 +664,11 @@ namespace ZvdProductionOrchestrator {
     };
 
 #if defined(ZVD_HAS_STORAGE_FABRIC_MODULE)
-    inline void invoke_rack_listener(const RuntimeConfig& cfg) noexcept {
-        if constexpr (HasRackThread<void*>) {
-            (void)zvd_rack_fabric_listener_thread(nullptr);
-        } else if constexpr (HasRackThread<uint16_t>) {
-            (void)zvd_rack_fabric_listener_thread(cfg.rack_port);
-        } else if constexpr (HasRackThread<int>) {
-            (void)zvd_rack_fabric_listener_thread(static_cast<int>(cfg.rack_port));
-        } else if constexpr (HasRackThread<>) {
-            (void)zvd_rack_fabric_listener_thread();
+        inline void invoke_rack_listener(const RuntimeConfig& cfg) noexcept {
+        (void)cfg;
+        zvd_rack_fabric_listener_thread();
         }
-    }
+
                 inline void invoke_http_worker(const RuntimeConfig& cfg, int worker_idx) noexcept {
         (void)cfg;
         (void)worker_idx;
