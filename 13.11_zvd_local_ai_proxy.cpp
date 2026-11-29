@@ -448,7 +448,7 @@ alignas(64) static std::atomic<uint32_t> g_ring_epochs[DEDUP_RING_SIZE] = {0};
 alignas(64) static std::atomic<uint32_t> g_cached_epoch{0};
 alignas(64) static std::atomic<uint32_t> g_req_tick{0};
 
-static bool zvd_check_loop_and_dedup(std::string_view prompt) {
+bool zvd_check_loop_and_dedup(std::string_view prompt) {
     uint64_t h = zvd_proxy_fast_hash64(prompt);
     size_t idx = static_cast<size_t>(h & (DEDUP_RING_SIZE - 1));
 
