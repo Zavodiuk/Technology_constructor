@@ -728,8 +728,9 @@ ZVD_VAULT_EXPORT bool zvd_vault_receive_replica_once(
     (void)::setsockopt(cli_fd, SOL_SOCKET, SO_RCVTIMEO, &cli_tv, sizeof(cli_tv));
     (void)::setsockopt(cli_fd, SOL_SOCKET, SO_SNDTIMEO, &cli_tv, sizeof(cli_tv));
 
-    static thread_local alignas(64) uint8_t wire_buf[ZVD_OPTIC_WIRE_CAP];
-    static thread_local alignas(64) uint8_t plain_buf[ZVD_NET_CHUNK_BYTES + 4096u];
+    alignas(64) static thread_local uint8_t wire_buf[...];
+    alignas(64) static thread_local uint8_t plain_buf[...];
+  
     static std::atomic<uint64_t> recv_seq{0};
     const uint64_t seq = recv_seq.fetch_add(1, std::memory_order_relaxed);
 
