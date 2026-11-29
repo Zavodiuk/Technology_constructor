@@ -23,9 +23,10 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #define ZVD_NO_MAIN 1
 #define ZVD_HAS_DATACENTER_CORE 1
 
-extern "C" {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "13.11_zvd_datacenter_node_v28_lite.c"
-}
+#pragma GCC diagnostic pop
 
 #include "13.11_zvd_cognitive_theatre.hpp"
 
@@ -43,7 +44,7 @@ int main() {
     const std::string_view normal_resp =
         "Lattice convergence verified within symmetric bounds [-2, +2].";
 
-    auto res_norm = theatre.arbitrate_full(normal_prompt, 0, 4.1, true);
+    auto res_norm     = theatre.arbitrate_full(normal_prompt, 0, 4.1, true);
     auto res_veto_ent = theatre.arbitrate_full(normal_prompt, 0, 7.95, true);
     auto res_veto_gl  = theatre.arbitrate_full(normal_prompt, -2, 3.5, true);
     bool verify_ok    = zvd_ai_module_verify_response(normal_prompt, normal_resp);
@@ -67,7 +68,7 @@ int main() {
 
     auto t0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < ITERS_ST; ++i) {
-        int8_t gl = static_cast<int8_t>((i % 3) - 1); // -1, 0, +1
+        int8_t gl = static_cast<int8_t>((i % 3) - 1);
         double ent = 3.5 + static_cast<double>(i & 7) * 0.3;
         auto r = theatre.arbitrate_full(normal_prompt, gl, ent, true);
         sink += r.verdict;
@@ -117,3 +118,4 @@ int main() {
 
     return (sink == 123456789) ? 1 : 0;
 }
+
