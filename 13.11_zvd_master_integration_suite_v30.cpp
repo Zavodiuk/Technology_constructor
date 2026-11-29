@@ -688,8 +688,6 @@ namespace ZvdProductionOrchestrator {
 
 } // namespace ZvdProductionOrchestrator
 
-#endif
-
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, ZvdProductionOrchestrator::handle_termination_signal);
