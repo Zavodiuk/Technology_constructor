@@ -129,11 +129,14 @@ struct ZvdAutoRegistrar {
     }
 };
 
+#define ZVD_PP_CAT_IMPL(a, b) a##b
+#define ZVD_PP_CAT(a, b) ZVD_PP_CAT_IMPL(a, b)
+
 #define ZVD_REGISTER_CARTRIDGE(NAME, EVAL_FN, VERIFY_FN) \
-    static ZvdAutoRegistrar _zvd_reg_##__LINE__(NAME, ZvdModuleRole::ARBITER, EVAL_FN, nullptr, VERIFY_FN)
+    static ZvdAutoRegistrar ZVD_PP_CAT(_zvd_reg_, __LINE__)(NAME, ZvdModuleRole::FILTER, EVAL_FN, nullptr, VERIFY_FN)
 
 #define ZVD_REGISTER_CARTRIDGE_CTX(NAME, ROLE, EVAL_CTX_FN, VERIFY_FN) \
-    static ZvdAutoRegistrar _zvd_reg_##__LINE__(NAME, ROLE, nullptr, EVAL_CTX_FN, VERIFY_FN)
+    static ZvdAutoRegistrar ZVD_PP_CAT(_zvd_reg_, __LINE__)(NAME, ROLE, nullptr, EVAL_CTX_FN, VERIFY_FN)
 
 // =====================================================================
 // SECTION 3: AUTO-MANIFEST INGESTION & DATACENTER CORE LINKAGE
