@@ -553,7 +553,7 @@ namespace ZvdProductionOrchestrator {
         {
             zvd_ensure_luts();
             ZVD_BiCore120D core{};
-            zvd_bicore_init(&core, 1, 2)
+            zvd_bicore_init(&core, 1, 2);
             std::cout << "  [Layer 0 Core 120D & Lukasiewicz] : [PASS]\n";
         }
 #else
