@@ -51,6 +51,14 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 // =====================================================================
 // LAYER 0: MATHEMATICAL & GEOMETRIC FOUNDATION
 // =====================================================================
+#ifndef restrict
+#if defined(__GNUC__) || defined(__clang__)
+    #define restrict __restrict__
+#else
+    #define restrict
+#endif
+#endif
+
 #if defined(__has_include)
   #if __has_include("13.11_zvd_datacenter_node_v28_lite.c")
     #define ZVD_HAS_DATACENTER_CORE 1
@@ -59,6 +67,7 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
     }
   #endif
 #endif
+
 
 #if defined(__has_include)
   #if __has_include("13.11_zvd_nested_storage_codec_v32.hpp")
