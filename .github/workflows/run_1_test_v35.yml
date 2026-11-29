@@ -1,0 +1,19 @@
+name: ZVD Visual Messenger v35 Benchmark
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile 1_test_v35.cpp
+        run: g++ -std=c++20 -O2 1_test_v35.cpp -o 1_test_v35
+
+      - name: Run ZVD Benchmark & Tests
+        run: ./1_test_v35
+        
