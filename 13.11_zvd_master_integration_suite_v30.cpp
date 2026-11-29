@@ -679,29 +679,21 @@ namespace ZvdProductionOrchestrator {
     inline void invoke_http_worker(const RuntimeConfig& cfg, int worker_idx) noexcept {
         (void)worker_idx;
         if constexpr (HasHttpWorker<uint16_t, const char*>) {
-            (void)zvd_run_http_worker(cfg.storage_port, cfg.storage_root);
+            (void)zvd_run_htp_worker(cfg.storage_port, cfg.storage_root);
         } else if constexpr (HasHttpWorker<int, const char*>) {
             (void)zvd_run_http_worker(static_cast<int>(cfg.storage_port), cfg.storage_root);
         } else if constexpr (HasHttpWorker<uint16_t>) {
-            (void)zvd_run_http_worker(cfg.storage_port);
-        } else if constexpr (HasHttpWorker<int>) {
-            (void)zvd_run_http_worker(static_cast<int>(cfg.storage_port));
-        } else if constexpr (HasHttpWorker<void*>) {
-            (void)zvd_run_http_worker(reinterpret_cast<void*>(static_cast<intptr_t>(worker_idx)));
-        } else if constexpr (HasHttpWorker<>) {
-            (void)zvd_run_http_worker();
+            ();
         }
-    }
+    
 #endif
 
-        inline void invoke_proxy_worker(const RuntimeConfig& cfg, int worker_id) noexcept {
-        (void)worker_id;
-        run_async_epoll_worker(
-            static_cast<int>(cfg.proxy_port),
-            std::string_view(cfg.backend_ip),
-            static_cast<int>(cfg.backend_port)
-        );
-        }
+            inline void invoke_http_worker(const RuntimeConfig& cfg, int worker_idx) noexcept {
+        (void)cfg;
+        (void)worker_idx;
+        zvd_run_http_worker();
+            }
+      
 
 
 } // namespace ZvdProductionOrchestrator
