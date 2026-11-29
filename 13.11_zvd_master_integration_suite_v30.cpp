@@ -462,7 +462,7 @@ namespace ZvdProductionOrchestrator {
 #if defined(ZVD_HAS_DATACENTER_CORE)
         zvd_ensure_luts();
         ZVD_BiCore120D post_core{};
-        zvd_bicore_init(&post_core, 0, 1);
+        zvd_bicore_init(&post_core);
         const uint8_t probe[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         size_t n_mono = 0u;
         ZVD_Monolith334* mono = zvd_codec345_encode_stream(probe, sizeof(probe), &n_mono);
@@ -553,7 +553,7 @@ namespace ZvdProductionOrchestrator {
         {
             zvd_ensure_luts();
             ZVD_BiCore120D core{};
-            zvd_bicore_init(&core, 1, 2);
+            zvd_bicore_init(&core);
             std::cout << "  [Layer 0 Core 120D & Lukasiewicz] : [PASS]\n";
         }
 #else
