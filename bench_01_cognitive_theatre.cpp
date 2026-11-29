@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -15,12 +16,6 @@
 #include <omp.h>
 #endif
 
-// C17 'restrict' compatibility for C++20 unity compilation
-#ifndef restrict
-#define restrict __restrict__
-#endif
-
-// Required integration defines for Layer 0 + Layer 2 Cognitive Theatre
 #ifndef ZVD_GLOBAL_SHUTDOWN_DEFINED
 #define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
 inline std::atomic<bool> g_zvd_global_shutdown{false};
@@ -29,12 +24,28 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #define ZVD_NO_MAIN 1
 #define ZVD_HAS_DATACENTER_CORE 1
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#include "13.11_zvd_datacenter_node_v28_lite.c"
-#pragma GCC diagnostic pop
+// C-ABI declarations from 13.11_zvd_datacenter_node_v28_lite.c
+#define ZVD_DIM_60 60
+#define ZVD_DIM_120 120
 
-// Minimal pipeline context shim so Cognitive Theatre runs standalone with Layer 0
+struct ZVD_BiCore120D {
+    int8_t matrix_a[25];
+    int8_t matrix_b[25];
+    int angle_deg_a;
+    int angle_deg_b;
+    int step_deg;
+    double last_entropy;
+};
+
+extern "C" {
+    void zvd_ensure_luts(void);
+    void zvd_bicore_init(ZVD_BiCore120D* core, int tid, int variant);
+    void zvd_bicore_update_rotation(ZVD_BiCore120D* core, double entropy);
+    double zvd_shannon_entropy(const uint8_t* data, size_t len);
+    void zvd_stride_collapse_to_120(const uint8_t* data, size_t len, float* out_120);
+    void zvd_enterprise_synthesis_120d(const float* raw_120, ZVD_BiCore120D* core, int8_t* out_120);
+}
+
 struct ZvdPipelineContext {
     std::string_view prompt{};
     int8_t gl_invariant{0};
@@ -51,7 +62,6 @@ int main() {
 
     zvd_ensure_luts();
 
-    // 1. Functional & Safety VETO Verification
     ZvdCognitiveTheatre120D theatre;
     const std::string_view normal_prompt =
         "Analyze 120D geometric lattice stability and ternary-pentary state convergence.";
@@ -76,7 +86,6 @@ int main() {
         return 1;
     }
 
-    // 2. Single-Thread Throughput Benchmark (1,000,000 arbitrations)
     constexpr size_t ITERS_ST = 1'000'000;
     volatile int sink = 0;
 
@@ -98,7 +107,6 @@ int main() {
     std::cout << "           Latency    : " << ns_per_op << " ns / req\n";
     std::cout << "           Throughput : " << st_mops << " M req/sec (1 core)\n\n";
 
-    // 3. Multi-Thread OpenMP Contention Benchmark (4,000,000 arbitrations)
     constexpr size_t ITERS_MT = 4'000'000;
     int threads = 1;
 #ifdef _OPENMP
