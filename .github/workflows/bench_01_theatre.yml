@@ -1,0 +1,29 @@
+name: ZVD Bench 01 - Cognitive Theatre
+
+on:
+  push:
+    paths:
+      - 'bench_01_cognitive_theatre.cpp'
+      - '.github/workflows/bench_01_theatre.yml'
+      - '13.11_zvd_cognitive_theatre.hpp'
+      - '13.11_zvd_datacenter_node_v28_lite.c'
+  workflow_dispatch:
+
+jobs:
+  benchmark-theatre:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show CPU info
+        run: lscpu | grep -E "Model name|CPU\(s\)|Thread|MHz" || true
+
+      - name: Compile Bench 01 (-std=c++20 -O3 -march=native -Werror -fopenmp)
+        run: |
+          g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp \
+            "bench_01_cognitive_theatre.cpp" -o zvd_bench_01 -lm -lpthread
+
+      - name: Run Cognitive Theatre Benchmark
+        run: ./zvd_bench_01
+        
