@@ -265,7 +265,8 @@ inline constexpr std::array<std::array<uint8_t, 2>, ZVD_EDGE_SLOTS_COUNT> TETRA_
 }};
 
 inline std::array<std::array<uint8_t, 256>, 256>& pyth_345_lut_storage() noexcept {
-    static alignas(64) std::array<std::array<uint8_t, 256>, 256> lut{};
+    alignas(64) static std::array<std::array<uint8_t, 256>, 256> lut{};
+
     return lut;
 }
 
