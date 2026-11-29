@@ -1383,7 +1383,6 @@ inline double zvd_nested_resonance_score(
 // =====================================================================
 // SECTION 8: ATOMIC POSIX I/O HELPERS & .ZVD3 V4 WRITE / DEDUPLICATION
 // =====================================================================
-
 namespace ZvdNestedCodecDetail {
 
 inline bool write_all_fd(int fd, const void* buf, size_t count) noexcept {
