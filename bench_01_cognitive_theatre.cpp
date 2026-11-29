@@ -14,6 +14,11 @@
 #include <omp.h>
 #endif
 
+// C17 'restrict' compatibility for C++20 unity compilation
+#ifndef restrict
+#define restrict __restrict__
+#endif
+
 // Required integration defines for Layer 0 + Layer 2 Cognitive Theatre
 #ifndef ZVD_GLOBAL_SHUTDOWN_DEFINED
 #define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
@@ -118,4 +123,3 @@ int main() {
 
     return (sink == 123456789) ? 1 : 0;
 }
-
