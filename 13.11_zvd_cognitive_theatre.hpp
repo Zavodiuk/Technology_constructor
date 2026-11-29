@@ -240,7 +240,7 @@ private:
 public:
     ZvdCognitiveTheatre120D() {
         zvd_ensure_luts();
-        zvd_bicore_init(&bicore_, 0, 1);
+        zvd_bicore_init(&bicore_);
     }
 
     struct ArbitrationResult {
