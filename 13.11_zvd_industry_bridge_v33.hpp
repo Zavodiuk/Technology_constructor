@@ -221,11 +221,12 @@ inline int zvd_industry_bridge_evaluate_ctx(ZvdPipelineContext& ctx) noexcept {
 inline bool zvd_industry_bridge_verify(std::string_view, std::string_view) noexcept {
     return true;
 }
-
-ZVD_REGISTER_CARTRIDGE_CTX(
+static ZvdAutoRegistrar _zvd_reg_industry_bridge_v33(
     "ZVD-Industry-Bridge-v33",
     ZvdModuleRole::TELEMETRY,
+    nullptr,
     zvd_industry_bridge_evaluate_ctx,
     zvd_industry_bridge_verify
 );
 #endif
+
