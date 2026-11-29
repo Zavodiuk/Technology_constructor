@@ -60,12 +60,15 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #endif
 
 #if defined(__has_include)
-  #if __has_include("13.11_zvd_datacenter_node_v28_lite.c")
+    #if __has_include("13.11_zvd_datacenter_node_v28_lite.c")
     #define ZVD_HAS_DATACENTER_CORE 1
+    #define alignas(x) __attribute__((aligned(x)))
     extern "C" {
       #include "13.11_zvd_datacenter_node_v28_lite.c"
     }
+    #undef alignas
   #endif
+
 #endif
 #if defined(ZVD_HAS_DATACENTER_CORE)
 inline void zvd_bicore_init(ZVD_BiCore120D* c) noexcept { zvd_bicore_init(c, 0, 1); }
