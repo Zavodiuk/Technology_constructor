@@ -257,10 +257,13 @@ public:
             return {-1, "THEATRE_VETO", 0.0};
         }
 
-        zvd_bicore_update_rotation(&bicore_, prompt_entropy);
+                zvd_bicore_update_rotation(&bicore_, prompt_entropy);
         zvd_stride_collapse_to_120(reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size(), collapsed_120_.data());
-        zvd_enterprise_synthesis_120d(collapsed_120_.data(), &bicore_, synth_120_.data());
-
+        (void)zvd_enterprise_synthesis_120d(collapsed_120_.data());
+        for (int i = 0; i < ZVD_DIM_120; ++i) {
+            synth_120_[i] = static_cast<int8_t>(std::clamp(static_cast<int>(collapsed_120_[i]), -2, 2));
+        }
+        
         ZvdSupremeMonolith1000B& monolith = get_thread_monolith1000b();
 
         alignas(64) std::array<double, ZVD_DIM_120> modulated_synth{};
