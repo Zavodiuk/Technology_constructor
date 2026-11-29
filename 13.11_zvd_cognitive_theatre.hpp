@@ -257,7 +257,8 @@ public:
             return {-1, "THEATRE_VETO", 0.0};
         }
 
-        zvd_bicore_update_rotation(&bicore_, prompt_entropy);
+        
+        zvd_bicore_update_rotation(&bicore_);
         zvd_stride_collapse_to_120(reinterpret_cast<const uint8_t*>(prompt.data()));
         (void)zvd_enterprise_synthesis_120d(collapsed_120_.data());
         
