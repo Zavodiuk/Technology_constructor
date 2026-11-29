@@ -893,7 +893,8 @@ inline bool pack_single_micro_tetra(
         double ent = zvd_shannon_entropy(pre_lz4_ptr);
         if (ent < ZVD_ENTROPY_BYPASS_THRESHOLD) {
             alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 4096> lz4_out{};
-            size_t c_sz = zvd_lz4_compress_block_stack(pre_lz4_ptr, pre_lz4_len, lz4_out.data(), lz4_out.size());
+            size_t c_sz = zvd_lz4_compress_block_stack(pre_lz4_ptr);
+
             if (c_sz > 0u && c_sz < pre_lz4_len && (ZVD_MICRO_LEN_TABLE_BYTES + c_sz) <= staging.size()) {
                 std::memcpy(staging.data() + ZVD_MICRO_LEN_TABLE_BYTES, lz4_out.data(), c_sz);
                 body_wire_len = c_sz;
