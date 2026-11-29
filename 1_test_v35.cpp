@@ -13,6 +13,7 @@
 #include <vector>
 
 #define alignas(x)
+#define ZVD_ICOSA_NODES ZvdQrVisualDetail::ZVD_ICOSA_NODES
 #include "13.11_visual_messenger_v35.hpp"
 #undef alignas
 
