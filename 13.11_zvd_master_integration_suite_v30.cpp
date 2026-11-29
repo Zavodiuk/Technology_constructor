@@ -694,41 +694,15 @@ namespace ZvdProductionOrchestrator {
     }
 #endif
 
-    inline void invoke_proxy_worker(const RuntimeConfig& cfg, int worker_id) noexcept {
-        if constexpr (HasProxyEngine<uint16_t, const char*, uint16_t>) {
-            (void)zvd_run_proxy_engine(cfg.proxy_port, cfg.backend_ip, cfg.backend_port);
-        } else if constexpr (HasProxyEngine<int, const char*, int>) {
-            (void)zvd_run_proxy_engine(static_cast<int>(cfg.proxy_port), cfg.backend_ip, static_cast<int>(cfg.backend_port));
-        } else if constexpr (HasProxyEngine<>) {
-            (void)zvd_run_proxy_engine();
-        } else if constexpr (HasEpollWorker<uint16_t, const char*, uint16_t>) {
-            run_async_epoll_worker(cfg.proxy_port, cfg.backend_ip, cfg.backend_port);
-        } else if constexpr (HasEpollWorker<int, const char*, int>) {
-            run_async_epoll_worker(static_cast<int>(cfg.proxy_port), cfg.backend_ip, static_cast<int>(cfg.backend_port));
-        } else if constexpr (HasEpollWorker<int, std::string_view, int>) {
-            run_async_epoll_worker(
-                static_cast<int>(cfg.proxy_port),
-                std::string_view(cfg.backend_ip),
-                static_cast<int>(cfg.backend_port)
-            );
-        } else if constexpr (HasEpollWorker<int, uint16_t, const char*, uint16_t>) {
-            run_async_epoll_worker(worker_id, cfg.proxy_port, cfg.backend_ip, cfg.backend_port);
-        } else if constexpr (HasEpollWorker<uint16_t, uint16_t>) {
-            run_async_epoll_worker(cfg.proxy_port, cfg.storage_port);
-        } else if constexpr (HasEpollWorker<int, std::string, int>) {
-            run_async_epoll_worker(
-                static_cast<int>(cfg.proxy_port),
-                std::string(cfg.backend_ip),
-                static_cast<int>(cfg.backend_port)
-            );
-        } else if constexpr (HasEpollWorker<void*>) {
-            run_async_epoll_worker(reinterpret_cast<void*>(static_cast<intptr_t>(worker_id)));
-        } else if constexpr (HasEpollWorker<>) {
-            run_async_epoll_worker();
-        } else {
-            (void)worker_id;
+        inline void invoke_proxy_worker(const RuntimeConfig& cfg, int worker_id) noexcept {
+        (void)worker_id;
+        run_async_epoll_worker(
+            static_cast<int>(cfg.proxy_port),
+            std::string_view(cfg.backend_ip),
+            static_cast<int>(cfg.backend_port)
+        );
         }
-    }
+
 
 } // namespace ZvdProductionOrchestrator
 
