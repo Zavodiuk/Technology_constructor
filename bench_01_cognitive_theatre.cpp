@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 #ifdef _OPENMP
@@ -32,6 +33,14 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "13.11_zvd_datacenter_node_v28_lite.c"
 #pragma GCC diagnostic pop
+
+// Minimal pipeline context shim so Cognitive Theatre runs standalone with Layer 0
+struct ZvdPipelineContext {
+    std::string_view prompt{};
+    int8_t gl_invariant{0};
+    double entropy{0.0};
+    std::string routing_directive{};
+};
 
 #include "13.11_zvd_cognitive_theatre.hpp"
 
