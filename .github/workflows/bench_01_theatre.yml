@@ -19,10 +19,13 @@ jobs:
       - name: Show CPU info
         run: lscpu | grep -E "Model name|CPU\(s\)|Thread|MHz" || true
 
-      - name: Compile Bench 01 (-std=c++20 -O3 -march=native -fopenmp)
+      - name: Compile Bench 01 (C17 Core + C++20 Theatre)
         run: |
+          gcc -std=c17 -O3 -march=native -fopenmp -DZVD_NO_MAIN=1 \
+            -c "13.11_zvd_datacenter_node_v28_lite.c" -o zvd_core.o
           g++ -std=c++20 -O3 -march=native -fopenmp \
-            "bench_01_cognitive_theatre.cpp" -o zvd_bench_01 -lm -lpthread
+            "bench_01_cognitive_theatre.cpp" zvd_core.o \
+            -o zvd_bench_01 -lm -lpthread
 
       - name: Run Cognitive Theatre Benchmark
         run: ./zvd_bench_01
