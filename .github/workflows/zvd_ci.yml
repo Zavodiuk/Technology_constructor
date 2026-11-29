@@ -21,9 +21,10 @@ jobs:
 
       - name: Compile Master Integration Suite (C++20)
         run: |
-          g++ -std=c++20 -O3 -Wall -Wextra -Werror -fopenmp \
+          g++ -std=c++20 -O3 -Wall -Wextra -Werror -Wno-unused-function -fopenmp \
           "13.11_zvd_master_integration_suite_v30.cpp" \
           -o zvd_master_suite -lm -lpthread -lssl -lcrypto
 
       - name: Run ASIL-D POST & 9-Module Audit
         run: ./zvd_master_suite --audit
+        
