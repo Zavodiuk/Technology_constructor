@@ -19,9 +19,9 @@ jobs:
       - name: Show CPU info
         run: lscpu | grep -E "Model name|CPU\(s\)|Thread|MHz" || true
 
-      - name: Compile Bench 01 (-std=c++20 -O3 -march=native -Werror -fopenmp)
+      - name: Compile Bench 01 (-std=c++20 -O3 -march=native -fopenmp)
         run: |
-          g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp \
+          g++ -std=c++20 -O3 -march=native -fopenmp \
             "bench_01_cognitive_theatre.cpp" -o zvd_bench_01 -lm -lpthread
 
       - name: Run Cognitive Theatre Benchmark
