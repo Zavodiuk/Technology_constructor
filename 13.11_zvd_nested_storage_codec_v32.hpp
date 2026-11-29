@@ -990,7 +990,8 @@ inline bool unpack_single_micro_tetra(
         std::memcpy(after_lz4.data(), body_crypt.data(), body_wire_len);
         after_lz4_len = body_wire_len;
     } else {
-        if (!zvd_lz4_decompress_block_safe(body_crypt.data(), body_wire_len, after_lz4.data(), after_lz4.size(), &after_lz4_len)) {
+                if (!zvd_lz4_decompress_block_safe(body_crypt.data())) {
+
             return false;
         }
     }
