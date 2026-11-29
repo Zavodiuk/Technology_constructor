@@ -3198,8 +3198,9 @@ inline bool zvd_messenger_menu_dispatch(
                 is.clear();
                 return true;
             }
-            static thread_local alignas(64) uint8_t frag_frames[ZVD_MAX_MESSAGE_FRAGMENTS][ZVD_MAX_FRAG_FRAME_BYTES]{};
-            static thread_local alignas(64) size_t frag_sizes[ZVD_MAX_MESSAGE_FRAGMENTS]{};
+            alignas(64) static thread_local uint8_t frag_frames[ZVD_MAX_MESSAGE_FRAGMENTS][ZVD_MAX_FRAG_FRAME_BYTES]{};
+            alignas(64) static thread_local size_t frag_sizes[ZVD_MAX_MESSAGE_FRAGMENTS]{};
+
             size_t produced = 0u;
             const bool ok = zvd_messenger_fragment_and_encode(
                 session,
