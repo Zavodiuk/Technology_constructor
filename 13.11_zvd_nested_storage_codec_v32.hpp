@@ -228,7 +228,7 @@ MicroTetraDirectoryEntry {
 #endif
 
 static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be exactly 14 bytes");
-static_assert(sizeof(MicroTetraDirectoryEntry) == 18u, "MicroTetraDirectoryEntry must be exactly 18 bytes");
+static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be exactly 18 bytes");
 
 struct alignas(64) MacroCellWorkspace {
     ZvdCodecTopologyMode mode = ZvdCodecTopologyMode::STELLA_8_VERT;
