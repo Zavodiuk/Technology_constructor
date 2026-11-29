@@ -491,11 +491,10 @@ inline bool zvd_ai_module_verify_response(std::string_view prompt, std::string_v
 
     for (int cycle = 0; cycle < 3; ++cycle) {
         std::string_view composite_stream(stack_buf.data(), off);
-        double entropy = zvd_shannon_entropy(
-            reinterpret_cast<const uint8_t*>(composite_stream.data()),
-            composite_stream.size()
+                double entropy = zvd_shannon_entropy(
+            reinterpret_cast<const uint8_t*>(composite_stream.data())
         );
-
+        
         auto res = tl_theatre.arbitrate_full(composite_stream, 0, entropy, false);
         if (res.verdict == -1) return false;
 
