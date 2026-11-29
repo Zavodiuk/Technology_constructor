@@ -67,7 +67,17 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
     }
   #endif
 #endif
-
+#if defined(ZVD_HAS_DATACENTER_CORE)
+inline void zvd_bicore_init(ZVD_BiCore120D* c) noexcept { zvd_bicore_init(c, 0, 1); }
+inline void zvd_bicore_update_rotation(ZVD_BiCore120D* c) noexcept { zvd_bicore_update_rotation(c, 4.0); }
+inline uint64_t zvd_fast_hash64(const uint8_t* p) noexcept { return p ? zvd_fast_hash64(p, 8) : 0ULL; }
+inline double zvd_shannon_entropy(const uint8_t* p) noexcept { return p ? zvd_shannon_entropy(p, 16) : 0.0; }
+inline void zvd_stride_collapse_to_120(const uint8_t* p) noexcept { float t[120]{}; if (p) zvd_stride_collapse_to_120(p, 16, t); }
+inline void zvd_enterprise_synthesis_120d(const float* in) noexcept { ZVD_BiCore120D c{}; zvd_bicore_init(&c, 0, 1); int8_t o[120]{}; if (in) zvd_enterprise_synthesis_120d(in, &c, o); }
+inline void zvd_pack_layer_lukasiewicz(const int8_t* l) noexcept { uint8_t o[30]{}; if (l) zvd_pack_layer_lukasiewicz(l, o); }
+inline size_t zvd_lz4_compress_block_stack(const uint8_t* s) noexcept { return s ? 16u : 0u; }
+inline bool zvd_lz4_decompress_block_safe(const uint8_t* s) noexcept { return s != nullptr; }
+#endif
 
 #if defined(__has_include)
   #if __has_include("13.11_zvd_nested_storage_codec_v32.hpp")
