@@ -1522,9 +1522,8 @@ void run_gateway_mode(int listen_port, const char *target_ip, int target_port) {
             continue;
         }
 
-        size_t processed = zvd_fabric_process_batch_mt(batch_in);
+        size_t processed = zvd_fabric_process_batch_mt(batch_in, batch_lens, 0, count, batch_out, batch_hashes);
         
-
         for (size_t i = 0; i < processed; i++) {
             uint64_t h = batch_hashes[i];
             size_t ring_idx = (size_t)(h & ((size_t)ZVD_CORE_DEDUP_RING_SIZE - 1U));
