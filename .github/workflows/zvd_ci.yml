@@ -27,6 +27,6 @@ jobs:
 
       - name: Run ASIL-D POST & 9-Module Audit
         run: ./zvd_master_suite --audit
-              - name: Run Silicon-Proximate Hardware Benchmark
+      - name: Run Silicon-Proximate Hardware Benchmark
         run: ./zvd_master_suite --benchmark
         
