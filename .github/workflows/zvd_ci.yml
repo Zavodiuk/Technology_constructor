@@ -31,9 +31,10 @@ jobs:
         run: ./zvd_master_suite --benchmark
       - name: Compile & Test Standalone ZVD_QR_Messenger 13.11
         run: |
-          g++ -x c++ -std=c++20 -O3 -Wall -Wextra -Werror -DZVD_VISUAL_CRYPTO_MAIN \
-            "13.11_ZVD_QR_Messenger_v34.hpp" -o zvd_qr_messenger -lm
+          printf '#include "13.11_ZVD_QR_Messenger_v34.hpp"\n' | g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -DZVD_VISUAL_CRYPTO_MAIN -o zvd_qr_messenger -lm
           printf "1\n0\n" | ./zvd_qr_messenger
+          
+                  
 
       - name: Upload Generated QR Messenger Frames
         uses: actions/upload-artifact@v4
