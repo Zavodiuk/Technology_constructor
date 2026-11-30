@@ -853,16 +853,19 @@ inline bool pack_single_micro_tetra(
 
     if (raw_total == 0 || raw_total > 65535u) return false;
 
+    // Step A: Orthogonal 4-plane split on raw micro-tetra buffer
     bool use_plane_split = (raw_total >= 40u);
     if (use_plane_split) {
         tetra_plane_split_forward(raw_concat.data(), raw_total);
     }
 
+    // Step B: Adaptive LGZ-345 cascade before PYTH-345 mixing
     alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 2048> lgz_out{};
     size_t lgz_sz = 0;
     bool use_lgz345 = (raw_total >= 16u) &&
                       lgz345_encode_adaptive(raw_concat.data(), raw_total, lgz_out.data(), lgz_out.size(), lgz_sz);
 
+    // Step C: Apply PYTH-345 transform after LGZ-345 (and before LZ4 + 120D Moire)
     alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 2048> post_pyth_buf{};
     const uint8_t* pre_lz4_ptr = nullptr;
     size_t pre_lz4_len = 0;
@@ -881,6 +884,7 @@ inline bool pack_single_micro_tetra(
         use_post_pyth = false;
     }
 
+    // Step D: Stack LZ4 (from 32 bytes) + 120D Moire + coupled integrity tag
     alignas(64) static thread_local std::array<uint8_t, ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 4096> staging{};
     std::memcpy(staging.data(), slot_len_table, ZVD_MICRO_LEN_TABLE_BYTES);
 
@@ -888,16 +892,13 @@ inline bool pack_single_micro_tetra(
     bool compressed = false;
 
     if (pre_lz4_len >= 32u) {
-        double ent = zvd_shannon_entropy(pre_lz4_ptr, pre_lz4_len);
-        if (ent < ZVD_ENTROPY_BYPASS_THRESHOLD) {
-            alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 4096> lz4_out{};
-            size_t c_sz = zvd_lz4_compress_block_stack(pre_lz4_ptr, pre_lz4_len, lz4_out.data(), lz4_out.size());
+        alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 4096> lz4_out{};
+        size_t c_sz = zvd_lz4_compress_block_stack(pre_lz4_ptr, pre_lz4_len, lz4_out.data(), lz4_out.size());
 
-            if (c_sz > 0u && c_sz < pre_lz4_len && (ZVD_MICRO_LEN_TABLE_BYTES + c_sz) <= staging.size()) {
-                std::memcpy(staging.data() + ZVD_MICRO_LEN_TABLE_BYTES, lz4_out.data(), c_sz);
-                body_wire_len = c_sz;
-                compressed = true;
-            }
+        if (c_sz > 0u && c_sz < pre_lz4_len && (ZVD_MICRO_LEN_TABLE_BYTES + c_sz) <= staging.size()) {
+            std::memcpy(staging.data() + ZVD_MICRO_LEN_TABLE_BYTES, lz4_out.data(), c_sz);
+            body_wire_len = c_sz;
+            compressed = true;
         }
     }
 
@@ -969,6 +970,7 @@ inline bool unpack_single_micro_tetra(
     if (body_wire_len > body_crypt.size()) return false;
     std::memcpy(body_crypt.data(), wire_blob + ZVD_MICRO_LEN_TABLE_BYTES, body_wire_len);
 
+    // 1. Decrypt 120D Moire layer
     char micro_key[128];
     build_coupled_slot_key(master_key, mode, geo_id, 0u, v_p5, micro_key);
     zvd_120d_moire_crypt_buffer(body_crypt.data(), body_wire_len, micro_key, static_cast<size_t>(geo_id), false);
@@ -982,6 +984,7 @@ inline bool unpack_single_micro_tetra(
     alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 4096> after_lz4{};
     size_t after_lz4_len = 0;
 
+    // 2. Decompress LZ4 if flagged
     if (!compressed) {
         if (body_wire_len > after_lz4.size()) return false;
         std::memcpy(after_lz4.data(), body_crypt.data(), body_wire_len);
@@ -996,6 +999,7 @@ inline bool unpack_single_micro_tetra(
     size_t recovered_raw_len = 0;
 
     if (post_pyth_set) {
+        // Mirror order: 120D Moire -> LZ4 -> PYTH-345 inverse -> LGZ-345 decode -> tetra_plane_split_inverse
         if (!lgz345_set || after_lz4_len > raw_concat.size()) return false;
         alignas(64) static thread_local std::array<uint8_t, ZVD_MAX_MICRO_RAW_BYTES + 2048> unpyth_buf{};
         if (after_lz4_len > unpyth_buf.size()) return false;
@@ -1012,6 +1016,7 @@ inline bool unpack_single_micro_tetra(
             tetra_plane_split_inverse(raw_concat.data(), recovered_raw_len);
         }
     } else {
+        // Legacy order for slots without ZVD3_SLOT_FLAG_POST_PYTH
         if (lgz345_set) {
             if (!lgz345_decode_stream(after_lz4.data(), after_lz4_len, raw_concat.data(), raw_concat.size(), recovered_raw_len)) {
                 return false;
