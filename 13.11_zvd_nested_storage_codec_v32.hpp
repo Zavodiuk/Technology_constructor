@@ -459,7 +459,7 @@ inline bool lgz345_encode_adaptive(
 
     const size_t n = src_len;
     const size_t zero_mask_bytes = (n + 7u) / 8u;
-    const size_t quad_bytes = (n + 3u) / 4u;
+    const size_t max_quad_bytes = (n + 3u) / 4u;
 
     alignas(64) static thread_local std::array<uint8_t, 8192> zero_mask{};
     alignas(64) static thread_local std::array<uint8_t, 16384> quad_stream{};
@@ -468,11 +468,12 @@ inline bool lgz345_encode_adaptive(
     alignas(64) static thread_local std::array<uint8_t, 65536> full_buf{};
     alignas(64) static thread_local std::array<uint8_t, 65536> small_u_vals{};
 
-    if (zero_mask_bytes > zero_mask.size() || quad_bytes > quad_stream.size()) return false;
+    if (zero_mask_bytes > zero_mask.size() || max_quad_bytes > quad_stream.size()) return false;
 
     std::memset(zero_mask.data(), 0, zero_mask_bytes);
-    std::memset(quad_stream.data(), 0, quad_bytes);
+    std::memset(quad_stream.data(), 0, max_quad_bytes);
 
+    size_t nz_idx = 0;
     size_t small_u_count = 0;
     size_t med_count = 0;
     size_t full_count = 0;
@@ -497,12 +498,15 @@ inline bool lgz345_encode_adaptive(
             full_buf[full_count++] = static_cast<uint8_t>(iv & 0xFF);
         }
 
-        size_t q_byte_idx = i >> 2;
-        unsigned q_shift = static_cast<unsigned>((i & 3u) * 2u);
+        size_t q_byte_idx = nz_idx >> 2;
+        unsigned q_shift = static_cast<unsigned>((nz_idx & 3u) * 2u);
         quad_stream[q_byte_idx] = static_cast<uint8_t>(
             quad_stream[q_byte_idx] | static_cast<uint8_t>((q_code & 0x3u) << q_shift)
         );
+        ++nz_idx;
     }
+
+    const size_t quad_bytes = (nz_idx + 3u) / 4u;
 
     size_t pent_wire_count = 0;
     for (size_t k = 0; k < small_u_count; k += 3u) {
@@ -532,7 +536,9 @@ inline bool lgz345_encode_adaptive(
     std::memcpy(dst + pos, &h_pent, sizeof(h_pent)); pos += sizeof(h_pent);
 
     std::memcpy(dst + pos, zero_mask.data(), zero_mask_bytes); pos += zero_mask_bytes;
-    std::memcpy(dst + pos, quad_stream.data(), quad_bytes); pos += quad_bytes;
+    if (quad_bytes > 0) {
+        std::memcpy(dst + pos, quad_stream.data(), quad_bytes); pos += quad_bytes;
+    }
     if (pent_wire_count > 0) {
         std::memcpy(dst + pos, pent_small_buf.data(), pent_wire_count); pos += pent_wire_count;
     }
@@ -569,8 +575,11 @@ inline bool lgz345_decode_stream(
     size_t n = static_cast<size_t>(h_orig);
     if (n == 0 || n > dst_cap || n > 65535u) return false;
 
+    size_t nz_total = static_cast<size_t>(h_small) + static_cast<size_t>(h_med) + static_cast<size_t>(h_full);
+    if (nz_total > n) return false;
+
     size_t zero_mask_bytes = (n + 7u) / 8u;
-    size_t quad_bytes = (n + 3u) / 4u;
+    size_t quad_bytes = (nz_total + 3u) / 4u;
     size_t expected_pent = (static_cast<size_t>(h_small) + 2u) / 3u;
     if (static_cast<size_t>(h_pent) != expected_pent) return false;
 
@@ -585,10 +594,14 @@ inline bool lgz345_decode_stream(
     if (zero_mask_bytes > zero_mask.size() || quad_bytes > quad_stream.size()) return false;
 
     std::memset(zero_mask.data(), 0, zero_mask_bytes);
-    std::memset(quad_stream.data(), 0, quad_bytes);
+    if (quad_bytes > 0) {
+        std::memset(quad_stream.data(), 0, quad_bytes);
+    }
 
     std::memcpy(zero_mask.data(), src + pos, zero_mask_bytes); pos += zero_mask_bytes;
-    std::memcpy(quad_stream.data(), src + pos, quad_bytes); pos += quad_bytes;
+    if (quad_bytes > 0) {
+        std::memcpy(quad_stream.data(), src + pos, quad_bytes); pos += quad_bytes;
+    }
     const uint8_t* pent_stream = src + pos; pos += static_cast<size_t>(h_pent);
     const uint8_t* med_stream = src + pos; pos += static_cast<size_t>(h_med);
     const uint8_t* full_stream = src + pos; pos += static_cast<size_t>(h_full);
@@ -611,6 +624,7 @@ inline bool lgz345_decode_stream(
     }
     if (small_produced != static_cast<size_t>(h_small)) return false;
 
+    size_t nz_idx = 0;
     size_t small_idx = 0;
     size_t med_idx = 0;
     size_t full_idx = 0;
@@ -621,7 +635,9 @@ inline bool lgz345_decode_stream(
             dst[i] = 0u;
             continue;
         }
-        unsigned q_code = static_cast<unsigned>((quad_stream[i >> 2] >> ((i & 3u) * 2u)) & 0x3u);
+        if (nz_idx >= nz_total) return false;
+        unsigned q_code = static_cast<unsigned>((quad_stream[nz_idx >> 2] >> ((nz_idx & 3u) * 2u)) & 0x3u);
+        ++nz_idx;
         if (q_code == 0u) {
             if (small_idx >= static_cast<size_t>(h_small)) return false;
             int iv = static_cast<int>(small_u_vals[small_idx++]) - 2;
@@ -637,7 +653,8 @@ inline bool lgz345_decode_stream(
         }
     }
 
-    if (small_idx != static_cast<size_t>(h_small) ||
+    if (nz_idx != nz_total ||
+        small_idx != static_cast<size_t>(h_small) ||
         med_idx != static_cast<size_t>(h_med) ||
         full_idx != static_cast<size_t>(h_full)) {
         return false;
@@ -648,6 +665,7 @@ inline bool lgz345_decode_stream(
 }
 
 } // namespace ZvdNestedCodecDetail
+
 // =====================================================================
 // SECTION 5: COUPLED MICRO-TETRA TAGS, ANCHORS & MOIRE KEY DERIVATION
 // =====================================================================
@@ -1032,8 +1050,6 @@ inline bool unpack_single_micro_tetra(
         if (plane_split_set) {
             tetra_plane_split_inverse(raw_concat.data(), recovered_raw_len);
         }
-
-        pyth_345_transform_buffer(raw_concat.data(), recovered_raw_len, icosa_120, cube_anchor, false);
     }
 
     size_t pos = 0;
@@ -1054,6 +1070,7 @@ inline bool unpack_single_micro_tetra(
 }
 
 } // namespace ZvdNestedCodecDetail
+
 // =====================================================================
 // SECTION 7: MACRO-CELL ENCODING, 3-LEVEL FOLDING & RESONANCE SCORING
 // =====================================================================
