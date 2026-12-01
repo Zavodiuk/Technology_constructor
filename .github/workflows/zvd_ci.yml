@@ -40,13 +40,13 @@ jobs:
       - name: Compile & Test Standalone Almaz Laser & Pico Litho Fabrics
         run: |
           printf '#include "13.11_zvd_datacenter_node_v28_lite.c"\n#include "13.11_zvd_almaz_power_v30.hpp"\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-volatile -fopenmp -DZVD_HAS_DATACENTER_CORE -Drestrict=__restrict__ -o zvd_almaz_power -lm -lpthread
+          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-volatile -fopenmp -DZVD_HAS_DATACENTER_CORE -Drestrict=__restrict__ '-Dalignas(x)=__attribute__((aligned(x)))' -o zvd_almaz_power -lm -lpthread
           printf "1\n0\n" | ./zvd_almaz_power
           test -s zvd_cutting_v314.nc
           test -s zvd_almaz_armor_v314.nc
 
           printf '#include "13.11_zvd_datacenter_node_v28_lite.c"\n#include "13.11_zvd_litho_fabric_v30.hpp"\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-volatile -fopenmp -DZVD_HAS_DATACENTER_CORE -Drestrict=__restrict__ -o zvd_litho_fabric -lm -lpthread
+          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-volatile -fopenmp -DZVD_HAS_DATACENTER_CORE -Drestrict=__restrict__ '-Dalignas(x)=__attribute__((aligned(x)))' -o zvd_litho_fabric -lm -lpthread
           printf "1\n0\n" | ./zvd_litho_fabric
           test -s zvd_riscv_film_v320.nc
           test -s zvd_micro_engraving_v320.nc
