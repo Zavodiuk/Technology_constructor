@@ -1,4 +1,4 @@
-name: "05. Aerospace Propulsion & Single-Crystal Turbines"
+name: "04. Laser Lithography, Almaz Armor & Polymer Fiber"
 
 on:
   push:
@@ -7,8 +7,8 @@ on:
     branches: [ main ]
 
 jobs:
-  aero-propulsion-and-sx:
-    name: "Aero Suite: 120D Moire Jet FADEC & SX Turbine 3D Controller"
+  laser-cnc-manufacturing:
+    name: "Laser CNC Suite: Almaz Power, Pico Litho & Kevlar Polymer Fiber"
     runs-on: ubuntu-latest
 
     steps:
@@ -18,41 +18,77 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y g++ libssl-dev
 
-      - name: Compile & Verify Aero Jet FADEC (DO-178C Level A Prototype)
+      - name: Compile & Verify Almaz Power & Subsurface Armor (Slot 1)
         run: |
-          cat << 'EOF' > test_fadec.cpp
-          #define ZVD_HAS_DATACENTER_CORE 1
-          #define ZVD_NO_MAIN 1
-          #include "13.11_zvd_aero_jet_fadec_v30.hpp"
+          cat << 'EOF' > test_almaz.cpp
+          #define main zvd_suite_unused_main
+          #include "13.11_zvd_master_integration_suite_v30.cpp"
+          #undef main
+          #define alignas(x)
+          #include "13.11_zvd_almaz_power_v30.hpp"
+          #undef alignas
+          #include <cstdio>
 
           int main() {
-              int r1 = zvd_aero_jet_fadec_evaluate("ZVD_JET_FADEC", 0, 1.0);
-              int r2 = zvd_aero_jet_fadec_evaluate("ZVD_JET_AFTERBURNER", 0, 1.5);
+              int r1 = zvd_almaz_power_evaluate("ZVD_ALMAZ_CUT", 0, 1.0);
+              int r2 = zvd_almaz_power_evaluate("ZVD_ALMAZ_ARMOR", 0, 1.0);
+              std::remove("zvd_autonomous_cutting.nc");
+              std::remove("zvd_autonomous_almaz_armor.nc");
+              return (r1 == 1 && r2 == 1 && g_almaz_cut_jobs.load() >= 1 && g_almaz_armor_jobs.load() >= 1) ? 0 : 1;
+          }
+          EOF
+          g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
+            test_almaz.cpp -o zvd_almaz_test -lm -lpthread -lssl -lcrypto
+          ./zvd_almaz_test
+          rm -f test_almaz.cpp zvd_almaz_test
+
+      - name: Compile & Verify Pico Wavefront Litho Fabric (Slot 2)
+        run: |
+          cat << 'EOF' > test_litho.cpp
+          #define main zvd_suite_unused_main
+          #include "13.11_zvd_master_integration_suite_v30.cpp"
+          #undef main
+          #define alignas(x)
+          #include "13.11_zvd_litho_fabric_v30.hpp"
+          #undef alignas
+          #include <cstdio>
+
+          int main() {
+              int r1 = zvd_litho_fabric_evaluate("ZVD_LITHO_COMPILE", 0, 1.0);
+              int r2 = zvd_litho_fabric_evaluate("ZVD_LITHO_ENGRAVE", 0, 1.0);
+              std::remove("zvd_autonomous_litho.nc");
+              std::remove("zvd_autonomous_engraving.nc");
+              std::remove("zvd_litho_projection.nc");
+              std::remove("zvd_litho_engraving.nc");
               return (r1 == 1 && r2 == 1) ? 0 : 1;
           }
           EOF
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
-            test_fadec.cpp -o zvd_fadec_test -lm -lpthread
-          ./zvd_fadec_test
-          rm -f test_fadec.cpp zvd_fadec_test
+            test_litho.cpp -o zvd_litho_test -lm -lpthread -lssl -lcrypto
+          ./zvd_litho_test
+          rm -f test_litho.cpp zvd_litho_test
 
-      - name: Compile & Verify Single-Crystal (SX) Aero Turbine Controller
+      - name: Compile & Verify Kevlar Polymer Fiber Spinneret (Slot 4)
         run: |
-          cat << 'EOF' > test_turbine.cpp
+          cat << 'EOF' > test_polymer.cpp
           #define main zvd_suite_unused_main
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #undef main
-          #include "13.11_zvd_aero_turbine_v30.hpp"
+          #define alignas(x)
+          #include "13.11_zvd_polymer_fiber_v30.hpp"
+          #undef alignas
           #include <cstdio>
 
           int main() {
-              int bus_res = zvd_aero_turbine_evaluate("ZVD_TURBINE_PRINT", 0, 1.0);
-              std::remove("zvd_turbine_blade_print.nc");
-              return (bus_res == 1) ? 0 : 1;
+              int r1 = zvd_polymer_fiber_evaluate("ZVD_FIBER_EXTRUSION", 0, 1.0);
+              int r2 = zvd_polymer_fiber_evaluate("ZVD_FIBER_HIGH_SPEED", 0, 6.0);
+              std::remove("zvd_kevlar_extrusion.nc");
+              std::remove("zvd_kevlar_high_speed.nc");
+              return (r1 == 1 && r2 == 1 && g_polymer_extrusion_jobs.load() >= 2 && g_polymer_thermal_trips.load() >= 1) ? 0 : 1;
           }
           EOF
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
-            test_turbine.cpp -o zvd_turbine_test -lm -lpthread -lssl -lcrypto
-          ./zvd_turbine_test
-          rm -f test_turbine.cpp zvd_turbine_test
+            test_polymer.cpp -o zvd_polymer_test -lm -lpthread -lssl -lcrypto
+          ./zvd_polymer_test
+          rm -f test_polymer.cpp zvd_polymer_test
           
