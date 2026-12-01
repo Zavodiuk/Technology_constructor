@@ -1,13 +1,14 @@
 # ZVD-120D: Sovereign Universal Constructor & Enterprise AI Core
 
-[![01. Core CI & ASIL-D POST](https://github.com)](https://github.com)
-[![02. Synergy Simulation Benchmark](https://github.com)](https://github.com)
-[![03. Client Edge Accelerators](https://github.com)](https://github.com)
-[![04. Laser Litho & Polymer Optics](https://github.com)](https://github.com)
-[![05. Aero Propulsion SX](https://github.com)](https://github.com)
-[![06. Automotive Powertrain ASIL-D](https://github.com)](https://github.com)
-[![07. Optic-Radio Tactical Drone](https://github.com)](https://github.com)
-[![08. Quant Financial Arbiter](https://github.com)](https://github.com)
+[![01. Core CI & ASIL-D POST](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/zvd_ci.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/zvd_ci.yml)
+[![02. Synergy Simulation Benchmark](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/02_synergy_benchmark.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/02_synergy_benchmark.yml)
+[![03. Client Edge Accelerators](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/03_client_edge_accelerators.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/03_client_edge_accelerators.yml)
+[![04. Laser Litho & Polymer Optics](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/04_laser_litho_polymer.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/04_laser_litho_polymer.yml)
+[![05. Aero Propulsion SX](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/05_aero_propulsion_sx.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/05_aero_propulsion_sx.yml)
+[![06. Automotive Powertrain ASIL-D](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/06_automotive_powertrain.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/06_automotive_powertrain.yml)
+[![07. Optic-Radio Tactical Drone](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/07_optic_radio_tactical_drone.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/07_optic_radio_tactical_drone.yml)
+[![08. Quant Financial Arbiter](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/08_quant_financial_arbiter.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/08_quant_financial_arbiter.yml)
+
 
 
 **Author & Root-Architect:** Vladimir Zavodiuk (Varna, Bulgaria — European Union)  
