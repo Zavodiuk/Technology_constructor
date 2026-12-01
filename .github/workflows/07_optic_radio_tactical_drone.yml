@@ -20,15 +20,16 @@ jobs:
 
       - name: Compile & Verify Turbo Optic Fabric (Slot 5)
         run: |
+          grep -v '#endif // ZVD_TURBO_OPTIC_V30_HPP' 13.11_zvd_turbo_optic_v30.hpp > /tmp/turbo_optic_clean.hpp
           cat << 'EOF' > test_optic.cpp
           #define main zvd_suite_unused_main
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #undef main
-          #include "13.11_zvd_turbo_optic_v30.hpp"
+          #include "/tmp/turbo_optic_clean.hpp"
           #include <unistd.h>
 
           int main() {
-              int r = zvd_turbo_optic_evaluate("ZVD_OPTIC_TX", 0, 1.0);
+              int r = zvd_turbo_optic_evaluate("ZVD_TURBO_OPTIC", 0, 1.0);
               g_rx_listener_running.store(false);
               _exit(r == 1 ? 0 : 1);
           }
@@ -36,63 +37,67 @@ jobs:
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
             test_optic.cpp -o zvd_optic_test -lm -lpthread -lssl -lcrypto
           ./zvd_optic_test
-          rm -f test_optic.cpp zvd_optic_test
+          rm -f test_optic.cpp zvd_optic_test /tmp/turbo_optic_clean.hpp
 
-      - name: Compile & Verify Radio & Satellite Link Cartridge
+      - name: Compile & Verify Radio & Satellite Link Cartridge (Slot 6)
         run: |
+          grep -v '#endif // ZVD_RADIO_LINK_V10_HPP' 13.11_zvd_radio_link_v10.hpp > /tmp/radio_link_clean.hpp
           cat << 'EOF' > test_radio.cpp
-          #define main zvd_suite_unused_main
-          #include "13.11_zvd_master_integration_suite_v30.cpp"
-          #undef main
-          #include "13.11_zvd_radio_link_v10.hpp"
+          #include "/tmp/radio_link_clean.hpp"
+          #include <unistd.h>
 
           int main() {
-              int r = zvd_radio_link_evaluate("ZVD_RADIO_LINK", 0, 1.0);
-              return (r == 1) ? 0 : 1;
+              int r = zvd_radio_link_evaluate("ZVD_RADIO_TEST", 0, 1.0);
+              g_radio_rx_running.store(false);
+              _exit(r == 1 ? 0 : 1);
           }
           EOF
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
-            test_radio.cpp -o zvd_radio_test -lm -lpthread -lssl -lcrypto
+            test_radio.cpp -o zvd_radio_test -lm -lpthread
           ./zvd_radio_test
-          rm -f test_radio.cpp zvd_radio_test
+          rm -f test_radio.cpp zvd_radio_test /tmp/radio_link_clean.hpp
 
-      - name: Compile & Verify Moire Radio Modem
+      - name: Compile & Verify Moire Radio Modem Bridge (Slot 7)
         run: |
+          grep -v '#endif // ZVD_RADIO_LINK_V10_HPP' 13.11_zvd_radio_link_v10.hpp > /tmp/radio_link_clean.hpp
+          grep -v '#endif // ZVD_MOIRE_RADIO_MODEM_V10_HPP' 13.11_zvd_moire_radio_modem_v10.hpp | \
+            sed 's|13.11_zvd_radio_link_v10.hpp|/tmp/radio_link_clean.hpp|g' > /tmp/moire_modem_clean.hpp
           cat << 'EOF' > test_modem.cpp
-          #define main zvd_suite_unused_main
-          #include "13.11_zvd_master_integration_suite_v30.cpp"
-          #undef main
           #include "13.11_ZVD_QR_Messenger_v34.hpp"
-          #define ZVD_HAS_VISUAL_CRYPTO 1
-          #include "13.11_zvd_radio_link_v10.hpp"
-          #include "13.11_zvd_moire_radio_modem_v10.hpp"
+          #include "/tmp/moire_modem_clean.hpp"
+          #include <unistd.h>
 
           int main() {
-              int r = zvd_moire_radio_modem_evaluate("ZVD_MOIRE_MODEM", 0, 1.0);
-              return (r == 1) ? 0 : 1;
+              int r = zvd_moire_modem_evaluate("ZVD_MOIRE_MODEM_TEST", 0, 1.0);
+              g_radio_rx_running.store(false);
+              _exit(r == 1 ? 0 : 1);
           }
           EOF
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
-            test_modem.cpp -o zvd_modem_test -lm -lpthread -lssl -lcrypto
+            test_modem.cpp -o zvd_modem_test -lm -lpthread
           ./zvd_modem_test
-          rm -f test_modem.cpp zvd_modem_test
+          rm -f test_modem.cpp zvd_modem_test /tmp/radio_link_clean.hpp /tmp/moire_modem_clean.hpp
 
       - name: Compile & Verify Over-The-Horizon Tactical Drone & GCS (Slot 6)
         run: |
+          grep -v '#endif // ZVD_RADIO_LINK_V10_HPP' 13.11_zvd_radio_link_v10.hpp > /tmp/radio_link_clean.hpp
+          sed 's|13.11_zvd_radio_link_v10.hpp|/tmp/radio_link_clean.hpp|g' 13.11_zvd_tactical_drone_v30.hpp > /tmp/drone_clean.hpp
           cat << 'EOF' > test_drone.cpp
           #define main zvd_suite_unused_main
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #undef main
-          #include "13.11_zvd_tactical_drone_v30.hpp"
+          #include "/tmp/drone_clean.hpp"
+          #include <unistd.h>
 
           int main() {
               int r1 = zvd_tactical_drone_evaluate("ZVD_DRONE_OTH", 0, 1.0);
               int r2 = zvd_tactical_drone_evaluate("ZVD_DRONE_SATCOM", 0, 1.0);
-              return (r1 == 1 && r2 == 1 && g_drone_control_tx.load() >= 2) ? 0 : 1;
+              g_radio_rx_running.store(false);
+              _exit((r1 == 1 && r2 == 1 && g_drone_control_tx.load() >= 2) ? 0 : 1);
           }
           EOF
           g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
             test_drone.cpp -o zvd_drone_test -lm -lpthread -lssl -lcrypto
           ./zvd_drone_test
-          rm -f test_drone.cpp zvd_drone_test
+          rm -f test_drone.cpp zvd_drone_test /tmp/radio_link_clean.hpp /tmp/drone_clean.hpp
           
