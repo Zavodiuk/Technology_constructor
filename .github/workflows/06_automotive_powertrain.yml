@@ -21,10 +21,19 @@ jobs:
       - name: Compile & Verify Universal Quantum SiC EV Inverter & 120D BMS (Slot 7)
         run: |
           cat << 'EOF' > test_ev.cpp
+          #include <cmath>
           #define ZVD_HAS_DATACENTER_CORE 1
           #define ZVD_NO_MAIN 1
           #define ZVD_DIM_120 120U
-          inline void zvd_ensure_luts(void) {}
+          static float ZVD_SIN_360[360];
+          static float ZVD_COS_360[360];
+          inline void zvd_ensure_luts(void) {
+              for (int i = 0; i < 360; ++i) {
+                  double r = i * (3.14159265358979323846 / 180.0);
+                  ZVD_SIN_360[i] = static_cast<float>(std::sin(r));
+                  ZVD_COS_360[i] = static_cast<float>(std::cos(r));
+              }
+          }
           #include "13.11_zvd_ev_inverter_v30.hpp"
 
           int main() {
