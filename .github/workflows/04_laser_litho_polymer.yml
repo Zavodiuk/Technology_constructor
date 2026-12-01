@@ -74,6 +74,7 @@ jobs:
           #define main zvd_suite_unused_main
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #undef main
+          #define ZVD_FACE_CONSTANTS_DEFINED 1
           #define alignas(x)
           #include "13.11_zvd_polymer_fiber_v30.hpp"
           #undef alignas
