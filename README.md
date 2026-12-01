@@ -9,6 +9,7 @@
 [![07. Optic-Radio Tactical Drone](https://github.com)](https://github.com)
 [![08. Quant Financial Arbiter](https://github.com)](https://github.com)
 
+
 **Author & Root-Architect:** Vladimir Zavodiuk (Varna, Bulgaria — European Union)  
 **Compliance & Standard:** C++20 / C17 (`-Wall -Wextra -Werror`) · ISO 26262 ASIL-D Ready · MISRA C:2012 · Zero-Heap Hot Path · `alignas(64)`
 
