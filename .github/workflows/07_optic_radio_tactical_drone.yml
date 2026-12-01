@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo-get install -y g++ libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y g++ libssl-dev
 
       - name: Compile & Verify Turbo Optic Fabric (Slot 5)
         run: |
