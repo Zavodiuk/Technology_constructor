@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo-get install -y g++ python3 libssl-dev
+        run: sudo /usr/bin/apt-get update && sudo /usr/bin/apt-get install -y g++ python3 libssl-dev
 
       - name: Syntax Check Python Market Feeder & C-ABI Bridge
         run: python3 -m py_compile 13.11_zvd_quant_market_feeder.py
