@@ -16,12 +16,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y g++
+        run: sudo apt-get update && sudo apt-get install -y g++ python3
 
       - name: Compile & Verify Universal Quantum SiC EV Inverter & 120D BMS (Slot 7)
         run: |
-          sed 's/} ZVD_Hybrid_State_120D_t;/int8_t state_120d[ZVD_DIM_120]; } ZVD_Hybrid_State_120D_t;/' \
-            13.11_zvd_ev_inverter_v30.hpp > /tmp/ev_patched.hpp
+          python3 -c 'import re; s=open("13.11_zvd_ev_inverter_v30.hpp").read(); open("/tmp/ev_patched.hpp","w").write(re.sub(r"(\}\s*ZVD_Hybrid_State_120D_t\s*;)", r"int8_t state_120d[ZVD_DIM_120]; \1", s, count=1))'
           cat << 'EOF' > test_ev.cpp
           #define ZVD_HAS_DATACENTER_CORE 1
           #define ZVD_NO_MAIN 1
