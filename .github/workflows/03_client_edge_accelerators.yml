@@ -17,7 +17,7 @@ jobs:
 
       - name: Compile & Verify Android 60D Mobile Accelerator
         run: |
-          printf '#include "13.11_zvd_android_mobile_accel_v30.hpp"\nint main() {\n  ZvdAndroidDoubleFoldEngine eng;\n  eng.set_profile(ZvdAndroidProfile::TURBO_BOOST);\n  auto r = eng.execute_double_fold({0.04f, 0.55f, 0.50f, 85.0f, 4096});\n  return (r.purged_bytes == 4096u) ? 0 : 1;\n}\n' | \
+          printf '#include <cstdint>\n#include "13.11_zvd_android_mobile_accel_v30.hpp"\nint main() {\n  ZvdAndroidDoubleFoldEngine eng;\n  eng.set_profile(ZvdAndroidProfile::TURBO_BOOST);\n  auto r = eng.execute_double_fold({0.04f, 0.55f, 0.50f, 85.0f, 4096});\n  return (r.purged_bytes == 4096u) ? 0 : 1;\n}\n' | \
           g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -o zvd_android_test
           ./zvd_android_test
 
@@ -29,12 +29,13 @@ jobs:
 
       - name: Compile & Verify ChromeOS 60D Web & ARCVM Harmonizer
         run: |
-          printf '#include "13.11_zvd_chromeos_web_accel_v30.hpp"\nint main() {\n  ZvdChromeOsDoubleFoldEngine eng;\n  eng.set_profile(ZvdChromeOsProfile::MEET_WEBGPU_BOOST);\n  auto r = eng.execute_double_fold({0.03f, 0.70f, 0.40f, 0.55f, 8192});\n  return (r.purged_bytes == 8192u) ? 0 : 1;\n}\n' | \
+          printf '#include <cstdint>\n#include "13.11_zvd_chromeos_web_accel_v30.hpp"\nint main() {\n  ZvdChromeOsDoubleFoldEngine eng;\n  eng.set_profile(ZvdChromeOsProfile::MEET_WEBGPU_BOOST);\n  auto r = eng.execute_double_fold({0.03f, 0.70f, 0.40f, 0.55f, 8192});\n  return (r.purged_bytes == 8192u) ? 0 : 1;\n}\n' | \
           g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -o zvd_chromeos_test
           ./zvd_chromeos_test
 
       - name: Compile & Verify Windows Desktop Dual Moire 120D Accelerator
         run: |
-          printf '#include "13.11_zvd_windows_desktop_accel_v30.hpp"\nint main() {\n  ZvdDesktopConsoleAccel accel;\n  ZvdDesktopTelemetryPacket pkt{2048, 0.05, 0.35, 0.40};\n  std::array<int, 4> imp{1, -1, 2, 0};\n  auto rep = accel.execute_firmware_cycle(std::span(&pkt, 1), std::span(imp));\n  return (rep.captured_signals == 1) ? 0 : 1;\n}\n' | \
+          printf '#include <cstdint>\n#include "13.11_zvd_windows_desktop_accel_v30.hpp"\nint main() {\n  ZvdDesktopConsoleAccel accel;\n  ZvdDesktopTelemetryPacket pkt{2048, 0.05, 0.35, 0.40};\n  std::array<int, 4> imp{1, -1, 2, 0};\n  auto rep = accel.execute_firmware_cycle(std::span(&pkt, 1), std::span(imp));\n  return (rep.captured_signals == 1) ? 0 : 1;\n}\n' | \
           g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-unused-variable -o zvd_windows_test
           ./zvd_windows_test
+          
