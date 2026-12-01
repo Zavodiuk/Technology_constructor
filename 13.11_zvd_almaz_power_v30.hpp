@@ -101,9 +101,9 @@ inline void zvd_almaz_unpack_monolith_fast(const ZVD_Monolith334 *mono, ZVD_Tetr
 // =====================================================================
 
 inline void zvd_compile_almaz_power_frames(
-    const ZVD_TetraCube120D * restrict cubes,
+    const ZVD_TetraCube120D * cubes,
     size_t num_cubes,
-    ZVD_AlmazPowerFrame * restrict out_frames,
+    ZVD_AlmazPowerFrame * out_frames,
     double risk_index,
     bool mode_hardening,
     size_t max_frames_limit
