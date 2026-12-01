@@ -20,7 +20,7 @@ jobs:
 
       - name: Compile & Verify Universal Quantum SiC EV Inverter & 120D BMS (Slot 7)
         run: |
-          sed 's/ZVD_LogicStrategy_t active_strategy;/int8_t state_120d[ZVD_DIM_120]; ZVD_LogicStrategy_t active_strategy;/' \
+          sed 's/} ZVD_Hybrid_State_120D_t;/int8_t state_120d[ZVD_DIM_120]; } ZVD_Hybrid_State_120D_t;/' \
             13.11_zvd_ev_inverter_v30.hpp > /tmp/ev_patched.hpp
           cat << 'EOF' > test_ev.cpp
           #define ZVD_HAS_DATACENTER_CORE 1
