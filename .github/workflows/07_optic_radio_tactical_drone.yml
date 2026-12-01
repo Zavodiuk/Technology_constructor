@@ -60,9 +60,9 @@ jobs:
       - name: Compile & Verify Moire Radio Modem Bridge (Slot 7)
         run: |
           grep -v '#endif // ZVD_RADIO_LINK_V10_HPP' 13.11_zvd_radio_link_v10.hpp > /tmp/radio_link_clean.hpp
-          grep -v '#endif // ZVD_MOIRE_RADIO_MODEM_V10_HPP' 13.11_zvd_moire_radio_modem_v10.hpp | \
-            sed 's|13.11_zvd_radio_link_v10.hpp|/tmp/radio_link_clean.hpp|g' > /tmp/moire_modem_clean.hpp
+          sed 's|13.11_zvd_radio_link_v10.hpp|/tmp/radio_link_clean.hpp|g' 13.11_zvd_moire_radio_modem_v10.hpp > /tmp/moire_modem_clean.hpp
           cat << 'EOF' > test_modem.cpp
+          #define ZVD_HAS_DATACENTER_CORE 1
           #include "13.11_ZVD_QR_Messenger_v34.hpp"
           #include "/tmp/moire_modem_clean.hpp"
           #include <unistd.h>
