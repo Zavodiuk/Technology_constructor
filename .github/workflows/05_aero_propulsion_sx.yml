@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y g++ libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y g++ clang libssl-dev
 
       - name: Compile & Verify Aero Jet FADEC (DO-178C Level A Prototype)
         run: |
@@ -51,7 +51,7 @@ jobs:
               return (bus_res == 1) ? 0 : 1;
           }
           EOF
-          g++ -std=c++20 -O3 -fpermissive -Wall -Wextra -Wno-unused-function -fopenmp \
+          clang++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -Wno-over-aligned \
             test_turbine.cpp -o zvd_turbine_test -lm -lpthread -lssl -lcrypto
           ./zvd_turbine_test
           rm -f test_turbine.cpp zvd_turbine_test
