@@ -271,8 +271,8 @@ inline void zvd_compile_litho_frames(
             // Sub-wavelength standing-wave interference node shift in picometers (±250000 pm)
             int32_t pico_x = static_cast<int32_t>(wave_sum * 31250L + (film_frame_id * 1250L));
             int32_t pico_y = static_cast<int32_t>(wave_diff * 31250L - (film_frame_id * 1250L));
-            pico_x = std::clamp(pico_x, -250000L, 250000L);
-            pico_y = std::clamp(pico_y, -250000L, 250000L);
+            pico_x = std::clamp(pico_x, -250000, 250000);
+            pico_y = std::clamp(pico_y, -250000, 250000);
             
             int gy_warp = global_y + (int)g_lobachevsky_lut[global_y][global_x].warp_dy;
             int gx_warp = global_x + (int)g_lobachevsky_lut[global_y][global_x].warp_dx;
