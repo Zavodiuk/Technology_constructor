@@ -21,7 +21,7 @@ jobs:
         run: |
           cat << 'EOF' > /tmp/zvd_sphere_bench.cpp
           #define ZVD_NO_MAIN 1
-          #include "13.11_zvd_sovereign_storage_fabric.cpp"
+          #include "13.11_zvd_master_integration_suite_v30.cpp"
           #include <chrono>
           #include <cstdio>
           #include <filesystem>
@@ -89,6 +89,6 @@ jobs:
           }
           EOF
           g++ -std=c++20 -O3 -march=native -Wall -Wextra -Wno-unused-function -fopenmp \
-            -I. /tmp/zvd_sphere_bench.cpp -o /tmp/zvd_sphere_bench -lm -lpthread
+            -I. /tmp/zvd_sphere_bench.cpp -o /tmp/zvd_sphere_bench -lm -lpthread -lssl -lcrypto
           /tmp/zvd_sphere_bench | tee -a "$GITHUB_STEP_SUMMARY"
           
