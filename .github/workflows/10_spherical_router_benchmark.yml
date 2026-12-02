@@ -1,0 +1,95 @@
+name: "10. Spherical C60 Router & Petal-4 Search Benchmark"
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  spherical-router-benchmark:
+    name: "Geodesic C60x16 Sharding vs Legacy Flat Vault"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install g++
+        run: sudo apt-get update && sudo apt-get install -y g++
+
+      - name: Generate, Compile & Run Spherical Router A/B Benchmark
+        run: |
+          cat << 'EOF' > /tmp/zvd_sphere_bench.cpp
+          #define ZVD_NO_MAIN 1
+          extern "C" {
+          #include "13.11_zvd_datacenter_node_v28_lite.c"
+          }
+          #include "13.11_zvd_spherical_router_v32.hpp"
+          #include <chrono>
+          #include <cstdio>
+          #include <filesystem>
+          #include <vector>
+
+          int main() {
+              zvd_ensure_luts();
+              if (!zvd_spherical_router_selftest()) return 1;
+              namespace fs = std::filesystem;
+              const char* flat_dir = "/tmp/zvd_bench_flat";
+              const char* sph_dir  = "/tmp/zvd_bench_sphere";
+              fs::remove_all(flat_dir);
+              fs::remove_all(sph_dir);
+              fs::create_directories(flat_dir);
+              fs::create_directories(sph_dir);
+                        constexpr size_t N_CELLS = 600u;
+              constexpr size_t CELL_SZ = 4096u;
+              std::vector<uint8_t> buf(CELL_SZ, 0u);
+              ZVD_Monolith334 target_mono{};
+              int8_t target_inv = 0;
+
+              for (size_t i = 0; i < N_CELLS; ++i) {
+                  for (size_t b = 0; b < CELL_SZ; ++b) {
+                      buf[b] = static_cast<uint8_t>((i * 73u + b * 19u) & 0xFFu);
+                  }
+                  char p1[512]{}, p2[512]{};
+                  if (!zvd_storage_put_nested_cell(flat_dir, buf.data(), CELL_SZ, ZVD_DEFAULT_MASTER_KEY, ZvdCodecTopologyMode::STELLA_8_VERT, p1)) return 2;
+                  if (!zvd_spherical_put_cell(sph_dir, buf.data(), CELL_SZ, ZVD_DEFAULT_MASTER_KEY, ZvdCodecTopologyMode::STELLA_8_VERT, p2)) return 3;
+                  if (i == N_CELLS / 2u) {
+                      ZvdNestedCodecDetail::ensure_pyth_345_lut();
+                      alignas(64) static MacroCellWorkspace ws;
+                      zvd_nested_encode_macro_cell(buf.data(), CELL_SZ, ZVD_DEFAULT_MASTER_KEY, ZvdCodecTopologyMode::STELLA_8_VERT, ws);
+                      target_mono = ws.root_monolith;
+                      target_inv  = ws.root_gl_invariant;
+                  }
+              }
+
+              char best1[512]{}, best2[512]{};
+              double sc1 = 0.0, sc2 = 0.0;
+              constexpr int Q_ITERS = 50;
+
+              auto t0 = std::chrono::steady_clock::now();
+              for (int q = 0; q < Q_ITERS; ++q) {
+                  if (!zvd_storage_search_by_vector(flat_dir, target_mono, target_inv, best1, &sc1)) return 4;
+              }
+              auto t1 = std::chrono::steady_clock::now();
+              for (int q = 0; q < Q_ITERS; ++q) {
+                  if (!zvd_spherical_search_by_vector(sph_dir, target_mono, target_inv, best2, &sc2)) return 5;
+              }
+              auto t2 = std::chrono::steady_clock::now();
+
+              double us_flat = std::chrono::duration<double, std::micro>(t1 - t0).count() / Q_ITERS;
+              double us_sph  = std::chrono::duration<double, std::micro>(t2 - t1).count() / Q_ITERS;
+              double speedup = (us_sph > 0.0) ? (us_flat / us_sph) : 0.0;
+
+              std::printf("=== ZVD-120D SPHERICAL C60x16 ROUTER BENCHMARK (%zu .zvd3 cells) ===\n", N_CELLS);
+              std::printf("Legacy Flat Vault Search : %.2f us/query (score=%.4f)\n", us_flat, sc1);
+              std::printf("Spherical Petal-4 Search : %.2f us/query (score=%.4f)\n", us_sph, sc2);
+              std::printf("Measured Speedup         : %.2fx | Exact Match: %s\n", speedup, (sc1 == sc2) ? "YES (100%)" : "NO");
+
+              fs::remove_all(flat_dir);
+              fs::remove_all(sph_dir);
+              return (sc1 == sc2 && speedup > 1.0) ? 0 : 6;
+          }
+          EOF
+          g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp \
+            -I. /tmp/zvd_sphere_bench.cpp -o /tmp/zvd_sphere_bench -lm -lpthread
+          /tmp/zvd_sphere_bench | tee -a "$GITHUB_STEP_SUMMARY"
