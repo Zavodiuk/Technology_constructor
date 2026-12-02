@@ -21,9 +21,6 @@ jobs:
       - name: Compile & Run Real-Time Synergy A/B Simulator (C++20)
         run: |
           cat << 'EOF' > zvd_synergy_sim.cpp
-          #ifdef _GNU_SOURCE
-          #undef _GNU_SOURCE
-          #endif
           #define main zvd_suite_unused_main
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #undef main
