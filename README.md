@@ -9,6 +9,8 @@
 [![07. Optic-Radio Tactical Drone](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/07_optic_radio_tactical_drone.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/07_optic_radio_tactical_drone.yml)
 [![08. Quant Financial Arbiter](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/08_quant_financial_arbiter.yml/badge.svg?branch=main)](https://github.com/Zavodiuk/Technology_constructor/actions/workflows/08_quant_financial_arbiter.yml)
 
+[![10. Spherical C60 Router Benchmark](https://github.com)](https://github.com)
+
 
 
 **Author & Root-Architect:** Vladimir Zavodiuk (Varna, Bulgaria — European Union)  
