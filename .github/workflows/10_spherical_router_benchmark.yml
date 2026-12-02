@@ -15,12 +15,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install g++
-        run: sudo apt-get update && sudo apt-get install -y g++
+        run: sudo apt-get update && sudo apt-get install -y g++ libssl-dev
 
       - name: Generate, Compile & Run Spherical Router A/B Benchmark
         run: |
           cat << 'EOF' > /tmp/zvd_sphere_bench.cpp
           #define ZVD_NO_MAIN 1
+          #define ZVD_MASTER_NO_MAIN 1
           #include "13.11_zvd_master_integration_suite_v30.cpp"
           #include <chrono>
           #include <cstdio>
@@ -89,6 +90,7 @@ jobs:
           }
           EOF
           g++ -std=c++20 -O3 -march=native -Wall -Wextra -Wno-unused-function -fopenmp \
-            -I. /tmp/zvd_sphere_bench.cpp -o /tmp/zvd_sphere_bench -lm -lpthread -lssl -lcrypto
+            -DZVD_NO_MAIN=1 -DZVD_MASTER_NO_MAIN=1 -I. /tmp/zvd_sphere_bench.cpp \
+            -o /tmp/zvd_sphere_bench -lm -lpthread -lssl -lcrypto
           /tmp/zvd_sphere_bench | tee -a "$GITHUB_STEP_SUMMARY"
           
