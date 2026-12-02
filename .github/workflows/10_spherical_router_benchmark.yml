@@ -21,11 +21,7 @@ jobs:
         run: |
           cat << 'EOF' > /tmp/zvd_sphere_bench.cpp
           #define ZVD_NO_MAIN 1
-          #define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
-          extern "C" {
-          #include "13.11_zvd_datacenter_node_v28_lite.c"
-          }
-          #include "13.11_zvd_spherical_router_v32.hpp"
+          #include "13.11_zvd_sovereign_storage_fabric.cpp"
           #include <chrono>
           #include <cstdio>
           #include <filesystem>
