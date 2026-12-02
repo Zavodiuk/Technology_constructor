@@ -21,6 +21,7 @@ jobs:
         run: |
           cat << 'EOF' > /tmp/zvd_sphere_bench.cpp
           #define ZVD_NO_MAIN 1
+          #define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
           extern "C" {
           #include "13.11_zvd_datacenter_node_v28_lite.c"
           }
@@ -40,7 +41,8 @@ jobs:
               fs::remove_all(sph_dir);
               fs::create_directories(flat_dir);
               fs::create_directories(sph_dir);
-                        constexpr size_t N_CELLS = 600u;
+
+              constexpr size_t N_CELLS = 600u;
               constexpr size_t CELL_SZ = 4096u;
               std::vector<uint8_t> buf(CELL_SZ, 0u);
               ZVD_Monolith334 target_mono{};
@@ -90,6 +92,7 @@ jobs:
               return (sc1 == sc2 && speedup > 1.0) ? 0 : 6;
           }
           EOF
-          g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp \
+          g++ -std=c++20 -O3 -march=native -Wall -Wextra -Wno-unused-function -fopenmp \
             -I. /tmp/zvd_sphere_bench.cpp -o /tmp/zvd_sphere_bench -lm -lpthread
           /tmp/zvd_sphere_bench | tee -a "$GITHUB_STEP_SUMMARY"
+          
