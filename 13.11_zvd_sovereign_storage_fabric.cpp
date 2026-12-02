@@ -496,11 +496,7 @@ struct ZvdPhaseHysteresisTracker {
             }
 
             ZVD_DatacenterPacket pkt{};
-            pkt.entropy = zvd_shannon_entropy(win_buf.data());
-            pkt.gl_invariant = 0;
-            pkt.risk_index = 0.0;
-            std::memset(&pkt.monolith, 0, sizeof(pkt.monolith));
-
+            zvd_node_ingest_monolith_only(win_buf.data(), win_len, &bicore, &pkt);
             int8_t clamped_inv = zvd_lukasiewicz_clamp(static_cast<int>(pkt.gl_invariant));
             inv_hist[sample_count] = clamped_inv;
             risk_hist[sample_count] = pkt.risk_index;
@@ -1013,11 +1009,7 @@ static void zvd_handle_http_client(int client_fd) {
             ? reinterpret_cast<const uint8_t*>("ZVD_QUERY")
             : reinterpret_cast<const uint8_t*>(query_buf.data());
         size_t q_len = query_buf.empty() ? 9u : query_buf.size();
-        (void)q_len;
-        pkt.entropy = zvd_shannon_entropy(q_ptr);
-        pkt.gl_invariant = 0;
-        pkt.risk_index = 0.0;
-        std::memset(&pkt.monolith, 0, sizeof(pkt.monolith));
+        zvd_node_ingest_monolith_only(q_ptr, q_len, &bicore, &pkt);
         q_mono = pkt.monolith;
         q_inv = pkt.gl_invariant;
 #endif
