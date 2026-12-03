@@ -30,7 +30,7 @@
 
 #ifndef ZVD_GLOBAL_SHUTDOWN_DEFINED
 #define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
-inline std::atomic<bool> g_zvd_global_shutdown{false};
+extern "C" inline std::atomic<bool> g_zvd_global_shutdown{false};
 #endif
 
 #define ZVD_NO_MAIN 1
