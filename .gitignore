@@ -1,0 +1,17 @@
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+zvd_master_suite
+zvd_smoke_test
+zvd_router_bench
+zvd_synergy_bench
+zvd_qr_messenger
+*.bmp
+*.pgm
+*.nc

@@ -1,41 +1,41 @@
-name: "03. Client Edge Accelerators (Android + Apple + ChromeOS + Windows)"
+name: "03. Client edge accelerators (Android + Apple + ChromeOS + Windows)"
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  client-edge-accelerators:
-    name: "End-to-End Client Stack: Android 60D, Apple 120D, ChromeOS 60D, Windows 120D"
+  client-edge:
+    name: "client stack modules"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Compile & Verify Android 60D Mobile Accelerator
+      - name: Toolchain
         run: |
-          printf '#include <cstdint>\n#include "13.11_zvd_android_mobile_accel_v30.hpp"\nint main() {\n  ZvdAndroidDoubleFoldEngine eng;\n  eng.set_profile(ZvdAndroidProfile::TURBO_BOOST);\n  auto r = eng.execute_double_fold({0.04f, 0.55f, 0.50f, 85.0f, 4096});\n  return (r.purged_bytes == 4096u) ? 0 : 1;\n}\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -o zvd_android_test
-          ./zvd_android_test
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev
 
-      - name: Compile & Verify Apple Silicon 120D UMA Accelerator
+      - name: Configure
         run: |
-          printf '#include "13.11_zvd_apple_silicon_accel_v30.hpp"\nint main() {\n  int8_t gl = 0; uint32_t purged = 0;\n  int8_t v = zvd_apple_swift_bridge_eval(0.08f, 0.70f, 0.35f, 0.25f, 0, 8192u, 1, &gl, &purged);\n  return (v >= 0) ? 0 : 1;\n}\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -o zvd_apple_test
-          ./zvd_apple_test
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DZVD_BUILD_TESTS=ON -DZVD_BUILD_BENCHMARKS=OFF
 
-      - name: Compile & Verify ChromeOS 60D Web & ARCVM Harmonizer
+      - name: Build module tests
         run: |
-          printf '#include <cstdint>\n#include "13.11_zvd_chromeos_web_accel_v30.hpp"\nint main() {\n  ZvdChromeOsDoubleFoldEngine eng;\n  eng.set_profile(ZvdChromeOsProfile::MEET_WEBGPU_BOOST);\n  auto r = eng.execute_double_fold({0.03f, 0.70f, 0.40f, 0.55f, 8192});\n  return (r.purged_bytes == 8192u) ? 0 : 1;\n}\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -o zvd_chromeos_test
-          ./zvd_chromeos_test
+          cmake --build build -j --target \
+            zvd_module_android zvd_module_apple \
+            zvd_module_chromeos zvd_module_windows
 
-      - name: Compile & Verify Windows Desktop Dual Moire 120D Accelerator
+      - name: Run module tests
         run: |
-          printf '#include <cstdint>\n#include "13.11_zvd_windows_desktop_accel_v30.hpp"\nint main() {\n  ZvdDesktopConsoleAccel accel;\n  ZvdDesktopTelemetryPacket pkt{2048, 0.05, 0.35, 0.40};\n  std::array<int, 4> imp{1, -1, 2, 0};\n  auto rep = accel.execute_firmware_cycle(std::span(&pkt, 1), std::span(imp));\n  return (rep.captured_signals == 1) ? 0 : 1;\n}\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -Wno-unused-variable -o zvd_windows_test
-          ./zvd_windows_test
-          
+          ctest --test-dir build --output-on-failure \
+            -R "module_(android|apple|chromeos|windows)"
