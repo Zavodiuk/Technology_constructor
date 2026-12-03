@@ -1385,7 +1385,7 @@ static inline void run_async_epoll_worker(int listen_port, const char* target_ip
                            target_ip ? std::string_view(target_ip) : std::string_view{},
                            target_port);
 }
-/ =====================================================================
+// =====================================================================
 // SECTION 10: SERVER ENTRY POINT & MULTI-CORE SO_REUSEPORT INITIALIZATION
 // =====================================================================
 

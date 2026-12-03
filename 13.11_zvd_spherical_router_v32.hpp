@@ -347,6 +347,21 @@ consteval bool verify_c120_graph() noexcept {
 
 static_assert(verify_c120_graph(), "C120 spherical graph must be valid, symmetric, and connected per hemisphere");
 
+constexpr std::array<int8_t, 500> make_route_signs(
+    uint32_t mul, uint32_t add, uint32_t mod, int sub, int scale
+) noexcept {
+    std::array<int8_t, 500> out{};
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int v = static_cast<int>((static_cast<uint32_t>(i) * mul + add) % mod);
+        out[i] = static_cast<int8_t>(v * scale - sub);
+    }
+    return out;
+}
+
+inline constexpr auto ROUTE_SIGN_X = make_route_signs(13u, 7u, 2u, 1, 2);
+inline constexpr auto ROUTE_SIGN_Y = make_route_signs(29u, 11u, 3u, 1, 1);
+inline constexpr auto ROUTE_SIGN_Z = make_route_signs(47u, 19u, 5u, 2, 1);
+
 } // namespace ZvdSphericalDetail
 
 // =====================================================================
@@ -469,6 +484,98 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith(
     };
 }
 
+// V2 projection: the original sign expressions all use the same parity, so
+// x == y == z and the route collapses to a handful of sectors. These three
+// patterns are linearly independent and keep the integer-only hot path.
+inline ZvdSphericalCoord zvd_spherical_route_monolith_v2(
+    const ZVD_Monolith334& mono,
+    uint64_t root_hash64,
+    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+) noexcept {
+    int8_t f_vals[500]{};
+    int8_t v_vals[500]{};
+    ZvdSphericalDetail::unpack_layer_500(mono.face_packed, f_vals);
+    ZvdSphericalDetail::unpack_layer_500(mono.vertex_packed, v_vals);
+
+    uint64_t face_energy = 0;
+    uint64_t vertex_energy = 0;
+    for (size_t i = 0; i < 500u; ++i) {
+        face_energy   += static_cast<uint64_t>(f_vals[i] < 0 ? -f_vals[i] : f_vals[i]);
+        vertex_energy += static_cast<uint64_t>(v_vals[i] < 0 ? -v_vals[i] : v_vals[i]);
+    }
+
+    ZvdSphereDomain resolved = domain;
+    if (resolved == ZvdSphereDomain::AUTO) {
+        resolved = (face_energy >= vertex_energy) ? ZvdSphereDomain::CODE : ZvdSphereDomain::DATA;
+    }
+
+    int64_t sum_x = 0, sum_y = 0, sum_z = 0;
+    for (size_t i = 0; i < 500u; ++i) {
+        int32_t term = (resolved == ZvdSphereDomain::CODE)
+            ? (static_cast<int32_t>(f_vals[i]) - static_cast<int32_t>(v_vals[i]))
+            : (static_cast<int32_t>(f_vals[i]) + static_cast<int32_t>(v_vals[i]));
+
+        const int32_t sx = ZvdSphericalDetail::ROUTE_SIGN_X[i];
+        const int32_t sy = ZvdSphericalDetail::ROUTE_SIGN_Y[i];
+        const int32_t sz = ZvdSphericalDetail::ROUTE_SIGN_Z[i];
+
+        sum_x += static_cast<int64_t>(term) * sx;
+        sum_y += static_cast<int64_t>(term) * sy;
+        sum_z += static_cast<int64_t>(term) * sz;
+    }
+
+    int64_t abs_x = sum_x < 0 ? -sum_x : sum_x;
+    int64_t abs_y = sum_y < 0 ? -sum_y : sum_y;
+    int64_t abs_z = sum_z < 0 ? -sum_z : sum_z;
+    int64_t max_abs = abs_x;
+    if (abs_y > max_abs) max_abs = abs_y;
+    if (abs_z > max_abs) max_abs = abs_z;
+
+    int64_t qx = 0, qy = 0, qz = 0;
+    if (max_abs > 0) {
+        qx = (sum_x * 32767) / max_abs;
+        qy = (sum_y * 32767) / max_abs;
+        qz = (sum_z * 32767) / max_abs;
+    } else {
+        qx = 32767;
+    }
+
+    uint8_t weakest = 0;
+    int64_t min_abs = (qx < 0 ? -qx : qx);
+    int64_t ay = (qy < 0 ? -qy : qy);
+    int64_t az = (qz < 0 ? -qz : qz);
+    if (ay < min_abs) { min_abs = ay; weakest = 1; }
+    if (az < min_abs) { min_abs = az; weakest = 2; }
+
+    uint8_t sector = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, resolved);
+    uint8_t shell  = static_cast<uint8_t>((root_hash64 ^ (root_hash64 >> 32)) & 0x0Fu);
+
+    return ZvdSphericalCoord{
+        sector,
+        shell,
+        static_cast<uint8_t>(resolved == ZvdSphereDomain::DATA ? 2u : 1u),
+        weakest
+    };
+}
+
+#ifndef ZVD_ROUTER_USE_V2
+#define ZVD_ROUTER_USE_V2 1
+#endif
+
+// The storage/router entry points use this wrapper. Set
+// -DZVD_ROUTER_USE_V2=0 to get the original (degenerate) projection back.
+inline ZvdSphericalCoord zvd_spherical_route_monolith_active(
+    const ZVD_Monolith334& mono,
+    uint64_t root_hash64,
+    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+) noexcept {
+#if ZVD_ROUTER_USE_V2
+    return zvd_spherical_route_monolith_v2(mono, root_hash64, domain);
+#else
+    return zvd_spherical_route_monolith(mono, root_hash64, domain);
+#endif
+}
+
 constexpr ZvdSphericalDetail::SphereNodeQ15 zvd_spherical_project_subcell(
     ZvdSphericalCoord macro_coord,
     uint16_t cube_idx,
@@ -554,7 +661,7 @@ inline bool zvd_spherical_put_cell(
         probe_ws.icosa_anchor_120.fill(0);
         return false;
     }
-    ZvdSphericalCoord coord = zvd_spherical_route_monolith(probe_ws.root_monolith, probe_ws.root_hash64, domain);
+    ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(probe_ws.root_monolith, probe_ws.root_hash64, domain);
     probe_ws.icosa_anchor_120.fill(0);
     if (out_coord) *out_coord = coord;
 
@@ -586,7 +693,7 @@ inline bool zvd_spherical_search_by_vector(
 ) noexcept {
     if (!vault_dir || !out_best_path) return false;
 
-    ZvdSphericalCoord base = zvd_spherical_route_monolith(query_monolith, 0ULL, domain);
+    ZvdSphericalCoord base = zvd_spherical_route_monolith_active(query_monolith, 0ULL, domain);
     ZvdSphereDomain target_domain = (base.sector_id >= ZVD_SPHERE_HEMISPHERE_SECTORS)
         ? ZvdSphereDomain::DATA
         : ZvdSphereDomain::CODE;
@@ -667,7 +774,7 @@ inline bool zvd_spherical_router_selftest() noexcept {
         code_mono.face_packed[i]   = static_cast<uint8_t>((i * 19u + 7u) % 125u);
         code_mono.vertex_packed[i] = 62u; // neutral base-5 digit 0 in ZVD_UNPACK_BASE5_LUT
     }
-    ZvdSphericalCoord c_code = zvd_spherical_route_monolith(code_mono, 0x123456789ABCDEF0ULL, ZvdSphereDomain::AUTO);
+    ZvdSphericalCoord c_code = zvd_spherical_route_monolith_active(code_mono, 0x123456789ABCDEF0ULL, ZvdSphereDomain::AUTO);
     if (c_code.domain != 1u || c_code.sector_id >= 60u || c_code.shell_id >= ZVD_SPHERE_SHELLS) return false;
 
     ZVD_Monolith334 data_mono{};
@@ -675,13 +782,13 @@ inline bool zvd_spherical_router_selftest() noexcept {
         data_mono.face_packed[i]   = 62u; // neutral base-5 digit 0 in ZVD_UNPACK_BASE5_LUT
         data_mono.vertex_packed[i] = static_cast<uint8_t>((i * 23u + 11u) % 125u);
     }
-    ZvdSphericalCoord c_data = zvd_spherical_route_monolith(data_mono, 0x123456789ABCDEF0ULL, ZvdSphereDomain::AUTO);
+    ZvdSphericalCoord c_data = zvd_spherical_route_monolith_active(data_mono, 0x123456789ABCDEF0ULL, ZvdSphereDomain::AUTO);
     if (c_data.domain != 2u || c_data.sector_id < 60u || c_data.sector_id >= 120u) return false;
 
     // 1-byte perturbation locality check within same hemisphere
     ZVD_Monolith334 perturbed = code_mono;
     perturbed.face_packed[40] = static_cast<uint8_t>((perturbed.face_packed[40] + 1u) % 125u);
-    ZvdSphericalCoord c_pert = zvd_spherical_route_monolith(perturbed, 0x123456789ABCDEF0ULL, ZvdSphereDomain::CODE);
+    ZvdSphericalCoord c_pert = zvd_spherical_route_monolith_active(perturbed, 0x123456789ABCDEF0ULL, ZvdSphereDomain::CODE);
     if (c_pert.sector_id >= 60u) return false;
 
     // Antipodal replication check

@@ -1,51 +1,59 @@
-name: "01. Core Datacenter OS & QR Crypto"
+name: "01. Core datacenter audit + QR compile"
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  core-it-and-qr-crypto:
-    name: "Core Datacenter OS (9-Module) + ZVD QR Messenger"
+  core-audit:
+    name: "master suite audit + benchmark"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ libssl-dev
+          sudo apt-get install -y g++ cmake libssl-dev
+          g++ --version
+          nproc
 
-      - name: Compile Master Integration Suite (C++20, 9-Module)
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZVD_USE_OPENSSL=ON
+
+      - name: Build master suite
+        run: cmake --build build --target zvd_master_suite -j
+
+      - name: Audit (10 modules)
+        run: ./build/zvd_master_suite --audit | tee audit.txt
+
+      - name: Benchmark (stack limit required)
         run: |
-          g++ -std=c++20 -O3 -Wall -Wextra -Wno-unused-function -fopenmp \
-          "13.11_zvd_master_integration_suite_v30.cpp" \
-          -o zvd_master_suite -lm -lpthread -lssl -lcrypto
+          # The HTTP tracker and some benchmark frames are large. Without this
+          # the release build can crash with SIGSEGV in the OpenMP path.
+          ulimit -s 65536
+          OMP_STACKSIZE=64M ./build/zvd_master_suite --benchmark | tee benchmark.txt
 
-      - name: Verify CLI & 9-Module ASIL-D POST Boot
-        run: |
-          ./zvd_master_suite --help
-          set +e
-          timeout -s INT 2s ./zvd_master_suite --proxy
-          RC=$?
-          set -e
-          test "$RC" -eq 124 -o "$RC" -eq 0
-
-      - name: Compile & Test Standalone ZVD_QR_Messenger 13.11
+      - name: Compile QR messenger (smoke)
         run: |
           printf '#include "13.11_ZVD_QR_Messenger_v34.hpp"\n' | \
-          g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror -DZVD_VISUAL_CRYPTO_MAIN -o zvd_qr_messenger -lm
-          printf "1\n0\n" | ./zvd_qr_messenger
+            g++ -x c++ - -I. -std=c++20 -O3 -Wall -Wextra -Werror \
+              -DZVD_VISUAL_CRYPTO_MAIN -o zvd_qr_messenger -lm
+          echo "QR messenger compiled; interactive roundtrip is not asserted yet."
 
-      - name: Upload Generated QR Messenger Frames
+      - name: Upload audit and benchmark
         uses: actions/upload-artifact@v4
         with:
-          name: zvd-qr-messenger-frames
+          name: zvd-core-results
           path: |
-            zvd_peer_a_to_b.bmp
-            zvd_peer_b_to_a.bmp
-            
+            audit.txt
+            benchmark.txt

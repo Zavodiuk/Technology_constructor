@@ -1,0 +1,40 @@
+name: "05. Aerospace propulsion & single-crystal turbines"
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  aero:
+    name: "FADEC + turbine modules"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DZVD_BUILD_TESTS=ON -DZVD_BUILD_BENCHMARKS=OFF
+
+      - name: Build module tests
+        run: |
+          cmake --build build -j --target \
+            zvd_module_fadec zvd_module_turbine
+
+      - name: Run module tests
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R "module_(fadec|turbine)"
