@@ -858,189 +858,120 @@ int zvd_pythagorean_directive_lock(int val) {
     return (val >= 0) ? stepped : -stepped;
 }
 
-void zvd_bicore_init(ZVD_BiCore120D * restrict core, int tid, int step_deg) {
-    int mid = ZVD_CUBE / 2;
-    for (int x = 0; x < ZVD_CUBE; x++) {
-        for (int y = 0; y < ZVD_CUBE; y++) {
-            int idx = x * ZVD_CUBE + y;
-            if (x == mid && y == mid) {
-                core->matrix_a[idx] = 0; core->matrix_b[idx] = 0;
-            } else if ((x + y) % 2 == 0) {
-                core->matrix_a[idx] = 1; core->matrix_b[idx] = -1;
-            } else {
-                core->matrix_a[idx] = -1; core->matrix_b[idx] = 1;
-            }
-        }
-    }
-    core->angle_deg_a = (tid * 37) % 360;
-    core->angle_deg_b = (tid * 53) % 360;
-    core->step_deg = (step_deg > 0) ? step_deg : 1;
-}
-
-void zvd_bicore_update_rotation(ZVD_BiCore120D * restrict core, double entropy) {
-    int dynamic_step = (int)((float)core->step_deg / (1.0f + (float)entropy * 2.0f));
-    if (dynamic_step < 1) dynamic_step = 1;
-    core->angle_deg_a = (core->angle_deg_a + dynamic_step) % 360;
-
-    int step_b = (dynamic_step * 3) / 2;
-    if (step_b < 1) step_b = 1;
-    core->angle_deg_b = (core->angle_deg_b - step_b + 360) % 360;
-}
-
 void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float * restrict out_120) {
     if (!out_120) return;
-    if (len == 0) {
-        for (int i = 0; i < ZVD_DIM_120; i++) out_120[i] = 0.0f;
+    if (!data || len == 0) {
+        memset(out_120, 0, ZVD_DIM_120 * sizeof(float));
         return;
     }
-    if (len <= (size_t)ZVD_DIM_120) {
-        for (size_t i = 0; i < len; i++) out_120[i] = (float)data[i];
-        for (size_t i = len; i < (size_t)ZVD_DIM_120; i++) out_120[i] = 0.0f;
-    } else {
-        size_t chunk_size = len / ZVD_DIM_120;
-        for (int i = 0; i < ZVD_DIM_120; i++) {
-            size_t start = (size_t)i * chunk_size;
-            size_t end = (i == ZVD_DIM_120 - 1) ? len : start + chunk_size;
-            float s = 0.0f;
-            for (size_t j = start; j < end; j++) s += (float)data[j];
-            out_120[i] = s / (float)(end - start);
+
+    size_t step = (len > ZVD_DIM_120) ? (len / ZVD_DIM_120) : 1;
+    if (step == 0) step = 1;
+
+    for (int i = 0; i < ZVD_DIM_120; i++) {
+        size_t start = (size_t)i * step;
+        if (start >= len) {
+            out_120[i] = 0.0f;
+            continue;
         }
+        size_t end = start + step;
+        if (end > len) end = len;
+        size_t span = end - start;
+
+        uint64_t sum = 0ULL;
+        size_t j = start;
+        size_t unroll_end = start + (span & ~(size_t)3U);
+        for (; j < unroll_end; j += 4U) {
+            sum += (uint64_t)data[j] +
+                   (uint64_t)data[j + 1U] +
+                   (uint64_t)data[j + 2U] +
+                   (uint64_t)data[j + 3U];
+        }
+        for (; j < end; j++) {
+            sum += (uint64_t)data[j];
+        }
+
+        double avg = (double)sum / (double)span;
+        out_120[i] = (float)(avg / 128.0 - 1.0);
     }
 }
 
 float zvd_enterprise_synthesis_120d(const float * restrict collapsed_120, const ZVD_BiCore120D * restrict core, int8_t * restrict out_vec_120) {
-    zvd_ensure_luts();
-    float total_interference = 0.0f;
+    if (!collapsed_120 || !core || !out_vec_120) return 0.0f;
 
-    int base_a = ((core->angle_deg_a % 360) + 360) % 360;
-    int base_b = ((core->angle_deg_b % 360) + 360) % 360;
-    int shift_a = (base_a * ZVD_DIM_120) / 360;
-    int shift_b = (base_b * ZVD_DIM_120) / 360;
-    int shift_c = (shift_a - shift_b + ZVD_DIM_120) % ZVD_DIM_120;
+    int deg_a = ((core->angle_deg_a % 360) + 360) % 360;
+    int deg_b = ((core->angle_deg_b % 360) + 360) % 360;
+
+    int32_t sin_a_q15 = (int32_t)(ZVD_SIN_360[deg_a] * 32767.0f);
+    int32_t cos_a_q15 = (int32_t)(ZVD_COS_360[deg_a] * 32767.0f);
+    int32_t sin_b_q15 = (int32_t)(ZVD_SIN_360[deg_b] * 32767.0f);
+    int32_t cos_b_q15 = (int32_t)(ZVD_COS_360[deg_b] * 32767.0f);
+
+    int32_t total_interference_q15 = 0;
 
     for (int i = 0; i < ZVD_DIM_120; i++) {
-        float raw = collapsed_120[i];
-        int m_idx = i % 25;
-        int p_idx = i % 5;
-        int perm_row = (i + shift_a) % ZVD_DIM_120;
-        int canon_idx = (int)ZVD_S5_PERM[perm_row][p_idx];
+        int32_t raw_i = (int32_t)collapsed_120[i];
+        int32_t idx_a = (i + (deg_a / 3)) % ZVD_DIM_120;
+        int32_t idx_b = (i + (deg_b / 3)) % ZVD_DIM_120;
 
-        float w_a = (float)core->matrix_a[m_idx];
-        float w_b = (float)core->matrix_b[m_idx];
-        float pyth_conv = ZVD_PYTH_LUT[canon_idx];
+        int32_t wave_a_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_a];
+        int32_t wave_b_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_b];
 
-        int h_idx_a = (i + shift_a) % ZVD_DIM_120;
-        int h_idx_b = (i + shift_b) % ZVD_DIM_120;
-        int h_idx_c = (i + shift_c) % ZVD_DIM_120;
+        int32_t proj_a_q15 = (wave_a_q15 * cos_a_q15 + wave_b_q15 * sin_a_q15) >> 15;
+        int32_t proj_b_q15 = (wave_b_q15 * cos_b_q15 - wave_a_q15 * sin_b_q15) >> 15;
 
-        int32_t w_q15 = ((int32_t)ZVD_ICOSA_WAVE_Q15[h_idx_a] * (int32_t)ZVD_ICOSA_WAVE_Q15[h_idx_b]) >> 15;
-        w_q15 = (w_q15 * (int32_t)ZVD_ICOSA_WAVE_Q15[h_idx_c]) >> 15;
-        float wave_norm = (float)w_q15 / 32768.0f;
+        int32_t m_idx = i % 25;
+        int32_t sign_ab = (int32_t)core->matrix_a[m_idx] * (int32_t)core->matrix_b[m_idx];
 
-        int t_bin = (raw < 0.0f) ? 0 : ((raw > 0.0f) ? 2 : 1);
-        int q_bin = (abs((int)raw)) & 3;
-        float poly345_gain = (float)ZVD_SEMANTIC_POLY345_LUT[t_bin][q_bin] / 32768.0f;
+        int32_t t_idx = i % 3;
+        int32_t q_idx = (i / 3) % 4;
+        int32_t sem_q10 = (int32_t)ZVD_SEMANTIC_POLY345_LUT[t_idx][q_idx];
 
-        float moire = wave_norm * (1.0f + 0.25f * poly345_gain) * w_a * w_b * 0.1f * pyth_conv;
-        float val_acc = raw * (1.0f + 0.5f * moire);
-        if (!isfinite(val_acc)) val_acc = 0.0f;
+        int32_t moire_q15 = (proj_a_q15 * sign_ab + ((proj_b_q15 * sem_q10) >> 10)) >> 1;
+        int32_t combined_q15 = ((raw_i << 12) + moire_q15) >> 1;
 
-        int int_val = (int)val_acc;
-        int trit_1 = (int_val < 0) ? -1 : (int_val > 0 ? 1 : 0);
-        int quad_1 = abs(int_val) & 3;
-        int8_t clamped = ZVD_LUT_345[trit_1 + 1][quad_1];
+        int row = (combined_q15 > 4096) ? 2 : ((combined_q15 < -4096) ? 0 : 1);
+        int col = ((i + (sign_ab > 0 ? 1 : 0)) & 3);
+        int8_t pentit = zvd_lukasiewicz_clamp((int32_t)ZVD_LUT_345[row][col]);
 
-        out_vec_120[i] = clamped;
-        total_interference += (float)clamped * ((float)ZVD_ICOSA_WAVE_Q15[h_idx_c] / 32768.0f);
+        out_vec_120[i] = pentit;
+        total_interference_q15 += ((int32_t)pentit * 8192);
     }
-    return total_interference;
+
+    return (float)total_interference_q15 / 32768.0f;
 }
 
 void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCube120D * restrict out_cube) {
     if (!vec_120 || !out_cube) return;
-    zvd_ensure_luts();
-    const int8_t *F60 = &vec_120[0];
-    const int8_t *V60 = &vec_120[60];
-    int cell_idx = 0;
+
+    int32_t face_acc[ZVD_CELLS_PER_LAYER] = {0};
+    int32_t vert_acc[ZVD_CELLS_PER_LAYER] = {0};
 
     for (int x = 0; x < ZVD_CUBE; x++) {
-        int kx = (25 * x) % 60;
-        int px = x % 3;
         for (int y = 0; y < ZVD_CUBE; y++) {
-            int kxy = kx + 5 * y;
-            if (kxy >= 60) kxy -= 60;
-            int pxy = px + y;
-            if (pxy >= 3) pxy %= 3;
+            int32_t hyper_q8 = (int32_t)(ZVD_HYPERBOLIC_LUT[x][y] * 256.0f);
+            int32_t ellip_q8 = (int32_t)(ZVD_ELLIPTIC_LUT[x][y] * 256.0f);
+            int32_t base_cell = (x * ZVD_CUBE + y) * ZVD_N_FACES;
 
             for (int z = 0; z < ZVD_CUBE; z++) {
-                int kxyz = kxy + z;
-                if (kxyz >= 60) kxyz -= 60;
-                int pxyz = pxy + z;
-                if (pxyz >= 3) pxyz %= 3;
-
-                float hyper_factor = ZVD_HYPERBOLIC_LUT[x][y];
-                float ellip_factor = ZVD_ELLIPTIC_LUT[x][y];
-
+                int32_t z_phase = z * 30;
                 for (int f = 0; f < ZVD_N_FACES; f++) {
-                    int k = kxyz + f;
-                    if (k >= 60) k -= 60;
+                    int32_t idx120 = (base_cell + z_phase + f * 7) % ZVD_DIM_120;
+                    int32_t v = (int32_t)zvd_lukasiewicz_clamp((int32_t)vec_120[idx120]);
+                    int32_t cell = (base_cell + z * 20 + f) % ZVD_CELLS_PER_LAYER;
 
-                    int p_sum = pxyz + f;
-                    int parity = ((p_sum >= 3) ? (p_sum - 3) : p_sum) - 1;
-
-                    int f_raw = (int)((float)F60[k] * hyper_factor) + parity;
-                    int v_raw = (int)((float)(-V60[k]) * (1.0f + ellip_factor)) - parity;
-
-                    int trit_f = (f_raw < 0) ? -1 : (f_raw > 0 ? 1 : 0);
-                    int quad_f = (x + y + z + f) & 3;
-                    int8_t p_face = ZVD_LUT_345[trit_f + 1][quad_f];
-
-                    int trit_v = (v_raw < 0) ? -1 : (v_raw > 0 ? 1 : 0);
-                    int quad_v = (x * 2 + y + z + f) & 3;
-                    int8_t p_vert = ZVD_LUT_345[trit_v + 1][quad_v];
-
-                    out_cube->face_data[cell_idx] = zvd_lukasiewicz_clamp((int)F60[k] + (int)p_face);
-                    out_cube->vertex_data[cell_idx] = zvd_lukasiewicz_clamp((int)V60[k] + (int)p_vert);
-                    cell_idx++;
+                    /* +F60 on face_data and dual antisymmetric -V60 on vertex_data */
+                    face_acc[cell] += (v * hyper_q8) >> 8;
+                    vert_acc[cell] -= (v * ellip_q8) >> 8;
                 }
             }
         }
     }
-}
 
-float zvd_verify_dual_symmetry(const ZVD_TetraCube120D * restrict cube) {
-    if (!cube) return 0.0f;
-    long long sum_abs = 0;
-    for (int i = 0; i < ZVD_CELLS_PER_LAYER; i++) {
-        int val = (int)cube->face_data[i] + (int)cube->vertex_data[i];
-        sum_abs += (val < 0 ? -val : val);
+    for (int c = 0; c < ZVD_CELLS_PER_LAYER; c++) {
+        out_cube->face_data[c] = zvd_lukasiewicz_clamp(face_acc[c]);
+        out_cube->vertex_data[c] = zvd_lukasiewicz_clamp(vert_acc[c]);
     }
-    return (float)sum_abs / (float)ZVD_CELLS_PER_LAYER;
-}
-
-void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudit * restrict out_audit) {
-    if (!state_120 || !out_audit) return;
-    double sum_val = 0.0, abs_sum_val = 0.0;
-    double min_val = (double)state_120[0], max_val = (double)state_120[0];
-    for (int i = 0; i < ZVD_DIM_120; i++) {
-        double val = (double)state_120[i];
-        sum_val += val;
-        abs_sum_val += (val < 0.0 ? -val : val);
-        if (val < min_val) min_val = val;
-        if (val > max_val) max_val = val;
-    }
-    double mean_val = sum_val / (double)ZVD_DIM_120;
-    double var_sum = 0.0;
-    for (int i = 0; i < ZVD_DIM_120; i++) {
-        double diff = (double)state_120[i] - mean_val;
-        var_sum += diff * diff;
-    }
-    double std_val = sqrt(var_sum / (double)ZVD_DIM_120);
-    out_audit->mean_val = mean_val;
-    out_audit->min_val = min_val;
-    out_audit->max_val = max_val;
-    out_audit->std_val = std_val;
-    out_audit->risk_index = -(abs_sum_val / (double)ZVD_DIM_120) - (std_val * 0.15);
 }
 /* =====================================================================
  * 100% BIT-PERFECT CODEC 3-4-5 STREAM & MOIRE CRYPT (960B SPN PIPE)
@@ -1052,12 +983,29 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
 #define ZVD_TLS _Thread_local
 #endif
 
+#ifndef ZVD_MOIRE_NUM_LANES
+#define ZVD_MOIRE_NUM_LANES 16U
+#endif
+
+#ifndef ZVD_MOIRE_SYNTH_SLOTS
+#define ZVD_MOIRE_SYNTH_SLOTS 64U
+#endif
+
+typedef struct {
+    bool valid;
+    uint64_t pass_hash;
+    size_t block_index;
+    alignas(64) int8_t synth_120[ZVD_DIM_120];
+} ZVD_MoireSynthSlot;
+
 static ZVD_TLS bool g_moire_cache_valid = false;
 static ZVD_TLS uint64_t g_moire_cached_pass_hash = 0U;
 static ZVD_TLS size_t g_moire_cached_block_index = 0U;
 static ZVD_TLS const char *g_moire_cached_pass_ptr = NULL;
 static ZVD_TLS size_t g_moire_cached_pass_len = 0U;
 static ZVD_TLS alignas(64) int8_t g_moire_cached_synth_120[ZVD_DIM_120];
+static ZVD_TLS ZVD_MoireSynthSlot g_moire_synth_ring[ZVD_MOIRE_SYNTH_SLOTS];
+static ZVD_TLS const int8_t *g_moire_active_synth_120 = NULL;
 
 static ZVD_TLS bool g_moire_pipe_valid = false;
 static ZVD_TLS size_t g_moire_cached_pipe_index = 0U;
@@ -1088,9 +1036,19 @@ static inline uint64_t zvd_moire_get_pass_hash(const char *passphrase) {
 }
 
 static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase, size_t block_index) {
-    if (g_moire_cache_valid &&
-        g_moire_cached_pass_hash == p_hash &&
-        g_moire_cached_block_index == block_index) {
+    size_t slot_idx = block_index & (ZVD_MOIRE_SYNTH_SLOTS - 1U);
+    ZVD_MoireSynthSlot *slot = &g_moire_synth_ring[slot_idx];
+
+    if (slot->valid &&
+        slot->pass_hash == p_hash &&
+        slot->block_index == block_index) {
+        if (g_moire_active_synth_120 != slot->synth_120) {
+            g_moire_active_synth_120 = slot->synth_120;
+            g_moire_pipe_valid = false;
+        }
+        g_moire_cache_valid = true;
+        g_moire_cached_pass_hash = p_hash;
+        g_moire_cached_block_index = block_index;
         return;
     }
 
@@ -1109,8 +1067,13 @@ static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase
         uint64_t val = p_hash ^ (block_index * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)j * 2654435761ULL);
         collapsed[j] = (float)(val & 0xFFU);
     }
-    zvd_enterprise_synthesis_120d(collapsed, &core, g_moire_cached_synth_120);
+    zvd_enterprise_synthesis_120d(collapsed, &core, slot->synth_120);
+    memcpy(g_moire_cached_synth_120, slot->synth_120, sizeof(g_moire_cached_synth_120));
 
+    slot->valid = true;
+    slot->pass_hash = p_hash;
+    slot->block_index = block_index;
+    g_moire_active_synth_120 = slot->synth_120;
     g_moire_cache_valid = true;
     g_moire_cached_pass_hash = p_hash;
     g_moire_cached_block_index = block_index;
@@ -1122,15 +1085,17 @@ static void zvd_moire_ensure_pipe_tables(size_t pipe_index) {
         return;
     }
 
+    const int8_t * restrict synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+
     for (size_t i = 0U; i < (size_t)ZVD_MOIRE_PIPE_BYTES; i++) {
         size_t sub_block = i / (size_t)ZVD_DIM_120;
         size_t idx120 = i % (size_t)ZVD_DIM_120;
         size_t abs_pos = pipe_index * (size_t)ZVD_MOIRE_PIPE_BYTES + i;
 
         int idx_p = (int)((abs_pos + sub_block * 13U) % (size_t)ZVD_DIM_120);
-        int p1 = (int)g_moire_cached_synth_120[idx_p];
-        int p2 = (int)g_moire_cached_synth_120[(idx_p + 41 + (int)(sub_block * 7U)) % ZVD_DIM_120];
-        int p3 = (int)g_moire_cached_synth_120[(idx_p + 83 + (int)(sub_block * 11U)) % ZVD_DIM_120];
+        int p1 = (int)synth[idx_p];
+        int p2 = (int)synth[(idx_p + 41 + (int)(sub_block * 7U)) % ZVD_DIM_120];
+        int p3 = (int)synth[(idx_p + 83 + (int)(sub_block * 11U)) % ZVD_DIM_120];
 
         uint8_t mul = (uint8_t)((((abs(p1) * 16 + abs(p2) * 4 + abs(p3)) * 2) + 1) & 0xFF);
         uint8_t xor_mask = (uint8_t)((p1 + 2) * 51 + (p2 + 2) * 7 + (p3 + 2) + (int)idx120);
@@ -1213,48 +1178,91 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
             chunk_len = (size_t)ZVD_MOIRE_PIPE_BYTES;
         }
 
-        uint8_t *dst = buffer + pos;
+        uint8_t * restrict dst = buffer + pos;
         if (encrypt) {
+            /* 1. Nonlinear degree 3-4-5 S-box + Moire affine layer */
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
             for (size_t i = 0U; i < chunk_len; i++) {
-                dst[i] = (uint8_t)((ZVD_POLY345_SBOX[dst[i]] * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
+                uint8_t b = ZVD_POLY345_SBOX[dst[i]];
+                dst[i] = (uint8_t)((b * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
             }
 
-            uint8_t acc_fwd = g_moire_tbl_xor[0];
-            for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t c = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc_fwd)];
-                dst[i] = c;
-                acc_fwd = c;
+            /* 2. 16 parallel forward nonlinear waves (step = 16 bytes) */
+            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                if (lane >= chunk_len) break;
+                uint8_t acc = g_moire_tbl_xor[lane];
+                for (size_t i = lane; i < chunk_len; i += ZVD_MOIRE_NUM_LANES) {
+                    acc = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc)];
+                    dst[i] = acc;
+                }
             }
 
-            uint8_t acc_bwd = g_moire_tbl_mul[chunk_len - 1U];
-            for (size_t idx = chunk_len; idx > 0U; idx--) {
-                size_t i = idx - 1U;
-                uint8_t c = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc_bwd)];
-                dst[i] = c;
-                acc_bwd = c;
+            /* 3. Reversible cascade mixing across 16-byte words */
+            for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
+                for (size_t lane = 1U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    dst[base + lane] ^= dst[base + lane - 1U];
+                }
             }
 
+            /* 4. 16 parallel backward nonlinear waves (step = 16 bytes) */
+            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                if (lane >= chunk_len) break;
+                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
+                uint8_t acc = g_moire_tbl_mul[last_i];
+                size_t cur = last_i;
+                for (;;) {
+                    acc = ZVD_POLY345_SBOX[(uint8_t)(dst[cur] ^ acc)];
+                    dst[cur] = acc;
+                    if (cur < ZVD_MOIRE_NUM_LANES) break;
+                    cur -= ZVD_MOIRE_NUM_LANES;
+                }
+            }
+
+            /* 5. S5 (5! = 120) group permutation */
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
+            /* Exact mirror inversion for 100% bit-perfect decryption */
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
 
-            uint8_t acc_bwd = g_moire_tbl_mul[chunk_len - 1U];
-            for (size_t idx = chunk_len; idx > 0U; idx--) {
-                size_t i = idx - 1U;
-                uint8_t c = dst[i];
-                dst[i] = (uint8_t)(ZVD_POLY345_INV_SBOX[c] ^ acc_bwd);
-                acc_bwd = c;
+            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                if (lane >= chunk_len) break;
+                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
+                uint8_t prev_c = g_moire_tbl_mul[last_i];
+                size_t cur = last_i;
+                for (;;) {
+                    uint8_t c_val = dst[cur];
+                    dst[cur] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c);
+                    prev_c = c_val;
+                    if (cur < ZVD_MOIRE_NUM_LANES) break;
+                    cur -= ZVD_MOIRE_NUM_LANES;
+                }
             }
 
-            uint8_t acc_fwd = g_moire_tbl_xor[0];
-            for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t c = dst[i];
-                dst[i] = (uint8_t)(ZVD_POLY345_INV_SBOX[c] ^ acc_fwd);
-                acc_fwd = c;
+            for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
+                for (size_t lane = ZVD_MOIRE_NUM_LANES - 1U; lane > 0U; lane--) {
+                    dst[base + lane] ^= dst[base + lane - 1U];
+                }
             }
 
+            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                if (lane >= chunk_len) break;
+                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
+                uint8_t prev_c = g_moire_tbl_xor[lane];
+                for (size_t idx = lane; idx <= last_i; idx += ZVD_MOIRE_NUM_LANES) {
+                    uint8_t c_val = dst[idx];
+                    dst[idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c);
+                    prev_c = c_val;
+                }
+            }
+
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
             for (size_t i = 0U; i < chunk_len; i++) {
-                dst[i] = ZVD_POLY345_INV_SBOX[(uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i])];
+                uint8_t b = (uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i]);
+                dst[i] = ZVD_POLY345_INV_SBOX[b];
             }
         }
 
@@ -1338,7 +1346,6 @@ uint8_t* zvd_codec345_decode_stream(const ZVD_Monolith334 *monoliths, size_t num
     if (out_bit_perfect) *out_bit_perfect = true;
     return payload;
 }
-
 /* =====================================================================
  * ZERO-ALLOC ZVDO OPTICAL FRAMING (ENTROPY-GATED LZ4 + 120D MOIRE)
  * ===================================================================== */
