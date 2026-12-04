@@ -1048,6 +1048,8 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
 static ZVD_TLS bool g_moire_cache_valid = false;
 static ZVD_TLS uint64_t g_moire_cached_pass_hash = 0U;
 static ZVD_TLS size_t g_moire_cached_block_index = 0U;
+static ZVD_TLS const char *g_moire_cached_pass_ptr = NULL;
+static ZVD_TLS size_t g_moire_cached_pass_len = 0U;
 static ZVD_TLS alignas(64) int8_t g_moire_cached_synth_120[ZVD_DIM_120];
 
 static ZVD_TLS bool g_moire_pipe_valid = false;
@@ -1063,6 +1065,19 @@ static inline uint8_t zvd_inv_mod256_newton(uint8_t mul) {
     inv_mul = (uint8_t)(inv_mul * (uint8_t)(2U - (uint8_t)(mul * inv_mul)));
     inv_mul = (uint8_t)(inv_mul * (uint8_t)(2U - (uint8_t)(mul * inv_mul)));
     return inv_mul;
+}
+
+static inline uint64_t zvd_moire_get_pass_hash(const char *passphrase) {
+    if (passphrase == g_moire_cached_pass_ptr && g_moire_cache_valid) {
+        return g_moire_cached_pass_hash;
+    }
+    size_t plen = (passphrase == g_moire_cached_pass_ptr && g_moire_cached_pass_len > 0U)
+        ? g_moire_cached_pass_len
+        : strlen(passphrase);
+    uint64_t h = zvd_fast_hash64((const uint8_t *)passphrase, plen);
+    g_moire_cached_pass_ptr = passphrase;
+    g_moire_cached_pass_len = plen;
+    return h;
 }
 
 static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase, size_t block_index) {
@@ -1132,11 +1147,12 @@ static void zvd_s5_permute_chunk(
 ) {
     uint8_t tmp[5];
     size_t full_pentads = chunk_len / 5U;
+    if (full_pentads == 0U) return;
+
+    size_t perm_row = (size_t)((p_hash + (uint64_t)block_index * 37ULL + (uint64_t)(abs_chunk_offset / 5U)) % 120ULL);
 
     for (size_t p = 0U; p < full_pentads; p++) {
         size_t base = p * 5U;
-        size_t quint_idx = (abs_chunk_offset + base) / 5U;
-        size_t perm_row = (size_t)((p_hash + (uint64_t)block_index * 37ULL + (uint64_t)quint_idx) % (uint64_t)ZVD_DIM_120);
         const uint8_t * restrict map = inverse ? ZVD_S5_INV_PERM[perm_row] : ZVD_S5_PERM[perm_row];
 
         for (size_t c = 0U; c < 5U; c++) {
@@ -1144,6 +1160,10 @@ static void zvd_s5_permute_chunk(
         }
         for (size_t c = 0U; c < 5U; c++) {
             chunk[base + c] = tmp[map[c]];
+        }
+
+        if (++perm_row >= 120U) {
+            perm_row = 0U;
         }
     }
 }
@@ -1173,7 +1193,7 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
     if (!buffer || len == 0 || !passphrase) return;
     zvd_ensure_luts();
 
-    uint64_t p_hash = zvd_fast_hash64((const uint8_t*)passphrase, strlen(passphrase));
+    uint64_t p_hash = zvd_moire_get_pass_hash(passphrase);
     zvd_moire_ensure_synth_cache(p_hash, passphrase, block_index);
 
     size_t pos = 0U;
@@ -1192,9 +1212,30 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 uint8_t b = ZVD_POLY345_SBOX[dst[i]];
                 dst[i] = (uint8_t)((b * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
             }
+            for (size_t i = 1U; i < chunk_len; i++) {
+                uint8_t prev = dst[i - 1U];
+                dst[i] ^= (uint8_t)((prev * 3U) ^ (prev >> 3));
+            }
+            if (chunk_len >= 2U) {
+                for (size_t idx = chunk_len - 1U; idx > 0U; idx--) {
+                    size_t i = idx - 1U;
+                    uint8_t next = dst[i + 1U];
+                    dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
+                }
+            }
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
+            if (chunk_len >= 2U) {
+                for (size_t i = 0U; i < chunk_len - 1U; i++) {
+                    uint8_t next = dst[i + 1U];
+                    dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
+                }
+            }
+            for (size_t i = chunk_len - 1U; i > 0U; i--) {
+                uint8_t prev = dst[i - 1U];
+                dst[i] ^= (uint8_t)((prev * 3U) ^ (prev >> 3));
+            }
             for (size_t i = 0U; i < chunk_len; i++) {
                 uint8_t b = (uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i]);
                 dst[i] = ZVD_POLY345_INV_SBOX[b];
