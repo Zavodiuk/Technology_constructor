@@ -444,7 +444,7 @@ consteval std::array<std::array<int32_t, 5>, 120> build_s5_canonical_weights() n
 inline constexpr std::array<std::array<int32_t, 5>, 120> S5_CANONICAL_WEIGHTS = build_s5_canonical_weights();
 
 // 10 * 125 * 8 = 10,000 bytes (~9.7 KB) in L1 cache:
-// Precomputed 3-4-5 energy and standing-wave + S5 projected 3D offsets per phase [0..9] and code [0..124].
+// Precomputed 3-4-5 energy and standing-wave + S5 + coprime (2,3,5) balanced 3D offsets.
 consteval IcosaPhaseLut build_icosa_phase_lut() noexcept {
     IcosaPhaseLut lut{};
     constexpr uint32_t W345[3] = {5u, 4u, 3u};
@@ -454,6 +454,10 @@ consteval IcosaPhaseLut build_icosa_phase_lut() noexcept {
         const double wave_gain = ICOSA_STANDING_WAVE_GAINS[phase];
         const int32_t wave_q8 = static_cast<int32_t>(wave_gain * 256.0 + (wave_gain >= 0.0 ? 0.5 : -0.5));
         const int64_t gain_scale = static_cast<int64_t>(wave_q8 + 256);
+
+        const int64_t sign_x = ((phase % 2u) == 0u) ? 1LL : -1LL;
+        const int64_t sign_y = ((phase % 3u) == 1u) ? -1LL : 1LL;
+        const int64_t sign_z = ((phase % 5u) >= 2u) ? -1LL : 1LL;
 
         for (uint16_t code = 0; code < ZVD_SPHERE_PENTAD_BASE; ++code) {
             uint16_t rem = code;
@@ -494,9 +498,9 @@ consteval IcosaPhaseLut build_icosa_phase_lut() noexcept {
             if (e_345 > 30u) e_345 = 30u;
             lut[phase][code] = PentadBaseEntry{
                 static_cast<uint16_t>(e_345),
-                zvd_clamp_i16(x_acc >> 4),
-                zvd_clamp_i16(y_acc >> 4),
-                zvd_clamp_i16(z_acc >> 4)
+                zvd_clamp_i16((x_acc * sign_x) >> 4),
+                zvd_clamp_i16((y_acc * sign_y) >> 4),
+                zvd_clamp_i16((z_acc * sign_z) >> 4)
             };
         }
     }
@@ -586,7 +590,8 @@ constexpr uint8_t zvd_shell_from_345_metric(int64_t sx, int64_t sy, int64_t sz) 
 }
 
 } // namespace ZvdSphericalDetail
-// =====================================================================
+
+ // =====================================================================
 // SECTION 3: SINGLE-PASS V3 ROUTING, V2 LEGACY & 12-15-16->25 SUB-CELLS
 // =====================================================================
 inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
@@ -598,14 +603,12 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     int32_t vertex_energy = 0;
     int32_t f_sum_x = 0, f_sum_y = 0, f_sum_z = 0;
     int32_t v_sum_x = 0, v_sum_y = 0, v_sum_z = 0;
-    int32_t co_phase_score = 0;
-    int32_t cross_phase_score = 0;
 
     const auto* __restrict__ p_lut    = ZvdSphericalDetail::ICOSA_PHASE_LUT.data();
     const uint8_t* __restrict__ f_ptr = mono.face_packed;
     const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
 
-    auto step_phase = [&](size_t b, size_t phase) noexcept {
+    auto step_phase = [&](size_t b, size_t phase, int32_t blk_sign) noexcept {
         uint8_t fc = f_ptr[b];
         if (fc >= 125u) fc = static_cast<uint8_t>(fc - 125u);
 
@@ -618,45 +621,46 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         face_energy   += static_cast<int32_t>(fe.energy);
         vertex_energy += static_cast<int32_t>(ve.energy);
 
-        f_sum_x += static_cast<int32_t>(fe.dx);
-        f_sum_y += static_cast<int32_t>(fe.dy);
-        f_sum_z += static_cast<int32_t>(fe.dz);
+        const int32_t fdx = static_cast<int32_t>(fe.dx) * blk_sign;
+        const int32_t fdy = static_cast<int32_t>(fe.dy) * blk_sign;
+        const int32_t fdz = static_cast<int32_t>(fe.dz) * blk_sign;
 
-        v_sum_x += static_cast<int32_t>(ve.dx);
-        v_sum_y += static_cast<int32_t>(ve.dy);
-        v_sum_z += static_cast<int32_t>(ve.dz);
+        const int32_t vdx = static_cast<int32_t>(ve.dx) * blk_sign;
+        const int32_t vdy = static_cast<int32_t>(ve.dy) * blk_sign;
+        const int32_t vdz = static_cast<int32_t>(ve.dz) * blk_sign;
 
-        int32_t same_sign = 0;
-        if ((static_cast<int32_t>(fe.dx) ^ static_cast<int32_t>(ve.dx)) >= 0) ++same_sign;
-        if ((static_cast<int32_t>(fe.dy) ^ static_cast<int32_t>(ve.dy)) >= 0) ++same_sign;
-        if ((static_cast<int32_t>(fe.dz) ^ static_cast<int32_t>(ve.dz)) >= 0) ++same_sign;
+        f_sum_x += fdx;
+        f_sum_y += fdy;
+        f_sum_z += fdz;
 
-        co_phase_score    += same_sign;
-        cross_phase_score += (3 - same_sign);
+        v_sum_x += vdx;
+        v_sum_y += vdy;
+        v_sum_z += vdz;
     };
 
-    // 16 full blocks of 10 phases (bytes 0..159)
+    // 16 full blocks of 10 phases (bytes 0..159) with alternating block polarity
     for (size_t blk = 0; blk < 16u; ++blk) {
         const size_t base_b = blk * 10u;
-        step_phase(base_b + 0u, 0u);
-        step_phase(base_b + 1u, 1u);
-        step_phase(base_b + 2u, 2u);
-        step_phase(base_b + 3u, 3u);
-        step_phase(base_b + 4u, 4u);
-        step_phase(base_b + 5u, 5u);
-        step_phase(base_b + 6u, 6u);
-        step_phase(base_b + 7u, 7u);
-        step_phase(base_b + 8u, 8u);
-        step_phase(base_b + 9u, 9u);
+        const int32_t blk_sign = ((blk & 1u) != 0u) ? -1 : 1;
+        step_phase(base_b + 0u, 0u, blk_sign);
+        step_phase(base_b + 1u, 1u, blk_sign);
+        step_phase(base_b + 2u, 2u, blk_sign);
+        step_phase(base_b + 3u, 3u, blk_sign);
+        step_phase(base_b + 4u, 4u, blk_sign);
+        step_phase(base_b + 5u, 5u, blk_sign);
+        step_phase(base_b + 6u, 6u, blk_sign);
+        step_phase(base_b + 7u, 7u, blk_sign);
+        step_phase(base_b + 8u, 8u, blk_sign);
+        step_phase(base_b + 9u, 9u, blk_sign);
     }
 
     // Remainder 6 bytes (160..165)
-    step_phase(160u, 0u);
-    step_phase(161u, 1u);
-    step_phase(162u, 2u);
-    step_phase(163u, 3u);
-    step_phase(164u, 4u);
-    step_phase(165u, 5u);
+    step_phase(160u, 0u, 1);
+    step_phase(161u, 1u, 1);
+    step_phase(162u, 2u, 1);
+    step_phase(163u, 3u, 1);
+    step_phase(164u, 4u, 1);
+    step_phase(165u, 5u, 1);
 
     // Tail byte #166 (2 pentad lanes)
     uint8_t f_tail = static_cast<uint8_t>(mono.face_packed[166u] % 25u);
@@ -715,11 +719,23 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     uint64_t mix_shell = ZvdSphericalDetail::zvd_shell_from_345_metric(sum_x, sum_y, sum_z);
     uint8_t shell = static_cast<uint8_t>((mix_shell ^ ((root_hash64 ^ (root_hash64 >> 32)) & 0x0Fu)) & 0x0Fu);
 
-    uint64_t co_u64 = static_cast<uint64_t>(co_phase_score > 0 ? co_phase_score : 0);
-    uint64_t cross_u64 = static_cast<uint64_t>(cross_phase_score > 0 ? cross_phase_score : 0);
-    uint64_t total_phase = co_u64 + cross_u64 + 1ULL;
-    uint64_t lock_ratio = (co_u64 * 255ULL) / total_phase;
-    uint8_t lock_val = static_cast<uint8_t>(lock_ratio > 255ULL ? 255ULL : lock_ratio);
+    // Single post-loop resonance_lock from cosine similarity of accumulated face and vertex vectors
+    const int64_t dot_fv = acc_fx * acc_vx + acc_fy * acc_vy + acc_fz * acc_vz;
+    const uint64_t norm_f2 = static_cast<uint64_t>(acc_fx * acc_fx) +
+                             static_cast<uint64_t>(acc_fy * acc_fy) +
+                             static_cast<uint64_t>(acc_fz * acc_fz);
+    const uint64_t norm_v2 = static_cast<uint64_t>(acc_vx * acc_vx) +
+                             static_cast<uint64_t>(acc_vy * acc_vy) +
+                             static_cast<uint64_t>(acc_vz * acc_vz);
+    const uint64_t denom = ZvdSphericalDetail::zvd_isqrt_u64(norm_f2) *
+                           ZvdSphericalDetail::zvd_isqrt_u64(norm_v2);
+
+    uint8_t lock_val = 128u;
+    if (denom > 0ULL) {
+        const int64_t clamped_dot = (dot_fv > 0LL) ? dot_fv : 0LL;
+        uint64_t ratio = (static_cast<uint64_t>(clamped_dot) * 255ULL) / denom;
+        lock_val = static_cast<uint8_t>(ratio > 255ULL ? 255ULL : ratio);
+    }
 
     return ZvdSphericalCoord{
         sector,
@@ -901,6 +917,7 @@ inline bool zvd_spherical_shard_dir(
     }
     return true;
 }
+
 // =====================================================================
 // SECTION 4: SPHERICAL VAULT PUT & ANTIPODAL QUORUM REPLICATION
 // =====================================================================
