@@ -1278,10 +1278,10 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
 
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
                 for (size_t lane = 1U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                    dst[base + lane] ^= dst[base + lane - 1U];
+                    dst[base + lane] = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ dst[base + lane - 1U])];
                 }
                 for (size_t lane = ZVD_MOIRE_NUM_LANES - 2U; ; lane--) {
-                    dst[base + lane] ^= dst[base + lane + 1U];
+                    dst[base + lane] = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ dst[base + lane + 1U])];
                     if (lane == 0U) break;
                 }
             }
@@ -1319,10 +1319,10 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
 
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
                 for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
-                    dst[base + lane] ^= dst[base + lane + 1U];
+                    dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[dst[base + lane]] ^ dst[base + lane + 1U]);
                 }
                 for (size_t lane = ZVD_MOIRE_NUM_LANES - 1U; lane > 0U; lane--) {
-                    dst[base + lane] ^= dst[base + lane - 1U];
+                    dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[dst[base + lane]] ^ dst[base + lane - 1U]);
                 }
             }
 
@@ -1347,6 +1347,10 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
             }
         }
 
+        pos += chunk_len;
+        pipe_index++;
+    }
+}
         pos += chunk_len;
         pipe_index++;
     }
