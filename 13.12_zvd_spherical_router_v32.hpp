@@ -683,38 +683,16 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     const int64_t sum_y = (resolved == ZvdSphereDomain::CODE) ? sum_minus_y : sum_plus_y;
     const int64_t sum_z = (resolved == ZvdSphereDomain::CODE) ? sum_minus_z : sum_plus_z;
 
-    const int64_t abs_x = sum_x < 0 ? -sum_x : sum_x;
-    const int64_t abs_y = sum_y < 0 ? -sum_y : sum_y;
-    const int64_t abs_z = sum_z < 0 ? -sum_z : sum_z;
-    int64_t max_abs = abs_x;
-    if (abs_y > max_abs) max_abs = abs_y;
-    if (abs_z > max_abs) max_abs = abs_z;
-
-    int64_t qx = 0, qy = 0, qz = 0;
-    if (max_abs > 0) {
-        int64_t nx = sum_x;
-        int64_t ny = sum_y;
-        int64_t nz = sum_z;
-        int64_t max_a = max_abs;
-        while (max_a > 0x3FFFFFFFLL) {
-            nx >>= 1;
-            ny >>= 1;
-            nz >>= 1;
-            max_a >>= 1;
-        }
-        const uint64_t norm2 = static_cast<uint64_t>(nx * nx) +
-                               static_cast<uint64_t>(ny * ny) +
-                               static_cast<uint64_t>(nz * nz);
-        if (norm2 > 0ULL) {
-            const float inv_norm = 32767.0f / std::sqrt(static_cast<float>(norm2));
-            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(static_cast<int64_t>(static_cast<float>(nx) * inv_norm)));
-            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(static_cast<int64_t>(static_cast<float>(ny) * inv_norm)));
-            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(static_cast<int64_t>(static_cast<float>(nz) * inv_norm)));
-        } else {
-            qx = 32767LL;
-        }
-    } else {
-        qx = 32767LL;
+    const float fx = static_cast<float>(sum_x);
+    const float fy = static_cast<float>(sum_y);
+    const float fz = static_cast<float>(sum_z);
+    const float norm2 = fx * fx + fy * fy + fz * fz;
+    int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
+    if (norm2 > 0.0f) {
+        const float inv_norm = 32767.0f / std::sqrt(norm2);
+        qx = static_cast<int64_t>(fx * inv_norm);
+        qy = static_cast<int64_t>(fy * inv_norm);
+        qz = static_cast<int64_t>(fz * inv_norm);
     }
 
     uint8_t weakest = 0;
@@ -930,7 +908,7 @@ inline bool zvd_spherical_shard_dir(
         return false;
     }
     return true;
-}
+} 
 // =====================================================================
 // SECTION 4: SPHERICAL VAULT PUT & ANTIPODAL QUORUM REPLICATION
 // =====================================================================
