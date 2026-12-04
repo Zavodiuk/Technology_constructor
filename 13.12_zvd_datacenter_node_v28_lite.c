@@ -973,6 +973,84 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
         out_cube->vertex_data[c] = zvd_lukasiewicz_clamp(vert_acc[c]);
     }
 }
+void zvd_bicore_init(ZVD_BiCore120D * restrict core, int tid, int step_deg) {
+    if (!core) return;
+    int mid = ZVD_CUBE / 2;
+    for (int x = 0; x < ZVD_CUBE; x++) {
+        for (int y = 0; y < ZVD_CUBE; y++) {
+            int idx = x * ZVD_CUBE + y;
+            if (x == mid && y == mid) {
+                core->matrix_a[idx] = 0;
+                core->matrix_b[idx] = 0;
+            } else if (((x + y) & 1) == 0) {
+                core->matrix_a[idx] = 1;
+                core->matrix_b[idx] = -1;
+            } else {
+                core->matrix_a[idx] = -1;
+                core->matrix_b[idx] = 1;
+            }
+        }
+    }
+    int safe_step = (step_deg > 0) ? (step_deg % 360) : 5;
+    if (safe_step == 0) safe_step = 5;
+    core->step_deg = safe_step;
+    core->angle_deg_a = ((tid * 37) % 360 + 360) % 360;
+    core->angle_deg_b = ((-tid * 55) % 360 + 360) % 360;
+}
+
+void zvd_bicore_update_rotation(ZVD_BiCore120D * restrict core, double entropy) {
+    if (!core) return;
+    double scale = 0.5 + (entropy / 8.0);
+    if (scale < 0.25) scale = 0.25;
+    if (scale > 2.0) scale = 2.0;
+
+    int da = (int)((double)core->step_deg * scale);
+    if (da < 1) da = 1;
+    int db = (int)(((double)da * 1.5) + 0.5);
+    if (db < 1) db = 1;
+
+    core->angle_deg_a = (core->angle_deg_a + da) % 360;
+    core->angle_deg_b = ((core->angle_deg_b - db) % 360 + 360) % 360;
+}
+
+float zvd_verify_dual_symmetry(const ZVD_TetraCube120D * restrict cube) {
+    if (!cube) return 0.0f;
+    double sum_abs = 0.0;
+    for (int c = 0; c < ZVD_CELLS_PER_LAYER; c++) {
+        double diff = (double)cube->face_data[c] + (double)cube->vertex_data[c];
+        sum_abs += fabs(diff);
+    }
+    return (float)(sum_abs / (double)ZVD_CELLS_PER_LAYER);
+}
+
+void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudit * restrict out_audit) {
+    if (!state_120 || !out_audit) return;
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    int8_t min_v = state_120[0];
+    int8_t max_v = state_120[0];
+
+    for (int i = 0; i < ZVD_DIM_120; i++) {
+        int8_t v = state_120[i];
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        double dv = (double)v;
+        sum += dv;
+        sum_sq += dv * dv;
+    }
+
+    double n = (double)ZVD_DIM_120;
+    double mean = sum / n;
+    double var = (sum_sq / n) - (mean * mean);
+    if (var < 0.0) var = 0.0;
+    double std_v = sqrt(var);
+
+    out_audit->mean_val = mean;
+    out_audit->min_val = (double)min_v;
+    out_audit->max_val = (double)max_v;
+    out_audit->std_val = std_v;
+    out_audit->risk_index = fabs(mean) + (std_v * 0.5);
+}
 /* =====================================================================
  * 100% BIT-PERFECT CODEC 3-4-5 STREAM & MOIRE CRYPT (960B SPN PIPE)
  * ===================================================================== */
