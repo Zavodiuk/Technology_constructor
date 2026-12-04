@@ -29,6 +29,7 @@ jobs:
           mkdir -p /tmp/zvd_13_12_bench
           cat << 'EOF' > /tmp/zvd_13_12_bench/bench_router_13_12.cpp
           #include <atomic>
+          std::atomic<bool> g_zvd_global_shutdown{false};
           #include <chrono>
           #include <cmath>
           #include <cstdint>
