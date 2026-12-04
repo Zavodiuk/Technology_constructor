@@ -266,14 +266,21 @@ static volatile long g_luts_initialized = 0;
 static volatile int g_luts_initialized = 0;
 #endif
 
-static inline uint8_t zvd_eval_poly345_u8(uint8_t x) {
+static inline uint8_t zvd_poly345_step(uint8_t x) {
     uint32_t ux = (uint32_t)x;
     uint32_t x2 = (ux * ux) & 0xFFU;
     uint32_t x3 = (x2 * ux) & 0xFFU;
     uint32_t x4 = (x3 * ux) & 0xFFU;
     uint32_t x5 = (x4 * ux) & 0xFFU;
-    uint32_t poly = (ux + (2U * x2) + (4U * x3) + (8U * x4) + (16U * x5)) & 0xFFU;
-    return (uint8_t)(poly ^ 0x5AU);
+    return (uint8_t)((ux + (2U * x2) + (4U * x3) + (8U * x4) + (16U * x5)) & 0xFFU);
+}
+
+static inline uint8_t zvd_eval_poly345_u8(uint8_t x) {
+    uint8_t p1 = zvd_poly345_step(x);
+    /* Invertible GF(2)^8 bit-rotation mixing breaks mod-256 triangularity */
+    uint8_t rot = (uint8_t)(((p1 << 3) | (p1 >> 5)) ^ ((p1 << 5) | (p1 >> 3)) ^ p1);
+    uint8_t p2 = zvd_poly345_step(rot);
+    return (uint8_t)(p2 ^ 0x5AU);
 }
 
 static void zvd_build_s5_tables(void) {
