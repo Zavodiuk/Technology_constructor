@@ -1209,38 +1209,45 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
         uint8_t *dst = buffer + pos;
         if (encrypt) {
             for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t b = ZVD_POLY345_SBOX[dst[i]];
-                dst[i] = (uint8_t)((b * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
+                dst[i] = (uint8_t)((ZVD_POLY345_SBOX[dst[i]] * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
             }
-            for (size_t i = 1U; i < chunk_len; i++) {
-                uint8_t prev = dst[i - 1U];
-                dst[i] ^= (uint8_t)((prev * 3U) ^ (prev >> 3));
+
+            uint8_t acc_fwd = g_moire_tbl_xor[0];
+            for (size_t i = 0U; i < chunk_len; i++) {
+                uint8_t c = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc_fwd)];
+                dst[i] = c;
+                acc_fwd = c;
             }
+
+            uint8_t acc_bwd = g_moire_tbl_mul[chunk_len - 1U];
             for (size_t idx = chunk_len; idx > 0U; idx--) {
                 size_t i = idx - 1U;
-                dst[i] = ZVD_POLY345_SBOX[dst[i]];
-                if (i + 1U < chunk_len) {
-                    uint8_t next = dst[i + 1U];
-                    dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
-                }
+                uint8_t c = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc_bwd)];
+                dst[i] = c;
+                acc_bwd = c;
             }
+
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
-            for (size_t i = 0U; i < chunk_len; i++) {
-                if (i + 1U < chunk_len) {
-                    uint8_t next = dst[i + 1U];
-                    dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
-                }
-                dst[i] = ZVD_POLY345_INV_SBOX[dst[i]];
+
+            uint8_t acc_bwd = g_moire_tbl_mul[chunk_len - 1U];
+            for (size_t idx = chunk_len; idx > 0U; idx--) {
+                size_t i = idx - 1U;
+                uint8_t c = dst[i];
+                dst[i] = (uint8_t)(ZVD_POLY345_INV_SBOX[c] ^ acc_bwd);
+                acc_bwd = c;
             }
-            for (size_t i = chunk_len - 1U; i > 0U; i--) {
-                uint8_t prev = dst[i - 1U];
-                dst[i] ^= (uint8_t)((prev * 3U) ^ (prev >> 3));
-            }
+
+            uint8_t acc_fwd = g_moire_tbl_xor[0];
             for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t b = (uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i]);
-                dst[i] = ZVD_POLY345_INV_SBOX[b];
+                uint8_t c = dst[i];
+                dst[i] = (uint8_t)(ZVD_POLY345_INV_SBOX[c] ^ acc_fwd);
+                acc_fwd = c;
+            }
+
+            for (size_t i = 0U; i < chunk_len; i++) {
+                dst[i] = ZVD_POLY345_INV_SBOX[(uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i])];
             }
         }
 
