@@ -38,7 +38,10 @@ jobs:
           #include <string>
           #include <vector>
 
+          #define restrict __restrict__
+          #define alignas(x) __attribute__((aligned(x)))
           #include "13.12_zvd_spherical_router_v32.hpp"
+          #undef alignas
 
           template <typename T>
           static inline void do_not_optimize(const T& val) noexcept {
@@ -262,4 +265,4 @@ jobs:
           assert recall >= 85.0, f'Recall@1 below threshold: {recall}%'
           print('ALL_13_12_ROUTER_GATES_PASSED=1')
           "
-          "
+          
