@@ -1351,11 +1351,6 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
         pipe_index++;
     }
 }
-        pos += chunk_len;
-        pipe_index++;
-    }
-}
-
 ZVD_Monolith334* zvd_codec345_encode_stream(const uint8_t *payload, size_t payload_len, size_t *out_num_monoliths) {
     if (!payload || !out_num_monoliths) return NULL;
     if ((uint64_t)payload_len > UINT64_MAX - 12ULL) return NULL;
