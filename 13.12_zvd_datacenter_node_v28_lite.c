@@ -1216,9 +1216,10 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 uint8_t prev = dst[i - 1U];
                 dst[i] ^= (uint8_t)((prev * 3U) ^ (prev >> 3));
             }
-            if (chunk_len >= 2U) {
-                for (size_t idx = chunk_len - 1U; idx > 0U; idx--) {
-                    size_t i = idx - 1U;
+            for (size_t idx = chunk_len; idx > 0U; idx--) {
+                size_t i = idx - 1U;
+                dst[i] = ZVD_POLY345_SBOX[dst[i]];
+                if (i + 1U < chunk_len) {
                     uint8_t next = dst[i + 1U];
                     dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
                 }
@@ -1226,11 +1227,12 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
-            if (chunk_len >= 2U) {
-                for (size_t i = 0U; i < chunk_len - 1U; i++) {
+            for (size_t i = 0U; i < chunk_len; i++) {
+                if (i + 1U < chunk_len) {
                     uint8_t next = dst[i + 1U];
                     dst[i] ^= (uint8_t)((next * 5U) ^ (next >> 2));
                 }
+                dst[i] = ZVD_POLY345_INV_SBOX[dst[i]];
             }
             for (size_t i = chunk_len - 1U; i > 0U; i--) {
                 uint8_t prev = dst[i - 1U];
