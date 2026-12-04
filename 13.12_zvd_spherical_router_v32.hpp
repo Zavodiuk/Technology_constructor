@@ -379,20 +379,9 @@ static_assert(verify_c120_graph(), "C120 spherical graph must be valid, symmetri
 
 } // namespace ZvdSphericalDetail
 // =====================================================================
-// SECTION 2B: ICOSA STANDING-WAVE BANK, S5 GROUP & ICOSA PHASE LUT
+// SECTION 2B: EGYPTIAN TRIANGLE (3-4-5), ICOSA WAVE & S5 TABLES
 // =====================================================================
 namespace ZvdSphericalDetail {
-
-struct alignas(8) PentadBaseEntry {
-    uint16_t energy; // 0..30 per triad (3-4-5 weighted abs sum of 3 pentad digits)
-    int16_t  dx;
-    int16_t  dy;
-    int16_t  dz;
-};
-
-static_assert(sizeof(PentadBaseEntry) == 8u, "PentadBaseEntry must be 8 bytes (8 per 64B cache line)");
-
-using IcosaPhaseLut = std::array<std::array<PentadBaseEntry, ZVD_SPHERE_PENTAD_BASE>, 10u>;
 
 // Counter-rotating dual icosahedron standing-wave bank (5 symmetry angles + 36 deg half-steps)
 consteval std::array<double, 10> build_icosa_standing_wave_gains() noexcept {
@@ -443,71 +432,83 @@ consteval std::array<std::array<int32_t, 5>, 120> build_s5_canonical_weights() n
 
 inline constexpr std::array<std::array<int32_t, 5>, 120> S5_CANONICAL_WEIGHTS = build_s5_canonical_weights();
 
-// 10 * 125 * 8 = 10,000 bytes (~9.7 KB) in L1 cache:
-// Precomputed 3-4-5 energy and standing-wave + S5 + coprime (2,3,5) balanced 3D offsets.
-consteval IcosaPhaseLut build_icosa_phase_lut() noexcept {
-    IcosaPhaseLut lut{};
-    constexpr uint32_t W345[3] = {5u, 4u, 3u};
+// Flat 125-element Egyptian triangle (3-4-5) lookup tables in L1 cache:
+// code = a + 5*b + 25*c, with a, b, c in {-2, -1, 0, +1, +2}.
+// Cathetus 3 -> 3*a (X), Cathetus 4 -> 4*b (Y), Hypotenuse 5 -> 5*c (Z) and energy 3|a| + 4|b| + 5|c|.
+struct Triad345Luts {
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> a3{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> b4{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> c5{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> e345{};
+};
 
-    for (size_t phase = 0; phase < 10u; ++phase) {
-        const auto& s5_row = S5_CANONICAL_WEIGHTS[phase % 120u];
-        const double wave_gain = ICOSA_STANDING_WAVE_GAINS[phase];
-        const int32_t wave_q8 = static_cast<int32_t>(wave_gain * 256.0 + (wave_gain >= 0.0 ? 0.5 : -0.5));
-        const int64_t gain_scale = static_cast<int64_t>(wave_q8 + 256);
+consteval Triad345Luts build_triad_345_luts() noexcept {
+    Triad345Luts out{};
+    for (uint16_t code = 0; code < ZVD_SPHERE_PENTAD_BASE; ++code) {
+        const int32_t a = static_cast<int32_t>(code % 5u) - 2;
+        const int32_t b = static_cast<int32_t>((code / 5u) % 5u) - 2;
+        const int32_t c = static_cast<int32_t>(code / 25u) - 2;
 
-        const int64_t sign_x = ((phase % 2u) == 0u) ? 1LL : -1LL;
-        const int64_t sign_y = ((phase % 3u) == 1u) ? -1LL : 1LL;
-        const int64_t sign_z = ((phase % 5u) >= 2u) ? -1LL : 1LL;
+        const int32_t va = 3 * a;
+        const int32_t vb = 4 * b;
+        const int32_t vc = 5 * c;
 
-        for (uint16_t code = 0; code < ZVD_SPHERE_PENTAD_BASE; ++code) {
-            uint16_t rem = code;
-            int32_t d0 = static_cast<int32_t>(rem % 5u) - 2; rem /= 5u;
-            int32_t d1 = static_cast<int32_t>(rem % 5u) - 2; rem /= 5u;
-            int32_t d2 = static_cast<int32_t>(rem % 5u) - 2;
+        const int32_t aa = va < 0 ? -va : va;
+        const int32_t ab = vb < 0 ? -vb : vb;
+        const int32_t ac = vc < 0 ? -vc : vc;
 
-            const int32_t ds[3] = {d0, d1, d2};
-            uint32_t e_345 = 0u;
-            int64_t x_acc = 0LL;
-            int64_t y_acc = 0LL;
-            int64_t z_acc = 0LL;
-
-            for (size_t k = 0; k < 3u; ++k) {
-                int32_t val = ds[k];
-                uint32_t abs_v = static_cast<uint32_t>(val < 0 ? -val : val);
-                e_345 += abs_v * W345[k];
-
-                int32_t s5_w = s5_row[(phase + k) % 5u];
-                int64_t weighted = (static_cast<int64_t>(val) * static_cast<int64_t>(s5_w) * gain_scale) >> 8;
-
-                uint32_t axis_slot = static_cast<uint32_t>((phase * 3u + k) % 3u);
-                if (axis_slot == 0u) {
-                    x_acc += weighted;
-                    y_acc += (weighted >> 2);
-                    z_acc -= (weighted >> 3);
-                } else if (axis_slot == 1u) {
-                    y_acc += weighted;
-                    z_acc += (weighted >> 2);
-                    x_acc -= (weighted >> 3);
-                } else {
-                    z_acc += weighted;
-                    x_acc += (weighted >> 2);
-                    y_acc -= (weighted >> 3);
-                }
-            }
-
-            if (e_345 > 30u) e_345 = 30u;
-            lut[phase][code] = PentadBaseEntry{
-                static_cast<uint16_t>(e_345),
-                zvd_clamp_i16((x_acc * sign_x) >> 4),
-                zvd_clamp_i16((y_acc * sign_y) >> 4),
-                zvd_clamp_i16((z_acc * sign_z) >> 4)
-            };
-        }
+        out.a3[code]   = static_cast<int16_t>(va);
+        out.b4[code]   = static_cast<int16_t>(vb);
+        out.c5[code]   = static_cast<int16_t>(vc);
+        out.e345[code] = static_cast<int16_t>(aa + ab + ac);
     }
-    return lut;
+    return out;
 }
 
-alignas(64) inline constexpr IcosaPhaseLut ICOSA_PHASE_LUT = build_icosa_phase_lut();
+inline constexpr Triad345Luts TRIAD_345_LUTS = build_triad_345_luts();
+
+alignas(64) inline constexpr auto LUT_A_3   = TRIAD_345_LUTS.a3;
+alignas(64) inline constexpr auto LUT_B_4   = TRIAD_345_LUTS.b4;
+alignas(64) inline constexpr auto LUT_C_5   = TRIAD_345_LUTS.c5;
+alignas(64) inline constexpr auto LUT_E_345 = TRIAD_345_LUTS.e345;
+
+// Per-position icosahedral standing-wave + S5 harmonic gains for 166 triad bytes (Q8 fixed point)
+struct PosHarmonicQ8 {
+    int16_t gx;
+    int16_t gy;
+    int16_t gz;
+    int16_t pad;
+};
+
+consteval std::array<PosHarmonicQ8, ZVD_SPHERE_TRIAD_BYTES> build_pos_harmonic_q8() noexcept {
+    std::array<PosHarmonicQ8, ZVD_SPHERE_TRIAD_BYTES> out{};
+    for (size_t pos = 0; pos < ZVD_SPHERE_TRIAD_BYTES; ++pos) {
+        const size_t phase = pos % 10u;
+        const auto& s5_row = S5_CANONICAL_WEIGHTS[pos % 120u];
+        const double w_gain = ICOSA_STANDING_WAVE_GAINS[phase];
+        const int32_t wave_q8 = static_cast<int32_t>(w_gain * 256.0 + (w_gain >= 0.0 ? 0.5 : -0.5));
+        const int32_t amp = 256 + wave_q8;
+
+        const int32_t sx = ((phase % 2u) == 0u) ? 1 : -1;
+        const int32_t sy = ((phase % 3u) == 1u) ? -1 : 1;
+        const int32_t sz = ((phase % 5u) >= 2u) ? -1 : 1;
+        const int32_t blk_sign = (((pos / 10u) & 1u) != 0u) ? -1 : 1;
+
+        const int32_t w0 = s5_row[pos % 5u];
+        const int32_t w1 = s5_row[(pos + 1u) % 5u];
+        const int32_t w2 = s5_row[(pos + 2u) % 5u];
+
+        out[pos] = PosHarmonicQ8{
+            static_cast<int16_t>(((amp * w0 * sx * blk_sign) / 5)),
+            static_cast<int16_t>(((amp * w1 * sy * blk_sign) / 5)),
+            static_cast<int16_t>(((amp * w2 * sz * blk_sign) / 5)),
+            0
+        };
+    }
+    return out;
+}
+
+alignas(64) inline constexpr auto POS_HARMONIC_Q8 = build_pos_harmonic_q8();
 
 constexpr std::array<int8_t, 500> make_route_signs(
     uint32_t mul, uint32_t add, uint32_t mod, int sub, int scale
@@ -592,331 +593,218 @@ constexpr uint8_t zvd_shell_from_345_metric(int64_t sx, int64_t sy, int64_t sz) 
 } // namespace ZvdSphericalDetail
 
  // =====================================================================
-// SECTION 3: SINGLE-PASS V3 ROUTING, V2 LEGACY & 12-15-16->25 SUB-CELLS
+// SECTION 2B: EGYPTIAN TRIANGLE (3-4-5), ICOSA WAVE & S5 TABLES
 // =====================================================================
-inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
-    const ZVD_Monolith334& mono,
-    uint64_t root_hash64,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
-) noexcept {
-    int32_t face_energy = 0;
-    int32_t vertex_energy = 0;
-    int32_t f_sum_x = 0, f_sum_y = 0, f_sum_z = 0;
-    int32_t v_sum_x = 0, v_sum_y = 0, v_sum_z = 0;
+namespace ZvdSphericalDetail {
 
-    const auto* __restrict__ p_lut    = ZvdSphericalDetail::ICOSA_PHASE_LUT.data();
-    const uint8_t* __restrict__ f_ptr = mono.face_packed;
-    const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
-
-    auto step_phase = [&](size_t b, size_t phase, int32_t blk_sign) noexcept {
-        uint8_t fc = f_ptr[b];
-        if (fc >= 125u) fc = static_cast<uint8_t>(fc - 125u);
-
-        uint8_t vc = v_ptr[b];
-        if (vc >= 125u) vc = static_cast<uint8_t>(vc - 125u);
-
-        const auto& fe = p_lut[phase][fc];
-        const auto& ve = p_lut[phase][vc];
-
-        face_energy   += static_cast<int32_t>(fe.energy);
-        vertex_energy += static_cast<int32_t>(ve.energy);
-
-        const int32_t fdx = static_cast<int32_t>(fe.dx) * blk_sign;
-        const int32_t fdy = static_cast<int32_t>(fe.dy) * blk_sign;
-        const int32_t fdz = static_cast<int32_t>(fe.dz) * blk_sign;
-
-        const int32_t vdx = static_cast<int32_t>(ve.dx) * blk_sign;
-        const int32_t vdy = static_cast<int32_t>(ve.dy) * blk_sign;
-        const int32_t vdz = static_cast<int32_t>(ve.dz) * blk_sign;
-
-        f_sum_x += fdx;
-        f_sum_y += fdy;
-        f_sum_z += fdz;
-
-        v_sum_x += vdx;
-        v_sum_y += vdy;
-        v_sum_z += vdz;
+// Counter-rotating dual icosahedron standing-wave bank (5 symmetry angles + 36 deg half-steps)
+consteval std::array<double, 10> build_icosa_standing_wave_gains() noexcept {
+    constexpr double DEG2RAD = 0.017453292519943295769236907684886;
+    constexpr double ANGLES_DEG[10] = {
+        0.0, 36.0, 72.0, 108.0, 144.0, 180.0, 216.0, 252.0, 288.0, 324.0
     };
-
-    // 16 full blocks of 10 phases (bytes 0..159) with alternating block polarity
-    for (size_t blk = 0; blk < 16u; ++blk) {
-        const size_t base_b = blk * 10u;
-        const int32_t blk_sign = ((blk & 1u) != 0u) ? -1 : 1;
-        step_phase(base_b + 0u, 0u, blk_sign);
-        step_phase(base_b + 1u, 1u, blk_sign);
-        step_phase(base_b + 2u, 2u, blk_sign);
-        step_phase(base_b + 3u, 3u, blk_sign);
-        step_phase(base_b + 4u, 4u, blk_sign);
-        step_phase(base_b + 5u, 5u, blk_sign);
-        step_phase(base_b + 6u, 6u, blk_sign);
-        step_phase(base_b + 7u, 7u, blk_sign);
-        step_phase(base_b + 8u, 8u, blk_sign);
-        step_phase(base_b + 9u, 9u, blk_sign);
+    std::array<double, 10> gains{};
+    for (size_t k = 0; k < 10u; ++k) {
+        double phi = ANGLES_DEG[k] * DEG2RAD;
+        double wave_cw  = zvd_ce_cos(5.0 * phi) + 0.5 * zvd_ce_cos(3.0 * phi);
+        double wave_ccw = zvd_ce_cos(-5.0 * phi) + 0.5 * zvd_ce_cos(-3.0 * phi);
+        gains[k] = 0.5 * (wave_cw + wave_ccw);
     }
-
-    // Remainder 6 bytes (160..165)
-    step_phase(160u, 0u, 1);
-    step_phase(161u, 1u, 1);
-    step_phase(162u, 2u, 1);
-    step_phase(163u, 3u, 1);
-    step_phase(164u, 4u, 1);
-    step_phase(165u, 5u, 1);
-
-    // Tail byte #166 (2 pentad lanes)
-    uint8_t f_tail = static_cast<uint8_t>(mono.face_packed[166u] % 25u);
-    uint8_t v_tail = static_cast<uint8_t>(mono.vertex_packed[166u] % 25u);
-    int32_t ft0 = static_cast<int32_t>(ZVD_UNPACK_BASE5_LUT[f_tail][0]);
-    int32_t ft1 = static_cast<int32_t>(ZVD_UNPACK_BASE5_LUT[f_tail][1]);
-    int32_t vt0 = static_cast<int32_t>(ZVD_UNPACK_BASE5_LUT[v_tail][0]);
-    int32_t vt1 = static_cast<int32_t>(ZVD_UNPACK_BASE5_LUT[v_tail][1]);
-
-    int32_t ft_e = (ft0 < 0 ? -ft0 : ft0) * 5 + (ft1 < 0 ? -ft1 : ft1) * 4;
-    int32_t vt_e = (vt0 < 0 ? -vt0 : vt0) * 5 + (vt1 < 0 ? -vt1 : vt1) * 4;
-    face_energy   += ft_e;
-    vertex_energy += vt_e;
-
-    int64_t acc_fx = static_cast<int64_t>(f_sum_x) + static_cast<int64_t>(ft0 * 12 - ft1 * 15);
-    int64_t acc_fy = static_cast<int64_t>(f_sum_y) + static_cast<int64_t>(ft0 * 15 + ft1 * 16);
-    int64_t acc_fz = static_cast<int64_t>(f_sum_z) + static_cast<int64_t>(ft0 * 16 - ft1 * 12);
-
-    int64_t acc_vx = static_cast<int64_t>(v_sum_x) + static_cast<int64_t>(vt0 * 12 + vt1 * 15);
-    int64_t acc_vy = static_cast<int64_t>(v_sum_y) + static_cast<int64_t>(vt0 * 15 - vt1 * 16);
-    int64_t acc_vz = static_cast<int64_t>(v_sum_z) + static_cast<int64_t>(vt0 * 16 + vt1 * 12);
-
-    ZvdSphereDomain resolved = domain;
-    if (resolved == ZvdSphereDomain::AUTO) {
-        resolved = (face_energy >= vertex_energy) ? ZvdSphereDomain::CODE : ZvdSphereDomain::DATA;
-    }
-
-    int64_t sum_x = (resolved == ZvdSphereDomain::CODE) ? (acc_fx - acc_vx) : (acc_fx + acc_vx);
-    int64_t sum_y = (resolved == ZvdSphereDomain::CODE) ? (acc_fy - acc_vy) : (acc_fy + acc_vy);
-    int64_t sum_z = (resolved == ZvdSphereDomain::CODE) ? (acc_fz - acc_vz) : (acc_fz + acc_vz);
-
-    int64_t abs_x = sum_x < 0 ? -sum_x : sum_x;
-    int64_t abs_y = sum_y < 0 ? -sum_y : sum_y;
-    int64_t abs_z = sum_z < 0 ? -sum_z : sum_z;
-    int64_t max_abs = abs_x;
-    if (abs_y > max_abs) max_abs = abs_y;
-    if (abs_z > max_abs) max_abs = abs_z;
-
-    int64_t qx = 0, qy = 0, qz = 0;
-    if (max_abs > 0) {
-        qx = (sum_x * 32767LL) / max_abs;
-        qy = (sum_y * 32767LL) / max_abs;
-        qz = (sum_z * 32767LL) / max_abs;
-    } else {
-        qx = 32767LL;
-    }
-
-    uint8_t weakest = 0;
-    int64_t min_abs = (qx < 0 ? -qx : qx);
-    int64_t ay = (qy < 0 ? -qy : qy);
-    int64_t az = (qz < 0 ? -qz : qz);
-    if (ay < min_abs) { min_abs = ay; weakest = 1; }
-    if (az < min_abs) { min_abs = az; weakest = 2; }
-
-    uint8_t sector = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, resolved);
-    uint64_t mix_shell = ZvdSphericalDetail::zvd_shell_from_345_metric(sum_x, sum_y, sum_z);
-    uint8_t shell = static_cast<uint8_t>((mix_shell ^ ((root_hash64 ^ (root_hash64 >> 32)) & 0x0Fu)) & 0x0Fu);
-
-    // Single post-loop resonance_lock from cosine similarity of accumulated face and vertex vectors
-    const int64_t dot_fv = acc_fx * acc_vx + acc_fy * acc_vy + acc_fz * acc_vz;
-    const uint64_t norm_f2 = static_cast<uint64_t>(acc_fx * acc_fx) +
-                             static_cast<uint64_t>(acc_fy * acc_fy) +
-                             static_cast<uint64_t>(acc_fz * acc_fz);
-    const uint64_t norm_v2 = static_cast<uint64_t>(acc_vx * acc_vx) +
-                             static_cast<uint64_t>(acc_vy * acc_vy) +
-                             static_cast<uint64_t>(acc_vz * acc_vz);
-    const uint64_t denom = ZvdSphericalDetail::zvd_isqrt_u64(norm_f2) *
-                           ZvdSphericalDetail::zvd_isqrt_u64(norm_v2);
-
-    uint8_t lock_val = 128u;
-    if (denom > 0ULL) {
-        const int64_t clamped_dot = (dot_fv > 0LL) ? dot_fv : 0LL;
-        uint64_t ratio = (static_cast<uint64_t>(clamped_dot) * 255ULL) / denom;
-        lock_val = static_cast<uint8_t>(ratio > 255ULL ? 255ULL : ratio);
-    }
-
-    return ZvdSphericalCoord{
-        sector,
-        shell,
-        static_cast<uint8_t>(resolved == ZvdSphereDomain::DATA ? 2u : 1u),
-        weakest,
-        lock_val
-    };
+    return gains;
 }
 
-inline ZvdSphericalCoord zvd_spherical_route_monolith_v2(
-    const ZVD_Monolith334& mono,
-    uint64_t root_hash64,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+inline constexpr std::array<double, 10> ICOSA_STANDING_WAVE_GAINS = build_icosa_standing_wave_gains();
+
+// 5! = 120 permutation group canonical weights across the 5 pentad lanes
+consteval std::array<std::array<int32_t, 5>, 120> build_s5_canonical_weights() noexcept {
+    std::array<std::array<int32_t, 5>, 120> table{};
+    int p[5] = {0, 1, 2, 3, 4};
+    size_t row = 0;
+
+    while (row < 120u) {
+        for (int c = 0; c < 5; ++c) {
+            int sign = ((p[c] + c) % 2 == 0) ? 1 : -1;
+            int mag  = p[c] + 1;
+            table[row][c] = sign * mag;
+        }
+        ++row;
+
+        int i = 3;
+        while (i >= 0 && p[i] >= p[i + 1]) --i;
+        if (i < 0) break;
+        int j = 4;
+        while (p[j] <= p[i]) --j;
+        int tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+        int l = i + 1, r = 4;
+        while (l < r) {
+            int t = p[l]; p[l] = p[r]; p[r] = t;
+            ++l; --r;
+        }
+    }
+    return table;
+}
+
+inline constexpr std::array<std::array<int32_t, 5>, 120> S5_CANONICAL_WEIGHTS = build_s5_canonical_weights();
+
+// Flat 125-element Egyptian triangle (3-4-5) lookup tables in L1 cache:
+// code = a + 5*b + 25*c, with a, b, c in {-2, -1, 0, +1, +2}.
+// Cathetus 3 -> 3*a (X), Cathetus 4 -> 4*b (Y), Hypotenuse 5 -> 5*c (Z) and energy 3|a| + 4|b| + 5|c|.
+struct Triad345Luts {
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> a3{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> b4{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> c5{};
+    std::array<int16_t, ZVD_SPHERE_PENTAD_BASE> e345{};
+};
+
+consteval Triad345Luts build_triad_345_luts() noexcept {
+    Triad345Luts out{};
+    for (uint16_t code = 0; code < ZVD_SPHERE_PENTAD_BASE; ++code) {
+        const int32_t a = static_cast<int32_t>(code % 5u) - 2;
+        const int32_t b = static_cast<int32_t>((code / 5u) % 5u) - 2;
+        const int32_t c = static_cast<int32_t>(code / 25u) - 2;
+
+        const int32_t va = 3 * a;
+        const int32_t vb = 4 * b;
+        const int32_t vc = 5 * c;
+
+        const int32_t aa = va < 0 ? -va : va;
+        const int32_t ab = vb < 0 ? -vb : vb;
+        const int32_t ac = vc < 0 ? -vc : vc;
+
+        out.a3[code]   = static_cast<int16_t>(va);
+        out.b4[code]   = static_cast<int16_t>(vb);
+        out.c5[code]   = static_cast<int16_t>(vc);
+        out.e345[code] = static_cast<int16_t>(aa + ab + ac);
+    }
+    return out;
+}
+
+inline constexpr Triad345Luts TRIAD_345_LUTS = build_triad_345_luts();
+
+alignas(64) inline constexpr auto LUT_A_3   = TRIAD_345_LUTS.a3;
+alignas(64) inline constexpr auto LUT_B_4   = TRIAD_345_LUTS.b4;
+alignas(64) inline constexpr auto LUT_C_5   = TRIAD_345_LUTS.c5;
+alignas(64) inline constexpr auto LUT_E_345 = TRIAD_345_LUTS.e345;
+
+// Per-position icosahedral standing-wave + S5 harmonic gains for 166 triad bytes (Q8 fixed point)
+struct PosHarmonicQ8 {
+    int16_t gx;
+    int16_t gy;
+    int16_t gz;
+    int16_t pad;
+};
+
+consteval std::array<PosHarmonicQ8, ZVD_SPHERE_TRIAD_BYTES> build_pos_harmonic_q8() noexcept {
+    std::array<PosHarmonicQ8, ZVD_SPHERE_TRIAD_BYTES> out{};
+    for (size_t pos = 0; pos < ZVD_SPHERE_TRIAD_BYTES; ++pos) {
+        const size_t phase = pos % 10u;
+        const auto& s5_row = S5_CANONICAL_WEIGHTS[pos % 120u];
+        const double w_gain = ICOSA_STANDING_WAVE_GAINS[phase];
+        const int32_t wave_q8 = static_cast<int32_t>(w_gain * 256.0 + (w_gain >= 0.0 ? 0.5 : -0.5));
+        const int32_t amp = 256 + wave_q8;
+
+        const int32_t sx = ((phase % 2u) == 0u) ? 1 : -1;
+        const int32_t sy = ((phase % 3u) == 1u) ? -1 : 1;
+        const int32_t sz = ((phase % 5u) >= 2u) ? -1 : 1;
+        const int32_t blk_sign = (((pos / 10u) & 1u) != 0u) ? -1 : 1;
+
+        const int32_t w0 = s5_row[pos % 5u];
+        const int32_t w1 = s5_row[(pos + 1u) % 5u];
+        const int32_t w2 = s5_row[(pos + 2u) % 5u];
+
+        out[pos] = PosHarmonicQ8{
+            static_cast<int16_t>(((amp * w0 * sx * blk_sign) / 5)),
+            static_cast<int16_t>(((amp * w1 * sy * blk_sign) / 5)),
+            static_cast<int16_t>(((amp * w2 * sz * blk_sign) / 5)),
+            0
+        };
+    }
+    return out;
+}
+
+alignas(64) inline constexpr auto POS_HARMONIC_Q8 = build_pos_harmonic_q8();
+
+constexpr std::array<int8_t, 500> make_route_signs(
+    uint32_t mul, uint32_t add, uint32_t mod, int sub, int scale
 ) noexcept {
-    int8_t f_vals[500]{};
-    int8_t v_vals[500]{};
-    ZvdSphericalDetail::unpack_layer_500(mono.face_packed, f_vals);
-    ZvdSphericalDetail::unpack_layer_500(mono.vertex_packed, v_vals);
-
-    uint32_t face_energy = 0u;
-    uint32_t vertex_energy = 0u;
-    for (size_t i = 0; i < 500u; ++i) {
-        face_energy   += static_cast<uint32_t>(f_vals[i] < 0 ? -f_vals[i] : f_vals[i]);
-        vertex_energy += static_cast<uint32_t>(v_vals[i] < 0 ? -v_vals[i] : v_vals[i]);
+    std::array<int8_t, 500> out{};
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int v = static_cast<int>((static_cast<uint32_t>(i) * mul + add) % mod);
+        out[i] = static_cast<int8_t>(v * scale - sub);
     }
-
-    ZvdSphereDomain resolved = domain;
-    if (resolved == ZvdSphereDomain::AUTO) {
-        resolved = (face_energy >= vertex_energy) ? ZvdSphereDomain::CODE : ZvdSphereDomain::DATA;
-    }
-
-    int64_t sum_x = 0, sum_y = 0, sum_z = 0;
-    for (size_t i = 0; i < 500u; ++i) {
-        int32_t term = (resolved == ZvdSphereDomain::CODE)
-            ? (static_cast<int32_t>(f_vals[i]) - static_cast<int32_t>(v_vals[i]))
-            : (static_cast<int32_t>(f_vals[i]) + static_cast<int32_t>(v_vals[i]));
-
-        const int32_t sx = ZvdSphericalDetail::ROUTE_SIGN_X[i];
-        const int32_t sy = ZvdSphericalDetail::ROUTE_SIGN_Y[i];
-        const int32_t sz = ZvdSphericalDetail::ROUTE_SIGN_Z[i];
-
-        sum_x += static_cast<int64_t>(term) * sx;
-        sum_y += static_cast<int64_t>(term) * sy;
-        sum_z += static_cast<int64_t>(term) * sz;
-    }
-
-    int64_t abs_x = sum_x < 0 ? -sum_x : sum_x;
-    int64_t abs_y = sum_y < 0 ? -sum_y : sum_y;
-    int64_t abs_z = sum_z < 0 ? -sum_z : sum_z;
-    int64_t max_abs = abs_x;
-    if (abs_y > max_abs) max_abs = abs_y;
-    if (abs_z > max_abs) max_abs = abs_z;
-
-    int64_t qx = 0, qy = 0, qz = 0;
-    if (max_abs > 0) {
-        qx = (sum_x * 32767) / max_abs;
-        qy = (sum_y * 32767) / max_abs;
-        qz = (sum_z * 32767) / max_abs;
-    } else {
-        qx = 32767;
-    }
-
-    uint8_t weakest = 0;
-    int64_t min_abs = (qx < 0 ? -qx : qx);
-    int64_t ay = (qy < 0 ? -qy : qy);
-    int64_t az = (qz < 0 ? -qz : qz);
-    if (ay < min_abs) { min_abs = ay; weakest = 1; }
-    if (az < min_abs) { min_abs = az; weakest = 2; }
-
-    uint8_t sector = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, resolved);
-    uint8_t shell  = static_cast<uint8_t>((root_hash64 ^ (root_hash64 >> 32)) & 0x0Fu);
-
-    return ZvdSphericalCoord{
-        sector,
-        shell,
-        static_cast<uint8_t>(resolved == ZvdSphereDomain::DATA ? 2u : 1u),
-        weakest,
-        128u
-    };
+    return out;
 }
 
-inline ZvdSphericalCoord zvd_spherical_route_monolith(
-    const ZVD_Monolith334& mono,
-    uint64_t root_hash64,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+inline constexpr auto ROUTE_SIGN_X = make_route_signs(13u, 7u, 2u, 1, 2);
+inline constexpr auto ROUTE_SIGN_Y = make_route_signs(29u, 11u, 3u, 1, 1);
+inline constexpr auto ROUTE_SIGN_Z = make_route_signs(47u, 19u, 5u, 2, 1);
+
+constexpr uint64_t zvd_isqrt_u64(uint64_t n) noexcept {
+    if (n == 0ULL) return 0ULL;
+    uint64_t x = n;
+    uint64_t y = (x + 1ULL) >> 1;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) >> 1;
+    }
+    return x;
+}
+
+inline void unpack_layer_500(const uint8_t packed[167], int8_t out_pentads[500]) noexcept {
+    size_t idx = 0;
+    for (size_t b = 0; b < 166u; ++b) {
+        uint8_t code = packed[b];
+        if (code >= 125u) code = static_cast<uint8_t>(code - 125u);
+        out_pentads[idx++] = static_cast<int8_t>(ZVD_UNPACK_BASE5_LUT[code][0]);
+        out_pentads[idx++] = static_cast<int8_t>(ZVD_UNPACK_BASE5_LUT[code][1]);
+        out_pentads[idx++] = static_cast<int8_t>(ZVD_UNPACK_BASE5_LUT[code][2]);
+    }
+    uint8_t tail_code = static_cast<uint8_t>(packed[166u] % 25u);
+    out_pentads[idx++] = static_cast<int8_t>(ZVD_UNPACK_BASE5_LUT[tail_code][0]);
+    out_pentads[idx++] = static_cast<int8_t>(ZVD_UNPACK_BASE5_LUT[tail_code][1]);
+}
+
+inline uint8_t nearest_hemisphere_node(
+    int64_t px, int64_t py, int64_t pz,
+    ZvdSphereDomain domain
 ) noexcept {
-    return zvd_spherical_route_monolith_v2(mono, root_hash64, domain);
-}
+    const uint8_t lo = (domain == ZvdSphereDomain::DATA) ? 60u : 0u;
+    const uint8_t hi = static_cast<uint8_t>(lo + ZVD_SPHERE_HEMISPHERE_SECTORS);
 
-#ifndef ZVD_ROUTER_USE_V3
-#define ZVD_ROUTER_USE_V3 1
-#endif
+    const int16_t* __restrict__ sx = SPHERE_X.data();
+    const int16_t* __restrict__ sy = SPHERE_Y.data();
+    const int16_t* __restrict__ sz = SPHERE_Z.data();
 
-// Default routes via V3; pass -DZVD_ROUTER_USE_V3=0 to select V2.
-inline ZvdSphericalCoord zvd_spherical_route_monolith_active(
-    const ZVD_Monolith334& mono,
-    uint64_t root_hash64,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
-) noexcept {
-#if ZVD_ROUTER_USE_V3
-    return zvd_spherical_route_monolith_v3(mono, root_hash64, domain);
-#else
-    return zvd_spherical_route_monolith_v2(mono, root_hash64, domain);
-#endif
-}
+    const int32_t px14 = static_cast<int32_t>(px >> 1);
+    const int32_t py14 = static_cast<int32_t>(py >> 1);
+    const int32_t pz14 = static_cast<int32_t>(pz >> 1);
 
-// Integer-only sub-cell projection using 12^2 + 15^2 + 16^2 = 25^2 = 625
-// and L2 isqrt sphere normalization in Q15 without floating-point.
-constexpr ZvdSphericalDetail::SphereNodeQ15 zvd_spherical_project_subcell(
-    ZvdSphericalCoord macro_coord,
-    uint16_t cube_idx,
-    uint16_t geo_id
-) noexcept {
-    const uint8_t base_id = static_cast<uint8_t>(macro_coord.sector_id % ZVD_SPHERE_SECTORS);
-    const auto& base = ZvdSphericalDetail::SPHERE120_NODES[base_id];
+    uint8_t best = lo;
+    int32_t best_dot = px14 * static_cast<int32_t>(sx[lo]) +
+                       py14 * static_cast<int32_t>(sy[lo]) +
+                       pz14 * static_cast<int32_t>(sz[lo]);
 
-    constexpr int32_t CUBE_12_15_16[6][3] = {
-        {  12,  15,  16 }, { -12,  15,  16 },
-        {  12, -15,  16 }, {  12,  15, -16 },
-        { -12, -15,  16 }, { -12,  15, -16 }
-    };
-
-    constexpr int32_t TETRA_12_15_16[12][3] = {
-        {  16,  12,  15 }, {  16, -12,  15 }, { -16,  12,  15 }, { -16, -12,  15 },
-        {  15,  16,  12 }, {  15, -16,  12 }, { -15,  16,  12 }, { -15, -16,  12 },
-        {  12,  16,  15 }, {  12, -16,  15 }, { -12,  16,  15 }, { -12, -16,  15 }
-    };
-
-    const auto& c_vec = CUBE_12_15_16[cube_idx % 6u];
-    const auto& t_vec = TETRA_12_15_16[geo_id % 12u];
-
-    const int64_t ox = static_cast<int64_t>(c_vec[0]) + static_cast<int64_t>(t_vec[0]);
-    const int64_t oy = static_cast<int64_t>(c_vec[1]) + static_cast<int64_t>(t_vec[1]);
-    const int64_t oz = static_cast<int64_t>(c_vec[2]) + static_cast<int64_t>(t_vec[2]);
-
-    const int64_t q_ox = (ox * 32767LL) / 50LL;
-    const int64_t q_oy = (oy * 32767LL) / 50LL;
-    const int64_t q_oz = (oz * 32767LL) / 50LL;
-
-    const int64_t bx = (static_cast<int64_t>(base.x) * 7LL + q_ox) >> 3;
-    const int64_t by = (static_cast<int64_t>(base.y) * 7LL + q_oy) >> 3;
-    const int64_t bz = (static_cast<int64_t>(base.z) * 7LL + q_oz) >> 3;
-
-    const uint64_t norm2 = static_cast<uint64_t>(bx * bx) +
-                           static_cast<uint64_t>(by * by) +
-                           static_cast<uint64_t>(bz * bz);
-    const uint64_t norm = ZvdSphericalDetail::zvd_isqrt_u64(norm2);
-
-    int16_t rx = base.x;
-    int16_t ry = base.y;
-    int16_t rz = base.z;
-    if (norm > 0ULL) {
-        const int64_t n_i64 = static_cast<int64_t>(norm);
-        rx = ZvdSphericalDetail::zvd_clamp_i16((bx * 32767LL) / n_i64);
-        ry = ZvdSphericalDetail::zvd_clamp_i16((by * 32767LL) / n_i64);
-        rz = ZvdSphericalDetail::zvd_clamp_i16((bz * 32767LL) / n_i64);
+    for (uint8_t i = static_cast<uint8_t>(lo + 1u); i < hi; ++i) {
+        int32_t d = px14 * static_cast<int32_t>(sx[i]) +
+                    py14 * static_cast<int32_t>(sy[i]) +
+                    pz14 * static_cast<int32_t>(sz[i]);
+        if (d > best_dot) {
+            best_dot = d;
+            best = i;
+        }
     }
-
-    return ZvdSphericalDetail::SphereNodeQ15{rx, ry, rz, base.id};
+    return best;
 }
 
-inline bool zvd_spherical_shard_dir(
-    const char* vault_dir,
-    ZvdSphericalCoord coord,
-    char out_dir[512]
-) noexcept {
-    if (!vault_dir || vault_dir[0] == '\0' || !out_dir) {
-        if (out_dir) out_dir[0] = '\0';
-        return false;
-    }
-    int n = std::snprintf(out_dir, 512, "%s/S%03u/R%02u",
-                          vault_dir,
-                          static_cast<unsigned>(coord.sector_id % ZVD_SPHERE_SECTORS),
-                          static_cast<unsigned>(coord.shell_id % ZVD_SPHERE_SHELLS));
-    if (n <= 0 || n >= 512) {
-        out_dir[0] = '\0';
-        return false;
-    }
-    return true;
+constexpr uint8_t zvd_shell_from_345_metric(int64_t sx, int64_t sy, int64_t sz) noexcept {
+    const uint64_t ax = static_cast<uint64_t>(sx < 0 ? -sx : sx);
+    const uint64_t ay = static_cast<uint64_t>(sy < 0 ? -sy : sy);
+    const uint64_t az = static_cast<uint64_t>(sz < 0 ? -sz : sz);
+    const uint64_t m345 = 3ULL * ax + 4ULL * ay + 5ULL * az;
+    return static_cast<uint8_t>((m345 >> 12) & 0x0Fu);
 }
+
+} // namespace ZvdSphericalDetail
 
 // =====================================================================
 // SECTION 4: SPHERICAL VAULT PUT & ANTIPODAL QUORUM REPLICATION
