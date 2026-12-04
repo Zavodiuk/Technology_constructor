@@ -1086,7 +1086,7 @@ static ZVD_TLS ZVD_MoireSynthSlot g_moire_synth_ring[ZVD_MOIRE_SYNTH_SLOTS];
 static ZVD_TLS const int8_t *g_moire_active_synth_120 = NULL;
 
 static ZVD_TLS bool g_moire_pipe_valid = false;
-static ZVD_TLS size_t g_moire_cached_pipe_index = 0U;
+static ZVD_TLS const int8_t *g_moire_tables_synth_ptr = NULL;
 static ZVD_TLS alignas(64) uint8_t g_moire_tbl_mul[ZVD_MOIRE_PIPE_BYTES];
 static ZVD_TLS alignas(64) uint8_t g_moire_tbl_inv_mul[ZVD_MOIRE_PIPE_BYTES];
 static ZVD_TLS alignas(64) uint8_t g_moire_tbl_xor[ZVD_MOIRE_PIPE_BYTES];
@@ -1158,19 +1158,17 @@ static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase
     g_moire_pipe_valid = false;
 }
 
-static void zvd_moire_ensure_pipe_tables(size_t pipe_index) {
-    if (g_moire_pipe_valid && g_moire_cached_pipe_index == pipe_index) {
+static void zvd_moire_ensure_pipe_tables(void) {
+    const int8_t * restrict synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+    if (g_moire_pipe_valid && g_moire_tables_synth_ptr == synth) {
         return;
     }
-
-    const int8_t * restrict synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
 
     for (size_t i = 0U; i < (size_t)ZVD_MOIRE_PIPE_BYTES; i++) {
         size_t sub_block = i / (size_t)ZVD_DIM_120;
         size_t idx120 = i % (size_t)ZVD_DIM_120;
-        size_t abs_pos = pipe_index * (size_t)ZVD_MOIRE_PIPE_BYTES + i;
 
-        int idx_p = (int)((abs_pos + sub_block * 13U) % (size_t)ZVD_DIM_120);
+        int idx_p = (int)((i + sub_block * 13U) % (size_t)ZVD_DIM_120);
         int p1 = (int)synth[idx_p];
         int p2 = (int)synth[(idx_p + 41 + (int)(sub_block * 7U)) % ZVD_DIM_120];
         int p3 = (int)synth[(idx_p + 83 + (int)(sub_block * 11U)) % ZVD_DIM_120];
@@ -1183,8 +1181,8 @@ static void zvd_moire_ensure_pipe_tables(size_t pipe_index) {
         g_moire_tbl_xor[i] = xor_mask;
     }
 
+    g_moire_tables_synth_ptr = synth;
     g_moire_pipe_valid = true;
-    g_moire_cached_pipe_index = pipe_index;
 }
 
 static void zvd_s5_permute_chunk(
@@ -1245,50 +1243,53 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
 
     uint64_t p_hash = zvd_moire_get_pass_hash(passphrase);
     zvd_moire_ensure_synth_cache(p_hash, passphrase, block_index);
+    zvd_moire_ensure_pipe_tables();
 
     size_t pos = 0U;
     size_t pipe_index = 0U;
 
     while (pos < len) {
-        zvd_moire_ensure_pipe_tables(pipe_index);
         size_t chunk_len = len - pos;
         if (chunk_len > (size_t)ZVD_MOIRE_PIPE_BYTES) {
             chunk_len = (size_t)ZVD_MOIRE_PIPE_BYTES;
         }
 
+        uint8_t pipe_salt = (uint8_t)(pipe_index * 131U);
         uint8_t * restrict dst = buffer + pos;
+
         if (encrypt) {
-            /* 1. Nonlinear degree 3-4-5 S-box + Moire affine layer */
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
             for (size_t i = 0U; i < chunk_len; i++) {
                 uint8_t b = ZVD_POLY345_SBOX[dst[i]];
-                dst[i] = (uint8_t)((b * g_moire_tbl_mul[i]) ^ g_moire_tbl_xor[i]);
+                uint8_t x_mask = (uint8_t)(g_moire_tbl_xor[i] ^ pipe_salt);
+                dst[i] = (uint8_t)((b * g_moire_tbl_mul[i]) ^ x_mask);
             }
 
-            /* 2. 16 parallel forward nonlinear waves (step = 16 bytes) */
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                 if (lane >= chunk_len) break;
-                uint8_t acc = g_moire_tbl_xor[lane];
+                uint8_t acc = (uint8_t)(g_moire_tbl_xor[lane] ^ pipe_salt);
                 for (size_t i = lane; i < chunk_len; i += ZVD_MOIRE_NUM_LANES) {
                     acc = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc)];
                     dst[i] = acc;
                 }
             }
 
-            /* 3. Reversible cascade mixing across 16-byte words */
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
                 for (size_t lane = 1U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                     dst[base + lane] ^= dst[base + lane - 1U];
                 }
+                for (size_t lane = ZVD_MOIRE_NUM_LANES - 2U; ; lane--) {
+                    dst[base + lane] ^= dst[base + lane + 1U];
+                    if (lane == 0U) break;
+                }
             }
 
-            /* 4. 16 parallel backward nonlinear waves (step = 16 bytes) */
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                 if (lane >= chunk_len) break;
                 size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t acc = g_moire_tbl_mul[last_i];
+                uint8_t acc = (uint8_t)(g_moire_tbl_mul[last_i] ^ pipe_salt);
                 size_t cur = last_i;
                 for (;;) {
                     acc = ZVD_POLY345_SBOX[(uint8_t)(dst[cur] ^ acc)];
@@ -1298,16 +1299,14 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 }
             }
 
-            /* 5. S5 (5! = 120) group permutation */
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
-            /* Exact mirror inversion for 100% bit-perfect decryption */
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
 
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                 if (lane >= chunk_len) break;
                 size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t prev_c = g_moire_tbl_mul[last_i];
+                uint8_t prev_c = (uint8_t)(g_moire_tbl_mul[last_i] ^ pipe_salt);
                 size_t cur = last_i;
                 for (;;) {
                     uint8_t c_val = dst[cur];
@@ -1319,6 +1318,9 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
             }
 
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
+                    dst[base + lane] ^= dst[base + lane + 1U];
+                }
                 for (size_t lane = ZVD_MOIRE_NUM_LANES - 1U; lane > 0U; lane--) {
                     dst[base + lane] ^= dst[base + lane - 1U];
                 }
@@ -1327,7 +1329,7 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                 if (lane >= chunk_len) break;
                 size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t prev_c = g_moire_tbl_xor[lane];
+                uint8_t prev_c = (uint8_t)(g_moire_tbl_xor[lane] ^ pipe_salt);
                 for (size_t idx = lane; idx <= last_i; idx += ZVD_MOIRE_NUM_LANES) {
                     uint8_t c_val = dst[idx];
                     dst[idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c);
@@ -1339,7 +1341,8 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
 #pragma GCC ivdep
 #endif
             for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t b = (uint8_t)((dst[i] ^ g_moire_tbl_xor[i]) * g_moire_tbl_inv_mul[i]);
+                uint8_t x_mask = (uint8_t)(g_moire_tbl_xor[i] ^ pipe_salt);
+                uint8_t b = (uint8_t)((dst[i] ^ x_mask) * g_moire_tbl_inv_mul[i]);
                 dst[i] = ZVD_POLY345_INV_SBOX[b];
             }
         }
@@ -1428,6 +1431,144 @@ uint8_t* zvd_codec345_decode_stream(const ZVD_Monolith334 *monoliths, size_t num
  * ZERO-ALLOC ZVDO OPTICAL FRAMING (ENTROPY-GATED LZ4 + 120D MOIRE)
  * ===================================================================== */
 
+static size_t zvd_lz4_compress_block_stack(
+    const uint8_t * restrict src,
+    size_t src_len,
+    uint8_t * restrict dst,
+    size_t dst_cap
+) {
+    if (!src || !dst || src_len == 0U || src_len > ZVD_OPTIC_MAX_BLOCK_BYTES || dst_cap == 0U) {
+        return 0U;
+    }
+
+    if (src_len < (ZVD_LZ4_MIN_MATCH + 2U)) {
+        size_t pos = 0U;
+        if (!zvd_lz4_emit_token(dst, dst_cap, &pos, src, src_len, 0U, 0U, true)) {
+            return 0U;
+        }
+        return pos;
+    }
+
+    alignas(64) uint16_t hash_table[ZVD_LZ4_HASH_SLOTS];
+    memset(hash_table, 0, sizeof(hash_table));
+
+    size_t ip = 0U;
+    size_t anchor = 0U;
+    size_t op = 0U;
+    const size_t mflimit = src_len - ZVD_LZ4_MIN_MATCH;
+
+    while (ip <= mflimit) {
+        uint32_t seq = zvd_lz4_read32(src + ip);
+        uint32_t h = zvd_lz4_hash4(seq);
+        uint16_t stored = hash_table[h];
+        hash_table[h] = (uint16_t)(ip + 1U);
+
+        if (stored != 0U) {
+            size_t ref = (size_t)stored - 1U;
+            size_t dist = ip - ref;
+            if (dist > 0U && dist <= ZVD_LZ4_MAX_DISTANCE && zvd_lz4_read32(src + ref) == seq) {
+                size_t lit_len = ip - anchor;
+                size_t match_len = ZVD_LZ4_MIN_MATCH;
+                size_t max_match = src_len - ip;
+                while (match_len < max_match && src[ref + match_len] == src[ip + match_len]) {
+                    match_len++;
+                }
+
+                if (!zvd_lz4_emit_token(
+                        dst,
+                        dst_cap,
+                        &op,
+                        src + anchor,
+                        lit_len,
+                        (uint16_t)dist,
+                        match_len - ZVD_LZ4_MIN_MATCH,
+                        false)) {
+                    return 0U;
+                }
+
+                ip += match_len;
+                anchor = ip;
+                continue;
+            }
+        }
+        ip++;
+    }
+
+    size_t tail_lit = src_len - anchor;
+    if (!zvd_lz4_emit_token(dst, dst_cap, &op, src + anchor, tail_lit, 0U, 0U, true)) {
+        return 0U;
+    }
+    return op;
+}
+
+static size_t zvd_lz4_decompress_block_stack(
+    const uint8_t * restrict src,
+    size_t src_len,
+    uint8_t * restrict dst,
+    size_t dst_cap
+) {
+    if (!src || !dst || src_len == 0U || dst_cap == 0U) {
+        return 0U;
+    }
+
+    size_t ip = 0U;
+    size_t op = 0U;
+
+    while (ip < src_len) {
+        uint8_t token = src[ip++];
+        size_t lit_len = (size_t)(token >> 4);
+        if (lit_len == 15U) {
+            while (ip < src_len) {
+                uint8_t ext = src[ip++];
+                lit_len += (size_t)ext;
+                if (ext != 255U) break;
+            }
+        }
+
+        if (lit_len > src_len - ip || lit_len > dst_cap - op) {
+            return 0U;
+        }
+        if (lit_len > 0U) {
+            memcpy(dst + op, src + ip, lit_len);
+            ip += lit_len;
+            op += lit_len;
+        }
+
+        if (ip == src_len) {
+            break;
+        }
+
+        if (src_len - ip < 2U) {
+            return 0U;
+        }
+        uint16_t offset = zvd_lz4_read16(src + ip);
+        ip += 2U;
+        if (offset == 0U || (size_t)offset > op) {
+            return 0U;
+        }
+
+        size_t match_len = (size_t)(token & 0x0FU) + ZVD_LZ4_MIN_MATCH;
+        if ((token & 0x0FU) == 15U) {
+            while (ip < src_len) {
+                uint8_t ext = src[ip++];
+                match_len += (size_t)ext;
+                if (ext != 255U) break;
+            }
+        }
+
+        if (match_len > dst_cap - op) {
+            return 0U;
+        }
+        size_t ref = op - (size_t)offset;
+        for (size_t k = 0U; k < match_len; k++) {
+            dst[op + k] = dst[ref + k];
+        }
+        op += match_len;
+    }
+
+    return op;
+}
+
 bool zvd_optic_frame_pack(
     uint16_t src_rack,
     uint16_t dst_rack,
@@ -1438,50 +1579,55 @@ bool zvd_optic_frame_pack(
     size_t out_buf_cap,
     size_t *out_size
 ) {
-    if (!out_buf || !payload || !passphrase || !out_size) return false;
-    if (payload_len == 0U || payload_len > (size_t)ZVD_OPTIC_LEN_MASK) return false;
-    if (out_buf_cap < sizeof(ZVD_OpticDatacenterHeader) || payload_len > out_buf_cap - sizeof(ZVD_OpticDatacenterHeader)) {
-        return false;
-    }
+    if (!out_buf || !out_size) return false;
+    if (payload_len > 0U && !payload) return false;
+    if (payload_len > (size_t)ZVD_OPTIC_LEN_MASK) return false;
 
-    uint8_t *dest_payload = out_buf + sizeof(ZVD_OpticDatacenterHeader);
-    size_t dest_cap = out_buf_cap - sizeof(ZVD_OpticDatacenterHeader);
-    size_t wire_len = payload_len;
+    const size_t hdr_size = sizeof(ZVD_OpticDatacenterHeader);
+    if (out_buf_cap < hdr_size) return false;
+
+    alignas(64) uint8_t comp_scratch[ZVD_OPTIC_MAX_BLOCK_BYTES + 1024U];
+    const uint8_t *frame_body = payload;
+    size_t body_len = payload_len;
     bool compressed = false;
 
-    if (payload_len >= 64U && payload_len <= (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES) {
-        size_t sample_len = (payload_len < 512U) ? payload_len : 512U;
-        double ent = zvd_shannon_entropy(payload, sample_len);
+    if (payload_len >= (ZVD_LZ4_MIN_MATCH + 2U) && payload_len <= ZVD_OPTIC_MAX_BLOCK_BYTES) {
+        double ent = zvd_shannon_entropy(payload, payload_len);
         if (ent < ZVD_ENTROPY_BYPASS_THRESHOLD) {
-            alignas(64) uint8_t comp_tmp[ZVD_OPTIC_MAX_BLOCK_BYTES + 1024U];
-            if (payload_len < sizeof(comp_tmp)) {
-                size_t comp_size = zvd_lz4_compress_block_stack(payload, payload_len, comp_tmp, sizeof(comp_tmp));
-                if (comp_size > 0U && comp_size < payload_len && comp_size <= dest_cap) {
-                    memcpy(dest_payload, comp_tmp, comp_size);
-                    wire_len = comp_size;
-                    compressed = true;
-                }
+            size_t c_len = zvd_lz4_compress_block_stack(payload, payload_len, comp_scratch, sizeof(comp_scratch));
+            if (c_len > 0U && c_len < payload_len) {
+                frame_body = comp_scratch;
+                body_len = c_len;
+                compressed = true;
             }
         }
     }
 
-    if (!compressed) {
-        memcpy(dest_payload, payload, payload_len);
-        wire_len = payload_len;
+    if (body_len > out_buf_cap - hdr_size) {
+        return false;
     }
 
-    zvd_120d_moire_crypt_buffer(dest_payload, wire_len, passphrase, (size_t)src_rack, true);
+    if (body_len > 0U) {
+        memcpy(out_buf + hdr_size, frame_body, body_len);
+        if (passphrase && passphrase[0] != '\0') {
+            zvd_120d_moire_crypt_buffer(out_buf + hdr_size, body_len, passphrase, (size_t)src_rack ^ (size_t)dst_rack, true);
+        }
+    }
+
+    uint32_t flags_and_len = (uint32_t)body_len;
+    if (compressed) {
+        flags_and_len |= ZVD_OPTIC_FLAG_COMPRESSED;
+    }
 
     ZVD_OpticDatacenterHeader hdr;
-    memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, ZVD_OPTIC_MAGIC, ZVD_OPTIC_MAGIC_LEN);
     hdr.source_rack_id = src_rack;
     hdr.target_rack_id = dst_rack;
-    hdr.optic_payload_len = (uint32_t)wire_len | (compressed ? ZVD_OPTIC_FLAG_COMPRESSED : 0U);
-    hdr.optical_channel_hash = zvd_fast_hash64(payload, payload_len);
+    hdr.optic_payload_len = flags_and_len;
+    hdr.optical_channel_hash = zvd_fast_hash64(out_buf + hdr_size, body_len);
 
-    memcpy(out_buf, &hdr, sizeof(hdr));
-    *out_size = sizeof(ZVD_OpticDatacenterHeader) + wire_len;
+    memcpy(out_buf, &hdr, hdr_size);
+    *out_size = hdr_size + body_len;
     return true;
 }
 
@@ -1489,70 +1635,67 @@ bool zvd_optic_frame_unpack(
     const uint8_t *packet,
     size_t packet_size,
     const char *passphrase,
-    uint8_t *out_payload_buf,
-    size_t out_payload_cap,
+    uint8_t *out_payload,
+    size_t out_cap,
     uint16_t *src_rack,
     uint16_t *dst_rack,
     size_t *payload_len,
     bool *bit_perfect
 ) {
-    if (!packet || packet_size < sizeof(ZVD_OpticDatacenterHeader) || !passphrase || !out_payload_buf || out_payload_cap == 0U) {
-        if (bit_perfect) *bit_perfect = false;
-        return false;
-    }
+    if (bit_perfect) *bit_perfect = false;
+    const size_t hdr_size = sizeof(ZVD_OpticDatacenterHeader);
+    if (!packet || packet_size < hdr_size) return false;
 
     ZVD_OpticDatacenterHeader hdr;
-    memcpy(&hdr, packet, sizeof(hdr));
+    memcpy(&hdr, packet, hdr_size);
 
     if (memcmp(hdr.magic, ZVD_OPTIC_MAGIC, ZVD_OPTIC_MAGIC_LEN) != 0) {
-        if (bit_perfect) *bit_perfect = false;
         return false;
     }
 
-    bool is_compressed = (hdr.optic_payload_len & ZVD_OPTIC_FLAG_COMPRESSED) != 0U;
-    size_t wire_len = (size_t)(hdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
+    size_t body_len = (size_t)(hdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
+    bool compressed = (hdr.optic_payload_len & ZVD_OPTIC_FLAG_COMPRESSED) != 0U;
 
-    if (wire_len == 0U || wire_len > packet_size - sizeof(ZVD_OpticDatacenterHeader)) {
-        if (bit_perfect) *bit_perfect = false;
+    if (body_len > packet_size - hdr_size) {
         return false;
+    }
+
+    const uint8_t *body_ptr = packet + hdr_size;
+    uint64_t actual_hash = zvd_fast_hash64(body_ptr, body_len);
+    bool hash_ok = (actual_hash == hdr.optical_channel_hash);
+
+    alignas(64) uint8_t work_buf[ZVD_OPTIC_MAX_BLOCK_BYTES + 1024U];
+    if (body_len > sizeof(work_buf)) {
+        return false;
+    }
+    if (body_len > 0U) {
+        memcpy(work_buf, body_ptr, body_len);
+        if (passphrase && passphrase[0] != '\0') {
+            zvd_120d_moire_crypt_buffer(work_buf, body_len, passphrase, (size_t)hdr.source_rack_id ^ (size_t)hdr.target_rack_id, false);
+        }
     }
 
     size_t final_len = 0U;
-
-    if (!is_compressed) {
-        if (out_payload_cap < wire_len) {
-            if (bit_perfect) *bit_perfect = false;
+    if (compressed) {
+        if (!out_payload || out_cap == 0U) return false;
+        final_len = zvd_lz4_decompress_block_stack(work_buf, body_len, out_payload, out_cap);
+        if (final_len == 0U && body_len > 0U) {
             return false;
         }
-        memcpy(out_payload_buf, packet + sizeof(ZVD_OpticDatacenterHeader), wire_len);
-        zvd_120d_moire_crypt_buffer(out_payload_buf, wire_len, passphrase, (size_t)hdr.source_rack_id, false);
-        final_len = wire_len;
     } else {
-        alignas(64) uint8_t temp_dec[ZVD_OPTIC_MAX_BLOCK_BYTES];
-        if (wire_len > sizeof(temp_dec)) {
-            if (bit_perfect) *bit_perfect = false;
-            return false;
-        }
-        memcpy(temp_dec, packet + sizeof(ZVD_OpticDatacenterHeader), wire_len);
-        zvd_120d_moire_crypt_buffer(temp_dec, wire_len, passphrase, (size_t)hdr.source_rack_id, false);
-
-        if (!zvd_lz4_decompress_block_safe(temp_dec, wire_len, out_payload_buf, out_payload_cap, &final_len)) {
-            if (bit_perfect) *bit_perfect = false;
-            return false;
+        final_len = body_len;
+        if (final_len > 0U) {
+            if (!out_payload || out_cap < final_len) return false;
+            memcpy(out_payload, work_buf, final_len);
         }
     }
-
-    uint64_t computed_hash = zvd_fast_hash64(out_payload_buf, final_len);
-    bool is_bit_perfect = (computed_hash == hdr.optical_channel_hash);
 
     if (src_rack) *src_rack = hdr.source_rack_id;
     if (dst_rack) *dst_rack = hdr.target_rack_id;
     if (payload_len) *payload_len = final_len;
-    if (bit_perfect) *bit_perfect = is_bit_perfect;
-
-    return is_bit_perfect;
+    if (bit_perfect) *bit_perfect = hash_ok;
+    return true;
 }
-
 /* =====================================================================
  * NODE PIPELINE & OPENMP BATCH PROCESSOR (O(N) Optimized)
  * ===================================================================== */
