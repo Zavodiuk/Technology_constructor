@@ -100,6 +100,10 @@ if(ZVD_BUILD_TESTS)
   add_executable(zvd_router_v2_test tests/router_v2_test.cpp)
   zvd_link_common(zvd_router_v2_test)
   add_test(NAME zvd_router_v2 COMMAND zvd_router_v2_test)
+
+  add_executable(zvd_qr_roundtrip_test tests/qr_roundtrip_test.cpp)
+  zvd_link_common(zvd_qr_roundtrip_test)
+  add_test(NAME zvd_qr_roundtrip COMMAND zvd_qr_roundtrip_test)
 endif()
 
 if(ZVD_BUILD_TESTS)
