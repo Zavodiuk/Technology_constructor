@@ -25,8 +25,13 @@
 #error "[ZVD ERROR] Missing 13.11_zvd_nested_storage_codec_v32.hpp!"
 #endif
 #endif
-
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+    
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
