@@ -655,7 +655,7 @@ static void zvd_replicate_to_peer(std::string sanitized_filename, std::string fi
         peers[1] = static_cast<uint8_t>((sec_id + 60u) % 120u);
 #endif
     } else {
-        uint64_t h = zvd_fast_hash64(sanitized_filename.data(), sanitized_filename.size());
+        uint64_t h = zvd_fast_hash64(reinterpret_cast<const uint8_t*>(sanitized_filename.data()), sanitized_filename.size());
         sec_id = static_cast<uint8_t>(h % 120u);
         sh_id = static_cast<uint8_t>((h >> 8) % 16u);
 #if ZVD_FABRIC_HAS_SPHERICAL_ROUTER
