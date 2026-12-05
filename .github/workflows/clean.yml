@@ -1,6 +1,6 @@
 name: Clean Old Runs
 on:
-  push:
+  
   workflow_dispatch:
 
 permissions:
