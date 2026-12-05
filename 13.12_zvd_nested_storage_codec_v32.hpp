@@ -23,35 +23,19 @@
 
 #pragma once
 
-// =====================================================================
+ // =====================================================================
 // SECTION 1: CORE INCLUSION GUARD & STANDARD HEADERS
 // =====================================================================
 
+#ifndef ZVD_HAS_NESTED_STORAGE_CODEC
 #define ZVD_HAS_NESTED_STORAGE_CODEC 1
+#endif
 
 #ifndef ZVD_HAS_DATACENTER_CORE
   #if defined(__has_include)
     #if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
-      extern "C" {
       #include "13.12_zvd_datacenter_node_v28_lite.c"
-      }
       #define ZVD_HAS_DATACENTER_CORE 1
-    #else
-      #error "[ZVD-CONSTRUCTOR ERROR] Missing 13.12_zvd_datacenter_node_v28_lite.c!"
-    #endif
-  #else
-    extern "C" {
-    #include "13.12_zvd_datacenter_node_v28_lite.c"
-    }
-    #define ZVD_HAS_DATACENTER_CORE 1
-  #endif
-#endif
-
-#ifndef ZVD_HAS_SPHERICAL_ROUTER
-  #if defined(__has_include)
-    #if __has_include("13.12_zvd_spherical_router_v32.hpp")
-      #include "13.12_zvd_spherical_router_v32.hpp"
-      #define ZVD_HAS_SPHERICAL_ROUTER 1
     #endif
   #endif
 #endif
@@ -66,17 +50,17 @@
 #include <cstring>
 #include <string_view>
 
-#ifdef _OPENMP
-#include <omp.h>
+#if defined(_OPENMP) || defined(__GNUC__) || defined(__clang__)
+  #include <omp.h>
 #endif
 
 #ifndef _WIN32
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
+  #include <dirent.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <sys/stat.h>
+  #include <sys/types.h>
+  #include <unistd.h>
 #endif
 
 // === END OF SECTION 1 ===
