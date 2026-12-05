@@ -29,7 +29,7 @@ jobs:
           mkdir -p /tmp/zvd_13_12_codec
           cat << 'EOF' > /tmp/zvd_13_12_codec/bench_codec_13_12.cpp
           #include <atomic>
-          extern "C" inline std::atomic<bool> g_zvd_global_shutdown{false};
+          extern "C" { std::atomic<bool> g_zvd_global_shutdown; }
           #define ZVD_NO_MAIN 1
           #define alignas(x) __attribute__((aligned(x)))
 
@@ -67,6 +67,7 @@ jobs:
           }
 
           int main() {
+              g_zvd_global_shutdown.store(false);
               zvd_ensure_luts();
               const char* key = "ZVD-13-12-CODEC-BENCHMARK-KEY";
               uint64_t seed = 0x13122026C1200001ULL;
@@ -183,7 +184,7 @@ jobs:
                   : 0.0;
 
               // Stand 3: Single-core encode & decode throughput (GB/s)
-              constexpr size_t BENCH_BYTES = 131072U; // 128 KB fits cleanly within STELLA_8_VERT capacity
+              constexpr size_t BENCH_BYTES = 131072U;
               constexpr size_t BENCH_WARMUP = 32U;
               constexpr size_t BENCH_ITERS = 256U;
               std::vector<uint8_t> bench_in(BENCH_BYTES);
