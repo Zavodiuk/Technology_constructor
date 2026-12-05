@@ -199,17 +199,30 @@ jobs:
 
           g++ -std=c++20 -O3 -march=native -fopenmp -I. \
             /tmp/zvd_bench/zvd_13_12_records_bench.cpp \
-                        -o /tmp/zvd_bench/zvd_13_12_records_bench -lm -lpthread
+            -o /tmp/zvd_bench/zvd_13_12_records_bench -lm -lpthread
           /tmp/zvd_bench/zvd_13_12_records_bench
           cat /tmp/zvd_bench/metrics.env
 
       - name: Generate Leaderboard & Synergy Tables and Update README.md
         run: |
           python3 - << 'EOF'
-          import os, datetime
-          m = dict(line.strip().split("=", 1) for line in open("/tmp/zvd_bench/metrics.env") if "=" in line)
+          import datetime
+          import os
+          import textwrap
+
+          m = {}
+          with open("/tmp/zvd_bench/metrics.env", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if "=" in line:
+                      k, v = line.split("=", 1)
+                      m[k.strip()] = v.strip()
+
           now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-          sec = f"""<!-- ZVD_13_12_RECORDS_START -->
+          cluster_ms = round(15000.0 / float(m["CLUSTER_SPEEDUP"]), 2)
+
+          sec = textwrap.dedent(f"""\
+          <!-- ZVD_13_12_RECORDS_START -->
           ## 🏆 Live Verified 13.12 Contour Benchmarks & Industry Synergy
           *Auto-verified on GitHub Actions · Updated: **{now_utc}** · Full 5/5 Module Circle (`C++20 / Zero-LUT / Formulaic 2-3-4-5`)*
 
@@ -227,11 +240,11 @@ jobs:
 
           | **Synergy Scenario (1,000 Mixed Requests)** | **Legacy Infrastructure Alone** | **With ZVD-120D (13.12) Overlay** | **Net Infrastructure Benefit** |
           |---|---|---|---|
-          | **End-to-End Cluster Latency** | 15,000.00 ms (100% GPU wakeups) | **{round(15000.0 / float(m['CLUSTER_SPEEDUP']), 2)} ms** | **🤝 {m['CLUSTER_SPEEDUP']}× cluster speedup** |
+          | **End-to-End Cluster Latency** | 15,000.00 ms (100% GPU wakeups) | **{cluster_ms} ms** | **🤝 {m['CLUSTER_SPEEDUP']}× cluster speedup** |
           | **Expensive GPU (H100/B200) Offload** | 0% offloaded (all traffic hits GPU) | **{m['GPU_SAVED_PCT']}% offloaded** (`{m['RESONANCE_HITS']}` Petal-5 hits) | **🤝 {m['GPU_SAVED_PCT']}% GPU compute & power saved** |
           | **ASIL-D Anomaly & Attack Interlock** | Passed through to application | **{m['BLOCKED_ATTACKS']}/300 attacks VETO-blocked** at ingress | **🤝 Zero-compromise hardware safety** |
-          <!-- ZVD_13_12_RECORDS_END -->"""
-          sec = "\n".join(line[10:] if line.startswith("          ") else line for line in sec.splitlines())
+          <!-- ZVD_13_12_RECORDS_END -->""")
+
           print(sec)
           txt = open("README.md", encoding="utf-8").read() if os.path.exists("README.md") else "# ZVD-120D\n"
           s_tag, e_tag = "<!-- ZVD_13_12_RECORDS_START -->", "<!-- ZVD_13_12_RECORDS_END -->"
@@ -242,7 +255,8 @@ jobs:
               txt = txt[:idx] + sec + "\n\n" + txt[idx:]
           else:
               txt = txt + "\n\n" + sec + "\n"
-          open("README.md", "w", encoding="utf-8").write(txt)
+          with open("README.md", "w", encoding="utf-8") as out_f:
+              out_f.write(txt)
           EOF
 
       - name: Commit Updated README.md with Live Records
@@ -250,58 +264,9 @@ jobs:
           git config user.name "ZVD-120D Benchmark Bot"
           git config user.email "actions@github.com"
           git add README.md
-          git diff --cached --quiet || (git commit -m "Update README.md with live 13.12 records" && git push)
-                      -o /tmp/zvd_bench/zvd_13_12_records_bench -lm -lpthread
-          /tmp/zvd_bench/zvd_13_12_records_bench
-          cat /tmp/zvd_bench/metrics.env
-
-      - name: Generate Leaderboard & Synergy Tables and Update README.md
-        run: |
-          python3 - << 'EOF'
-          import os, datetime
-          m = dict(line.strip().split("=", 1) for line in open("/tmp/zvd_bench/metrics.env") if "=" in line)
-          now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-          sec = f"""<!-- ZVD_13_12_RECORDS_START -->
-          ## 🏆 Live Verified 13.12 Contour Benchmarks & Industry Synergy
-          *Auto-verified on GitHub Actions · Updated: **{now_utc}** · Full 5/5 Module Circle (`C++20 / Zero-LUT / Formulaic 2-3-4-5`)*
-
-          ### 1. Pure Physics & Speed Leaderboard: ZVD-120D (13.12) vs. Industry & Zstd
-
-          | **Benchmark / Discipline** | **Modern Industry Standard** | **ZVD-120D (13.12 Contour)** | **Verified Advantage** |
-          |---|---|---|---|
-          | **120D Geodesic Routing (Router V3)** | 20,000 – 200,000 ns/op (HNSW/FAISS) | **{m['ROUTE_NS']} ns/op** (**{m['ROUTE_MOPS_1C']}M ops/s** 1 core / **{m['ROUTE_MOPS_64C']}M ops/s** 64 cores) | **🥇 ~100×–500× faster** · **0 B RAM** index |
-          | **120D Synthesis & Moiré SPN Pipeline** | ~0.5 – 1.5 GB/s (SHA-256 + AES) | **{m['INGEST_GBPS_1C']} GB/s** (1 core) · **{m['INGEST_GBPS_64C']} GB/s** (64 cores) | **🥇 Hardware-limit INT16/32** L1 throughput |
-          | **Compression Ratio (1 MiB Tensor)** | **{m['ZST_RATIO']}×** (`zstd -3` linear stream) | **{m['ZVD_RATIO']}×** (`.zvd3` `STELLA_8_VERT` bit-perfect) | **🥇 Higher density + live geometry** |
-          | **Random-Access Slicing (1000 × 704 B)** | **{m['ZST_SLICE_MS']} ms** (`zstd -3` full-blob decode) | **{m['ZVD_SLICE_MS']} ms** (**{m['ZVD_SLOT_US']} µs/slot** via `pread`) | **🥇 {m['SPEEDUP_ZSTD']}× faster** than `zstd -3` |
-          | **PCIe / NVMe Bus Traffic Reduction** | 1,000.00 MB fetched over bus | **0.67 MB** (`1000 × 704 B` exact slots) | **🥇 {m['BUS_REDUCTION']}× less I/O traffic** |
-
-          ### 2. Peaceful Co-Processor Synergy Overlay (On Top of S3 / NVMe / GPU)
-
-          | **Synergy Scenario (1,000 Mixed Requests)** | **Legacy Infrastructure Alone** | **With ZVD-120D (13.12) Overlay** | **Net Infrastructure Benefit** |
-          |---|---|---|---|
-          | **End-to-End Cluster Latency** | 15,000.00 ms (100% GPU wakeups) | **{round(15000.0 / float(m['CLUSTER_SPEEDUP']), 2)} ms** | **🤝 {m['CLUSTER_SPEEDUP']}× cluster speedup** |
-          | **Expensive GPU (H100/B200) Offload** | 0% offloaded (all traffic hits GPU) | **{m['GPU_SAVED_PCT']}% offloaded** (`{m['RESONANCE_HITS']}` Petal-5 hits) | **🤝 {m['GPU_SAVED_PCT']}% GPU compute & power saved** |
-          | **ASIL-D Anomaly & Attack Interlock** | Passed through to application | **{m['BLOCKED_ATTACKS']}/300 attacks VETO-blocked** at ingress | **🤝 Zero-compromise hardware safety** |
-          <!-- ZVD_13_12_RECORDS_END -->"""
-          sec = "\n".join(line[10:] if line.startswith("          ") else line for line in sec.splitlines())
-          print(sec)
-          txt = open("README.md", encoding="utf-8").read() if os.path.exists("README.md") else "# ZVD-120D\n"
-          s_tag, e_tag = "<!-- ZVD_13_12_RECORDS_START -->", "<!-- ZVD_13_12_RECORDS_END -->"
-          if s_tag in txt and e_tag in txt:
-              txt = txt.split(s_tag)[0] + sec + txt.split(e_tag)[1]
-          elif "## Verified CI Benchmarks" in txt:
-              idx = txt.index("## Verified CI Benchmarks")
-              txt = txt[:idx] + sec + "\n\n" + txt[idx:]
-          else:
-              txt = txt + "\n\n" + sec + "\n"
-          open("README.md", "w", encoding="utf-8").write(txt)
-          EOF
-
-      - name: Commit Updated README.md with Live Records
-        run: |
-          git config user.name "ZVD-120D Benchmark Bot"
-          git config user.email "actions@github.com"
-          git add README.md
-          git diff --cached --quiet || (git commit -m "Update README.md with live 13.12 records" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "Update README.md with live 13.12 records"
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || true
+            git push
+          fi
           
-            
