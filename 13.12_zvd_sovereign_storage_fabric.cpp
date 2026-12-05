@@ -784,8 +784,9 @@ static void zvd_rack_fabric_listener_thread() {
             std::filesystem::path tmp_fpath;
 
 #if defined(ZVD_HAS_DATACENTER_CORE)
-            alignas(64) uint8_t frame_packet[sizeof(ZVD_OpticDatacenterHeader) + 65536];
-            alignas(64) uint8_t payload_out[65536];
+            alignas(64) uint8_t frame_packet[sizeof(ZVD_OpticDatacenterHeader) + 131072];
+            alignas(64) uint8_t payload_out[131072];
+          
 
             while (!g_zvd_global_shutdown.load(std::memory_order_acquire)) {
                 ZVD_OpticDatacenterHeader hdr{};
