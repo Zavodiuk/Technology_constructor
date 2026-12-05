@@ -28,6 +28,10 @@
 
 #define ZVD_HAS_NESTED_STORAGE_CODEC 1
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #ifndef ZVD_HAS_DATACENTER_CORE
   #if defined(__has_include)
     #if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
@@ -55,10 +59,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 #ifndef _WIN32
 #include <dirent.h>
