@@ -506,7 +506,6 @@ namespace ZvdProductionOrchestrator {
         return true;
 #endif
     }
-
 // =====================================================================
 // SECTION 7: LAYER 4 — BASE ASIL-D POST, 13.12 SYNERGY SELF-TEST & MANIFEST TELEMETRY
 // =====================================================================
@@ -556,7 +555,7 @@ namespace ZvdProductionOrchestrator {
 
         // Step 1: Datacenter Node 13.12 -> ZVD_Monolith334 synthesis
         ZVD_BiCore120D bicore{};
-        zvd_bicore_init_from_key(&bicore, "ZVD-13-12-SYNERGY-KEY");
+        zvd_bicore_init_from_key(&bicore, 1ULL, "ZVD-13-12-SYNERGY-KEY");
         ZVD_Monolith334 mono{};
         zvd_node_ingest_monolith_only(&bicore, sample_buf, sizeof(sample_buf), &mono);
         const uint64_t mono_hash = zvd_fast_hash64(sample_buf, sizeof(sample_buf));
@@ -679,7 +678,6 @@ namespace ZvdProductionOrchestrator {
         std::cout << "[*] Active Bus Cartridges Registered: 0 (proxy module omitted)\n\n";
 #endif
     }
-
 // =====================================================================
 // SECTION 8: LAYER 4 — WORKER DISPATCH & MAIN RUNTIME ENTRYPOINT
 // =====================================================================
