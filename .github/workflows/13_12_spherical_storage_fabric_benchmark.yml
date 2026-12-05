@@ -79,7 +79,7 @@ jobs:
 
           sreq = urllib.request.Request(
               base + "/search",
-              data=payload[:512],
+              data=payload,
               method="POST",
               headers={"Content-Type": "application/octet-stream"}
           )
