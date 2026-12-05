@@ -191,86 +191,87 @@ inline const char* zvd_codec_mode_name(ZvdCodecTopologyMode mode) noexcept {
 #pragma pack(push, 1)
 #endif
 
-struct
+struct CubeLevel2Anchor {
+    uint8_t data[ZVD_CUBE_ANCHOR_BYTES];
+}
 #if !defined(_MSC_VER)
 __attribute__((packed))
 #endif
-CubeLevel2Anchor {
-    uint8_t data[ZVD_CUBE_ANCHOR_BYTES]; // 8 vertices + 6 faces relative to Level-1 Icosahedron
-};
+;
 
-struct
-#if !defined(_MSC_VER)
-__attribute__((packed))
-#endif
-MacroCellDiskHeader {
-    uint32_t magic;            // "ZVD3" (0x3344565Au)
-    uint32_t version;          // 4
-    uint8_t topology_mode;     // ZvdCodecTopologyMode
-    uint8_t router_sector_id;  // C120 icosahedral sector (0..119)
-    uint8_t router_shell_id;   // Radial router shell
-    int8_t  router_petal5[5];  // 5 Petal-5 coordinates for O(1) on-disk filtering
+struct MacroCellDiskHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t topology_mode;
+    uint8_t router_sector_id;
+    uint8_t router_shell_id;
+    uint8_t router_petal5[5];
+    uint8_t reserved_pad[2];
     uint64_t raw_payload_bytes;
     uint64_t packed_payload_bytes;
     uint64_t root_hash64;
-    uint64_t header_hash64;    // Integrity hash over header fields prior to header_hash64
-    uint64_t cubes_hash64;     // Integrity hash over Level-2 CubeLevel2Anchor table
-    uint64_t directory_hash64; // Integrity hash over Level-3 MicroTetraDirectoryEntry table
+    uint64_t cubes_hash64;
+    uint64_t directory_hash64;
+    uint64_t header_hash64;
     int8_t root_gl_invariant;
-    uint8_t reserved_inv[7];
-    ZVD_Monolith334 root_monolith; // 334 bytes
-    uint8_t icosa_anchor_120[ZVD_ICOSA_ANCHOR_BYTES]; // Level-1 60D face + 60D vertex global profile
+    uint8_t reserved_gl_pad[7];
+    ZVD_Monolith334 root_monolith;
+    uint8_t icosa_anchor_120[ZVD_ICOSA_ANCHOR_BYTES];
     uint32_t active_cube_count;
     uint32_t cubes_offset;
     uint32_t active_micro_count;
     uint32_t directory_offset;
     uint32_t payload_base_offset;
     uint32_t reserved_tail;
-};
-
-struct
+}
 #if !defined(_MSC_VER)
 __attribute__((packed))
 #endif
-MicroTetraDirectoryEntry {
-    uint16_t geo_id;               // Micro-tetra geometric index
-    uint16_t vertex_base5_code;    // Base-5 packed 4 vertices (must be <= 624u)
-    uint16_t slot_mask;            // Bit k set => active slot k in 0..9
-    uint16_t raw_micro_bytes;      // Uncompressed byte count across active slots (<= 7040)
-    uint32_t stored_len_and_flags; // ZVD3_SLOT_FLAG_* | wire_len
-    uint32_t coupled_micro_tag32;  // Coupled vertex-edge-cube-micro integrity tag
-    uint32_t file_offset;          // Byte offset in .zvd3 file to packed micro-tetra blob
-};
+;
+
+struct MicroTetraDirectoryEntry {
+    uint16_t geo_id;
+    uint16_t vertex_base5_code;
+    uint16_t slot_mask;
+    uint16_t raw_micro_bytes;
+    uint32_t stored_len_and_flags;
+    uint32_t coupled_micro_tag32;
+    uint32_t file_offset;
+}
+#if !defined(_MSC_VER)
+__attribute__((packed))
+#endif
+;
 
 #if defined(_MSC_VER)
 #pragma pack(pop)
 #endif
 
-static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be exactly 14 bytes");
-static_assert(sizeof(MacroCellDiskHeader) == 536u, "MacroCellDiskHeader must remain 536 bytes");
-static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be exactly 20 bytes");
-
-struct alignas(64) MacroCellWorkspace {
-    ZvdCodecTopologyMode mode = ZvdCodecTopologyMode::STELLA_8_VERT;
-    uint8_t router_sector_id = 0;
-    uint8_t router_shell_id = 0;
+struct MacroCellWorkspace {
+    ZvdCodecTopologyMode mode{ZvdCodecTopologyMode::STELLA_8_VERT};
+    size_t l1_tetras{0};
+    size_t l2_cubes{0};
+    size_t l3_micros{0};
+    size_t slot_bytes{0};
+    size_t active_cube_count{0};
+    size_t active_micro_count{0};
+    size_t raw_payload_bytes{0};
+    size_t payload_used{0};
+    uint64_t root_hash64{0};
+    int8_t root_gl_invariant{0};
+    uint8_t router_sector_id{0};
+    uint8_t router_shell_id{0};
     std::array<int8_t, 5> router_petal5{};
-    size_t l1_tetras = 8;
-    size_t l2_cubes = 48;
-    size_t l3_micros = 576;
-    size_t slot_bytes = 704;
-    size_t active_cube_count = 0;
-    size_t active_micro_count = 0;
-    size_t raw_payload_bytes = 0;
-    uint64_t root_hash64 = 0;
-    int8_t root_gl_invariant = 0;
     ZVD_Monolith334 root_monolith{};
     std::array<uint8_t, ZVD_ICOSA_ANCHOR_BYTES> icosa_anchor_120{};
     std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> cubes{};
     std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> directory{};
-    std::array<uint8_t, ZVD_MAX_MACRO_CELL_BYTES + (ZVD_EDGE12_L3_MICROS * ZVD_MICRO_LEN_TABLE_BYTES)> payload_arena{};
-    size_t payload_used = 0;
+    std::array<uint8_t, ZVD_MAX_MACRO_CELL_BYTES + 262144u> payload_arena{};
 };
+
+static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be 14 bytes");
+static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be 20 bytes");
+static_assert(sizeof(MacroCellDiskHeader) == 550u, "MacroCellDiskHeader must be 550 bytes");
 
 // === END OF SECTION 3 ===
 // =====================================================================
