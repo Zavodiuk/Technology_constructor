@@ -1,0 +1,401 @@
+name: 13.12 Nested Storage Codec Benchmark & Bit-Perfect Audit
+
+on:
+  push:
+    paths:
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '.github/workflows/13_12_nested_storage_codec_benchmark.yml'
+  pull_request:
+    paths:
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '.github/workflows/13_12_nested_storage_codec_benchmark.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: zvd-13-12-codec-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codec-13-12-audit:
+    name: ZVD-120D Nested Storage Codec 13.12 Speed, Compression & Integrity Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Generate Standalone Nested Storage Codec Benchmark Harness
+        run: |
+          mkdir -p /tmp/zvd_13_12_codec
+          cat << 'EOF' > /tmp/zvd_13_12_codec/bench_codec_13_12.cpp
+          #include <atomic>
+          std::atomic<bool> g_zvd_global_shutdown{false};
+          #define ZVD_NO_MAIN 1
+
+          #include "13.12_zvd_nested_storage_codec_v32.hpp"
+
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <fstream>
+          #include <string>
+          #include <vector>
+
+          template <typename T>
+          static inline void do_not_optimize(const T& val) noexcept {
+              asm volatile("" : : "r,m"(val) : "memory");
+          }
+
+          static inline uint64_t splitmix64(uint64_t& x) noexcept {
+              uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+              z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+              z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+              return z ^ (z >> 31);
+          }
+
+          static inline size_t file_size_bytes(const char* path) noexcept {
+              if (!path || path[0] == '\0') return 0U;
+              std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+              if (!ifs.is_open()) return 0U;
+              auto sz = ifs.tellg();
+              return (sz > 0) ? static_cast<size_t>(sz) : 0U;
+          }
+
+          int main() {
+              zvd_ensure_luts();
+              const char* key = "ZVD-13-12-CODEC-BENCHMARK-KEY";
+              uint64_t seed = 0x13122026C1200001ULL;
+
+              // Stand 1: 100% bit-perfect round-trip across all 3 topologies
+              bool all_topologies_ok = true;
+              const char cpp_snippet[] =
+                  "template<typename T> inline T clamp_v(T v, T lo, T hi) noexcept { "
+                  "return (v < lo) ? lo : ((v > hi) ? hi : v); }\n";
+              const size_t cpp_snip_len = sizeof(cpp_snippet) - 1U;
+
+              auto fill_structured = [&](std::vector<uint8_t>& dst, size_t n) {
+                  for (size_t i = 0U; i < n; ++i) {
+                      dst[i] = static_cast<uint8_t>(cpp_snippet[i % cpp_snip_len]);
+                  }
+              };
+
+              const ZvdCodecTopologyMode modes[3] = {
+                  ZvdCodecTopologyMode::FLAT_ZVDO,
+                  ZvdCodecTopologyMode::STELLA_8_VERT,
+                  ZvdCodecTopologyMode::EDGE12_TETRA
+              };
+              const size_t mode_lens[3] = {16384U, 65536U, 65536U};
+
+              for (int m = 0; m < 3; ++m) {
+                  size_t n = mode_lens[m];
+                  std::vector<uint8_t> raw(n);
+                  fill_structured(raw, n);
+
+                  static MacroCellWorkspace ws{};
+                  if (!zvd_nested_encode_macro_cell(raw.data(), n, key, modes[m], ws)) {
+                      all_topologies_ok = false;
+                      break;
+                  }
+                  std::vector<uint8_t> dec(n + 1024U, 0U);
+                  size_t dec_len = 0U;
+                  bool bp = false;
+                  if (!zvd_nested_decode_macro_cell(ws, key, dec.data(), dec.size(), &dec_len, &bp) ||
+                      !bp || dec_len != n || std::memcmp(raw.data(), dec.data(), n) != 0) {
+                      all_topologies_ok = false;
+                      break;
+                  }
+              }
+
+              // Stand 2: Compression & expansion guard across 4 datacenter streams
+              // 0: C++ Code (256 KB), 1: Text/JSON telemetry (512 KB),
+              // 2: Photo/mixed block (512 KB), 3: Video/high-entropy stream (512 KB)
+              const size_t w_sizes[4] = {262144U, 524288U, 524288U, 524288U};
+              const char json_tpl[] =
+                  "{\"node\":\"dc-13-12\",\"sector\":42,\"petal5\":[1,-1,2,0,-2],"
+                  "\"latency_ns\":185,\"status\":\"NOMINAL\",\"payload\":\"ZVD-120D\"}";
+              const size_t json_tpl_len = sizeof(json_tpl) - 1U;
+
+              size_t total_raw_4 = 0U;
+              size_t total_wire_4 = 0U;
+              size_t struct_raw = 0U;
+              size_t struct_wire = 0U;
+              bool all_4_streams_bp = true;
+
+              const char* vault_w = "/tmp/zvd_13_12_codec/vault_workloads";
+              std::string cmd_clean_w = std::string("rm -rf ") + vault_w;
+              (void)std::system(cmd_clean_w.c_str());
+
+              for (int w = 0; w < 4; ++w) {
+                  size_t sz = w_sizes[w];
+                  std::vector<uint8_t> buf(sz);
+                  for (size_t i = 0U; i < sz; ++i) {
+                      if (w == 0) {
+                          buf[i] = static_cast<uint8_t>(cpp_snippet[i % cpp_snip_len]);
+                      } else if (w == 1) {
+                          buf[i] = static_cast<uint8_t>(json_tpl[i % json_tpl_len]);
+                      } else if (w == 2) {
+                          buf[i] = (i < sz / 4U)
+                              ? static_cast<uint8_t>((i * 13U) & 0x0Fu)
+                              : static_cast<uint8_t>(splitmix64(seed) & 0xFFULL);
+                      } else {
+                          buf[i] = static_cast<uint8_t>(splitmix64(seed) & 0xFFULL);
+                      }
+                  }
+
+                  char out_p[512]{0};
+                  bool dedup_flag = false;
+                  bool put_ok = zvd_storage_put_nested_cell(
+                      vault_w, buf.data(), sz, key,
+                      ZvdCodecTopologyMode::STELLA_8_VERT, out_p, &dedup_flag
+                  );
+                  size_t on_disk = put_ok ? file_size_bytes(out_p) : 0U;
+
+                  std::vector<uint8_t> rec(sz + 4096U, 0U);
+                  size_t rec_len = 0U;
+                  bool veto = false;
+                  bool get_ok = put_ok && zvd_storage_get_full_cell(
+                      out_p, key, rec.data(), rec.size(), &rec_len, &veto
+                  );
+
+                  if (!put_ok || on_disk == 0U || !get_ok || veto || rec_len != sz ||
+                      std::memcmp(buf.data(), rec.data(), sz) != 0) {
+                      all_4_streams_bp = false;
+                  }
+
+                  total_raw_4 += sz;
+                  total_wire_4 += on_disk;
+                  if (w == 0 || w == 1) {
+                      struct_raw += sz;
+                      struct_wire += on_disk;
+                  }
+              }
+
+              const double codec_struct_ratio = (struct_wire > 0U)
+                  ? (static_cast<double>(struct_raw) / static_cast<double>(struct_wire))
+                  : 0.0;
+              const double codec_avg_ratio = (total_wire_4 > 0U)
+                  ? (static_cast<double>(total_raw_4) / static_cast<double>(total_wire_4))
+                  : 0.0;
+
+              // Stand 3: Single-core encode & decode throughput (GB/s)
+              constexpr size_t BENCH_BYTES = 131072U; // 128 KB fits cleanly within STELLA_8_VERT capacity
+              constexpr size_t BENCH_WARMUP = 32U;
+              constexpr size_t BENCH_ITERS = 256U;
+              std::vector<uint8_t> bench_in(BENCH_BYTES);
+              fill_structured(bench_in, BENCH_BYTES);
+              std::vector<uint8_t> bench_out(BENCH_BYTES + 4096U, 0U);
+              static MacroCellWorkspace bench_ws{};
+
+              for (size_t w = 0U; w < BENCH_WARMUP; ++w) {
+                  (void)zvd_nested_encode_macro_cell(
+                      bench_in.data(), BENCH_BYTES, key, ZvdCodecTopologyMode::STELLA_8_VERT, bench_ws
+                  );
+                  do_not_optimize(bench_ws.root_hash64);
+                  size_t d_sz = 0U;
+                  bool d_bp = false;
+                  (void)zvd_nested_decode_macro_cell(
+                      bench_ws, key, bench_out.data(), bench_out.size(), &d_sz, &d_bp
+                  );
+                  do_not_optimize(bench_out[0]);
+              }
+
+              auto te0 = std::chrono::steady_clock::now();
+              for (size_t it = 0U; it < BENCH_ITERS; ++it) {
+                  bool e_ok = zvd_nested_encode_macro_cell(
+                      bench_in.data(), BENCH_BYTES, key, ZvdCodecTopologyMode::STELLA_8_VERT, bench_ws
+                  );
+                  do_not_optimize(e_ok);
+                  do_not_optimize(bench_ws.root_hash64);
+              }
+              auto te1 = std::chrono::steady_clock::now();
+              double enc_sec = std::chrono::duration<double>(te1 - te0).count();
+              double codec_encode_gbps = (enc_sec > 0.0)
+                  ? ((static_cast<double>(BENCH_BYTES) * static_cast<double>(BENCH_ITERS)) / (1e9 * enc_sec))
+                  : 0.0;
+
+              size_t last_dec_len = 0U;
+              bool last_bp = false;
+              auto td0 = std::chrono::steady_clock::now();
+              for (size_t it = 0U; it < BENCH_ITERS; ++it) {
+                  bool d_ok = zvd_nested_decode_macro_cell(
+                      bench_ws, key, bench_out.data(), bench_out.size(), &last_dec_len, &last_bp
+                  );
+                  do_not_optimize(d_ok);
+                  do_not_optimize(bench_out[it & (BENCH_BYTES - 1U)]);
+              }
+              auto td1 = std::chrono::steady_clock::now();
+              double dec_sec = std::chrono::duration<double>(td1 - td0).count();
+              double codec_decode_gbps = (dec_sec > 0.0)
+                  ? ((static_cast<double>(BENCH_BYTES) * static_cast<double>(BENCH_ITERS)) / (1e9 * dec_sec))
+                  : 0.0;
+
+              if (!last_bp || last_dec_len != BENCH_BYTES) {
+                  all_topologies_ok = false;
+              }
+              const int codec_bit_perfect = (all_topologies_ok && all_4_streams_bp) ? 1 : 0;
+
+              // Stand 4: Disk write, deduplication, pread() slot retrieval & ASIL-D tamper veto
+              const char* vault_s4 = "/tmp/zvd_13_12_codec/vault_stand4";
+              std::string cmd_clean_s4 = std::string("rm -rf ") + vault_s4;
+              (void)std::system(cmd_clean_s4.c_str());
+
+              constexpr size_t S4_LEN = 32768U;
+              std::vector<uint8_t> s4_data(S4_LEN);
+              fill_structured(s4_data, S4_LEN);
+
+              char s4_path[512]{0};
+              bool dedup1 = false;
+              bool dedup2 = false;
+              bool put_s4_1 = zvd_storage_put_nested_cell(
+                  vault_s4, s4_data.data(), S4_LEN, key, ZvdCodecTopologyMode::STELLA_8_VERT, s4_path, &dedup1
+              );
+              bool put_s4_2 = zvd_storage_put_nested_cell(
+                  vault_s4, s4_data.data(), S4_LEN, key, ZvdCodecTopologyMode::STELLA_8_VERT, s4_path, &dedup2
+              );
+              const int dedup_ok = (put_s4_1 && !dedup1 && put_s4_2 && dedup2) ? 1 : 0;
+
+              std::array<uint8_t, ZVD_STELLA8_SLOT_BYTES> slot_buf{};
+              size_t slot_len = 0U;
+              bool slot_veto = false;
+              bool slot_read_ok = zvd_storage_pread_slot(
+                  s4_path, 0U, 0U, key, slot_buf.data(), slot_buf.size(), &slot_len, &slot_veto
+              );
+              size_t expected_slot_len = (S4_LEN < ZVD_STELLA8_SLOT_BYTES) ? S4_LEN : ZVD_STELLA8_SLOT_BYTES;
+              const int pread_slot_ok = (
+                  slot_read_ok && !slot_veto &&
+                  slot_len == expected_slot_len &&
+                  std::memcmp(slot_buf.data(), s4_data.data(), slot_len) == 0
+              ) ? 1 : 0;
+
+              // Corrupt 1 payload byte at the end of the file and verify ASIL-D veto
+              int asil_d_veto = 0;
+              size_t sz_s4 = file_size_bytes(s4_path);
+              if (sz_s4 > sizeof(MacroCellDiskHeader) + 8U) {
+                  FILE* fp = std::fopen(s4_path, "r+b");
+                  if (fp) {
+                      long flip_off = static_cast<long>(sz_s4 - 1U);
+                      if (std::fseek(fp, flip_off, SEEK_SET) == 0) {
+                          uint8_t byte_val = 0U;
+                          if (std::fread(&byte_val, 1U, 1U, fp) == 1U) {
+                              byte_val ^= 0xFFU;
+                              if (std::fseek(fp, flip_off, SEEK_SET) == 0) {
+                                  (void)std::fwrite(&byte_val, 1U, 1U, fp);
+                              }
+                          }
+                      }
+                      std::fclose(fp);
+                  }
+                  std::vector<uint8_t> tampered_out(S4_LEN + 4096U, 0U);
+                  size_t tampered_len = 0U;
+                  bool veto_triggered = false;
+                  bool tam_ok = zvd_storage_get_full_cell(
+                      s4_path, key, tampered_out.data(), tampered_out.size(), &tampered_len, &veto_triggered
+                  );
+                  if (!tam_ok && veto_triggered) {
+                      asil_d_veto = 1;
+                  }
+              }
+
+              // Stand 5: Vector search across 16 .zvd3 volumes using C120 sector & Petal-5
+              const char* vault_s5 = "/tmp/zvd_13_12_codec/vault_stand5";
+              std::string cmd_clean_s5 = std::string("rm -rf ") + vault_s5;
+              (void)std::system(cmd_clean_s5.c_str());
+
+              static MacroCellWorkspace target_ws{};
+              std::vector<uint8_t> target_payload(24576U);
+              for (size_t i = 0U; i < target_payload.size(); ++i) {
+                  target_payload[i] = static_cast<uint8_t>(((i * 37U) + 11U) & 0xFFU);
+              }
+              char expected_best_path[512]{0};
+              bool vol_ok = zvd_storage_put_nested_cell(
+                  vault_s5, target_payload.data(), target_payload.size(),
+                  key, ZvdCodecTopologyMode::STELLA_8_VERT, expected_best_path, nullptr
+              );
+              vol_ok = vol_ok && zvd_nested_encode_macro_cell(
+                  target_payload.data(), target_payload.size(),
+                  key, ZvdCodecTopologyMode::STELLA_8_VERT, target_ws
+              );
+
+              for (int v = 0; v < 15; ++v) {
+                  std::vector<uint8_t> other_payload(16384U + static_cast<size_t>(v) * 512U);
+                  for (size_t i = 0U; i < other_payload.size(); ++i) {
+                      other_payload[i] = static_cast<uint8_t>(splitmix64(seed) & 0xFFULL);
+                  }
+                  char tmp_p[512]{0};
+                  if (!zvd_storage_put_nested_cell(
+                          vault_s5, other_payload.data(), other_payload.size(),
+                          key, ZvdCodecTopologyMode::STELLA_8_VERT, tmp_p, nullptr
+                      )) {
+                      vol_ok = false;
+                  }
+              }
+
+              char found_path[512]{0};
+              double best_score = 0.0;
+              MacroCellDiskHeader best_hdr{};
+              auto ts0 = std::chrono::steady_clock::now();
+              bool s_ok = vol_ok && zvd_storage_search_by_vector(
+                  vault_s5, target_ws.root_monolith, target_ws.root_gl_invariant,
+                  found_path, &best_score, &best_hdr
+              );
+              auto ts1 = std::chrono::steady_clock::now();
+              double search_us = std::chrono::duration<double, std::micro>(ts1 - ts0).count();
+
+              const int search_ok = (
+                  s_ok &&
+                  std::strcmp(found_path, expected_best_path) == 0 &&
+                  best_hdr.root_hash64 == target_ws.root_hash64 &&
+                  best_score > 0.5
+              ) ? 1 : 0;
+
+              std::printf("codec_bit_perfect=%d\n", codec_bit_perfect);
+              std::printf("codec_struct_ratio=%.4f\n", codec_struct_ratio);
+              std::printf("codec_avg_ratio=%.4f\n", codec_avg_ratio);
+              std::printf("codec_encode_gbps=%.4f\n", codec_encode_gbps);
+              std::printf("codec_decode_gbps=%.4f\n", codec_decode_gbps);
+              std::printf("dedup_ok=%d\n", dedup_ok);
+              std::printf("pread_slot_ok=%d\n", pread_slot_ok);
+              std::printf("asil_d_veto=%d\n", asil_d_veto);
+              std::printf("search_ok=%d\n", search_ok);
+              std::printf("search_us=%.2f\n", search_us);
+              return 0;
+          }
+          EOF
+
+      - name: Compile & Run AddressSanitizer + UBSan Check (0 warnings)
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -fopenmp -Drestrict=__restrict__ -Wall -Wextra -Werror -I. \
+            /tmp/zvd_13_12_codec/bench_codec_13_12.cpp \
+            -o /tmp/zvd_13_12_codec/bench_asan -lm -lpthread
+          OMP_PROC_BIND=close OMP_PLACES=cores /tmp/zvd_13_12_codec/bench_asan > /tmp/zvd_13_12_codec/asan_out.txt
+          echo "san_ok=1"
+
+      - name: Compile & Run Release Native Benchmark (-O3 -march=native -fopenmp)
+        run: |
+          g++ -std=c++20 -O3 -march=native -fopenmp -Drestrict=__restrict__ -Wall -Wextra -Werror -I. \
+            /tmp/zvd_13_12_codec/bench_codec_13_12.cpp \
+            -o /tmp/zvd_13_12_codec/bench_release -lm -lpthread
+          OMP_PROC_BIND=close OMP_PLACES=cores /tmp/zvd_13_12_codec/bench_release | tee /tmp/zvd_13_12_codec/metrics.txt
+
+      - name: Verify Bit-Perfect, Compression & Storage Gates
+        run: |
+          source /tmp/zvd_13_12_codec/metrics.txt
+          echo "Parsed: codec_bit_perfect=${codec_bit_perfect}, codec_struct_ratio=${codec_struct_ratio}, codec_avg_ratio=${codec_avg_ratio}, codec_encode_gbps=${codec_encode_gbps}, codec_decode_gbps=${codec_decode_gbps}, dedup_ok=${dedup_ok}, pread_slot_ok=${pread_slot_ok}, asil_d_veto=${asil_d_veto}, search_ok=${search_ok}, search_us=${search_us}"
+          python3 -c "
+          codec_bp = int('${codec_bit_perfect}')
+          struct_ratio = float('${codec_struct_ratio}')
+          dedup_ok = int('${dedup_ok}')
+          pread_ok = int('${pread_slot_ok}')
+          veto_ok = int('${asil_d_veto}')
+          search_ok = int('${search_ok}')
+          assert codec_bp == 1, f'Expected codec_bit_perfect == 1, got {codec_bp}'
+          assert struct_ratio > 2.0, f'Expected codec_struct_ratio > 2.0, got {struct_ratio}'
+          assert dedup_ok == 1, f'Expected dedup_ok == 1, got {dedup_ok}'
+          assert pread_ok == 1, f'Expected pread_slot_ok == 1, got {pread_ok}'
+          assert veto_ok == 1, f'Expected asil_d_veto == 1, got {veto_ok}'
+          assert search_ok == 1, f'Expected search_ok == 1, got {search_ok}'
+          print('ALL_13_12_CODEC_GATES_PASSED=1')
+          "
