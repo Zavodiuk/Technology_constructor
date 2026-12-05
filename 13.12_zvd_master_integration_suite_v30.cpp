@@ -1,6 +1,6 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D SOVEREIGN AI DATACENTER PRODUCTION ORCHESTRATOR
- *              (13.12_zvd_master_integration_suite_v30.cpp - V30.4-13.12-SYNERGY-C20)
+ *              (13.12_zd_master_integration_suite_v30.cpp - V30.4-13.12-SYNERGY-C20)
  *  COMPILATION:
  *    g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp \
  *      "13.12_zvd_master_integration_suite_v30.cpp" -o zvd_master_suite -lm -lpthread
