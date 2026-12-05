@@ -29,7 +29,7 @@ jobs:
           mkdir -p /tmp/zvd_13_12_codec
           cat << 'EOF' > /tmp/zvd_13_12_codec/bench_codec_13_12.cpp
           #include <atomic>
-          std::atomic<bool> g_zvd_global_shutdown{false};
+          extern "C" std::atomic<bool> g_zvd_global_shutdown{false};
           #define ZVD_NO_MAIN 1
           #define alignas(x) __attribute__((aligned(x)))
 
