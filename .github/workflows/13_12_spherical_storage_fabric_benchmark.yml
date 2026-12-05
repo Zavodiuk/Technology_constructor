@@ -39,28 +39,31 @@ jobs:
       - name: Run Live HTTP Spherical Sharding, Petal-5 Search & 12-15-16 Slot Test
         run: |
           mkdir -p /tmp/zvd_13_12_fabric/vault_live
-          ZVD_LISTEN_PORT=18080 ZVD_RACK_PORT=19000 ZVD_STORAGE_ROOT=/tmp/zvd_13_12_fabric/vault_live \
+          HOST="127.0.0.1"
+          PORT="18080"
+          ZVD_LISTEN_PORT=${PORT} ZVD_RACK_PORT=19000 ZVD_STORAGE_ROOT=/tmp/zvd_13_12_fabric/vault_live \
             /tmp/zvd_13_12_fabric/zvd_fabric_release &
           FABRIC_PID=$!
           trap "kill -TERM ${FABRIC_PID} 2>/dev/null || true; wait ${FABRIC_PID} 2>/dev/null || true" EXIT
 
           for i in $(seq 1 30); do
-            if curl -sf "http://127.0.0" >/dev/null 2>&1; then
+            if curl -sf "http://${HOST}:${PORT}/healthz" >/dev/null 2>&1; then
               break
             fi
             sleep 0.2
           done
 
-          HEALTH_JSON=$(curl -sf "http://127.0.0")
+          HEALTH_JSON=$(curl -sf "http://${HOST}:${PORT}/healthz")
           echo "Health: ${HEALTH_JSON}"
           echo "${HEALTH_JSON}" | grep -q '"spherical_router":true'
 
           python3 -c '
           import urllib.request, json, re
 
+          base = "http://" + "127.0.0.1" + ":18080"
           payload = (b"template<typename T> inline T zvd_sphere_mux(T a, T b) { return a ^ b; }\n" * 128)
           req = urllib.request.Request(
-              "http://127.0.0",
+              base + "/files/test_sphere.zvd3",
               data=payload,
               method="PUT",
               headers={"Content-Type": "application/octet-stream", "X-ZVD-Codec": "nested"}
@@ -75,7 +78,7 @@ jobs:
               assert re.match(r"^S\d{3}/R\d{2}$", put_res["shard_dir"])
 
           sreq = urllib.request.Request(
-              "http://127.0.0",
+              base + "/search",
               data=payload[:512],
               method="POST",
               headers={"Content-Type": "application/octet-stream"}
