@@ -125,7 +125,7 @@ jobs:
 
               const char* vault_w = "/tmp/zvd_13_12_codec/vault_workloads";
               std::string cmd_clean_w = std::string("rm -rf ") + vault_w;
-              (void)std::system(cmd_clean_w.c_str());
+              int rc_w = std::system(cmd_clean_w.c_str()); (void)rc_w;
 
               for (int w = 0; w < 4; ++w) {
                   size_t sz = w_sizes[w];
@@ -239,7 +239,7 @@ jobs:
               // Stand 4: Disk write, deduplication, pread() slot retrieval & ASIL-D tamper veto
               const char* vault_s4 = "/tmp/zvd_13_12_codec/vault_stand4";
               std::string cmd_clean_s4 = std::string("rm -rf ") + vault_s4;
-              (void)std::system(cmd_clean_s4.c_str());
+              int rc_s4 = std::system(cmd_clean_s4.c_str()); (void)rc_s4;
 
               constexpr size_t S4_LEN = 32768U;
               std::vector<uint8_t> s4_data(S4_LEN);
@@ -281,7 +281,8 @@ jobs:
                           if (std::fread(&byte_val, 1U, 1U, fp) == 1U) {
                               byte_val ^= 0xFFU;
                               if (std::fseek(fp, flip_off, SEEK_SET) == 0) {
-                                  (void)std::fwrite(&byte_val, 1U, 1U, fp);
+                                  size_t wr = std::fwrite(&byte_val, 1U, 1U, fp);
+                                  (void)wr;
                               }
                           }
                       }
@@ -301,7 +302,7 @@ jobs:
               // Stand 5: Vector search across 16 .zvd3 volumes using C120 sector & Petal-5
               const char* vault_s5 = "/tmp/zvd_13_12_codec/vault_stand5";
               std::string cmd_clean_s5 = std::string("rm -rf ") + vault_s5;
-              (void)std::system(cmd_clean_s5.c_str());
+              int rc_s5 = std::system(cmd_clean_s5.c_str()); (void)rc_s5;
 
               static MacroCellWorkspace target_ws{};
               std::vector<uint8_t> target_payload(24576U);
@@ -399,3 +400,4 @@ jobs:
           assert search_ok == 1, f'Expected search_ok == 1, got {search_ok}'
           print('ALL_13_12_CODEC_GATES_PASSED=1')
           "
+          
