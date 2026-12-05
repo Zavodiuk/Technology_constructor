@@ -30,9 +30,13 @@ jobs:
         run: |
           mkdir -p /tmp/zvd_bench/vault
           cat << 'EOF' > /tmp/zvd_bench/zvd_13_12_records_bench.cpp
+          #ifndef restrict
+          #define restrict __restrict__
+          #endif
           extern "C" {
           #include "13.12_zvd_datacenter_node_v28_lite.c"
           }
+          #undef restrict
           #define ZVD_HAS_DATACENTER_CORE 1
           #include "13.12_zvd_nested_storage_codec_v32.hpp"
           #include "13.12_zvd_spherical_router_v32.hpp"
