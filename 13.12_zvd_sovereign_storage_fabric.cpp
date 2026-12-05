@@ -1102,22 +1102,20 @@ static void zvd_handle_http_client(int client_fd) {
             ::close(client_fd);
             return;
         }
-
-        ZVD_Monolith334 q_mono{};
+                ZVD_Monolith334 q_mono{};
         int8_t q_inv = 0;
-#if defined(ZVD_HAS_DATACENTER_CORE)
-        ZVD_BiCore120D bicore{};
-        zvd_bicore_init_from_key(&bicore, 1ULL, cfg.master_key.c_str());
-        ZVD_DatacenterPacket pkt{};
         const uint8_t* q_ptr = query_buf.empty()
             ? reinterpret_cast<const uint8_t*>("ZVD_QUERY")
             : reinterpret_cast<const uint8_t*>(query_buf.data());
         size_t q_len = query_buf.empty() ? 9u : query_buf.size();
-        zvd_node_ingest_monolith_only(q_ptr, q_len, &bicore, &pkt);
-        q_mono = pkt.monolith;
-        q_inv = pkt.gl_invariant;
-#endif
 
+        alignas(64) static thread_local MacroCellWorkspace q_ws;
+        if (zvd_nested_encode_macro_cell(q_ptr, q_len, cfg.master_key.c_str(), zvd_get_codec_mode(), q_ws)) {
+            q_mono = q_ws.root_monolith;
+            q_inv = q_ws.root_gl_invariant;
+            q_ws.icosa_anchor_120.fill(0);
+        }
+      
         ZvdSphereDomain search_dom = ZvdSphereDomain::AUTO;
         if (zvd_header_equals_ci(req, "X-ZVD-Domain:", "CODE") || zvd_header_equals_ci(req, "x-zvd-domain:", "CODE")) {
             search_dom = ZvdSphereDomain::CODE;
