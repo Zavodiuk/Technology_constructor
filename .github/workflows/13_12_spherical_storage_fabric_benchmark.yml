@@ -42,9 +42,16 @@ jobs:
           ZVD_LISTEN_PORT=18080 ZVD_RACK_PORT=19000 ZVD_STORAGE_ROOT=/tmp/zvd_13_12_fabric/vault_live \
             /tmp/zvd_13_12_fabric/zvd_fabric_release &
           FABRIC_PID=$!
-          sleep 1
+          trap "kill -TERM ${FABRIC_PID} 2>/dev/null || true; wait ${FABRIC_PID} 2>/dev/null || true" EXIT
 
-          HEALTH_JSON=$(curl -sf http://127.0.0)
+          for i in $(seq 1 30); do
+            if curl -sf "http://127.0.0" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          HEALTH_JSON=$(curl -sf "http://127.0.0")
           echo "Health: ${HEALTH_JSON}"
           echo "${HEALTH_JSON}" | grep -q '"spherical_router":true'
 
@@ -82,9 +89,6 @@ jobs:
           print("SPHERICAL_HTTP_FABRIC_VERIFIED=1")
           '
 
-          kill -TERM ${FABRIC_PID}
-          wait ${FABRIC_PID}
-
       - name: Verify Full 5/5 Master Orchestrator Circle (--selftest)
         run: |
           g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -I. \
@@ -95,3 +99,4 @@ jobs:
           grep -q "13.12 Module Manifest (5/5 compiled in):" /tmp/zvd_13_12_fabric/master_5of5.log
           grep -q "13.12 3-Module Synergy POST (Node -> Router C120 -> Codec .zvd3): VERIFIED" /tmp/zvd_13_12_fabric/master_5of5.log
           echo "ALL_5_OF_5_13_12_CIRCLE_PASSED=1"
+          
