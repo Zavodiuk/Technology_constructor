@@ -31,8 +31,11 @@ jobs:
           #include <atomic>
           std::atomic<bool> g_zvd_global_shutdown{false};
           #define ZVD_NO_MAIN 1
+          #define alignas(x) __attribute__((aligned(x)))
 
           #include "13.12_zvd_nested_storage_codec_v32.hpp"
+
+          #undef alignas
 
           #include <chrono>
           #include <cstdint>
