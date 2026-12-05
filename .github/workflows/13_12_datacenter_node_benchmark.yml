@@ -114,12 +114,17 @@ jobs:
               }
               const double avalanche_pct = avalanche_sum_pct / static_cast<double>(AVAL_TRIALS);
 
-              // 3. Single-core throughput of zvd_120d_moire_crypt_buffer (64 KB x 10,000)
+              // 3. Single-core throughput of zvd_120d_moire_crypt_buffer (64 KB x 20,000 after warmup)
               constexpr size_t CRYPT_BUF_LEN = 65536U;
-              constexpr size_t CRYPT_ITERS = 10000U;
+              constexpr size_t CRYPT_WARMUP = 1000U;
+              constexpr size_t CRYPT_ITERS = 20000U;
               std::vector<uint8_t> crypt_buf(CRYPT_BUF_LEN, 0x5AU);
               for (size_t i = 0U; i < CRYPT_BUF_LEN; ++i) {
                   crypt_buf[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xFFU);
+              }
+              for (size_t w = 0U; w < CRYPT_WARMUP; ++w) {
+                  zvd_120d_moire_crypt_buffer(crypt_buf.data(), CRYPT_BUF_LEN, key, w & 63U, true);
+                  do_not_optimize(crypt_buf[w & (CRYPT_BUF_LEN - 1U)]);
               }
               auto tc0 = std::chrono::steady_clock::now();
               for (size_t it = 0U; it < CRYPT_ITERS; ++it) {
@@ -141,8 +146,13 @@ jobs:
                   collapsed_120[i] = static_cast<float>((i * 19 + 7) & 0xFF);
               }
 
-              constexpr size_t SYNTH_ITERS = 500000U;
+              constexpr size_t SYNTH_WARMUP = 25000U;
+              constexpr size_t SYNTH_ITERS = 1000000U;
               float sink_f = 0.0f;
+              for (size_t w = 0U; w < SYNTH_WARMUP; ++w) {
+                  sink_f += zvd_enterprise_synthesis_120d(collapsed_120, &core, synth_out);
+                  do_not_optimize(synth_out[w % ZVD_DIM_120]);
+              }
               auto ts0 = std::chrono::steady_clock::now();
               for (size_t it = 0U; it < SYNTH_ITERS; ++it) {
                   sink_f += zvd_enterprise_synthesis_120d(collapsed_120, &core, synth_out);
@@ -154,13 +164,22 @@ jobs:
 
               constexpr size_t BATCH_PKTS = 1024U;
               constexpr size_t PKT_BYTES = 1024U;
-              constexpr size_t BATCH_ITERS = 256U;
+              constexpr size_t BATCH_WARMUP = 32U;
+              constexpr size_t BATCH_ITERS = 512U;
               std::vector<uint8_t> batch_buf(BATCH_PKTS * PKT_BYTES);
               for (size_t i = 0U; i < batch_buf.size(); ++i) {
                   batch_buf[i] = static_cast<uint8_t>(splitmix64(seed) & 0xFFULL);
               }
               std::vector<ZVD_Monolith334> batch_monos(BATCH_PKTS);
               std::vector<uint64_t> batch_hashes(BATCH_PKTS);
+
+              for (size_t w = 0U; w < BATCH_WARMUP; ++w) {
+                  size_t n_w = zvd_fabric_process_batch_mt(
+                      batch_buf.data(), nullptr, PKT_BYTES, BATCH_PKTS,
+                      batch_monos.data(), batch_hashes.data()
+                  );
+                  do_not_optimize(n_w);
+              }
 
               auto tb0 = std::chrono::steady_clock::now();
               for (size_t it = 0U; it < BATCH_ITERS; ++it) {
@@ -217,6 +236,53 @@ jobs:
                   ? (static_cast<double>(ZVDO_RAW_LEN) / static_cast<double>(zvdo_wire_size))
                   : 0.0;
 
+              // 6. Multi-Frame ZVDM Stream across 4 Datacenter Workload Types (Code 512KB, Text 1MB, Photo 2MB, Video 4MB)
+              const size_t stream_sizes[4] = {524288U, 1048576U, 2097152U, 4194304U};
+              size_t total_raw_stream = 0U, total_wire_stream = 0U;
+              double t_pack_sec = 0.0, t_unpack_sec = 0.0;
+              bool all_streams_bp = true;
+
+              for (int w_type = 0; w_type < 4; ++w_type) {
+                  size_t sz = stream_sizes[w_type];
+                  std::vector<uint8_t> raw(sz);
+                  for (size_t i = 0U; i < sz; ++i) {
+                      if (w_type == 0) raw[i] = static_cast<uint8_t>(pattern[i % pat_len]); // Code
+                      else if (w_type == 1) raw[i] = static_cast<uint8_t>('A' + (i % 26U)); // Text
+                      else if (w_type == 2) raw[i] = static_cast<uint8_t>((i < sz / 4U) ? (i & 15U) : (splitmix64(seed) & 0xFFULL)); // Photo
+                      else raw[i] = static_cast<uint8_t>(splitmix64(seed) & 0xFFULL); // Video
+                  }
+                  std::vector<uint8_t> wire(sz + (sz / 128U) + 65536U);
+                  std::vector<uint8_t> out(sz);
+                  size_t wire_sz = 0U, out_sz = 0U;
+                  bool bp = false;
+                  ZVD_Monolith334 root_mono{};
+
+                  auto tp0 = std::chrono::steady_clock::now();
+                  bool ok_p = zvd_optic_stream_pack(101U, 202U, raw.data(), sz, key, wire.data(), wire.size(), &wire_sz, &root_mono);
+                  auto tp1 = std::chrono::steady_clock::now();
+
+                  auto tu0 = std::chrono::steady_clock::now();
+                  bool ok_u = ok_p && zvd_optic_stream_unpack(wire.data(), wire_sz, 101U, 202U, key, out.data(), sz, &out_sz, &bp);
+                  auto tu1 = std::chrono::steady_clock::now();
+
+                  t_pack_sec += std::chrono::duration<double>(tp1 - tp0).count();
+                  t_unpack_sec += std::chrono::duration<double>(tu1 - tu0).count();
+                  total_raw_stream += sz;
+                  total_wire_stream += wire_sz;
+                  if (!ok_u || !bp || out_sz != sz || std::memcmp(raw.data(), out.data(), sz) != 0) all_streams_bp = false;
+              }
+
+              const int stream_bit_perfect = all_streams_bp ? 1 : 0;
+              const double stream_pack_gbps = (t_pack_sec > 0.0)
+                  ? (static_cast<double>(total_raw_stream) / (1e9 * t_pack_sec))
+                  : 0.0;
+              const double stream_unpack_gbps = (t_unpack_sec > 0.0)
+                  ? (static_cast<double>(total_raw_stream) / (1e9 * t_unpack_sec))
+                  : 0.0;
+              const double stream_avg_ratio = (total_wire_stream > 0U)
+                  ? (static_cast<double>(total_raw_stream) / static_cast<double>(total_wire_stream))
+                  : 0.0;
+
               std::printf("spn_bit_perfect=%d\n", spn_bit_perfect);
               std::printf("avalanche_pct=%.2f\n", avalanche_pct);
               std::printf("crypt_gbps=%.2f\n", crypt_gbps);
@@ -224,6 +290,10 @@ jobs:
               std::printf("batch_mt_gbps=%.2f\n", batch_mt_gbps);
               std::printf("zvdo_bit_perfect=%d\n", zvdo_bit_perfect);
               std::printf("zvdo_pack_ratio=%.2f\n", zvdo_pack_ratio);
+              std::printf("stream_bit_perfect=%d\n", stream_bit_perfect);
+              std::printf("stream_pack_gbps=%.2f\n", stream_pack_gbps);
+              std::printf("stream_unpack_gbps=%.2f\n", stream_unpack_gbps);
+              std::printf("stream_avg_ratio=%.2f\n", stream_avg_ratio);
               return 0;
           }
           EOF
@@ -231,10 +301,10 @@ jobs:
       - name: Compile & Run AddressSanitizer + UBSan Check
         run: |
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -Drestrict=__restrict__ -Wall -Wextra -I. \
+            -fopenmp -Drestrict=__restrict__ -Wall -Wextra -I. \
             /tmp/zvd_13_12_dc/bench_dc_13_12.cpp \
             -o /tmp/zvd_13_12_dc/bench_asan -lm -lpthread
-          /tmp/zvd_13_12_dc/bench_asan > /tmp/zvd_13_12_dc/asan_out.txt
+          OMP_PROC_BIND=close OMP_PLACES=cores /tmp/zvd_13_12_dc/bench_asan > /tmp/zvd_13_12_dc/asan_out.txt
           echo "san_ok=1"
 
       - name: Compile & Run Release Native Benchmark (-O3 -march=native -fopenmp)
@@ -242,20 +312,23 @@ jobs:
           g++ -std=c++20 -O3 -march=native -fopenmp -Drestrict=__restrict__ -Wall -Wextra -I. \
             /tmp/zvd_13_12_dc/bench_dc_13_12.cpp \
             -o /tmp/zvd_13_12_dc/bench_release -lm -lpthread
-          /tmp/zvd_13_12_dc/bench_release | tee /tmp/zvd_13_12_dc/metrics.txt
+          OMP_PROC_BIND=close OMP_PLACES=cores /tmp/zvd_13_12_dc/bench_release | tee /tmp/zvd_13_12_dc/metrics.txt
 
       - name: Verify Bit-Perfect, Avalanche & Compression Gates
         run: |
           source /tmp/zvd_13_12_dc/metrics.txt
-          echo "Parsed: spn_bit_perfect=${spn_bit_perfect}, avalanche_pct=${avalanche_pct}, crypt_gbps=${crypt_gbps}, synth_ns=${synth_ns}, batch_mt_gbps=${batch_mt_gbps}, zvdo_bit_perfect=${zvdo_bit_perfect}, zvdo_pack_ratio=${zvdo_pack_ratio}"
+          echo "Parsed: spn_bit_perfect=${spn_bit_perfect}, avalanche_pct=${avalanche_pct}, crypt_gbps=${crypt_gbps}, synth_ns=${synth_ns}, batch_mt_gbps=${batch_mt_gbps}, zvdo_bit_perfect=${zvdo_bit_perfect}, zvdo_pack_ratio=${zvdo_pack_ratio}, stream_bit_perfect=${stream_bit_perfect}, stream_pack_gbps=${stream_pack_gbps}, stream_unpack_gbps=${stream_unpack_gbps}, stream_avg_ratio=${stream_avg_ratio}"
           python3 -c "
           spn_bp = int('${spn_bit_perfect}')
           zvdo_bp = int('${zvdo_bit_perfect}')
+          stream_bp = int('${stream_bit_perfect}')
           aval = float('${avalanche_pct}')
           ratio = float('${zvdo_pack_ratio}')
           assert spn_bp == 1, f'Expected spn_bit_perfect == 1, got {spn_bp}'
           assert zvdo_bp == 1, f'Expected zvdo_bit_perfect == 1, got {zvdo_bp}'
+          assert stream_bp == 1, f'Expected stream_bit_perfect == 1, got {stream_bp}'
           assert 42.0 <= aval <= 58.0, f'Expected avalanche_pct in [42.0, 58.0], got {aval}'
           assert ratio > 2.0, f'Expected zvdo_pack_ratio > 2.0, got {ratio}'
           print('ALL_13_12_DC_GATES_PASSED=1')
           "
+          
