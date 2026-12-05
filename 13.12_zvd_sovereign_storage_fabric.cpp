@@ -176,7 +176,7 @@ struct ZvdReplicationGuard {
 // SECTION 2: ENVIRONMENT CONFIGURATION & HARDENED I/O HELPERS
 // =====================================================================
 
-static int zvd_parse_port_env(const char* env_name, int default_port) noexcept {
+[[maybe_unused]] static int zvd_parse_port_env(const char* env_name, int default_port) noexcept {
     const char* p = std::getenv(env_name);
     if (!p || p[0] == '\0') return default_port;
     errno = 0;
@@ -188,7 +188,8 @@ static int zvd_parse_port_env(const char* env_name, int default_port) noexcept {
     return static_cast<int>(val);
 }
 
-static bool zvd_parse_bool_env(const char* env_name, bool default_val) noexcept {
+[[maybe_unused]] static bool zvd_parse_bool_env(const char* env_name, bool default_val) noexcept {
+
     const char* p = std::getenv(env_name);
     if (!p || p[0] == '\0') return default_val;
     if (std::strcmp(p, "1") == 0 || std::strcmp(p, "true") == 0 || std::strcmp(p, "TRUE") == 0 || std::strcmp(p, "yes") == 0) {
