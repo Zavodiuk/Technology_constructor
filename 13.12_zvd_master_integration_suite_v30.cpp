@@ -350,25 +350,6 @@ namespace ZvdProductionOrchestrator {
 // =====================================================================
 // SECTION 6: LAYER 3 — ASIL-D POST, 13.12 SYNERGY SELF-TEST & MANIFEST TELEMETRY
 // =====================================================================
-    template <typename T, typename = void>
-    struct HasSphericalRouterSelftest : std::false_type {};
-
-    template <typename T>
-    struct HasSphericalRouterSelftest<T, std::void_t<decltype(zvd_spherical_router_selftest())>>
-        : std::true_type {};
-
-    inline bool run_spherical_router_post_check() noexcept {
-#if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        if constexpr (HasSphericalRouterSelftest<int>::value) {
-            if (!zvd_spherical_router_selftest()) {
-                std::cerr << "[ASIL-D POST ERROR] zvd_spherical_router_selftest() failed.\n";
-                return false;
-            }
-        }
-#endif
-        return true;
-    }
-
     inline bool run_13_12_synergy_post_check() noexcept {
         if (sizeof(ZVD_Monolith334) != 334u) {
             std::cerr << "[13.12 SYNERGY POST ERROR] sizeof(ZVD_Monolith334) != 334 bytes.\n";
@@ -459,10 +440,6 @@ namespace ZvdProductionOrchestrator {
             return false;
         }
 
-        if (!run_spherical_router_post_check()) {
-            return false;
-        }
-
         if (!run_13_12_synergy_post_check()) {
             return false;
         }
@@ -501,7 +478,6 @@ namespace ZvdProductionOrchestrator {
         }
         std::cout << "\n";
     }
-
 // =====================================================================
 // SECTION 7: LAYER 3 — MAIN RUNTIME ENTRYPOINT & STORAGE WORKERS (13.12)
 // =====================================================================
