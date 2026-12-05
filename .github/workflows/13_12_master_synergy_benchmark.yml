@@ -30,7 +30,7 @@ jobs:
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
             -fopenmp -Wall -Wextra -Werror -I. \
             13.12_zvd_master_integration_suite_v30.cpp \
-            -o /tmp/zvd_13_12_master/zvd_master_asan -lm -lpthread -lssl -lcrypto
+            -o /tmp/zvd_13_12_master/zvd_master_asan -lm -lpthread
           ZVD_STORAGE_ROOT=/tmp/zvd_13_12_master/vault_asan \
             /tmp/zvd_13_12_master/zvd_master_asan --selftest
 
@@ -38,9 +38,10 @@ jobs:
         run: |
           g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -I. \
             13.12_zvd_master_integration_suite_v30.cpp \
-            -o /tmp/zvd_13_12_master/zvd_master_release -lm -lpthread -lssl -lcrypto
+            -o /tmp/zvd_13_12_master/zvd_master_release -lm -lpthread
           ZVD_STORAGE_ROOT=/tmp/zvd_13_12_master/vault_rel \
             /tmp/zvd_13_12_master/zvd_master_release --selftest | tee /tmp/zvd_13_12_master/selftest.log
+          grep -q "13.12 Module Manifest (4/5 compiled in):" /tmp/zvd_13_12_master/selftest.log
           grep -q "13.12 3-Module Synergy POST (Node -> Router C120 -> Codec .zvd3): VERIFIED" /tmp/zvd_13_12_master/selftest.log
           echo "ALL_13_12_MASTER_SYNERGY_GATES_PASSED=1"
           
