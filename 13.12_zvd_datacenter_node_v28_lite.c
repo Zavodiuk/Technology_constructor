@@ -1063,7 +1063,7 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
  * END OF SUBSECTION 2B
  * ===================================================================== */
 /* =====================================================================
- * SUBSECTION 3A: FORMULAIC 960B MOIRE SPN PIPE & CODEC 3-4-5 STREAM
+ * SUBSECTION 3A1: FORMULAIC MOIRE HELPERS, LEHMER S5 & BICORE INIT
  * ===================================================================== */
 
 #if defined(__cplusplus)
@@ -1274,6 +1274,13 @@ void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const cha
     core->step_deg = (int)(3 + (p_hash % 17));
 }
 
+/* =====================================================================
+ * END OF SUBSECTION 3A1
+ * ===================================================================== */
+/* =====================================================================
+ * SUBSECTION 3A2: 120D MOIRE SPN PIPE & CODEC 3-4-5 STREAM
+ * ===================================================================== */
+
 void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passphrase, size_t block_index, bool encrypt) {
     if (!buffer || len == 0 || !passphrase) return;
     zvd_ensure_luts();
@@ -1311,7 +1318,7 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
         size_t full_bytes = full_rows * ZVD_MOIRE_NUM_LANES;
 
         if (encrypt) {
-            /* Vector pass 1: fused SBOX + mul + xor + forward 16-lane row cascade + factorial 4-step register mix */
+            /* Pass 1: fused SBOX + mul + xor + forward 16-lane cascade + factorial quad-mix + left-to-right register mix */
             alignas(64) uint8_t acc[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
@@ -1343,6 +1350,10 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                     row_vec[q + 2U] = (uint8_t)(row_vec[q + 3U] ^ 0x02U); /* 2  = 2! */
                     row_vec[q + 3U] = (uint8_t)(t0 ^ 0x01U);             /* 1  = 1! */
                 }
+                /* Left-to-right cross-lane mix in registers */
+                for (size_t lane = 1U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    row_vec[lane] = ZVD_POLY345_SBOX[(uint8_t)(row_vec[lane] ^ row_vec[lane - 1U])];
+                }
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
@@ -1361,7 +1372,7 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 dst[idx] = v;
             }
 
-            /* Vector pass 2: reverse 16-lane cascade + Lehmer factoradic S5 permutation */
+            /* Pass 2: reverse 16-lane cascade + right-to-left register mix + Lehmer factoradic S5 permutation */
             if (rem > 0U) {
                 for (size_t lane = 0U; lane < rem; lane++) {
                     size_t idx = full_bytes + lane;
@@ -1378,17 +1389,30 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 }
                 for (size_t row = full_rows; row > 0U; row--) {
                     size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+                    uint8_t row_vec[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
                     for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                         uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ acc[lane])];
                         acc[lane] = v;
-                        dst[base + lane] = v;
+                        row_vec[lane] = v;
+                    }
+                    /* Right-to-left cross-lane mix in registers */
+                    for (size_t lane = ZVD_MOIRE_NUM_LANES - 2U; ; lane--) {
+                        row_vec[lane] = ZVD_POLY345_SBOX[(uint8_t)(row_vec[lane] ^ row_vec[lane + 1U])];
+                        if (lane == 0U) break;
+                    }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        dst[base + lane] = row_vec[lane];
                     }
                 }
             } else if (full_rows > 0U) {
                 size_t last_base = (full_rows - 1U) * ZVD_MOIRE_NUM_LANES;
+                uint8_t last_vec[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
@@ -1396,24 +1420,46 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                     size_t last_idx = last_base + lane;
                     uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[last_idx] ^ mul_base[last_idx])];
                     acc[lane] = v;
-                    dst[last_idx] = v;
+                    last_vec[lane] = v;
                 }
+                for (size_t lane = ZVD_MOIRE_NUM_LANES - 2U; ; lane--) {
+                    last_vec[lane] = ZVD_POLY345_SBOX[(uint8_t)(last_vec[lane] ^ last_vec[lane + 1U])];
+                    if (lane == 0U) break;
+                }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    dst[last_base + lane] = last_vec[lane];
+                }
+
                 for (size_t row = full_rows - 1U; row > 0U; row--) {
                     size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+                    uint8_t row_vec[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
                     for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                         uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ acc[lane])];
                         acc[lane] = v;
-                        dst[base + lane] = v;
+                        row_vec[lane] = v;
+                    }
+                    for (size_t lane = ZVD_MOIRE_NUM_LANES - 2U; ; lane--) {
+                        row_vec[lane] = ZVD_POLY345_SBOX[(uint8_t)(row_vec[lane] ^ row_vec[lane + 1U])];
+                        if (lane == 0U) break;
+                    }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        dst[base + lane] = row_vec[lane];
                     }
                 }
             }
 
             zvd_factorial_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
         } else {
-            /* Inverse pass 2: inverse Lehmer factoradic S5 permutation + inverse reverse 16-lane cascade */
+            /* Inverse pass 2: inverse Lehmer factoradic S5 permutation + undo right-to-left mix + inverse reverse cascade */
             zvd_factorial_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
 
             alignas(64) uint8_t prev_c[16];
@@ -1433,40 +1479,72 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 }
                 for (size_t row = full_rows; row > 0U; row--) {
                     size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+                    uint8_t row_vec[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
                     for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                        uint8_t c_val = dst[base + lane];
+                        row_vec[lane] = dst[base + lane];
+                    }
+                    /* Undo right-to-left mix in registers */
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
+                        row_vec[lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[row_vec[lane]] ^ row_vec[lane + 1U]);
+                    }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t c_val = row_vec[lane];
                         dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
                         prev_c[lane] = c_val;
                     }
                 }
             } else if (full_rows > 0U) {
                 size_t last_base = (full_rows - 1U) * ZVD_MOIRE_NUM_LANES;
+                uint8_t last_vec[16];
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    last_vec[lane] = dst[last_base + lane];
+                }
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
+                    last_vec[lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[last_vec[lane]] ^ last_vec[lane + 1U]);
+                }
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
                 for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                     size_t last_idx = last_base + lane;
-                    uint8_t c_val = dst[last_idx];
+                    uint8_t c_val = last_vec[lane];
                     dst[last_idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ mul_base[last_idx]);
                     prev_c[lane] = c_val;
                 }
+
                 for (size_t row = full_rows - 1U; row > 0U; row--) {
                     size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+                    uint8_t row_vec[16];
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
                     for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                        uint8_t c_val = dst[base + lane];
+                        row_vec[lane] = dst[base + lane];
+                    }
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
+                        row_vec[lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[row_vec[lane]] ^ row_vec[lane + 1U]);
+                    }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t c_val = row_vec[lane];
                         dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
                         prev_c[lane] = c_val;
                     }
                 }
             }
 
-            /* Inverse pass 1: undo factorial 4-step rotation + inverse forward cascade + inv_mul + INV_SBOX */
+            /* Inverse pass 1: undo left-to-right mix + undo factorial 4-step rotation + inverse forward cascade + inv_mul + INV_SBOX */
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
@@ -1483,6 +1561,11 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                     row_vec[lane] = dst[base + lane];
                 }
+                /* Undo left-to-right cross-lane mix in registers */
+                for (size_t lane = ZVD_MOIRE_NUM_LANES - 1U; lane > 0U; lane--) {
+                    row_vec[lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[row_vec[lane]] ^ row_vec[lane - 1U]);
+                }
+                /* Undo factorial 4-element register rotation */
                 for (size_t q = 0U; q < ZVD_MOIRE_NUM_LANES; q += 4U) {
                     uint8_t r0 = (uint8_t)(row_vec[q + 0U] ^ 0x18U);
                     uint8_t r1 = (uint8_t)(row_vec[q + 1U] ^ 0x06U);
@@ -1600,7 +1683,7 @@ uint8_t* zvd_codec345_decode_stream(const ZVD_Monolith334 *monoliths, size_t num
 }
 
 /* =====================================================================
- * END OF SUBSECTION 3A
+ * END OF SUBSECTION 3A2
  * ===================================================================== */
 /* =====================================================================
  * SUBSECTION 3B: ZVDO HUYGENS OPTICS, OPENMP BATCHER & UDP GATEWAY
