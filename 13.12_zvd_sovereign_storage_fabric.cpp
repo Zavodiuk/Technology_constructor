@@ -97,11 +97,19 @@ inline void zvd_fabric_signal_handler(int) noexcept {
     #if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
       #define ZVD_HAS_DATACENTER_CORE 1
       #define ZVD_CORE_FILENAME "13.12_zvd_datacenter_node_v28_lite.c"
+      #ifndef ZVD_NO_MAIN
+        #define ZVD_NO_MAIN 1
+        #define ZVD_FABRIC_TEMP_NO_MAIN 1
+      #endif
       #define alignas(x) __attribute__((aligned(x)))
       extern "C" {
         #include "13.12_zvd_datacenter_node_v28_lite.c"
       }
       #undef alignas
+      #ifdef ZVD_FABRIC_TEMP_NO_MAIN
+        #undef ZVD_NO_MAIN
+        #undef ZVD_FABRIC_TEMP_NO_MAIN
+      #endif
     #endif
   #endif
 #endif
@@ -169,9 +177,7 @@ struct ZvdReplicationGuard {
     }
     ZvdReplicationGuard(const ZvdReplicationGuard&) = delete;
     ZvdReplicationGuard& operator=(const ZvdReplicationGuard&) = delete;
-};
-
-// === END OF PART 1A (SECTIONS 0-1) ===
+}
 // =====================================================================
 // SECTION 2: ENVIRONMENT CONFIGURATION & HARDENED I/O HELPERS
 // =====================================================================
