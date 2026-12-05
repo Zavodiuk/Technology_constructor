@@ -177,7 +177,7 @@ struct ZvdReplicationGuard {
     }
     ZvdReplicationGuard(const ZvdReplicationGuard&) = delete;
     ZvdReplicationGuard& operator=(const ZvdReplicationGuard&) = delete;
-}
+};
 // =====================================================================
 // SECTION 2: ENVIRONMENT CONFIGURATION & HARDENED I/O HELPERS
 // =====================================================================
