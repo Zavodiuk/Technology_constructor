@@ -1,0 +1,46 @@
+name: 13.12 Master Integration Suite & Synergy Audit
+
+on:
+  push:
+    paths:
+      - '13.12_zvd_master_integration_suite_v30.cpp'
+      - '.github/workflows/13_12_master_synergy_benchmark.yml'
+  pull_request:
+    paths:
+      - '13.12_zvd_master_integration_suite_v30.cpp'
+      - '.github/workflows/13_12_master_synergy_benchmark.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: zvd-13-12-master-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  master-13-12-audit:
+    name: ZVD-120D 13.12 Master Orchestrator & 3-Module Synergy Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Compile & Run AddressSanitizer + UBSan Check (0 warnings)
+        run: |
+          mkdir -p /tmp/zvd_13_12_master
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -fopenmp -Wall -Wextra -Werror -I. \
+            13.12_zvd_master_integration_suite_v30.cpp \
+            -o /tmp/zvd_13_12_master/zvd_master_asan -lm -lpthread -lssl -lcrypto
+          ZVD_STORAGE_ROOT=/tmp/zvd_13_12_master/vault_asan \
+            /tmp/zvd_13_12_master/zvd_master_asan --selftest
+
+      - name: Compile & Run Release Native Master Suite (--selftest)
+        run: |
+          g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -I. \
+            13.12_zvd_master_integration_suite_v30.cpp \
+            -o /tmp/zvd_13_12_master/zvd_master_release -lm -lpthread -lssl -lcrypto
+          ZVD_STORAGE_ROOT=/tmp/zvd_13_12_master/vault_rel \
+            /tmp/zvd_13_12_master/zvd_master_release --selftest | tee /tmp/zvd_13_12_master/selftest.log
+          grep -q "13.12 3-Module Synergy POST (Node -> Router C120 -> Codec .zvd3): VERIFIED" /tmp/zvd_13_12_master/selftest.log
+          echo "ALL_13_12_MASTER_SYNERGY_GATES_PASSED=1"
+          
