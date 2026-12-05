@@ -892,42 +892,56 @@ float zvd_enterprise_synthesis_120d(const float * restrict collapsed_120, const 
     int32_t sin_b_q15 = (int32_t)(ZVD_SIN_360[deg_b] * 32767.0f);
     int32_t cos_b_q15 = (int32_t)(ZVD_COS_360[deg_b] * 32767.0f);
 
+    int shift_a = deg_a / 3;
+    int shift_b = deg_b / 3;
     int32_t total_interference_q15 = 0;
+    int m_idx = 0;
+
+    for (int block = 0; block < 10; block++) {
+        int base_i = block * 12;
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC ivdep
 #endif
-    for (int i = 0; i < ZVD_DIM_120; i++) {
-        int32_t raw_i = (int32_t)collapsed_120[i];
-        int32_t idx_a = (i + (deg_a / 3)) % ZVD_DIM_120;
-        int32_t idx_b = (i + (deg_b / 3)) % ZVD_DIM_120;
+        for (int k = 0; k < 12; k++) {
+            int i = base_i + k;
+            int t_idx = k % 3;
+            int q_idx = k / 3;
 
-        int32_t wave_a_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_a];
-        int32_t wave_b_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_b];
+            int32_t raw_i = (int32_t)collapsed_120[i];
 
-        /* Counter-rotating 1:1.5 projection and constructive phase resonance */
-        int32_t proj_a_q15 = (wave_a_q15 * cos_a_q15 + wave_b_q15 * sin_a_q15) >> 15;
-        int32_t proj_b_q15 = (wave_b_q15 * cos_b_q15 - wave_a_q15 * sin_b_q15) >> 15;
-        int32_t coh_mod_q8  = ((proj_a_q15 + proj_b_q15) * 64) >> 15;
-        if (coh_mod_q8 > 64) coh_mod_q8 = 64;
-        if (coh_mod_q8 < -64) coh_mod_q8 = -64;
+            int idx_a = i + shift_a;
+            if (idx_a >= ZVD_DIM_120) idx_a -= ZVD_DIM_120;
 
-        int32_t m_idx = i % 25;
-        int32_t sign_ab = (int32_t)core->matrix_a[m_idx] * (int32_t)core->matrix_b[m_idx];
+            int idx_b = i + shift_b;
+            if (idx_b >= ZVD_DIM_120) idx_b -= ZVD_DIM_120;
 
-        int32_t t_idx = i % 3;
-        int32_t q_idx = (i / 3) % 4;
-        int32_t sem_q10 = zvd_formula_sem_q10(t_idx, q_idx, coh_mod_q8);
+            int32_t wave_a_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_a];
+            int32_t wave_b_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_b];
 
-        int32_t moire_q15 = (proj_a_q15 * sign_ab + ((proj_b_q15 * sem_q10) >> 10)) >> 1;
-        int32_t combined_q15 = ((raw_i << 12) + moire_q15) >> 1;
+            /* Counter-rotating 1:1.5 projection and constructive phase resonance */
+            int32_t proj_a_q15 = (wave_a_q15 * cos_a_q15 + wave_b_q15 * sin_a_q15) >> 15;
+            int32_t proj_b_q15 = (wave_b_q15 * cos_b_q15 - wave_a_q15 * sin_b_q15) >> 15;
+            int32_t coh_mod_q8  = ((proj_a_q15 + proj_b_q15) * 64) >> 15;
+            if (coh_mod_q8 > 64) coh_mod_q8 = 64;
+            if (coh_mod_q8 < -64) coh_mod_q8 = -64;
 
-        int row = (combined_q15 > 4096) ? 2 : ((combined_q15 < -4096) ? 0 : 1);
-        int col = ((i + (sign_ab > 0 ? 1 : 0)) & 3);
-        int8_t pentit = zvd_lukasiewicz_clamp((int32_t)ZVD_LUT_345[row][col]);
+            int32_t sign_ab = (int32_t)core->matrix_a[m_idx] * (int32_t)core->matrix_b[m_idx];
+            m_idx++;
+            if (m_idx == 25) m_idx = 0;
 
-        out_vec_120[i] = pentit;
-        total_interference_q15 += ((int32_t)pentit * 8192);
+            int32_t sem_q10 = zvd_formula_sem_q10(t_idx, q_idx, coh_mod_q8);
+
+            int32_t moire_q15 = (proj_a_q15 * sign_ab + ((proj_b_q15 * sem_q10) >> 10)) >> 1;
+            int32_t combined_q15 = ((raw_i << 12) + moire_q15) >> 1;
+
+            int row = (combined_q15 > 4096) ? 2 : ((combined_q15 < -4096) ? 0 : 1);
+            int col = ((i + (sign_ab > 0 ? 1 : 0)) & 3);
+            int8_t pentit = zvd_lukasiewicz_clamp((int32_t)ZVD_LUT_345[row][col]);
+
+            out_vec_120[i] = pentit;
+            total_interference_q15 += ((int32_t)pentit * 8192);
+        }
     }
 
     return (float)total_interference_q15 / 32768.0f;
@@ -953,10 +967,14 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
 
             for (int z = 0; z < ZVD_CUBE; z++) {
                 int32_t z_phase = z * 30;
+                int32_t z_cell_off = z * 20;
                 for (int f = 0; f < ZVD_N_FACES; f++) {
-                    int32_t idx120 = (base_cell + z_phase + f * 7) % ZVD_DIM_120;
+                    int32_t idx120 = base_cell + z_phase + f * 7;
+                    if (idx120 >= ZVD_DIM_120) idx120 -= ZVD_DIM_120;
+
                     int32_t v = (int32_t)zvd_lukasiewicz_clamp((int32_t)vec_120[idx120]);
-                    int32_t cell = (base_cell + z * 20 + f) % ZVD_CELLS_PER_LAYER;
+                    int32_t cell = base_cell + z_cell_off + f;
+                    if (cell >= ZVD_CELLS_PER_LAYER) cell %= ZVD_CELLS_PER_LAYER;
 
                     /* +F60 on face_data and dual antisymmetric -V60 on vertex_data */
                     face_acc[cell] += (v * hyper_q8) >> 8;
@@ -1054,7 +1072,7 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
 /* =====================================================================
  * END OF SUBSECTION 2B
  * ===================================================================== */
-/* =====================================================================
+ /* =====================================================================
  * SUBSECTION 3A: FORMULAIC 960B MOIRE SPN PIPE & CODEC 3-4-5 STREAM
  * ===================================================================== */
 
@@ -1101,6 +1119,8 @@ static inline void zvd_moire_step_params(
     const int8_t * restrict synth,
     size_t i,
     uint8_t pipe_salt,
+    bool need_mul,
+    bool need_inv_mul,
     uint8_t * restrict out_mul,
     uint8_t * restrict out_inv_mul,
     uint8_t * restrict out_xor_mask
@@ -1120,9 +1140,9 @@ static inline void zvd_moire_step_params(
     uint8_t mul = (uint8_t)((((a1 * 16 + a2 * 4 + a3) * 2) + 1) & 0xFF);
     uint8_t xor_mask = (uint8_t)(((uint8_t)((p1 + 2) * 51 + (p2 + 2) * 7 + (p3 + 2) + (int)idx120)) ^ pipe_salt);
 
-    *out_mul = mul;
-    *out_inv_mul = zvd_inv_mod256_newton(mul);
-    *out_xor_mask = xor_mask;
+    if (out_mul) *out_mul = need_mul ? mul : 1U;
+    if (out_inv_mul) *out_inv_mul = need_inv_mul ? zvd_inv_mod256_newton(mul) : 1U;
+    if (out_xor_mask) *out_xor_mask = xor_mask;
 }
 
 static inline uint64_t zvd_moire_get_pass_hash(const char *passphrase) {
@@ -1239,6 +1259,19 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
     zvd_moire_ensure_synth_cache(p_hash, passphrase, block_index);
     const int8_t * restrict synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
 
+    size_t pipe_cap = (len < (size_t)ZVD_MOIRE_PIPE_BYTES) ? len : (size_t)ZVD_MOIRE_PIPE_BYTES;
+    alignas(64) uint8_t mul_base[ZVD_MOIRE_PIPE_BYTES];
+    alignas(64) uint8_t inv_base[ZVD_MOIRE_PIPE_BYTES];
+    alignas(64) uint8_t xor_base[ZVD_MOIRE_PIPE_BYTES];
+
+    for (size_t i = 0U; i < pipe_cap; i++) {
+        uint8_t m = 1U, im = 1U, xm = 0U;
+        zvd_moire_step_params(synth, i, 0U, encrypt, !encrypt, &m, &im, &xm);
+        mul_base[i] = m;
+        inv_base[i] = im;
+        xor_base[i] = xm;
+    }
+
     size_t pos = 0U;
     size_t pipe_index = 0U;
 
@@ -1250,31 +1283,49 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
 
         uint8_t pipe_salt = (uint8_t)(pipe_index * 131U);
         uint8_t * restrict dst = buffer + pos;
+        size_t full_rows = chunk_len / ZVD_MOIRE_NUM_LANES;
+        size_t rem = chunk_len % ZVD_MOIRE_NUM_LANES;
+        size_t full_bytes = full_rows * ZVD_MOIRE_NUM_LANES;
 
         if (encrypt) {
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
             for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t mul = 1U, inv_mul = 1U, x_mask = 0U;
-                zvd_moire_step_params(synth, i, pipe_salt, &mul, &inv_mul, &x_mask);
-                (void)inv_mul;
                 uint8_t b = ZVD_POLY345_SBOX[dst[i]];
-                dst[i] = (uint8_t)((b * mul) ^ x_mask);
+                uint8_t x_mask = (uint8_t)(xor_base[i] ^ pipe_salt);
+                dst[i] = (uint8_t)((b * mul_base[i]) ^ x_mask);
             }
 
+            /* Forward 16-lane row cascade */
+            uint8_t acc[16];
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                if (lane >= chunk_len) break;
-                uint8_t mul0 = 1U, inv0 = 1U, x0 = 0U;
-                zvd_moire_step_params(synth, lane, pipe_salt, &mul0, &inv0, &x0);
-                (void)mul0; (void)inv0;
-                uint8_t acc = x0;
-                for (size_t i = lane; i < chunk_len; i += ZVD_MOIRE_NUM_LANES) {
-                    acc = ZVD_POLY345_SBOX[(uint8_t)(dst[i] ^ acc)];
-                    dst[i] = acc;
+                acc[lane] = (uint8_t)(xor_base[lane] ^ pipe_salt);
+            }
+
+            for (size_t row = 0U; row < full_rows; row++) {
+                size_t base = row * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ acc[lane])];
+                    acc[lane] = v;
+                    dst[base + lane] = v;
                 }
             }
 
+            for (size_t lane = 0U; lane < rem; lane++) {
+                size_t idx = full_bytes + lane;
+                uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[idx] ^ acc[lane])];
+                acc[lane] = v;
+                dst[idx] = v;
+            }
+
+            /* Horizontal 16-lane cross-coupling across complete rows */
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
                 for (size_t lane = 1U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
                     dst[base + lane] = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ dst[base + lane - 1U])];
@@ -1285,19 +1336,51 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 }
             }
 
-            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                if (lane >= chunk_len) break;
-                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t mul_l = 1U, inv_l = 1U, x_l = 0U;
-                zvd_moire_step_params(synth, last_i, pipe_salt, &mul_l, &inv_l, &x_l);
-                (void)inv_l; (void)x_l;
-                uint8_t acc = mul_l;
-                size_t cur = last_i;
-                for (;;) {
-                    acc = ZVD_POLY345_SBOX[(uint8_t)(dst[cur] ^ acc)];
-                    dst[cur] = acc;
-                    if (cur < ZVD_MOIRE_NUM_LANES) break;
-                    cur -= ZVD_MOIRE_NUM_LANES;
+            /* Reverse 16-lane row cascade (bottom-up) */
+            if (rem > 0U) {
+                for (size_t lane = 0U; lane < rem; lane++) {
+                    size_t idx = full_bytes + lane;
+                    uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[idx] ^ mul_base[idx])];
+                    acc[lane] = v;
+                    dst[idx] = v;
+                }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = rem; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    acc[lane] = (full_rows > 0U) ? mul_base[(full_rows - 1U) * ZVD_MOIRE_NUM_LANES + lane] : 1U;
+                }
+                for (size_t row = full_rows; row > 0U; row--) {
+                    size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ acc[lane])];
+                        acc[lane] = v;
+                        dst[base + lane] = v;
+                    }
+                }
+            } else if (full_rows > 0U) {
+                size_t last_base = (full_rows - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[last_base + lane] ^ mul_base[last_base + lane])];
+                    acc[lane] = v;
+                    dst[last_base + lane] = v;
+                }
+                for (size_t row = full_rows - 1U; row > 0U; row--) {
+                    size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t v = ZVD_POLY345_SBOX[(uint8_t)(dst[base + lane] ^ acc[lane])];
+                        acc[lane] = v;
+                        dst[base + lane] = v;
+                    }
                 }
             }
 
@@ -1305,23 +1388,56 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
         } else {
             zvd_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
 
-            for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                if (lane >= chunk_len) break;
-                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t mul_l = 1U, inv_l = 1U, x_l = 0U;
-                zvd_moire_step_params(synth, last_i, pipe_salt, &mul_l, &inv_l, &x_l);
-                (void)inv_l; (void)x_l;
-                uint8_t prev_c = mul_l;
-                size_t cur = last_i;
-                for (;;) {
-                    uint8_t c_val = dst[cur];
-                    dst[cur] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c);
-                    prev_c = c_val;
-                    if (cur < ZVD_MOIRE_NUM_LANES) break;
-                    cur -= ZVD_MOIRE_NUM_LANES;
+            /* Inverse reverse 16-lane row cascade (top-down from last element per lane) */
+            uint8_t prev_c[16];
+            if (rem > 0U) {
+                for (size_t lane = 0U; lane < rem; lane++) {
+                    size_t idx = full_bytes + lane;
+                    uint8_t c_val = dst[idx];
+                    dst[idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ mul_base[idx]);
+                    prev_c[lane] = c_val;
+                }
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = rem; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    prev_c[lane] = (full_rows > 0U) ? mul_base[(full_rows - 1U) * ZVD_MOIRE_NUM_LANES + lane] : 1U;
+                }
+                for (size_t row = full_rows; row > 0U; row--) {
+                    size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t c_val = dst[base + lane];
+                        dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
+                        prev_c[lane] = c_val;
+                    }
+                }
+            } else if (full_rows > 0U) {
+                size_t last_base = (full_rows - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    uint8_t c_val = dst[last_base + lane];
+                    dst[last_base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ mul_base[last_base + lane]);
+                    prev_c[lane] = c_val;
+                }
+                for (size_t row = full_rows - 1U; row > 0U; row--) {
+                    size_t base = (row - 1U) * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                    for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                        uint8_t c_val = dst[base + lane];
+                        dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
+                        prev_c[lane] = c_val;
+                    }
                 }
             }
 
+            /* Inverse horizontal 16-lane cross-coupling across complete rows */
             for (size_t base = 0U; base + ZVD_MOIRE_NUM_LANES <= chunk_len; base += ZVD_MOIRE_NUM_LANES) {
                 for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES - 1U; lane++) {
                     dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[dst[base + lane]] ^ dst[base + lane + 1U]);
@@ -1331,28 +1447,39 @@ void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passph
                 }
             }
 
+            /* Inverse forward 16-lane row cascade */
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
             for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
-                if (lane >= chunk_len) break;
-                size_t last_i = lane + ((chunk_len - 1U - lane) / ZVD_MOIRE_NUM_LANES) * ZVD_MOIRE_NUM_LANES;
-                uint8_t mul0 = 1U, inv0 = 1U, x0 = 0U;
-                zvd_moire_step_params(synth, lane, pipe_salt, &mul0, &inv0, &x0);
-                (void)mul0; (void)inv0;
-                uint8_t prev_c = x0;
-                for (size_t idx = lane; idx <= last_i; idx += ZVD_MOIRE_NUM_LANES) {
-                    uint8_t c_val = dst[idx];
-                    dst[idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c);
-                    prev_c = c_val;
+                prev_c[lane] = (uint8_t)(xor_base[lane] ^ pipe_salt);
+            }
+
+            for (size_t row = 0U; row < full_rows; row++) {
+                size_t base = row * ZVD_MOIRE_NUM_LANES;
+#if defined(__GNUC__)
+#pragma GCC ivdep
+#endif
+                for (size_t lane = 0U; lane < ZVD_MOIRE_NUM_LANES; lane++) {
+                    uint8_t c_val = dst[base + lane];
+                    dst[base + lane] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
+                    prev_c[lane] = c_val;
                 }
+            }
+
+            for (size_t lane = 0U; lane < rem; lane++) {
+                size_t idx = full_bytes + lane;
+                uint8_t c_val = dst[idx];
+                dst[idx] = (uint8_t)(ZVD_POLY345_INV_SBOX[c_val] ^ prev_c[lane]);
+                prev_c[lane] = c_val;
             }
 
 #if defined(__GNUC__)
 #pragma GCC ivdep
 #endif
             for (size_t i = 0U; i < chunk_len; i++) {
-                uint8_t mul = 1U, inv_mul = 1U, x_mask = 0U;
-                zvd_moire_step_params(synth, i, pipe_salt, &mul, &inv_mul, &x_mask);
-                (void)mul;
-                uint8_t b = (uint8_t)((dst[i] ^ x_mask) * inv_mul);
+                uint8_t x_mask = (uint8_t)(xor_base[i] ^ pipe_salt);
+                uint8_t b = (uint8_t)((dst[i] ^ x_mask) * inv_base[i]);
                 dst[i] = ZVD_POLY345_INV_SBOX[b];
             }
         }
