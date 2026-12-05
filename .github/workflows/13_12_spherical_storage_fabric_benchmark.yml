@@ -81,7 +81,7 @@ jobs:
               base + "/search",
               data=payload,
               method="POST",
-              headers={"Content-Type": "application/octet-stream"}
+              headers={"Content-Type": "application/octet-stream", "X-ZVD-Domain": put_res["domain"]}
           )
           with urllib.request.urlopen(sreq, timeout=5) as resp:
               s_res = json.loads(resp.read().decode())
