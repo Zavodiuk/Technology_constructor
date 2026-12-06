@@ -244,7 +244,11 @@ typedef struct {
  * FORWARD DECLARATIONS (Strict C17 & C++20 compliance)
  * ===================================================================== */
 void zvd_init_luts(void);
-void zvd_ensure_luts(void);
+#if defined(__cplusplus)
+inline void zvd_ensure_luts(void);
+#else
+static inline void zvd_ensure_luts(void);
+#endif
 void zvd_unpack_base5_triplet(uint8_t code, int8_t out_vals[3]);
 
 uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len);
