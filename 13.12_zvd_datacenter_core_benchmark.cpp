@@ -192,6 +192,7 @@ static Contour1Summary run_contour1_edge_micro_dc(const CorpusSet &cs) {
     uint64_t total_pkts = 0ULL;
     uint64_t lock_sum = 0ULL;
     uint64_t sink_acc = 0ULL;
+    bool c1_logged = false;
 
     const std::vector<uint8_t> *sources[2] = {&cs.structured_telemetry, &cs.mixed_network_packets};
 
@@ -208,14 +209,24 @@ static Contour1Summary run_contour1_edge_micro_dc(const CorpusSet &cs) {
             bool ok = zvd_node_ingest_monolith_only(buf.data() + offset, fsz, &core, &pkt);
             auto t1 = std::chrono::steady_clock::now();
 
+            double asym = 0.0;
+            bool insp = false;
             if (!ok) {
                 res.monoliths_valid = false;
-                break;
+            } else {
+                insp = zvd_inspect_monolith(&pkt.monolith, &asym);
+                if (!insp || std::isnan(asym) || asym < 0.0 || asym > 1.0) {
+                    res.monoliths_valid = false;
+                }
             }
 
-            double asym = 0.0;
-            if (!zvd_inspect_monolith(&pkt.monolith, &asym) || std::isnan(asym) || asym < 0.0 || asym > 1.0) {
-                res.monoliths_valid = false;
+            if (!res.monoliths_valid && !c1_logged) {
+                std::fprintf(stderr, "[C1-FAIL] fsz=%zu ok=%d inspect=%d asym=%.6f\n",
+                             fsz, ok ? 1 : 0, insp ? 1 : 0, asym);
+                c1_logged = true;
+            }
+            if (!ok) {
+                break;
             }
 
             double dt_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -364,6 +375,8 @@ static Contour3Summary run_contour3_huygens_optics(const CorpusSet &cs) {
 
         if (!pack_ok || packed_sz == 0U) {
             res.all_bit_perfect = false;
+            std::fprintf(stderr, "[C3-FAIL] corpus=%zu pack_ok=%d unpack_ok=0 bit_ok=0 len=0/%zu\n",
+                         c, pack_ok ? 1 : 0, src.size());
             continue;
         }
 
@@ -378,9 +391,12 @@ static Contour3Summary run_contour3_huygens_optics(const CorpusSet &cs) {
         );
         auto t3 = std::chrono::steady_clock::now();
 
-        if (!unpack_ok || !bit_ok || unpacked_len != src.size() ||
-            std::memcmp(src.data(), unpacked_buf.data(), src.size()) != 0) {
+        bool bytes_eq = (unpacked_len == src.size()) &&
+                        (std::memcmp(src.data(), unpacked_buf.data(), src.size()) == 0);
+        if (!unpack_ok || !bit_ok || !bytes_eq) {
             res.all_bit_perfect = false;
+            std::fprintf(stderr, "[C3-FAIL] corpus=%zu pack_ok=%d unpack_ok=%d bit_ok=%d len=%zu/%zu\n",
+                         c, pack_ok ? 1 : 0, unpack_ok ? 1 : 0, bit_ok ? 1 : 0, unpacked_len, src.size());
         }
 
         total_pack_sec += std::chrono::duration<double>(t1 - t0).count();
@@ -450,6 +466,8 @@ static Contour4Summary run_contour4_codec345(const CorpusSet &cs) {
 
         if (!monos || num_mono == 0U) {
             res.all_bit_perfect = false;
+            std::fprintf(stderr, "[C4-FAIL] corpus=%zu bit_ok=0 dec_len=0/%zu diff_idx=0\n",
+                         c, src.size());
             free(monos);
             continue;
         }
@@ -463,9 +481,31 @@ static Contour4Summary run_contour4_codec345(const CorpusSet &cs) {
         );
         auto t3 = std::chrono::steady_clock::now();
 
-        if (!dec_buf || !bit_ok || dec_len != src.size() ||
-            std::memcmp(src.data(), dec_buf, src.size()) != 0) {
+        size_t diff_idx = 0U;
+        bool bytes_eq = (dec_buf != nullptr) && (dec_len == src.size());
+        if (bytes_eq) {
+            for (size_t i = 0U; i < src.size(); ++i) {
+                if (src[i] != dec_buf[i]) {
+                    diff_idx = i;
+                    bytes_eq = false;
+                    break;
+                }
+            }
+        } else if (dec_buf != nullptr) {
+            size_t min_len = std::min(dec_len, src.size());
+            diff_idx = min_len;
+            for (size_t i = 0U; i < min_len; ++i) {
+                if (src[i] != dec_buf[i]) {
+                    diff_idx = i;
+                    break;
+                }
+            }
+        }
+
+        if (!dec_buf || !bit_ok || !bytes_eq) {
             res.all_bit_perfect = false;
+            std::fprintf(stderr, "[C4-FAIL] corpus=%zu bit_ok=%d dec_len=%zu/%zu diff_idx=%zu\n",
+                         c, bit_ok ? 1 : 0, dec_len, src.size(), diff_idx);
         }
 
         enc_sec += std::chrono::duration<double>(t1 - t0).count();
