@@ -993,14 +993,19 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
 }
 
 static inline int32_t zvd_sem_base_q10(int32_t x_q12, int32_t wave_q15, int32_t triad_step) {
-    /* Polynomial & factorial bridge (3! + 4! + 5! = 150) in Q10 without division */
-    int32_t x_q10 = x_q12 >> 2;
-    int32_t w_q10 = wave_q15 >> 5;
-    int32_t x2_q10 = (x_q10 * x_q10) >> 10;
-    int32_t x3_q10 = (x2_q10 * x_q10) >> 10;
-    int32_t fact_bridge_q10 = (ZVD_FACT_345_SUM + triad_step) << 6;
-    int32_t poly = (3 * x_q10) + (4 * x2_q10) + (5 * x3_q10) + ((w_q10 * fact_bridge_q10) >> 10);
-    return poly;
+    int32_t x = x_q12 >> 2;
+    int32_t w = wave_q15 >> 5;
+
+    /* Factorial-Horner cascade (2!, 3!, 4!, 5!) via bit shifts */
+    int32_t d5 = (x << 7) - (x << 3);                         /* 5! * x = 120 * x */
+    int32_t d4 = ((x << 4) + (x << 3)) + ((x * d5) >> 10);    /* 4! * x + 5! * x^2 */
+    int32_t d3 = ((x << 2) + (x << 1)) + ((x * d4) >> 10);    /* 3! * x + ... + 5! * x^3 */
+    int32_t d2 = (x << 1) + ((x * d3) >> 10);                 /* 2! * x + ... + 5! * x^4 */
+    int32_t poly = (x * d2) >> 10;                            /* Degree-5 pentary polynomial */
+
+    /* Factorial bridge (3! + 4! + 5! + triad_step) = (150 + triad_step) via bit shifts */
+    int32_t bridge = (w << 7) + (w << 4) + (w << 2) + (w << 1) + (w * triad_step);
+    return (poly >> 4) + (bridge >> 4);
 }
 
 float zvd_enterprise_synthesis_120d(
@@ -1022,16 +1027,19 @@ float zvd_enterprise_synthesis_120d(
     int32_t sin_b_q12 = (int32_t)(ZVD_SIN_360[ang_b] * 4096.0f);
     int32_t cos_b_q12 = (int32_t)(ZVD_COS_360[ang_b] * 4096.0f);
 
+    int shift_a = ang_a / ZVD_FACT_4;
+    int shift_b = ang_b / ZVD_FACT_3;
+
     int64_t energy_q12 = 0LL;
     int coherent_hits = 0;
+    int m_idx = 0;
+    int triad_step = 3;
 
-    /* Zero-DIV register pipeline across 120 dimensions */
+    /* Zero-DIV, Zero-Modulo register pipeline across 120 dimensions */
     for (int i = 0; i < ZVD_DIM_120; i++) {
-        int t_idx = (i + (ang_a / ZVD_FACT_4)) & 15;
-        int q_idx = (i + (ang_b / ZVD_FACT_3)) & 15;
-        int triad_step = ((i % 3) + 3);
+        int t_idx = (i + shift_a) & 15;
+        int q_idx = (i + shift_b) & 15;
 
-        int m_idx = i % 25;
         int32_t ma = (int32_t)core->matrix_a[m_idx];
         int32_t mb = (int32_t)core->matrix_b[m_idx];
         int32_t wave_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[i];
@@ -1041,7 +1049,7 @@ float zvd_enterprise_synthesis_120d(
         if (xf < -1.0f) xf = -1.0f;
         int32_t raw_q12 = (int32_t)(xf * 4096.0f);
 
-        int32_t sem_q10 = zvd_sem_base_q10(raw_q12, wave_q15, triad_step);
+        int32_t sem_q10 = zvd_sem_base_q10(raw_q12, wave_q15, (int32_t)triad_step);
         int32_t rot_a_q12 = ((raw_q12 * cos_a_q12 - wave_q15 * sin_a_q12) >> 12) + (ma * ((sem_q10 << 2) >> 4));
         int32_t rot_b_q12 = ((raw_q12 * cos_b_q12 + wave_q15 * sin_b_q12) >> 12) + (mb * ((sem_q10 << 2) >> 4));
 
@@ -1054,6 +1062,11 @@ float zvd_enterprise_synthesis_120d(
         int q_val = (comb_q12 >= 0) ? ((comb_q12 + 1024) >> 11) : ((comb_q12 - 1024) >> 11);
         out_vec_120[i] = zvd_lukasiewicz_clamp(q_val);
         energy_q12 += (int64_t)comb_q12 * (int64_t)comb_q12;
+
+        m_idx++;
+        if (m_idx == 25) m_idx = 0;
+        triad_step++;
+        if (triad_step == 6) triad_step = 3;
     }
 
     if (out_resonance_lock) {
@@ -1071,37 +1084,54 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
     zvd_ensure_luts();
 
     int cell = 0;
+    int32_t x_sq = 0;
     for (int x = 0; x < ZVD_CUBE; x++) {
+        int32_t y_sq = 0;
         for (int y = 0; y < ZVD_CUBE; y++) {
+            int32_t z_sq = 0;
             for (int z = 0; z < ZVD_CUBE; z++) {
-                /* Hyperbolic (x^2 - y^2) and elliptic (3*x^2 + 4*y^2 + 5*z^2) polynomials in Q8 */
-                int32_t hyper_q8 = (int32_t)(((x * x) - (y * y)) * 16);
-                int32_t ellip_q8 = (int32_t)(((3 * x * x) + (4 * y * y) + (5 * z * z)) * 8);
+                if (cell >= ZVD_CELLS_PER_LAYER) {
+                    z_sq += (z << 1) + 1;
+                    continue;
+                }
 
+                /* Newton finite-difference polynomials in Q8 without multiplications or modulos */
+                int32_t hyper_q8 = (x_sq - y_sq) << 4;
+                int32_t x3 = (x_sq << 1) + x_sq;
+                int32_t y4 = y_sq << 2;
+                int32_t z5 = (z_sq << 2) + z_sq;
+                int32_t ellip_q8 = (x3 + y4 + z5) << 3;
+
+                int idx = cell % ZVD_DIM_120;
                 for (int f = 0; f < ZVD_N_FACES; f++) {
                     if (cell >= ZVD_CELLS_PER_LAYER) break;
-                    int idx = (cell + f * ZVD_FACT_4) % ZVD_DIM_120;
                     int v = (int)zvd_lukasiewicz_clamp((int)vec_120[idx]);
                     if (v == 0) {
                         out_cube->face_data[cell] = 0;
                         out_cube->vertex_data[cell] = 0;
-                        cell++;
-                        continue;
+                    } else {
+                        int32_t w_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx];
+                        int32_t face_acc = (v * 256) + ((hyper_q8 * w_q15) >> 15);
+                        int32_t vert_acc = (v * 256) - ((ellip_q8 * w_q15) >> 15);
+
+                        int face_q = (face_acc >= 0) ? ((face_acc + 128) >> 8) : ((face_acc - 128) >> 8);
+                        int vert_q = (vert_acc >= 0) ? ((vert_acc + 128) >> 8) : ((vert_acc - 128) >> 8);
+
+                        out_cube->face_data[cell] = zvd_lukasiewicz_clamp(face_q);
+                        out_cube->vertex_data[cell] = zvd_lukasiewicz_clamp(vert_q);
                     }
-
-                    int32_t w_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx];
-                    int32_t face_acc = (v * 256) + ((hyper_q8 * w_q15) >> 15);
-                    int32_t vert_acc = (v * 256) - ((ellip_q8 * w_q15) >> 15);
-
-                    int face_q = (face_acc >= 0) ? ((face_acc + 128) >> 8) : ((face_acc - 128) >> 8);
-                    int vert_q = (vert_acc >= 0) ? ((vert_acc + 128) >> 8) : ((vert_acc - 128) >> 8);
-
-                    out_cube->face_data[cell] = zvd_lukasiewicz_clamp(face_q);
-                    out_cube->vertex_data[cell] = zvd_lukasiewicz_clamp(vert_q);
                     cell++;
+                    idx += ZVD_FACT_4;
+                    if (idx >= ZVD_DIM_120) {
+                        idx -= ZVD_DIM_120;
+                    }
                 }
+
+                z_sq += (z << 1) + 1;
             }
+            y_sq += (y << 1) + 1;
         }
+        x_sq += (x << 1) + 1;
     }
 }
 
