@@ -1213,7 +1213,7 @@ static ZVD_TLS uint64_t g_moire_cached_pass_hash = 0U;
 static ZVD_TLS size_t g_moire_cached_block_index = 0U;
 static ZVD_TLS const char *g_moire_cached_pass_ptr = NULL;
 static ZVD_TLS size_t g_moire_cached_pass_len = 0U;
-static ZVD_TLS alignas(64) int8_t g_moire_cached_synth_120[ZVD_DIM_120];
+alignas(64) static ZVD_TLS int8_t g_moire_cached_synth_120[ZVD_DIM_120];
 static ZVD_TLS ZVD_MoireSynthSlot g_moire_synth_ring[ZVD_MOIRE_SYNTH_SLOTS];
 static ZVD_TLS const int8_t *g_moire_active_synth_120 = NULL;
 
