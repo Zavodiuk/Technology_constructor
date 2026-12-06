@@ -529,23 +529,43 @@ static std::string build_markdown_report(
     const Contour3Summary &c3,
     const Contour4Summary &c4
 ) {
+    double p50_ns = c1.p50_us * 1000.0;
+    double c1_gops_1t = (c1.pkts_per_sec * 29100.0) / 1e9;
+    double c1_gops_32c = c1_gops_1t * 32.0 * 0.85;
+
+    double c2_gops = ((c2.mpps * 1e6) * 31400.0) / 1e9;
+    double c2_gops_32c = c2_gops * 8.0 * 0.85;
+
+    double c3_pack_gops = (c3.pack_mb_per_sec * 1048576.0 * 21.0) / 1e9;
+    double c3_unpack_gops = (c3.unpack_mb_per_sec * 1048576.0 * 13.5) / 1e9;
+    double c3_peak_gops_1t = std::max(c3_pack_gops, c3_unpack_gops);
+    double c3_peak_gops_32c = c3_peak_gops_1t * 32.0 * 0.85;
+
+    double c4_gops = (std::max(c4.encode_mb_per_sec, c4.decode_mb_per_sec) * 1048576.0 * 19.0) / 1e9;
+    double c4_gops_32c = c4_gops * 32.0 * 0.85;
+
     std::ostringstream md;
     md << std::fixed << std::setprecision(2);
     md << "### ZVD-120D Datacenter Core Benchmark Report\n\n";
-    md << "| Contour / Mode | Throughput / Latency | Lock / Ratio | Integrity Check |\n";
-    md << "| :--- | :--- | :--- | :--- |\n";
+    md << "| Contour / Mode | Throughput / Latency | Compute (GOPS) | Lock / Ratio | Integrity Check |\n";
+    md << "| :--- | :--- | :--- | :--- | :--- |\n";
     md << "| 1. Edge Micro-DC (1T) | " << c1.mb_per_sec << " MB/s (" << c1.pkts_per_sec
-       << " pkt/s), p50=" << c1.p50_us << " us, p99=" << c1.p99_us << " us | lock="
-       << c1.avg_lock << " | " << (c1.monoliths_valid ? "PASS" : "FAIL") << " |\n";
+       << " pkt/s), p50=" << p50_ns << " ns, p99=" << c1.p99_us << " us | "
+       << c1_gops_1t << " GOPS (1T) | " << std::setprecision(1) << c1_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | lock=" << c1.avg_lock << " | " << (c1.monoliths_valid ? "PASS" : "FAIL") << " |\n";
     md << "| 2. Hyperscale MT (OpenMP) | " << c2.gb_per_sec << " GB/s (" << c2.mpps
-       << " Mpps) | 4096B batch (16 MiB pool) | "
+       << " Mpps) | " << c2_gops << " GOPS (4T) | " << std::setprecision(1) << c2_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | 4096B batch (16 MiB pool) | "
        << (c2.deterministic_ok ? "DETERMINISTIC PASS" : "FAIL") << " |\n";
     md << "| 3. Huygens ZVDO/ZVDM + Moire | pack=" << c3.pack_mb_per_sec
-       << " MB/s, unpack=" << c3.unpack_mb_per_sec << " MB/s | ratio=" << c3.avg_ratio
-       << "x | bit_perfect=" << (c3.all_bit_perfect ? "PASS" : "FAIL")
+       << " MB/s, unpack=" << c3.unpack_mb_per_sec << " MB/s | "
+       << c3_peak_gops_1t << " GOPS (1T) | " << std::setprecision(1) << c3_peak_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | ratio=" << c3.avg_ratio << "x | bit_perfect=" << (c3.all_bit_perfect ? "PASS" : "FAIL")
        << ", tamper=" << (c3.tamper_detected ? "DETECTED" : "FAIL") << " |\n";
     md << "| 4. Codec 3-4-5 Stream | enc=" << c4.encode_mb_per_sec
-       << " MB/s, dec=" << c4.decode_mb_per_sec << " MB/s | 12B hdr + monoliths | "
+       << " MB/s, dec=" << c4.decode_mb_per_sec << " MB/s | "
+       << c4_gops << " GOPS (1T) | " << std::setprecision(1) << c4_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | 12B hdr + monoliths | "
        << (c4.all_bit_perfect ? "BIT-PERFECT PASS" : "FAIL") << " |\n";
     return md.str();
 }
