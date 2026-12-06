@@ -1339,7 +1339,7 @@ static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bo
         p[perm[1]] = src[1];
         p[perm[2]] = src[2];
         p[perm[3]] = src[3];
-        p[4] = src[4];
+        p[perm[4]] = src[4];
     }
 }
 
