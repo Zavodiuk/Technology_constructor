@@ -1434,369 +1434,484 @@ void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const cha
  * END OF SUBSECTION 3A1
  * ===================================================================== */
 /* =====================================================================
- * SUBSECTION 3A2: 120D MOIRE SPN PIPE & CODEC 3-4-5 STREAM
+ * SUBSECTION 3A2: 64-BIT LUKASIEWICZ-GODEL-ZAVODUK WAVE PIPELINE & CODEC 3-4-5
  * ===================================================================== */
 
 static inline uint64_t zvd_rotl64(uint64_t x, unsigned int r) {
     r &= 63U;
-    if (r == 0U) return x;
-    return (x << r) | (x >> (64U - r));
+    return (r == 0U) ? x : ((x << r) | (x >> (64U - r)));
 }
 
+static inline uint64_t zvd_rotr64(uint64_t x, unsigned int r) {
+    r &= 63U;
+    return (r == 0U) ? x : ((x >> r) | (x << (64U - r)));
+}
+
+/* Exact modular inverse of any odd 64-bit integer in Z / 2^64 Z via Newton's method */
 static inline uint64_t zvd_inv_mod2_64(uint64_t odd_val) {
-    uint64_t inv = odd_val | 1ULL;
-    for (int step = 0; step < 6; step++) {
-        inv = inv * (2ULL - (odd_val * inv));
+    uint64_t x = odd_val | 1ULL;
+    for (int iter = 0; iter < 6; iter++) {
+        x = x * (2ULL - (odd_val * x));
     }
-    return inv;
+    return x;
 }
 
 static inline uint64_t zvd_load_u64_le(const uint8_t * restrict p) {
     uint64_t v = 0ULL;
-    memcpy(&v, p, sizeof(uint64_t));
+    memcpy(&v, p, 8U);
     return v;
 }
 
 static inline void zvd_store_u64_le(uint8_t * restrict p, uint64_t v) {
-    memcpy(p, &v, sizeof(uint64_t));
+    memcpy(p, &v, 8U);
 }
 
-static void zvd_moire_build_row_keys(
-    const uint8_t * restrict mul_base,
-    const uint8_t * restrict xor_base,
-    size_t pipe_cap,
-    uint8_t pipe_salt,
-    uint64_t * restrict k_even,
-    uint64_t * restrict k_odd,
-    uint64_t * restrict inv_k_even,
-    uint64_t * restrict inv_k_odd,
-    uint64_t * restrict acc_l_init,
-    uint64_t * restrict acc_r_init
-) {
-    uint64_t ke = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)pipe_salt * 0x0101010101010101ULL);
-    uint64_t ko = 0xBF58476D1CE4E5B9ULL ^ ((uint64_t)pipe_salt * 0x1010101010101010ULL);
-    uint64_t al = 0xD6E8FEB86659FD93ULL ^ ((uint64_t)pipe_salt * 0x0102040810204080ULL);
-    uint64_t ar = 0xA5A3564E27F8862DULL ^ ((uint64_t)pipe_salt * 0x8040201008040201ULL);
+typedef struct {
+    uint64_t k_even;
+    uint64_t k_odd;
+    uint64_t inv_k_even;
+    uint64_t inv_k_odd;
+    uint64_t acc_l_init;
+    uint64_t acc_r_init;
+    uint64_t wave_step_l;
+    uint64_t wave_step_r;
+} ZVD_Wave64Schedule;
 
-    size_t limit = (pipe_cap < (size_t)ZVD_MOIRE_PIPE_BYTES) ? pipe_cap : (size_t)ZVD_MOIRE_PIPE_BYTES;
-    for (size_t i = 0U; i < limit; i++) {
-        uint64_t m = (uint64_t)mul_base[i];
-        uint64_t x = (uint64_t)(xor_base[i] ^ pipe_salt);
-        if ((i & 1U) == 0U) {
-            ke = zvd_rotl64(ke ^ (x + (m << 8)), 7U) * 0x94D049BB133111EBULL;
-            al ^= (x * 0x0101010101010101ULL) ^ zvd_rotl64(m * 0x101010101010101ULL, (unsigned int)((i * 3U) & 63U));
+static void zvd_build_wave64_schedule(
+    const int8_t * restrict synth,
+    uint64_t p_hash,
+    size_t block_index,
+    uint8_t pipe_salt,
+    ZVD_Wave64Schedule * restrict out_sched
+) {
+    uint64_t acc_e = 0x9E3779B97F4A7C15ULL ^ p_hash ^ ((uint64_t)block_index * 0xBF58476D1CE4E5B9ULL);
+    uint64_t acc_o = 0x94D049BB133111EBULL ^ zvd_rotl64(p_hash, 17U) ^ ((uint64_t)pipe_salt * 0xD6E8FEB86659FD93ULL);
+    uint64_t mix_l = acc_e;
+    uint64_t mix_r = acc_o;
+
+    /* Single pass over all 120 synthesis dimensions with zero modulo operations */
+    for (int i = 0; i < ZVD_DIM_120; i++) {
+        uint64_t sv = (uint64_t)((int32_t)synth[i] + 3);
+        acc_e = (acc_e * 1315423911ULL) ^ zvd_rotl64(sv + (uint64_t)i * 3ULL + 150ULL, (unsigned int)((i * 7) & 63));
+        acc_o = (acc_o * 2654435761ULL) ^ zvd_rotl64(sv + (uint64_t)i * 5ULL + 120ULL, (unsigned int)((i * 11) & 63));
+        mix_l += acc_e ^ zvd_rotr64(acc_o, 13U);
+        mix_r ^= acc_o + zvd_rotl64(acc_e, 29U);
+    }
+
+    uint64_t k_even = (acc_e << 1) | 1ULL;
+    uint64_t k_odd = (acc_o << 1) | 1ULL;
+    if (k_even == k_odd) {
+        k_odd ^= 0x100ULL;
+    }
+
+    out_sched->k_even = k_even;
+    out_sched->k_odd = k_odd;
+    out_sched->inv_k_even = zvd_inv_mod2_64(k_even);
+    out_sched->inv_k_odd = zvd_inv_mod2_64(k_odd);
+    out_sched->acc_l_init = mix_l;
+    out_sched->acc_r_init = mix_r;
+    out_sched->wave_step_l = zvd_rotl64(k_even ^ mix_l, 17U) | 1ULL;
+    out_sched->wave_step_r = zvd_rotl64(k_odd ^ mix_r, 31U) | 1ULL;
+}
+
+static inline void zvd_wave64_encrypt_row(
+    uint64_t * restrict l_io,
+    uint64_t * restrict r_io,
+    uint64_t * restrict acc_l,
+    uint64_t * restrict acc_r,
+    const ZVD_Wave64Schedule * restrict sched
+) {
+    uint64_t al = *acc_l + sched->wave_step_l;
+    uint64_t ar = *acc_r ^ sched->wave_step_r;
+
+    uint64_t l = zvd_rotl64(*l_io ^ al, 17U) * sched->k_even;
+    uint64_t r = zvd_rotl64(*r_io ^ ar, 31U) * sched->k_odd;
+
+    l ^= zvd_rotl64(r, 23U);
+    r ^= zvd_rotl64(l, 41U);
+
+    *l_io = l;
+    *r_io = r;
+    *acc_l = al ^ zvd_rotl64(l, 7U);
+    *acc_r = ar + zvd_rotr64(r, 11U);
+}
+
+static inline void zvd_wave64_decrypt_row(
+    uint64_t * restrict l_io,
+    uint64_t * restrict r_io,
+    uint64_t * restrict acc_l,
+    uint64_t * restrict acc_r,
+    const ZVD_Wave64Schedule * restrict sched
+) {
+    uint64_t al = *acc_l + sched->wave_step_l;
+    uint64_t ar = *acc_r ^ sched->wave_step_r;
+
+    uint64_t l = *l_io;
+    uint64_t r = *r_io;
+
+    *acc_l = al ^ zvd_rotl64(l, 7U);
+    *acc_r = ar + zvd_rotr64(r, 11U);
+
+    r ^= zvd_rotl64(l, 41U);
+    l ^= zvd_rotl64(r, 23U);
+
+    *l_io = zvd_rotr64(l * sched->inv_k_even, 17U) ^ al;
+    *r_io = zvd_rotr64(r * sched->inv_k_odd, 31U) ^ ar;
+}
+
+static void zvd_wave64_tail_crypt_decrypt(
+    uint8_t * restrict tail_ptr,
+    size_t tail_len,
+    uint64_t acc_l,
+    uint64_t acc_r,
+    bool encrypt
+) {
+    if (!tail_ptr || tail_len == 0U) return;
+
+    uint64_t ks = acc_l ^ zvd_rotl64(acc_r, 19U);
+    for (size_t k = 0U; k < tail_len; k++) {
+        uint8_t stream_byte = (uint8_t)((ks >> ((k & 7U) * 8U)) & 0xFFU);
+        uint8_t add_term = (uint8_t)((stream_byte + (uint8_t)((k * 29U) + 7U)) & 0xFFU);
+
+        if (encrypt) {
+            uint8_t v = (uint8_t)((tail_ptr[k] + add_term) & 0xFFU);
+            v ^= stream_byte;
+            tail_ptr[k] = v;
         } else {
-            ko = zvd_rotl64(ko ^ (x + (m << 16)), 11U) * 0x2545F4914F6CDD1DULL;
-            ar ^= (x * 0x0101010101010101ULL) ^ zvd_rotl64(m * 0x101010101010101ULL, (unsigned int)((i * 5U) & 63U));
+            uint8_t v = (uint8_t)(tail_ptr[k] ^ stream_byte);
+            tail_ptr[k] = (uint8_t)((v - add_term) & 0xFFU);
+        }
+
+        if ((k & 7U) == 7U) {
+            ks = zvd_rotl64(ks + 0x9E3779B97F4A7C15ULL, 13U);
         }
     }
-
-    ke |= 1ULL;
-    ko |= 1ULL;
-
-    *k_even = ke;
-    *k_odd = ko;
-    *inv_k_even = zvd_inv_mod2_64(ke);
-    *inv_k_odd = zvd_inv_mod2_64(ko);
-    *acc_l_init = al;
-    *acc_r_init = ar;
 }
 
-void zvd_120d_moire_crypt_buffer(uint8_t *buffer, size_t len, const char *passphrase, size_t block_index, bool encrypt) {
-    if (!buffer || len == 0 || !passphrase) return;
+static void zvd_moire_crypt_chunk_internal(
+    uint8_t * restrict chunk,
+    size_t chunk_len,
+    uint64_t p_hash,
+    const char *passphrase,
+    size_t block_index,
+    size_t abs_chunk_offset,
+    uint8_t pipe_salt,
+    bool encrypt
+) {
+    if (!chunk || chunk_len == 0U) return;
+
     zvd_ensure_luts();
-    zvd_ensure_s5_perm_table();
-
-    uint64_t p_hash = zvd_moire_get_pass_hash(passphrase);
     zvd_moire_ensure_synth_cache(p_hash, passphrase, block_index);
-    const int8_t * restrict synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+    const int8_t *synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
 
-    size_t pipe_cap = (len < (size_t)ZVD_MOIRE_PIPE_BYTES) ? len : (size_t)ZVD_MOIRE_PIPE_BYTES;
-    alignas(64) uint8_t mul_base[ZVD_MOIRE_PIPE_BYTES];
-    alignas(64) uint8_t inv_base[ZVD_MOIRE_PIPE_BYTES];
-    alignas(64) uint8_t xor_base[ZVD_MOIRE_PIPE_BYTES];
+    ZVD_Wave64Schedule sched;
+    zvd_build_wave64_schedule(synth, p_hash, block_index, pipe_salt, &sched);
 
-    for (size_t i = 0U; i < pipe_cap; i++) {
-        uint8_t m = 1U, im = 1U, xm = 0U;
-        zvd_moire_step_params(synth, i, 0U, true, !encrypt, &m, &im, &xm);
-        mul_base[i] = m;
-        inv_base[i] = im;
-        xor_base[i] = xm;
+    uint8_t step_mul = 1U;
+    uint8_t step_inv = 1U;
+    uint8_t step_xor = 0U;
+    zvd_moire_step_params(synth, abs_chunk_offset, pipe_salt, true, true, &step_mul, &step_inv, &step_xor);
+
+    uint64_t step_mix = ((uint64_t)step_mul << 16) ^ ((uint64_t)step_inv << 8) ^ (uint64_t)step_xor;
+    uint64_t row_seed = sched.acc_l_init ^
+                        ((uint64_t)abs_chunk_offset * 0xBF58476D1CE4E5B9ULL) ^
+                        ((uint64_t)pipe_salt * 0x94D049BB133111EBULL) ^
+                        step_mix;
+    uint64_t acc_l = row_seed;
+    uint64_t acc_r = sched.acc_r_init ^ zvd_rotl64(row_seed, 23U);
+
+    size_t full_rows = chunk_len / 16U;
+    size_t rem = chunk_len % 16U;
+    const size_t edge_seg_len = 15U; /* Three S5 pentads (3 * 5 = 15 bytes) */
+
+    if (encrypt) {
+        if (chunk_len >= edge_seg_len) {
+            zvd_factorial_s5_permute_chunk(chunk, edge_seg_len, p_hash, block_index, abs_chunk_offset, false);
+            if (chunk_len >= edge_seg_len * 2U) {
+                size_t tail_off = chunk_len - edge_seg_len;
+                zvd_factorial_s5_permute_chunk(chunk + tail_off, edge_seg_len, p_hash, block_index, abs_chunk_offset + tail_off, false);
+            }
+        }
+
+        /* Forward wave pass with x2-row (32-byte) unrolling */
+        size_t r = 0U;
+        for (; r + 1U < full_rows; r += 2U) {
+            uint8_t *p0 = chunk + (r * 16U);
+            uint8_t *p1 = p0 + 16U;
+
+            uint64_t l0 = zvd_load_u64_le(p0);
+            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
+            zvd_wave64_encrypt_row(&l0, &r0, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p0, l0);
+            zvd_store_u64_le(p0 + 8U, r0);
+
+            uint64_t l1 = zvd_load_u64_le(p1);
+            uint64_t r1 = zvd_load_u64_le(p1 + 8U);
+            zvd_wave64_encrypt_row(&l1, &r1, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p1, l1);
+            zvd_store_u64_le(p1 + 8U, r1);
+        }
+        for (; r < full_rows; r++) {
+            uint8_t *p0 = chunk + (r * 16U);
+            uint64_t l0 = zvd_load_u64_le(p0);
+            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
+            zvd_wave64_encrypt_row(&l0, &r0, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p0, l0);
+            zvd_store_u64_le(p0 + 8U, r0);
+        }
+
+        if (rem > 0U) {
+            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, acc_l, acc_r, true);
+        }
+
+        /* Reverse diffusion feedback pass across rows so 1-bit edits propagate forward and backward */
+        if (full_rows > 0U) {
+            uint64_t fb_l = sched.acc_r_init ^ acc_l;
+            uint64_t fb_r = sched.acc_l_init ^ acc_r;
+            for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
+                uint8_t *row_p = chunk + ((idx_rev - 1U) * 16U);
+                uint64_t wl = zvd_load_u64_le(row_p);
+                uint64_t wr = zvd_load_u64_le(row_p + 8U);
+
+                wl ^= fb_l;
+                wr ^= fb_r;
+                zvd_store_u64_le(row_p, wl);
+                zvd_store_u64_le(row_p + 8U, wr);
+
+                fb_l = zvd_rotl64(fb_l + wl, 13U) ^ sched.k_even;
+                fb_r = zvd_rotr64(fb_r ^ wr, 19U) + sched.k_odd;
+            }
+        }
+    } else {
+        /* Recompute final forward accumulator state and undo reverse diffusion pass */
+        uint64_t final_acc_l = acc_l;
+        uint64_t final_acc_r = acc_r;
+        for (size_t r = 0U; r < full_rows; r++) {
+            uint8_t *p0 = chunk + (r * 16U);
+            uint64_t l0 = zvd_load_u64_le(p0);
+            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
+            uint64_t al = final_acc_l + sched.wave_step_l;
+            uint64_t ar = final_acc_r ^ sched.wave_step_r;
+            final_acc_l = al ^ zvd_rotl64(l0, 7U);
+            final_acc_r = ar + zvd_rotr64(r0, 11U);
+        }
+
+        if (full_rows > 0U) {
+            uint64_t fb_l = sched.acc_r_init ^ final_acc_l;
+            uint64_t fb_r = sched.acc_l_init ^ final_acc_r;
+            for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
+                uint8_t *row_p = chunk + ((idx_rev - 1U) * 16U);
+                uint64_t wl = zvd_load_u64_le(row_p);
+                uint64_t wr = zvd_load_u64_le(row_p + 8U);
+
+                wl ^= fb_l;
+                wr ^= fb_r;
+                zvd_store_u64_le(row_p, wl);
+                zvd_store_u64_le(row_p + 8U, wr);
+
+                fb_l = zvd_rotl64(fb_l + wl, 13U) ^ sched.k_even;
+                fb_r = zvd_rotr64(fb_r ^ wr, 19U) + sched.k_odd;
+            }
+        }
+
+        if (rem > 0U) {
+            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, final_acc_l, final_acc_r, false);
+        }
+
+        /* Inverse forward wave pass with x2-row (32-byte) unrolling */
+        size_t r = 0U;
+        for (; r + 1U < full_rows; r += 2U) {
+            uint8_t *p0 = chunk + (r * 16U);
+            uint8_t *p1 = p0 + 16U;
+
+            uint64_t l0 = zvd_load_u64_le(p0);
+            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
+            zvd_wave64_decrypt_row(&l0, &r0, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p0, l0);
+            zvd_store_u64_le(p0 + 8U, r0);
+
+            uint64_t l1 = zvd_load_u64_le(p1);
+            uint64_t r1 = zvd_load_u64_le(p1 + 8U);
+            zvd_wave64_decrypt_row(&l1, &r1, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p1, l1);
+            zvd_store_u64_le(p1 + 8U, r1);
+        }
+        for (; r < full_rows; r++) {
+            uint8_t *p0 = chunk + (r * 16U);
+            uint64_t l0 = zvd_load_u64_le(p0);
+            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
+            zvd_wave64_decrypt_row(&l0, &r0, &acc_l, &acc_r, &sched);
+            zvd_store_u64_le(p0, l0);
+            zvd_store_u64_le(p0 + 8U, r0);
+        }
+
+        if (chunk_len >= edge_seg_len) {
+            if (chunk_len >= edge_seg_len * 2U) {
+                size_t tail_off = chunk_len - edge_seg_len;
+                zvd_factorial_s5_permute_chunk(chunk + tail_off, edge_seg_len, p_hash, block_index, abs_chunk_offset + tail_off, true);
+            }
+            zvd_factorial_s5_permute_chunk(chunk, edge_seg_len, p_hash, block_index, abs_chunk_offset, true);
+        }
     }
+}
 
-    size_t pos = 0U;
-    size_t pipe_index = 0U;
+void zvd_120d_moire_crypt_buffer(
+    uint8_t * restrict buf,
+    size_t len,
+    const char *passphrase,
+    size_t block_index,
+    bool encrypt
+) {
+    if (!buf || len == 0U) return;
 
-    while (pos < len) {
-        size_t chunk_len = len - pos;
+    zvd_ensure_luts();
+    const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
+    uint64_t p_hash = zvd_moire_get_pass_hash(key);
+    zvd_moire_ensure_synth_cache(p_hash, key, block_index);
+
+    size_t offset = 0U;
+    while (offset < len) {
+        size_t chunk_len = len - offset;
         if (chunk_len > (size_t)ZVD_MOIRE_PIPE_BYTES) {
             chunk_len = (size_t)ZVD_MOIRE_PIPE_BYTES;
         }
-
-        uint8_t pipe_salt = (uint8_t)(pipe_index * 131U);
-        uint8_t * restrict dst = buffer + pos;
-        size_t full_rows = chunk_len / ZVD_MOIRE_NUM_LANES;
-        size_t rem = chunk_len % ZVD_MOIRE_NUM_LANES;
-        size_t full_bytes = full_rows * ZVD_MOIRE_NUM_LANES;
-
-        uint64_t k_even = 1ULL, k_odd = 1ULL;
-        uint64_t inv_k_even = 1ULL, inv_k_odd = 1ULL;
-        uint64_t acc_l_init = 0ULL, acc_r_init = 0ULL;
-        zvd_moire_build_row_keys(
-            mul_base, xor_base, chunk_len, pipe_salt,
-            &k_even, &k_odd, &inv_k_even, &inv_k_odd,
-            &acc_l_init, &acc_r_init
+        zvd_moire_crypt_chunk_internal(
+            buf + offset,
+            chunk_len,
+            p_hash,
+            key,
+            block_index,
+            offset,
+            (uint8_t)((block_index ^ (offset >> 12)) & 0xFFU),
+            encrypt
         );
+        offset += chunk_len;
+    }
+}
+/* =====================================================================
+ * CODEC 3-4-5 KEYED STREAM ENCODE / DECODE
+ * ===================================================================== */
 
-        if (encrypt) {
-            size_t u_idx = 0U;
-            size_t u_end = chunk_len & ~(size_t)3U;
-#if defined(__GNUC__)
-#pragma GCC ivdep
-#endif
-            for (; u_idx < u_end; u_idx += 4U) {
-                dst[u_idx + 0U] = ZVD_POLY345_SBOX[dst[u_idx + 0U]];
-                dst[u_idx + 1U] = ZVD_POLY345_SBOX[dst[u_idx + 1U]];
-                dst[u_idx + 2U] = ZVD_POLY345_SBOX[dst[u_idx + 2U]];
-                dst[u_idx + 3U] = ZVD_POLY345_SBOX[dst[u_idx + 3U]];
-            }
-            for (; u_idx < chunk_len; u_idx++) {
-                dst[u_idx] = ZVD_POLY345_SBOX[dst[u_idx]];
-            }
+ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
+    const uint8_t * restrict data,
+    size_t len,
+    const char *passphrase,
+    size_t * restrict out_count
+) {
+    if (out_count) *out_count = 0U;
+    if (!data || len == 0U || !out_count) return NULL;
 
-            uint64_t acc_l = acc_l_init;
-            uint64_t acc_r = acc_r_init;
+    zvd_ensure_luts();
+    const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
 
-            for (size_t row = 0U; row < full_rows; row++) {
-                uint8_t * restrict rp = dst + (row * ZVD_MOIRE_NUM_LANES);
-                uint64_t L = zvd_load_u64_le(rp);
-                uint64_t R = zvd_load_u64_le(rp + 8U);
+    const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
+    size_t num_monos = (len + payload_per_mono - 1U) / payload_per_mono;
+    if (num_monos == 0U) num_monos = 1U;
 
-                L = (zvd_rotl64(L ^ acc_l, 17U)) * k_even;
-                R = (zvd_rotl64(R ^ acc_r, 31U)) * k_odd;
-                L ^= zvd_rotl64(R, 23U);
-                R ^= zvd_rotl64(L, 41U);
+    ZVD_Monolith334 *monos = (ZVD_Monolith334 *)calloc(num_monos, sizeof(ZVD_Monolith334));
+    if (!monos) return NULL;
 
-                zvd_store_u64_le(rp, L);
-                zvd_store_u64_le(rp + 8U, R);
+    uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+    for (size_t m = 0U; m < num_monos; m++) {
+        memset(raw_cube, 0, sizeof(raw_cube));
+        size_t src_off = m * payload_per_mono;
+        size_t chunk_sz = len - src_off;
+        if (chunk_sz > payload_per_mono) chunk_sz = payload_per_mono;
 
-                acc_l = zvd_rotl64(acc_l + L, 13U) ^ R;
-                acc_r = zvd_rotl64(acc_r + R, 19U) ^ L;
-            }
+        uint64_t len64 = (uint64_t)len;
+        memcpy(raw_cube + 0U, &len64, 8U);
+        memcpy(raw_cube + 8U, "ZVD3", 4U);
+        memcpy(raw_cube + 12U, data + src_off, chunk_sz);
 
-            uint8_t tail_acc = (uint8_t)((acc_l ^ acc_r) & 0xFFU);
-            for (size_t lane = 0U; lane < rem; lane++) {
-                size_t idx = full_bytes + lane;
-                uint8_t x_mask = (uint8_t)(xor_base[idx] ^ pipe_salt);
-                uint8_t v = (uint8_t)(((uint8_t)(dst[idx] * mul_base[idx]) ^ x_mask) ^ tail_acc);
-                v = ZVD_POLY345_SBOX[v];
-                dst[idx] = v;
-                tail_acc = (uint8_t)(v ^ (uint8_t)(lane + 1U));
-            }
+        zvd_120d_moire_crypt_buffer(raw_cube, (size_t)ZVD_MONOLITH_SIZE, key, m, true);
 
-            uint64_t rev_l = zvd_rotl64(acc_r_init ^ ((uint64_t)rem * 0x0101010101010101ULL), 29U);
-            uint64_t rev_r = zvd_rotl64(acc_l_init ^ ((uint64_t)rem * 0x1111111111111111ULL), 37U);
+        memcpy(monos[m].face_packed, raw_cube, (size_t)ZVD_LAYER_BYTES);
+        memcpy(monos[m].vertex_packed, raw_cube + (size_t)ZVD_LAYER_BYTES, (size_t)ZVD_LAYER_BYTES);
+    }
 
-            for (size_t row = full_rows; row > 0U; row--) {
-                uint8_t * restrict rp = dst + ((row - 1U) * ZVD_MOIRE_NUM_LANES);
-                uint64_t L = zvd_load_u64_le(rp);
-                uint64_t R = zvd_load_u64_le(rp + 8U);
+    *out_count = num_monos;
+    return monos;
+}
 
-                R ^= zvd_rotl64(L, 41U);
-                L ^= zvd_rotl64(R, 23U);
-                L = (zvd_rotl64(L ^ rev_l, 31U)) * k_odd;
-                R = (zvd_rotl64(R ^ rev_r, 17U)) * k_even;
+uint8_t *zvd_codec345_decode_stream_keyed(
+    const ZVD_Monolith334 * restrict monoliths,
+    size_t count,
+    const char *passphrase,
+    size_t * restrict out_len,
+    bool * restrict out_bit_perfect
+) {
+    if (out_len) *out_len = 0U;
+    if (out_bit_perfect) *out_bit_perfect = false;
+    if (!monoliths || count == 0U || !out_len) return NULL;
 
-                zvd_store_u64_le(rp, L);
-                zvd_store_u64_le(rp + 8U, R);
+    zvd_ensure_luts();
+    const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
 
-                rev_l = zvd_rotl64(rev_l + R, 11U) ^ L;
-                rev_r = zvd_rotl64(rev_r + L, 27U) ^ R;
-            }
+    const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
+    size_t max_cap = count * payload_per_mono;
+    uint8_t *out_buf = (uint8_t *)malloc(max_cap > 0U ? max_cap : 1U);
+    if (!out_buf) return NULL;
 
-            zvd_factorial_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, false);
-        } else {
-            zvd_factorial_s5_permute_chunk(dst, chunk_len, p_hash, block_index, pos, true);
+    uint64_t expected_total = 0ULL;
+    size_t written = 0U;
+    bool all_ok = true;
+    uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
 
-            uint64_t rev_l = zvd_rotl64(acc_r_init ^ ((uint64_t)rem * 0x0101010101010101ULL), 29U);
-            uint64_t rev_r = zvd_rotl64(acc_l_init ^ ((uint64_t)rem * 0x1111111111111111ULL), 37U);
+    for (size_t m = 0U; m < count; m++) {
+        memcpy(raw_cube, monoliths[m].face_packed, (size_t)ZVD_LAYER_BYTES);
+        memcpy(raw_cube + (size_t)ZVD_LAYER_BYTES, monoliths[m].vertex_packed, (size_t)ZVD_LAYER_BYTES);
 
-            for (size_t row = full_rows; row > 0U; row--) {
-                uint8_t * restrict rp = dst + ((row - 1U) * ZVD_MOIRE_NUM_LANES);
-                uint64_t L = zvd_load_u64_le(rp);
-                uint64_t R = zvd_load_u64_le(rp + 8U);
+        zvd_120d_moire_crypt_buffer(raw_cube, (size_t)ZVD_MONOLITH_SIZE, key, m, false);
 
-                uint64_t next_rev_l = zvd_rotl64(rev_l + R, 11U) ^ L;
-                uint64_t next_rev_r = zvd_rotl64(rev_r + L, 27U) ^ R;
-
-                R = (zvd_rotl64(R * inv_k_even, 64U - 17U)) ^ rev_r;
-                L = (zvd_rotl64(L * inv_k_odd, 64U - 31U)) ^ rev_l;
-                L ^= zvd_rotl64(R, 23U);
-                R ^= zvd_rotl64(L, 41U);
-
-                zvd_store_u64_le(rp, L);
-                zvd_store_u64_le(rp + 8U, R);
-
-                rev_l = next_rev_l;
-                rev_r = next_rev_r;
-            }
-
-            uint64_t acc_l = acc_l_init;
-            uint64_t acc_r = acc_r_init;
-
-            for (size_t row = 0U; row < full_rows; row++) {
-                uint8_t * restrict rp = dst + (row * ZVD_MOIRE_NUM_LANES);
-                uint64_t L_in = zvd_load_u64_le(rp);
-                uint64_t R_in = zvd_load_u64_le(rp + 8U);
-
-                uint64_t L = L_in;
-                uint64_t R = R_in;
-                R ^= zvd_rotl64(L, 41U);
-                L ^= zvd_rotl64(R, 23U);
-                uint64_t orig_L = (zvd_rotl64(L * inv_k_even, 64U - 17U)) ^ acc_l;
-                uint64_t orig_R = (zvd_rotl64(R * inv_k_odd, 64U - 31U)) ^ acc_r;
-
-                zvd_store_u64_le(rp, orig_L);
-                zvd_store_u64_le(rp + 8U, orig_R);
-
-                acc_l = zvd_rotl64(acc_l + L_in, 13U) ^ R_in;
-                acc_r = zvd_rotl64(acc_r + R_in, 19U) ^ L_in;
-            }
-
-            uint8_t tail_acc = (uint8_t)((acc_l ^ acc_r) & 0xFFU);
-            for (size_t lane = 0U; lane < rem; lane++) {
-                size_t idx = full_bytes + lane;
-                uint8_t v = dst[idx];
-                uint8_t next_tail = (uint8_t)(v ^ (uint8_t)(lane + 1U));
-                uint8_t u = ZVD_POLY345_INV_SBOX[v];
-                uint8_t x_mask = (uint8_t)(xor_base[idx] ^ pipe_salt);
-                uint8_t pre_sbox = (uint8_t)(((u ^ tail_acc) ^ x_mask) * inv_base[idx]);
-                dst[idx] = pre_sbox;
-                tail_acc = next_tail;
-            }
-
-            size_t u_idx = 0U;
-            size_t u_end = chunk_len & ~(size_t)3U;
-#if defined(__GNUC__)
-#pragma GCC ivdep
-#endif
-            for (; u_idx < u_end; u_idx += 4U) {
-                dst[u_idx + 0U] = ZVD_POLY345_INV_SBOX[dst[u_idx + 0U]];
-                dst[u_idx + 1U] = ZVD_POLY345_INV_SBOX[dst[u_idx + 1U]];
-                dst[u_idx + 2U] = ZVD_POLY345_INV_SBOX[dst[u_idx + 2U]];
-                dst[u_idx + 3U] = ZVD_POLY345_INV_SBOX[dst[u_idx + 3U]];
-            }
-            for (; u_idx < chunk_len; u_idx++) {
-                dst[u_idx] = ZVD_POLY345_INV_SBOX[dst[u_idx]];
-            }
+        if (memcmp(raw_cube + 8U, "ZVD3", 4U) != 0) {
+            all_ok = false;
+            break;
         }
 
-        pos += chunk_len;
-        pipe_index++;
-    }
-}
+        uint64_t hdr_len64 = 0ULL;
+        memcpy(&hdr_len64, raw_cube + 0U, 8U);
+        if (m == 0U) {
+            expected_total = hdr_len64;
+            if (expected_total == 0ULL || expected_total > (uint64_t)max_cap) {
+                all_ok = false;
+                break;
+            }
+        } else if (hdr_len64 != expected_total) {
+            all_ok = false;
+            break;
+        }
 
-ZVD_Monolith334* zvd_codec345_encode_stream_keyed(
-    const uint8_t *payload,
-    size_t payload_len,
-    const char *passphrase,
-    size_t *out_num_monoliths
-) {
-    if (!out_num_monoliths) return NULL;
-    if (payload_len > 0U && !payload) return NULL;
-    if ((uint64_t)payload_len > UINT64_MAX - 12ULL) return NULL;
-
-    const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : "ZVD-CODEC-345";
-    uint64_t len64 = (uint64_t)payload_len;
-    size_t header_len = 12U;
-    size_t total_stream_len = header_len + payload_len;
-    if (total_stream_len > SIZE_MAX - (size_t)ZVD_MONOLITH_SIZE + 1U) return NULL;
-
-    size_t num_cubes = (total_stream_len + (size_t)ZVD_MONOLITH_SIZE - 1U) / (size_t)ZVD_MONOLITH_SIZE;
-    if (num_cubes == 0U || num_cubes > SIZE_MAX / sizeof(ZVD_Monolith334)) return NULL;
-
-    ZVD_Monolith334 *monoliths = (ZVD_Monolith334 *)calloc(num_cubes, sizeof(ZVD_Monolith334));
-    if (!monoliths) return NULL;
-
-    uint8_t *raw_cubes = (uint8_t *)monoliths;
-    memcpy(raw_cubes, &len64, 8);
-    memcpy(raw_cubes + 8, "data", 4);
-    if (payload_len > 0U) {
-        memcpy(raw_cubes + 12, payload, payload_len);
+        size_t rem_needed = (size_t)expected_total - written;
+        size_t take = (rem_needed < payload_per_mono) ? rem_needed : payload_per_mono;
+        memcpy(out_buf + written, raw_cube + 12U, take);
+        written += take;
     }
 
-    for (size_t i = 0; i < num_cubes; i++) {
-        zvd_120d_moire_crypt_buffer((uint8_t *)&monoliths[i], ZVD_MONOLITH_SIZE, key, i, true);
-    }
-
-    *out_num_monoliths = num_cubes;
-    return monoliths;
-}
-
-uint8_t* zvd_codec345_decode_stream_keyed(
-    const ZVD_Monolith334 *monoliths,
-    size_t num_monoliths,
-    const char *passphrase,
-    size_t *out_payload_len,
-    bool *out_bit_perfect
-) {
-    if (!monoliths || num_monoliths == 0 || !out_payload_len) return NULL;
-
-    if (num_monoliths > SIZE_MAX / ZVD_MONOLITH_SIZE) {
-        if (out_bit_perfect) *out_bit_perfect = false;
+    if (!all_ok || written != (size_t)expected_total) {
+        free(out_buf);
         return NULL;
     }
 
-    const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : "ZVD-CODEC-345";
-    size_t total_stream_len = num_monoliths * ZVD_MONOLITH_SIZE;
-    uint8_t *full_stream = (uint8_t *)malloc(total_stream_len);
-    if (!full_stream) return NULL;
-
-    for (size_t i = 0; i < num_monoliths; i++) {
-        ZVD_Monolith334 block = monoliths[i];
-        zvd_120d_moire_crypt_buffer((uint8_t*)&block, ZVD_MONOLITH_SIZE, key, i, false);
-        memcpy(full_stream + (i * ZVD_MONOLITH_SIZE), &block, ZVD_MONOLITH_SIZE);
-    }
-
-    if (total_stream_len < 12 || memcmp(full_stream + 8, "data", 4) != 0) {
-        free(full_stream);
-        if (out_bit_perfect) *out_bit_perfect = false;
-        return NULL;
-    }
-
-    uint64_t orig_len = 0;
-    memcpy(&orig_len, full_stream, 8);
-
-    if (orig_len > (uint64_t)(total_stream_len - 12) || orig_len > (uint64_t)SIZE_MAX) {
-        free(full_stream);
-        if (out_bit_perfect) *out_bit_perfect = false;
-        return NULL;
-    }
-
-    size_t alloc_sz = (orig_len > 0ULL) ? (size_t)orig_len : 1U;
-    uint8_t *payload = (uint8_t *)malloc(alloc_sz);
-    if (!payload) {
-        free(full_stream);
-        return NULL;
-    }
-    if (orig_len > 0ULL) {
-        memcpy(payload, full_stream + 12, (size_t)orig_len);
-    } else {
-        payload[0] = 0U;
-    }
-    free(full_stream);
-
-    *out_payload_len = (size_t)orig_len;
+    *out_len = written;
     if (out_bit_perfect) *out_bit_perfect = true;
-    return payload;
+    return out_buf;
 }
 
-ZVD_Monolith334* zvd_codec345_encode_stream(const uint8_t *payload, size_t payload_len, size_t *out_num_monoliths) {
-    return zvd_codec345_encode_stream_keyed(payload, payload_len, NULL, out_num_monoliths);
+ZVD_Monolith334 *zvd_codec345_encode_stream(
+    const uint8_t * restrict data,
+    size_t len,
+    size_t * restrict out_count
+) {
+    return zvd_codec345_encode_stream_keyed(data, len, ZVD_DEFAULT_MASTER_KEY, out_count);
 }
 
-uint8_t* zvd_codec345_decode_stream(const ZVD_Monolith334 *monoliths, size_t num_monoliths, size_t *out_payload_len, bool *out_bit_perfect) {
-    return zvd_codec345_decode_stream_keyed(monoliths, num_monoliths, NULL, out_payload_len, out_bit_perfect);
+uint8_t *zvd_codec345_decode_stream(
+    const ZVD_Monolith334 * restrict monoliths,
+    size_t count,
+    size_t * restrict out_len,
+    bool * restrict out_bit_perfect
+) {
+    return zvd_codec345_decode_stream_keyed(monoliths, count, ZVD_DEFAULT_MASTER_KEY, out_len, out_bit_perfect);
 }
 
 /* =====================================================================
