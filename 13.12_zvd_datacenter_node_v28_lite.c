@@ -523,23 +523,20 @@ uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len) {
 }
 
 /* Formulaic Q16 fixed-point Shannon entropy using degree-3 minimax approximation
- * for x * log2(1 / x) on [0, 1] with zero heap allocation. */
+ * for x * log2(1 / x) on [0, 1] evaluated via Horner's rule with zero heap allocation. */
 static inline int64_t zvd_q16_x_log2_inv_x(uint32_t p_q16) {
     if (p_q16 == 0U || p_q16 >= 65536U) {
         return 0LL;
     }
-    /* Cubic minimax approximation on t = p / 65536 in Q16:
-     * f(t) = t * log2(1/t) ~ c1*t + c2*t^2 + c3*t^3 */
     const int64_t c1_q16 = 236851LL;  /* ~3.6143 */
     const int64_t c2_q16 = -298189LL; /* ~-4.5500 */
     const int64_t c3_q16 = 61338LL;   /* ~0.9357 */
 
     int64_t t = (int64_t)p_q16;
-    int64_t t2 = (t * t) >> 16;
-    int64_t t3 = (t2 * t) >> 16;
-
-    int64_t acc = (c1_q16 * t) + (c2_q16 * t2) + (c3_q16 * t3);
-    int64_t val_q16 = acc >> 16;
+    /* Degree-3 polynomial via Horner's rule: t * (c1 + t * (c2 + t * c3)) */
+    int64_t h2 = c2_q16 + ((c3_q16 * t) >> 16);
+    int64_t h1 = c1_q16 + ((h2 * t) >> 16);
+    int64_t val_q16 = (h1 * t) >> 16;
     return (val_q16 > 0LL) ? val_q16 : 0LL;
 }
 
@@ -552,13 +549,19 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
     uint64_t counts3[256] = {0};
 
     size_t i = 0U;
-    size_t unroll_end = len & ~(size_t)3U;
+    size_t word_end = len & ~(size_t)7U;
 
-    for (; i < unroll_end; i += 4U) {
-        counts0[data[i]]++;
-        counts1[data[i + 1U]]++;
-        counts2[data[i + 2U]]++;
-        counts3[data[i + 3U]]++;
+    for (; i < word_end; i += 8U) {
+        uint64_t w = 0ULL;
+        memcpy(&w, data + i, 8U);
+        counts0[(w >> 0) & 0xFFU]++;
+        counts1[(w >> 8) & 0xFFU]++;
+        counts2[(w >> 16) & 0xFFU]++;
+        counts3[(w >> 24) & 0xFFU]++;
+        counts0[(w >> 32) & 0xFFU]++;
+        counts1[(w >> 40) & 0xFFU]++;
+        counts2[(w >> 48) & 0xFFU]++;
+        counts3[(w >> 56) & 0xFFU]++;
     }
 
     uint64_t counts[256] = {0};
@@ -569,11 +572,14 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
         counts[data[i]]++;
     }
 
+    bool use_mul_scale = ((uint64_t)len <= (1ULL << 47));
+    uint64_t inv_len_q48 = use_mul_scale ? ((1ULL << 48) / (uint64_t)len) : 0ULL;
+
     int64_t sum_q16 = 0LL;
     for (int b = 0; b < 256; b++) {
         uint64_t c = counts[b];
         if (c > 0ULL) {
-            uint64_t scaled = (c << 16) / (uint64_t)len;
+            uint64_t scaled = use_mul_scale ? ((c * inv_len_q48) >> 32) : ((c << 16) / (uint64_t)len);
             uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
             sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
         }
