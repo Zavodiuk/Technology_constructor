@@ -893,9 +893,9 @@ void zvd_pack_layer_lukasiewicz(const int8_t * restrict layer_500, uint8_t * res
 
     for (int b = 0; b < ZVD_LAYER_BYTES; b++) {
         int base_idx = b * 3;
-        int d0 = (base_idx + 0 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 0]) + 2) : 2;
-        int d1 = (base_idx + 1 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 1]) + 2) : 2;
-        int d2 = (base_idx + 2 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 2]) + 2) : 2;
+        int d0 = (base_idx + 0 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 0]) + 2) : 0;
+        int d1 = (base_idx + 1 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 1]) + 2) : 0;
+        int d2 = (base_idx + 2 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 2]) + 2) : 0;
 
         unsigned int code = ((unsigned int)d2 * 25U) + ((unsigned int)d1 * 5U) + (unsigned int)d0;
         out_167[b] = (uint8_t)(code & 0xFFU);
