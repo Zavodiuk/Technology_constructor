@@ -757,6 +757,7 @@ static Contour5Summary run_contour5_spherical_router(const CorpusSet &cs) {
             if (sc.sector_id >= ZVD_SPHERE_SECTORS || sc.shell_id >= ZVD_SPHERE_SHELLS ||
                 sc.gl_invariant != pkt.gl_invariant) {
                 res.packet_synergy_ok = false;
+                continue 
             }
             seen_sectors[sc.sector_id] = true;
             if (sc.sector_id < ZVD_SPHERE_HEMISPHERE_SECTORS) {
