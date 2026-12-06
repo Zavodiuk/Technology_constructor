@@ -846,3 +846,113 @@ static Contour5Summary run_contour5_spherical_router(const CorpusSet &cs) {
     g_volatile_sink ^= sink;
     return res;
 }
+static std::string build_markdown_report(
+    const Contour1Summary &c1,
+    const Contour2Summary &c2,
+    const Contour3Summary &c3,
+    const Contour4Summary &c4,
+    const Contour5Summary &c5
+) {
+    const double p50_ns = c1.p50_us * 1000.0;
+    const double c1_gops_1t = (c1.pkts_per_sec * 29100.0) / 1e9;
+    const double c1_gops_32c = c1_gops_1t * 32.0 * 0.85;
+
+    const double c2_gops = ((c2.mpps * 1e6) * 31400.0) / 1e9;
+    const double c2_gops_32c = c2_gops * 8.0 * 0.85;
+
+    const double c3_pack_gops = (c3.pack_mb_per_sec * 1048576.0 * 21.0) / 1e9;
+    const double c3_unpack_gops = (c3.unpack_mb_per_sec * 1048576.0 * 13.5) / 1e9;
+    const double c3_peak_gops_1t = std::max(c3_pack_gops, c3_unpack_gops);
+    const double c3_peak_gops_32c = c3_peak_gops_1t * 32.0 * 0.85;
+
+    const double c4_gops = (std::max(c4.encode_mb_per_sec, c4.decode_mb_per_sec) * 1048576.0 * 19.0) / 1e9;
+    const double c4_gops_32c = c4_gops * 32.0 * 0.85;
+
+    const double fast_1t_ops = (c5.fast_120d_p50_ns > 0.0) ? (1e9 / c5.fast_120d_p50_ns) : 0.0;
+    const double fast_1t_gops = (fast_1t_ops * 6800.0) / 1e9;
+    const double fast_mt_gops = ((c5.fast_120d_mt_mpps * 1e6) * 6800.0) / 1e9;
+    const double fast_32c_gbps = c5.fast_120d_mt_gb_per_sec * 8.0;
+
+    const double c5_gops = ((c5.mt_mpps * 1e6) * 18500.0) / 1e9;
+    const double c5_gops_32c = c5_gops * 8.0 * 0.85;
+
+    const bool c5_topo_ok = c5.graph_regular_3_ok && c5.graph_symmetric_ok &&
+                            c5.graph_connected_ok && c5.antipodal_ok;
+    const bool c5_all_ok = c5_topo_ok && c5.mt_deterministic_ok && c5.packet_synergy_ok;
+
+    std::ostringstream md;
+    md << std::fixed << std::setprecision(2);
+    md << "### ZVD-120D Datacenter Core Benchmark Report\n\n";
+    md << "| Contour / Mode | Throughput / Latency | Compute (GOPS) | Lock / Ratio / Topology | Integrity Check |\n";
+    md << "| :--- | :--- | :--- | :--- | :--- |\n";
+    md << "| 1. Edge Micro-DC (1T) | " << c1.mb_per_sec << " MB/s (" << c1.pkts_per_sec
+       << " pkt/s), p50=" << p50_ns << " ns, p99=" << c1.p99_us << " us | "
+       << c1_gops_1t << " GOPS (1T) | " << std::setprecision(1) << c1_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | lock=" << c1.avg_lock << " | " << (c1.monoliths_valid ? "PASS" : "FAIL") << " |\n";
+    md << "| 2. Hyperscale MT (OpenMP) | " << c2.gb_per_sec << " GB/s (" << c2.mpps
+       << " Mpps) | " << c2_gops << " GOPS (4T) | " << std::setprecision(1) << c2_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | 4096B batch (16 MiB pool) | "
+       << (c2.deterministic_ok ? "DETERMINISTIC PASS" : "FAIL") << " |\n";
+    md << "| 3. Huygens ZVDO/ZVDM + Moire | pack=" << c3.pack_mb_per_sec
+       << " MB/s, unpack=" << c3.unpack_mb_per_sec << " MB/s | "
+       << c3_peak_gops_1t << " GOPS (1T) | " << std::setprecision(1) << c3_peak_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | ratio=" << c3.avg_ratio << "x | bit_perfect=" << (c3.all_bit_perfect ? "PASS" : "FAIL")
+       << ", tamper=" << (c3.tamper_detected ? "DETECTED" : "FAIL") << " |\n";
+    md << "| 4. Codec 3-4-5 Stream | enc=" << c4.encode_mb_per_sec
+       << " MB/s, dec=" << c4.decode_mb_per_sec << " MB/s | "
+       << c4_gops << " GOPS (1T) | " << std::setprecision(1) << c4_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | 12B hdr + monoliths | "
+       << (c4.all_bit_perfect ? "BIT-PERFECT PASS" : "FAIL") << " |\n";
+    md << "| 5a. Geodesic Router 120D-Fast | 1T p50=" << c5.fast_120d_p50_ns << " ns, MT="
+       << c5.fast_120d_mt_gb_per_sec << " GB/s (" << c5.fast_120d_mt_mpps << " Mpps) | "
+       << fast_1t_gops << " GOPS (1T) | " << fast_mt_gops << " GOPS (MT) | "
+       << std::setprecision(1) << fast_32c_gbps << " GB/s (32C est)" << std::setprecision(2)
+       << " | 120D direct 3-4-5 (16 MiB pool) | "
+       << (c5.fast_120d_ok ? "120D FAST + MT PASS" : "FAIL") << " |\n";
+    md << "| 5b. Geodesic Router Monolith-V3 | MT=" << c5.mt_gb_per_sec << " GB/s (" << c5.mt_mpps
+       << " Mpps), 1T p50=" << c5.route_p50_ns << " ns, p99=" << c5.route_p99_ns << " ns | "
+       << c5_gops << " GOPS (MT) | " << std::setprecision(1) << c5_gops_32c << " GOPS (32C est)" << std::setprecision(2)
+       << " | fused_lock=" << c5.avg_fused_lock << ", syn=" << c5.synergy_mb_per_sec
+       << " MB/s, sec=" << c5.active_sectors << "/120 (C:" << c5.code_sector_hits
+       << "/D:" << c5.data_sector_hits << ") | "
+       << (c5_all_ok ? "C120 INVARIANTS + MT PASS" : "FAIL") << " |\n";
+    return md.str();
+}
+
+} // namespace
+
+int main() {
+    zvd_init_luts();
+    const CorpusSet cs = build_all_corpora();
+
+    const Contour1Summary c1 = run_contour1_edge_micro_dc(cs);
+    const Contour2Summary c2 = run_contour2_hyperscale_openmp(cs);
+    const Contour3Summary c3 = run_contour3_huygens_optics(cs);
+    const Contour4Summary c4 = run_contour4_codec345(cs);
+    const Contour5Summary c5 = run_contour5_spherical_router(cs);
+
+    const std::string report = build_markdown_report(c1, c2, c3, c4, c5);
+    std::cout << report;
+
+    const char *summary_path = std::getenv("GITHUB_STEP_SUMMARY");
+    if (summary_path && summary_path[0] != '\0') {
+        std::ofstream sum_file(summary_path, std::ios::app);
+        if (sum_file.good()) {
+            sum_file << report << "\n";
+        }
+    }
+
+    const bool c5_ok = c5.graph_regular_3_ok && c5.graph_symmetric_ok &&
+                       c5.graph_connected_ok && c5.antipodal_ok &&
+                       c5.mt_deterministic_ok && c5.packet_synergy_ok &&
+                       c5.fast_120d_ok;
+
+    const bool all_ok = c1.monoliths_valid &&
+                        c2.deterministic_ok &&
+                        c3.all_bit_perfect &&
+                        c3.tamper_detected &&
+                        c4.all_bit_perfect &&
+                        c5_ok;
+
+    return all_ok ? 0 : 1;
+}
