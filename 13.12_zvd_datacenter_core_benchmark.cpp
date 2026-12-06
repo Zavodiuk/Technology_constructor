@@ -18,9 +18,7 @@
 #define ZVD_NO_MAIN 1
 #endif
 
-extern "C" {
 #include "13.12_zvd_datacenter_node_v28_lite.c"
-}
 
 std::atomic<bool> g_zvd_global_shutdown{false};
 
