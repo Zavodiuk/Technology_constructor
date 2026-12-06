@@ -1085,6 +1085,28 @@ float zvd_enterprise_synthesis_120d(
     return (float)norm_energy;
 }
 
+static inline void zvd_project_face_branchless(
+    int32_t v_raw,
+    int32_t w_q15,
+    int32_t hyper_q8,
+    int32_t ellip_q8,
+    int8_t * restrict out_face,
+    int8_t * restrict out_vert
+) {
+    int32_t v = (int32_t)zvd_lukasiewicz_clamp((int)v_raw);
+    int32_t nz_mask = -(v != 0);
+
+    int32_t base_q8 = v << 8;
+    int32_t face_acc = base_q8 + ((hyper_q8 * w_q15) >> 15);
+    int32_t vert_acc = base_q8 - ((ellip_q8 * w_q15) >> 15);
+
+    int32_t face_q = (face_acc >= 0) ? ((face_acc + 128) >> 8) : ((face_acc - 128) >> 8);
+    int32_t vert_q = (vert_acc >= 0) ? ((vert_acc + 128) >> 8) : ((vert_acc - 128) >> 8);
+
+    *out_face = zvd_lukasiewicz_clamp((int)(face_q & nz_mask));
+    *out_vert = zvd_lukasiewicz_clamp((int)(vert_q & nz_mask));
+}
+
 void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCube120D * restrict out_cube) {
     if (!vec_120 || !out_cube) return;
     zvd_ensure_luts();
@@ -1096,41 +1118,40 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
         for (int y = 0; y < ZVD_CUBE; y++) {
             int32_t z_sq = 0;
             for (int z = 0; z < ZVD_CUBE; z++) {
-                if (cell >= ZVD_CELLS_PER_LAYER) {
-                    z_sq += (z << 1) + 1;
-                    continue;
-                }
+                if (cell <= (ZVD_CELLS_PER_LAYER - 4)) {
+                    /* Newton finite-difference polynomials in Q8 without multiplications or modulos */
+                    int32_t hyper_q8 = (x_sq - y_sq) << 4;
+                    int32_t x3 = (x_sq << 1) + x_sq;
+                    int32_t y4 = y_sq << 2;
+                    int32_t z5 = (z_sq << 2) + z_sq;
+                    int32_t ellip_q8 = (x3 + y4 + z5) << 3;
 
-                /* Newton finite-difference polynomials in Q8 without multiplications or modulos */
-                int32_t hyper_q8 = (x_sq - y_sq) << 4;
-                int32_t x3 = (x_sq << 1) + x_sq;
-                int32_t y4 = y_sq << 2;
-                int32_t z5 = (z_sq << 2) + z_sq;
-                int32_t ellip_q8 = (x3 + y4 + z5) << 3;
+                    /* Branchless 4-face unroll stepped by 4! = 24 under AVX2 SIMD */
+                    int idx0 = cell % ZVD_DIM_120;
+                    int idx1 = idx0 + ZVD_FACT_4;
+                    if (idx1 >= ZVD_DIM_120) idx1 -= ZVD_DIM_120;
+                    int idx2 = idx1 + ZVD_FACT_4;
+                    if (idx2 >= ZVD_DIM_120) idx2 -= ZVD_DIM_120;
+                    int idx3 = idx2 + ZVD_FACT_4;
+                    if (idx3 >= ZVD_DIM_120) idx3 -= ZVD_DIM_120;
 
-                int idx = cell % ZVD_DIM_120;
-                for (int f = 0; f < ZVD_N_FACES; f++) {
-                    if (cell >= ZVD_CELLS_PER_LAYER) break;
-                    int v = (int)zvd_lukasiewicz_clamp((int)vec_120[idx]);
-                    if (v == 0) {
-                        out_cube->face_data[cell] = 0;
-                        out_cube->vertex_data[cell] = 0;
-                    } else {
-                        int32_t w_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx];
-                        int32_t face_acc = (v * 256) + ((hyper_q8 * w_q15) >> 15);
-                        int32_t vert_acc = (v * 256) - ((ellip_q8 * w_q15) >> 15);
-
-                        int face_q = (face_acc >= 0) ? ((face_acc + 128) >> 8) : ((face_acc - 128) >> 8);
-                        int vert_q = (vert_acc >= 0) ? ((vert_acc + 128) >> 8) : ((vert_acc - 128) >> 8);
-
-                        out_cube->face_data[cell] = zvd_lukasiewicz_clamp(face_q);
-                        out_cube->vertex_data[cell] = zvd_lukasiewicz_clamp(vert_q);
-                    }
-                    cell++;
-                    idx += ZVD_FACT_4;
-                    if (idx >= ZVD_DIM_120) {
-                        idx -= ZVD_DIM_120;
-                    }
+                    zvd_project_face_branchless(
+                        (int32_t)vec_120[idx0], (int32_t)ZVD_ICOSA_WAVE_Q15[idx0],
+                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 0], &out_cube->vertex_data[cell + 0]
+                    );
+                    zvd_project_face_branchless(
+                        (int32_t)vec_120[idx1], (int32_t)ZVD_ICOSA_WAVE_Q15[idx1],
+                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 1], &out_cube->vertex_data[cell + 1]
+                    );
+                    zvd_project_face_branchless(
+                        (int32_t)vec_120[idx2], (int32_t)ZVD_ICOSA_WAVE_Q15[idx2],
+                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 2], &out_cube->vertex_data[cell + 2]
+                    );
+                    zvd_project_face_branchless(
+                        (int32_t)vec_120[idx3], (int32_t)ZVD_ICOSA_WAVE_Q15[idx3],
+                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 3], &out_cube->vertex_data[cell + 3]
+                    );
+                    cell += 4;
                 }
 
                 z_sq += (z << 1) + 1;
