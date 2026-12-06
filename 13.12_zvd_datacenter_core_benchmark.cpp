@@ -23,9 +23,7 @@
 #define ZVD_NO_MAIN 1
 #endif
 
-extern "C" {
 #include "13.12_zvd_datacenter_node_v28_lite.c"
-}
 
 #include "13.12_zvd_spherical_router_v32.hpp"
 
