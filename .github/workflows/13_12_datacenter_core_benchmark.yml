@@ -81,6 +81,7 @@ jobs:
           } | tee -a zvd_core_bench.log >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
       - name: Upload benchmark logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zvd-120d-datacenter-benchmark-logs
