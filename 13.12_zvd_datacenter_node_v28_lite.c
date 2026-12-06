@@ -1434,7 +1434,7 @@ void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const cha
  * END OF SUBSECTION 3A1
  * ===================================================================== */
 /* =====================================================================
- * SUBSECTION 3A2: 64-BIT LUKASIEWICZ-GODEL-ZAVODUK WAVE PIPELINE & CODEC 3-4-5
+ * SUBSECTION 3A2: 64-BIT LUKASIEWICZ-GODEL-ZAVODUK WAVE PIPELINE
  * ===================================================================== */
 
 static inline uint64_t zvd_rotl64(uint64_t x, unsigned int r) {
@@ -1620,6 +1620,9 @@ static void zvd_moire_crypt_chunk_internal(
     uint64_t acc_l = row_seed;
     uint64_t acc_r = sched.acc_r_init ^ zvd_rotl64(row_seed, 23U);
 
+    uint64_t fb_l_init = sched.acc_r_init ^ row_seed;
+    uint64_t fb_r_init = sched.acc_l_init ^ zvd_rotl64(row_seed, 23U);
+
     size_t full_rows = chunk_len / 16U;
     size_t rem = chunk_len % 16U;
     const size_t edge_seg_len = 15U; /* Three S5 pentads (3 * 5 = 15 bytes) */
@@ -1666,8 +1669,8 @@ static void zvd_moire_crypt_chunk_internal(
 
         /* Reverse diffusion feedback pass across rows so 1-bit edits propagate forward and backward */
         if (full_rows > 0U) {
-            uint64_t fb_l = sched.acc_r_init ^ acc_l;
-            uint64_t fb_r = sched.acc_l_init ^ acc_r;
+            uint64_t fb_l = fb_l_init;
+            uint64_t fb_r = fb_r_init;
             for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
                 uint8_t *row_p = chunk + ((idx_rev - 1U) * 16U);
                 uint64_t wl = zvd_load_u64_le(row_p);
@@ -1683,22 +1686,10 @@ static void zvd_moire_crypt_chunk_internal(
             }
         }
     } else {
-        /* Recompute final forward accumulator state and undo reverse diffusion pass */
-        uint64_t final_acc_l = acc_l;
-        uint64_t final_acc_r = acc_r;
-        for (size_t r = 0U; r < full_rows; r++) {
-            uint8_t *p0 = chunk + (r * 16U);
-            uint64_t l0 = zvd_load_u64_le(p0);
-            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
-            uint64_t al = final_acc_l + sched.wave_step_l;
-            uint64_t ar = final_acc_r ^ sched.wave_step_r;
-            final_acc_l = al ^ zvd_rotl64(l0, 7U);
-            final_acc_r = ar + zvd_rotr64(r0, 11U);
-        }
-
+        /* Step 1: Undo reverse diffusion pass directly across full_rows */
         if (full_rows > 0U) {
-            uint64_t fb_l = sched.acc_r_init ^ final_acc_l;
-            uint64_t fb_r = sched.acc_l_init ^ final_acc_r;
+            uint64_t fb_l = fb_l_init;
+            uint64_t fb_r = fb_r_init;
             for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
                 uint8_t *row_p = chunk + ((idx_rev - 1U) * 16U);
                 uint64_t wl = zvd_load_u64_le(row_p);
@@ -1714,11 +1705,7 @@ static void zvd_moire_crypt_chunk_internal(
             }
         }
 
-        if (rem > 0U) {
-            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, final_acc_l, final_acc_r, false);
-        }
-
-        /* Inverse forward wave pass with x2-row (32-byte) unrolling */
+        /* Step 2: Inverse forward wave pass with x2-row (32-byte) unrolling */
         size_t r = 0U;
         for (; r + 1U < full_rows; r += 2U) {
             uint8_t *p0 = chunk + (r * 16U);
@@ -1745,6 +1732,12 @@ static void zvd_moire_crypt_chunk_internal(
             zvd_store_u64_le(p0 + 8U, r0);
         }
 
+        /* Step 3: Decrypt tail bytes using acc_l, acc_r */
+        if (rem > 0U) {
+            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, acc_l, acc_r, false);
+        }
+
+        /* Step 4: Undo edge 15-byte Lehmer S5 permutations */
         if (chunk_len >= edge_seg_len) {
             if (chunk_len >= edge_seg_len * 2U) {
                 size_t tail_off = chunk_len - edge_seg_len;
