@@ -543,45 +543,81 @@ static inline int64_t zvd_q16_x_log2_inv_x(uint32_t p_q16) {
 double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
     if (!data || len == 0U) return 0.0;
 
-    uint64_t counts0[256] = {0};
-    uint64_t counts1[256] = {0};
-    uint64_t counts2[256] = {0};
-    uint64_t counts3[256] = {0};
-
-    size_t i = 0U;
-    size_t word_end = len & ~(size_t)7U;
-
-    for (; i < word_end; i += 8U) {
-        uint64_t w = 0ULL;
-        memcpy(&w, data + i, 8U);
-        counts0[(w >> 0) & 0xFFU]++;
-        counts1[(w >> 8) & 0xFFU]++;
-        counts2[(w >> 16) & 0xFFU]++;
-        counts3[(w >> 24) & 0xFFU]++;
-        counts0[(w >> 32) & 0xFFU]++;
-        counts1[(w >> 40) & 0xFFU]++;
-        counts2[(w >> 48) & 0xFFU]++;
-        counts3[(w >> 56) & 0xFFU]++;
-    }
-
-    uint64_t counts[256] = {0};
-    for (int b = 0; b < 256; b++) {
-        counts[b] = counts0[b] + counts1[b] + counts2[b] + counts3[b];
-    }
-    for (; i < len; i++) {
-        counts[data[i]]++;
-    }
-
-    bool use_mul_scale = ((uint64_t)len <= (1ULL << 47));
-    uint64_t inv_len_q48 = use_mul_scale ? ((1ULL << 48) / (uint64_t)len) : 0ULL;
-
     int64_t sum_q16 = 0LL;
-    for (int b = 0; b < 256; b++) {
-        uint64_t c = counts[b];
-        if (c > 0ULL) {
-            uint64_t scaled = use_mul_scale ? ((c * inv_len_q48) >> 32) : ((c << 16) / (uint64_t)len);
-            uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
-            sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
+
+    if (len <= 65535U) {
+        alignas(64) uint16_t counts16[256] = {0};
+
+        size_t i = 0U;
+        size_t word_end = len & ~(size_t)7U;
+
+        for (; i < word_end; i += 8U) {
+            uint64_t w = 0ULL;
+            memcpy(&w, data + i, 8U);
+            counts16[(w >> 0) & 0xFFU]++;
+            counts16[(w >> 8) & 0xFFU]++;
+            counts16[(w >> 16) & 0xFFU]++;
+            counts16[(w >> 24) & 0xFFU]++;
+            counts16[(w >> 32) & 0xFFU]++;
+            counts16[(w >> 40) & 0xFFU]++;
+            counts16[(w >> 48) & 0xFFU]++;
+            counts16[(w >> 56) & 0xFFU]++;
+        }
+
+        for (; i < len; i++) {
+            counts16[data[i]]++;
+        }
+
+        uint64_t inv_len_q48 = (1ULL << 48) / (uint64_t)len;
+
+        for (int b = 0; b < 256; b++) {
+            uint16_t c = counts16[b];
+            if (c != 0U) {
+                uint64_t scaled = ((uint64_t)c * inv_len_q48) >> 32;
+                uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
+                sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
+            }
+        }
+    } else {
+        uint64_t counts0[256] = {0};
+        uint64_t counts1[256] = {0};
+        uint64_t counts2[256] = {0};
+        uint64_t counts3[256] = {0};
+
+        size_t i = 0U;
+        size_t word_end = len & ~(size_t)7U;
+
+        for (; i < word_end; i += 8U) {
+            uint64_t w = 0ULL;
+            memcpy(&w, data + i, 8U);
+            counts0[(w >> 0) & 0xFFU]++;
+            counts1[(w >> 8) & 0xFFU]++;
+            counts2[(w >> 16) & 0xFFU]++;
+            counts3[(w >> 24) & 0xFFU]++;
+            counts0[(w >> 32) & 0xFFU]++;
+            counts1[(w >> 40) & 0xFFU]++;
+            counts2[(w >> 48) & 0xFFU]++;
+            counts3[(w >> 56) & 0xFFU]++;
+        }
+
+        uint64_t counts[256] = {0};
+        for (int b = 0; b < 256; b++) {
+            counts[b] = counts0[b] + counts1[b] + counts2[b] + counts3[b];
+        }
+        for (; i < len; i++) {
+            counts[data[i]]++;
+        }
+
+        bool use_mul_scale = ((uint64_t)len <= (1ULL << 47));
+        uint64_t inv_len_q48 = use_mul_scale ? ((1ULL << 48) / (uint64_t)len) : 0ULL;
+
+        for (int b = 0; b < 256; b++) {
+            uint64_t c = counts[b];
+            if (c > 0ULL) {
+                uint64_t scaled = use_mul_scale ? ((c * inv_len_q48) >> 32) : ((c << 16) / (uint64_t)len);
+                uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
+                sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
+            }
         }
     }
 
