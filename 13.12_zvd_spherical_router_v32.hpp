@@ -669,7 +669,6 @@ inline bool zvd_spherical_put_encoded_cell(
         shard_dir, data, len, master_key, mode, out_path, out_deduplicated
     );
 }
-#endif
 
 inline bool zvd_spherical_put_cell(
     const char* vault_dir,
@@ -682,7 +681,6 @@ inline bool zvd_spherical_put_cell(
     bool* out_deduplicated = nullptr,
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO
 ) noexcept {
-#if defined(ZVD_HAS_NESTED_STORAGE_CODEC) || defined(ZVD_HAS_NESTED_CODEC_V32)
     if (!vault_dir || !data || len == 0 || len > ZVD_MAX_MACRO_CELL_BYTES) return false;
 
     alignas(64) static thread_local MacroCellWorkspace probe_ws;
@@ -706,19 +704,8 @@ inline bool zvd_spherical_put_cell(
     );
     probe_ws.icosa_anchor_120.fill(0);
     return ok;
-#else
-    (void)vault_dir;
-    (void)data;
-    (void)len;
-    (void)master_key;
-    (void)mode;
-    (void)out_path;
-    (void)out_coord;
-    (void)out_deduplicated;
-    (void)domain;
-    return false;
-#endif
 }
+#endif
 
 inline void zvd_spherical_replication_peers(
     uint8_t sector_id,
@@ -735,6 +722,7 @@ inline void zvd_spherical_replication_peers(
 // =====================================================================
 // SECTION 5: RESONANCE-AWARE PETAL SEARCH & BATCH ROUTING
 // =====================================================================
+#if defined(ZVD_HAS_NESTED_STORAGE_CODEC) || defined(ZVD_HAS_NESTED_CODEC_V32)
 inline bool zvd_spherical_search_by_vector(
     const char* vault_dir,
     const ZVD_Monolith334& query_monolith,
@@ -745,7 +733,6 @@ inline bool zvd_spherical_search_by_vector(
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO,
     uint64_t expected_root_hash64 = 0ULL
 ) noexcept {
-#if defined(ZVD_HAS_NESTED_STORAGE_CODEC) || defined(ZVD_HAS_NESTED_CODEC_V32)
     if (!vault_dir || !out_best_path) return false;
 
     const ZvdSphericalCoord base = zvd_spherical_route_monolith_active(query_monolith, 0ULL, domain);
@@ -866,18 +853,8 @@ inline bool zvd_spherical_search_by_vector(
     return zvd_storage_search_by_vector(
         vault_dir, query_monolith, query_gl_inv, out_best_path, out_best_score, out_best_header
     );
-#else
-    (void)vault_dir;
-    (void)query_monolith;
-    (void)query_gl_inv;
-    (void)out_best_path;
-    (void)out_best_score;
-    (void)out_best_header;
-    (void)domain;
-    (void)expected_root_hash64;
-    return false;
-#endif
 }
+#endif
 
 inline size_t zvd_spherical_route_batch_mt(
     const ZVD_Monolith334* monos,
