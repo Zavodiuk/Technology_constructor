@@ -1624,14 +1624,15 @@ static void zvd_moire_crypt_chunk_internal(
     uint64_t fb_r_init = sched.acc_l_init ^ zvd_rotl64(row_seed, 23U);
 
     size_t full_rows = chunk_len / 16U;
-    size_t rem = chunk_len % 16U;
+    size_t body_aligned = full_rows * 16U;
+    size_t rem = chunk_len - body_aligned;
     const size_t edge_seg_len = 15U; /* Three S5 pentads (3 * 5 = 15 bytes) */
 
     if (encrypt) {
-        if (chunk_len >= edge_seg_len) {
+        if (body_aligned >= edge_seg_len) {
             zvd_factorial_s5_permute_chunk(chunk, edge_seg_len, p_hash, block_index, abs_chunk_offset, false);
-            if (chunk_len >= edge_seg_len * 2U) {
-                size_t tail_off = chunk_len - edge_seg_len;
+            if (body_aligned >= edge_seg_len * 2U) {
+                size_t tail_off = body_aligned - edge_seg_len;
                 zvd_factorial_s5_permute_chunk(chunk + tail_off, edge_seg_len, p_hash, block_index, abs_chunk_offset + tail_off, false);
             }
         }
@@ -1664,7 +1665,7 @@ static void zvd_moire_crypt_chunk_internal(
         }
 
         if (rem > 0U) {
-            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, acc_l, acc_r, true);
+            zvd_wave64_tail_crypt_decrypt(chunk + body_aligned, rem, acc_l, acc_r, true);
         }
 
         /* Reverse diffusion feedback pass across rows so 1-bit edits propagate forward and backward */
@@ -1686,22 +1687,22 @@ static void zvd_moire_crypt_chunk_internal(
             }
         }
     } else {
-        /* Step 1: Undo reverse diffusion pass directly across full_rows */
+        /* Step 1: Undo reverse diffusion pass directly across full_rows using pre-unmask wl_enc, wr_enc */
         if (full_rows > 0U) {
             uint64_t fb_l = fb_l_init;
             uint64_t fb_r = fb_r_init;
             for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
                 uint8_t *row_p = chunk + ((idx_rev - 1U) * 16U);
-                uint64_t wl = zvd_load_u64_le(row_p);
-                uint64_t wr = zvd_load_u64_le(row_p + 8U);
+                uint64_t wl_enc = zvd_load_u64_le(row_p);
+                uint64_t wr_enc = zvd_load_u64_le(row_p + 8U);
 
-                wl ^= fb_l;
-                wr ^= fb_r;
+                uint64_t wl = wl_enc ^ fb_l;
+                uint64_t wr = wr_enc ^ fb_r;
                 zvd_store_u64_le(row_p, wl);
                 zvd_store_u64_le(row_p + 8U, wr);
 
-                fb_l = zvd_rotl64(fb_l + wl, 13U) ^ sched.k_even;
-                fb_r = zvd_rotr64(fb_r ^ wr, 19U) + sched.k_odd;
+                fb_l = zvd_rotl64(fb_l + wl_enc, 13U) ^ sched.k_even;
+                fb_r = zvd_rotr64(fb_r ^ wr_enc, 19U) + sched.k_odd;
             }
         }
 
@@ -1734,13 +1735,13 @@ static void zvd_moire_crypt_chunk_internal(
 
         /* Step 3: Decrypt tail bytes using acc_l, acc_r */
         if (rem > 0U) {
-            zvd_wave64_tail_crypt_decrypt(chunk + (full_rows * 16U), rem, acc_l, acc_r, false);
+            zvd_wave64_tail_crypt_decrypt(chunk + body_aligned, rem, acc_l, acc_r, false);
         }
 
-        /* Step 4: Undo edge 15-byte Lehmer S5 permutations */
-        if (chunk_len >= edge_seg_len) {
-            if (chunk_len >= edge_seg_len * 2U) {
-                size_t tail_off = chunk_len - edge_seg_len;
+        /* Step 4: Undo edge 15-byte Lehmer S5 permutations within aligned rows */
+        if (body_aligned >= edge_seg_len) {
+            if (body_aligned >= edge_seg_len * 2U) {
+                size_t tail_off = body_aligned - edge_seg_len;
                 zvd_factorial_s5_permute_chunk(chunk + tail_off, edge_seg_len, p_hash, block_index, abs_chunk_offset + tail_off, true);
             }
             zvd_factorial_s5_permute_chunk(chunk, edge_seg_len, p_hash, block_index, abs_chunk_offset, true);
