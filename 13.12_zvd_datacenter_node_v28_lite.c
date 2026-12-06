@@ -446,14 +446,19 @@ void zvd_init_luts(void) {
         ZVD_POLY345_INV_SBOX[fx] = (uint8_t)x;
         seen[fx]++;
     }
+        bool sbox_bijective = true;
     for (int x = 0; x < 256; x++) {
         if (seen[x] != 1U) {
-            /* Deterministic fallback bijection guard */
+            sbox_bijective = false;
+            break;
+        }
+    }
+    if (!sbox_bijective) {
+        for (int x = 0; x < 256; x++) {
             ZVD_POLY345_SBOX[x] = (uint8_t)x;
             ZVD_POLY345_INV_SBOX[x] = (uint8_t)x;
         }
     }
-
     for (int code = 0; code < 256; code++) {
         zvd_unpack_base5_triplet((uint8_t)code, ZVD_UNPACK_BASE5_LUT[code]);
     }
@@ -919,8 +924,10 @@ bool zvd_inspect_monolith(const ZVD_Monolith334 *monolith, double *out_dual_asym
             return false;
         }
 
-        const int8_t *f_tri = ZVD_UNPACK_BASE5_LUT[f_code];
-        const int8_t *v_tri = ZVD_UNPACK_BASE5_LUT[v_code];
+        int8_t f_tri[3];
+        int8_t v_tri[3];
+        zvd_unpack_base5_triplet(f_code, f_tri);
+        zvd_unpack_base5_triplet(v_code, v_tri);
         int limit = (b == ZVD_LAYER_BYTES - 1) ? 2 : 3;
 
         for (int k = 0; k < limit; k++) {
@@ -933,7 +940,7 @@ bool zvd_inspect_monolith(const ZVD_Monolith334 *monolith, double *out_dual_asym
         }
     }
 
-    int64_t denom = face_energy + vertex_energy + 1LL;
+    int64_t denom = 2LL * (face_energy + vertex_energy + 1LL);
     double asym = (double)diff_sq_sum / (double)denom;
     if (asym < 0.0) asym = 0.0;
     if (asym > 1.0) asym = 1.0;
