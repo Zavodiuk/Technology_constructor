@@ -1779,29 +1779,6 @@ static constexpr uint16_t ZVD3_DISK_VERSION = 3u;
 static constexpr uint64_t ZVD3_MAX_DISK_FILE_BYTES =
     static_cast<uint64_t>(ZVD_MAX_MACRO_CELL_BYTES) + 262144ULL;
 
-struct MacroCellDiskHeader {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t topology_mode;
-    uint64_t raw_payload_bytes;
-    uint64_t packed_payload_bytes;
-    uint64_t active_cube_count;
-    uint64_t active_micro_count;
-    uint64_t cubes_offset;
-    uint64_t cubes_hash64;
-    uint64_t directory_offset;
-    uint64_t directory_hash64;
-    uint64_t payload_base_offset;
-    uint64_t root_hash64;
-    int8_t root_gl_invariant;
-    uint8_t router_sector_id;
-    uint8_t router_shell_id;
-    uint8_t router_petal5[5];
-    uint8_t icosa_anchor_120[ZVD_ICOSA_ANCHOR_BYTES];
-    ZVD_Monolith334 root_monolith;
-    uint64_t header_hash64;
-};
-
 namespace ZvdNestedCodecDetail {
 
 inline uint64_t compute_disk_header_hash64(const MacroCellDiskHeader& hdr) noexcept {
@@ -1972,7 +1949,7 @@ inline bool regular_file_exists_nonempty(const char* path) noexcept {
 
 } // namespace ZvdNestedCodecDetail
 
-inline bool zvd_storage_save_nested_cell(
+inline bool zvd_storage_put_nested_cell(
     const char* file_path,
     const MacroCellWorkspace& cell
 ) noexcept {
@@ -2035,7 +2012,7 @@ inline bool zvd_storage_save_nested_cell(
 #if defined(_WIN32)
     const int fd = ::_open(file_path, _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-    const int fd = ::open(file_path, O_CREAT | _O_RDWR | _O_TRUNC, 0644);
+    const int fd = ::open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
 #endif
     if (fd < 0) return false;
 
@@ -2102,7 +2079,7 @@ inline bool zvd_storage_put_encoded_workspace(
         return true;
     }
 
-    return zvd_storage_save_nested_cell(out_path, cell);
+    return zvd_storage_put_nested_cell(out_path, cell);
 }
 
 // === END OF SECTION 8 ===
