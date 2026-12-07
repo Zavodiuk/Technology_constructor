@@ -825,7 +825,9 @@ inline bool zvd_spherical_put_encoded_cell(
     bool* out_deduplicated = nullptr,
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO
 ) noexcept {
-    if (!vault_dir || !data || len == 0) return false;
+    if (!vault_dir || !data || len == 0 || !out_path) return false;
+    (void)master_key;
+    (void)mode;
 
     const ZvdSphericalCoord coord =
         zvd_spherical_route_monolith_active(ws.root_monolith, ws.root_hash64, domain);
@@ -834,8 +836,8 @@ inline bool zvd_spherical_put_encoded_cell(
     char shard_dir[512]{};
     if (!zvd_spherical_shard_dir(vault_dir, coord, shard_dir)) return false;
 
-    return zvd_storage_put_nested_cell(
-        shard_dir, data, len, master_key, mode, out_path, out_deduplicated
+    return zvd_storage_put_encoded_workspace(
+        shard_dir, ws, out_path, out_deduplicated
     );
 }
 
@@ -850,7 +852,7 @@ inline bool zvd_spherical_put_cell(
     bool* out_deduplicated = nullptr,
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO
 ) noexcept {
-    if (!vault_dir || !data || len == 0 || len > ZVD_MAX_MACRO_CELL_BYTES) return false;
+    if (!vault_dir || !data || len == 0 || len > ZVD_MAX_MACRO_CELL_BYTES || !out_path) return false;
 
     alignas(64) static thread_local MacroCellWorkspace probe_ws;
     if (!zvd_nested_encode_macro_cell(data, len, master_key, mode, probe_ws)) {
@@ -868,8 +870,8 @@ inline bool zvd_spherical_put_cell(
         return false;
     }
 
-    const bool ok = zvd_storage_put_nested_cell(
-        shard_dir, data, len, master_key, mode, out_path, out_deduplicated
+    const bool ok = zvd_storage_put_encoded_workspace(
+        shard_dir, probe_ws, out_path, out_deduplicated
     );
     probe_ws.icosa_anchor_120.fill(0);
     return ok;
@@ -887,7 +889,6 @@ inline void zvd_spherical_replication_peers(
     out_replica_sectors[0] = nb[0];
     out_replica_sectors[1] = static_cast<uint8_t>((s + ZVD_SPHERE_HEMISPHERE_SECTORS) % ZVD_SPHERE_SECTORS);
 }
-
 // =====================================================================
 // SECTION 5: RESONANCE-AWARE PETAL SEARCH & BATCH ROUTING
 // =====================================================================
