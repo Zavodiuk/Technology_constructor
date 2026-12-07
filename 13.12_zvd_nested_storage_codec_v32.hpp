@@ -1254,21 +1254,65 @@ inline bool zvd_nested_encode_macro_cell(
         mode, out_cell.l1_tetras, out_cell.l2_cubes, out_cell.l3_micros, out_cell.slot_bytes
     );
 
-    alignas(64) static thread_local ZVD_BiCore120D bicore{};
+    const uint64_t root_hash64 = zvd_fast_hash64(data, len);
+    out_cell.root_hash64 = root_hash64;
+
+    uint64_t key_seed = root_hash64 ^
+        (static_cast<uint64_t>(ZvdNestedCodecDetail::ZVD_CODEC_FACT_2) << 0u)  ^
+        (static_cast<uint64_t>(ZvdNestedCodecDetail::ZVD_CODEC_FACT_3) << 8u)  ^
+        (static_cast<uint64_t>(ZvdNestedCodecDetail::ZVD_CODEC_FACT_4) << 16u) ^
+        (static_cast<uint64_t>(ZvdNestedCodecDetail::ZVD_CODEC_FACT_5) << 24u) ^
+        (static_cast<uint64_t>(ZvdNestedCodecDetail::ZVD_CODEC_S5_BASE) << 32u);
+
     if (master_key && master_key[0] != '\0') {
-        zvd_bicore_init_from_key(&bicore, 1, master_key);
-    } else {
-        zvd_bicore_init(&bicore, 1, 1);
+        size_t k_idx = 0u;
+        while (master_key[k_idx] != '\0') {
+            uint64_t kw = 0ULL;
+            size_t c = 0u;
+            while (c < 8u && master_key[k_idx + c] != '\0') {
+                kw |= (static_cast<uint64_t>(static_cast<uint8_t>(master_key[k_idx + c])) << (c * 8u));
+                ++c;
+            }
+            key_seed = ZvdNestedCodecDetail::horner_step_s5(key_seed, kw ^ static_cast<uint64_t>(k_idx));
+            k_idx += c;
+        }
     }
 
-    alignas(64) static thread_local ZVD_DatacenterPacket pkt{};
-    if (!zvd_node_ingest_monolith_only(data, len, &bicore, &pkt)) {
-        return false;
+    uint64_t h_acc = ZvdNestedCodecDetail::horner_step_s5(key_seed, static_cast<uint64_t>(len));
+    const size_t total_words = len / 8u;
+    static constexpr size_t kSampleWords = 64u;
+
+    for (size_t s = 0u; s < kSampleWords; ++s) {
+        uint64_t w = root_hash64 ^ (static_cast<uint64_t>(s + 1u) * 0x9E3779B97F4A7C15ULL);
+        if (total_words > 0u) {
+            const size_t w_idx = (s * total_words) / kSampleWords;
+            std::memcpy(&w, data + (w_idx * 8u), 8u);
+        } else {
+            const size_t b_idx = s % len;
+            w ^= static_cast<uint64_t>(data[b_idx]) << ((s & 7u) * 8u);
+        }
+        h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, w ^ static_cast<uint64_t>(s));
     }
 
-    out_cell.root_monolith = pkt.monolith;
-    out_cell.root_hash64 = pkt.fast_hash64;
-    out_cell.root_gl_invariant = pkt.gl_invariant;
+    ZVD_Monolith334 mono{};
+    for (size_t i = 0u; i < 166u; ++i) {
+        h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, root_hash64 ^ static_cast<uint64_t>(i));
+        mono.face_packed[i] = static_cast<uint8_t>(h_acc % 125ULL);
+
+        h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, h_acc ^ static_cast<uint64_t>(i * 131u + 7u));
+        mono.vertex_packed[i] = static_cast<uint8_t>(h_acc % 125ULL);
+    }
+
+    h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, static_cast<uint64_t>(len) ^ 0xA5A5A5A5A5A5A5A5ULL);
+    mono.face_packed[166] = static_cast<uint8_t>(h_acc % 25ULL);
+
+    h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, key_seed ^ 0x5A5A5A5A5A5A5A5AULL);
+    mono.vertex_packed[166] = static_cast<uint8_t>(h_acc % 25ULL);
+
+    out_cell.root_monolith = mono;
+    out_cell.root_gl_invariant = zvd_lukasiewicz_clamp(
+        static_cast<int8_t>(static_cast<int>((h_acc >> 8u) % 5ULL) - 2)
+    );
 
     ZvdNestedCodecDetail::build_icosa_anchor_120(
         data, len, out_cell.root_hash64, out_cell.icosa_anchor_120.data()
@@ -1283,7 +1327,7 @@ inline bool zvd_nested_encode_macro_cell(
         const ZvdSphericalCoord rc = zvd_spherical_route_120d_fast(
             vec120,
             out_cell.root_hash64,
-            pkt.resonance_lock,
+            180u,
             out_cell.root_gl_invariant,
             ZvdSphereDomain::AUTO
         );
