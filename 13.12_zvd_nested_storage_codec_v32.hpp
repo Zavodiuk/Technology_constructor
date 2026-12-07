@@ -724,86 +724,194 @@ inline void pyth_345_transform_buffer(
 
 // === END OF SECTION 4 ===
 // =====================================================================
-// SECTION 5: COUPLED MICRO TAGS (14-SLOT GEOMETRY), ICOSA 32-ELEMENT ANCHOR & HEADER INTEGRITY
+// SECTION 5: COUPLED SLOT KEY, ICOSA-120 / CUBE-14 ANCHORS & MICRO TAG32
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
+
+namespace {
+
+inline void write_hex_u64(char* dst, uint64_t val) noexcept {
+    static constexpr char kHex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    for (size_t i = 0u; i < 16u; ++i) {
+        const size_t shift = (15u - i) * 4u;
+        dst[i] = kHex[static_cast<size_t>((val >> shift) & 0x0FULL)];
+    }
+}
+
+inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
+    static constexpr uint64_t kHornerAdd =
+        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
+    uint64_t s = state * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) + kHornerAdd + mix;
+    s ^= (s >> 27u);
+    return s;
+}
+
+} // namespace
 
 inline void build_coupled_slot_key(
     const char* master_key,
     ZvdCodecTopologyMode mode,
     uint16_t geo_id,
-    uint16_t slot_idx,
-    const int8_t vertices_p5[4],
+    uint16_t edge_mask,
+    const int8_t verts_p5[4],
     char out_key[128]
 ) noexcept {
-    static constexpr char kHex[16] = {
-        '0', '1', '2', '3', '4', '5', '6', '7',
-        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'
-    };
-
     if (!out_key) return;
     std::memset(out_key, 0, 128u);
 
-    int8_t v_local[4]{0, 0, 0, 0};
-    if (vertices_p5) {
-        for (size_t i = 0; i < 4u; ++i) {
-            v_local[i] = zvd_lukasiewicz_clamp(vertices_p5[i]);
+    uint64_t h0 =
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_2) << 0u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_3) << 8u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_4) << 16u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_5) << 24u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_S5_BASE) << 32u) ^
+        0xD6E8FEB86659FD93ULL;
+
+    uint64_t h1 =
+        (static_cast<uint64_t>(static_cast<uint8_t>(mode)) << 0u) |
+        (static_cast<uint64_t>(geo_id) << 8u) |
+        (static_cast<uint64_t>(edge_mask) << 24u);
+
+    if (verts_p5) {
+        uint64_t v_pack = 0ULL;
+        for (size_t i = 0u; i < 4u; ++i) {
+            const uint64_t u = static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[i]) + 2));
+            v_pack |= (u << (i * 8u));
+        }
+        for (size_t e = 0u; e < 6u; ++e) {
+            const uint8_t a = TETRA_EDGE_PAIRS[e][0];
+            const uint8_t b = TETRA_EDGE_PAIRS[e][1];
+            const uint64_t edge_mix =
+                (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[a]) + 2)) << 0u) |
+                (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[b]) + 2)) << 8u) |
+                (static_cast<uint64_t>(e) << 16u);
+            h0 = horner_step_s5(h0, edge_mix);
+        }
+        h1 ^= (v_pack << 40u);
+    }
+
+    if (master_key) {
+        size_t pos = 0u;
+        while (master_key[pos] != '\0') {
+            uint64_t word = 0ULL;
+            size_t chunk = 0u;
+            while (chunk < 8u && master_key[pos + chunk] != '\0') {
+                word |= (static_cast<uint64_t>(static_cast<uint8_t>(master_key[pos + chunk])) << (chunk * 8u));
+                ++chunk;
+            }
+            h0 = horner_step_s5(h0, word ^ static_cast<uint64_t>(pos));
+            h1 = horner_step_s5(h1, (word << 11u) | (word >> 53u));
+            pos += chunk;
         }
     }
 
-    uint32_t geo_345 = 0u;
-    if (slot_idx < ZVD_VERTEX_SLOTS_COUNT) {
-        const uint32_t vv = static_cast<uint32_t>(static_cast<int>(v_local[slot_idx]) + 2);
-        geo_345 = (vv << 2) + vv; // weight 5 on vertex slot 0..3
-    } else if (slot_idx < (ZVD_VERTEX_SLOTS_COUNT + ZVD_EDGE_SLOTS_COUNT)) {
-        const size_t e_idx = static_cast<size_t>(slot_idx - ZVD_VERTEX_SLOTS_COUNT);
-        const uint8_t idx_a = TETRA_EDGE_PAIRS[e_idx][0];
-        const uint8_t idx_b = TETRA_EDGE_PAIRS[e_idx][1];
-        const uint32_t va = static_cast<uint32_t>(static_cast<int>(v_local[idx_a]) + 2);
-        const uint32_t vb = static_cast<uint32_t>(static_cast<int>(v_local[idx_b]) + 2);
-        geo_345 = ((va << 1) + va) + (vb << 2); // 3*va + 4*vb on edge slot 4..9
-    } else if (slot_idx < ZVD_MICRO_SLOTS_COUNT) {
-        const size_t f_idx = static_cast<size_t>(slot_idx - (ZVD_VERTEX_SLOTS_COUNT + ZVD_EDGE_SLOTS_COUNT));
-        const uint8_t idx_a = ZVD_TETRA_FACE_TRIPLETS[f_idx][0];
-        const uint8_t idx_b = ZVD_TETRA_FACE_TRIPLETS[f_idx][1];
-        const uint8_t idx_c = ZVD_TETRA_FACE_TRIPLETS[f_idx][2];
-        const uint32_t va = static_cast<uint32_t>(static_cast<int>(v_local[idx_a]) + 2);
-        const uint32_t vb = static_cast<uint32_t>(static_cast<int>(v_local[idx_b]) + 2);
-        const uint32_t vc = static_cast<uint32_t>(static_cast<int>(v_local[idx_c]) + 2);
-        geo_345 = ((va << 1) + va) + (vb << 2) + ((vc << 2) + vc); // 3*va + 4*vb + 5*vc on face slot 10..13
+    h0 = horner_step_s5(h0, h1);
+    h1 = horner_step_s5(h1, h0);
+
+    out_key[0] = 'Z';
+    out_key[1] = 'V';
+    out_key[2] = 'D';
+    out_key[3] = 'K';
+    write_hex_u64(out_key + 4u, h0);
+    write_hex_u64(out_key + 20u, h1);
+    out_key[36] = '\0';
+}
+
+inline void build_icosa_anchor_120(
+    const uint8_t* data,
+    size_t len,
+    uint64_t root_hash64,
+    uint8_t out_icosa[ZVD_ICOSA_ANCHOR_BYTES]
+) noexcept {
+    if (!out_icosa) return;
+
+    uint64_t state = root_hash64 ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_2) << 0u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_3) << 8u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_4) << 16u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_5) << 24u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_S5_BASE) << 32u);
+
+    alignas(64) uint64_t words[15]{};
+    const size_t full_words = (data && len > 0u) ? (len / 8u) : 0u;
+
+    for (size_t j = 0u; j < 15u; ++j) {
+        uint64_t w = state ^ (static_cast<uint64_t>(j + 1u) * 0x9E3779B97F4A7C15ULL);
+        if (full_words > 0u) {
+            const size_t idx0 = (j * 7u) % full_words;
+            const size_t idx1 = (j * 13u + full_words / 2u) % full_words;
+            uint64_t d0 = 0ULL;
+            uint64_t d1 = 0ULL;
+            std::memcpy(&d0, data + idx0 * 8u, 8u);
+            std::memcpy(&d1, data + idx1 * 8u, 8u);
+            w ^= d0 ^ ((d1 << 17u) | (d1 >> 47u));
+        } else if (data && len > 0u) {
+            for (size_t b = 0u; b < len; ++b) {
+                w ^= (static_cast<uint64_t>(data[b]) << ((b & 7u) * 8u));
+            }
+        }
+        state = horner_step_s5(state, w ^ static_cast<uint64_t>(len));
+        words[j] = state ^ w;
     }
 
-    uint8_t key_material[24]{};
-    const size_t key_len = (master_key && master_key[0] != '\0') ? std::strlen(master_key) : 0u;
-    const uint64_t k_seed = static_cast<uint64_t>(ZVD_CODEC_FACT_5) * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE) + 125ULL;
-    const uint64_t k_hash = (key_len > 0u)
-        ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(master_key), key_len)
-        : (k_seed | (k_seed << 32));
+    std::memcpy(out_icosa, words, ZVD_ICOSA_ANCHOR_BYTES);
+}
 
-    const uint64_t meta_word =
-        (static_cast<uint64_t>(static_cast<uint8_t>(mode)) << 56) |
-        (static_cast<uint64_t>(geo_id) << 40) |
-        (static_cast<uint64_t>(slot_idx) << 24) |
-        (static_cast<uint64_t>(geo_345 & 0xFFFFu) << 8) |
-        static_cast<uint64_t>(static_cast<uint8_t>(v_local[0] + 2));
+inline void build_cube_anchor_14(
+    const uint8_t* cube_data,
+    size_t cube_len,
+    const uint8_t icosa_120[ZVD_ICOSA_ANCHOR_BYTES],
+    uint16_t cube_idx,
+    MacroCellDiskHeader& /*unused_tag*/
+) = delete;
 
-    std::memcpy(key_material + 0, &k_hash, sizeof(k_hash));
-    std::memcpy(key_material + 8, &meta_word, sizeof(meta_word));
-    for (size_t i = 0; i < 4u; ++i) {
-        key_material[16u + i] = static_cast<uint8_t>(v_local[i] + 2);
+inline void build_cube_anchor_14(
+    const uint8_t* cube_data,
+    size_t cube_len,
+    const uint8_t icosa_120[ZVD_ICOSA_ANCHOR_BYTES],
+    uint16_t cube_idx,
+    CubeLevel2Anchor& out_cube
+) noexcept {
+    uint64_t acc =
+        (static_cast<uint64_t>(cube_idx) << 0u) |
+        (static_cast<uint64_t>(cube_len) << 16u) |
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_5) << 48u) |
+        (static_cast<uint64_t>(ZVD_CODEC_S5_BASE) << 56u);
+
+    if (icosa_120) {
+        const size_t base = (static_cast<size_t>(cube_idx) * 8u) % (ZVD_ICOSA_ANCHOR_BYTES - 8u + 1u);
+        uint64_t iw = 0ULL;
+        std::memcpy(&iw, icosa_120 + base, 8u);
+        acc = horner_step_s5(acc, iw);
     }
-    std::memcpy(key_material + 20, &geo_345, sizeof(geo_345));
 
-    const uint64_t h0 = zvd_fast_hash64(key_material, 24u);
-    const uint64_t h1 = zvd_fast_hash64(key_material + 8, 16u) ^ (h0 * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE));
-
-    for (size_t i = 0; i < 16u; ++i) {
-        const unsigned shift = static_cast<unsigned>((15u - i) * 4u);
-        out_key[i] = kHex[(h0 >> shift) & 0xFu];
-        out_key[16u + i] = kHex[(h1 >> shift) & 0xFu];
+    if (cube_data && cube_len > 0u) {
+        size_t off = 0u;
+        while (off + 8u <= cube_len) {
+            uint64_t dw = 0ULL;
+            std::memcpy(&dw, cube_data + off, 8u);
+            acc = horner_step_s5(acc, dw);
+            off += 8u;
+        }
+        if (off < cube_len) {
+            uint64_t tail_w = 0ULL;
+            std::memcpy(&tail_w, cube_data + off, cube_len - off);
+            acc = horner_step_s5(acc, tail_w);
+        }
     }
-    out_key[32] = '\0';
+
+    const uint64_t acc2 = horner_step_s5(acc, acc ^ 0xBF58476D1CE4E5B9ULL);
+    alignas(8) uint8_t bytes16[16]{};
+    std::memcpy(bytes16 + 0u, &acc, 8u);
+    std::memcpy(bytes16 + 8u, &acc2, 8u);
+    std::memcpy(out_cube.data, bytes16, ZVD_CUBE_ANCHOR_BYTES);
 }
 
 inline uint32_t compute_coupled_micro_tag32(
@@ -813,153 +921,26 @@ inline uint32_t compute_coupled_micro_tag32(
     uint16_t raw_micro_bytes,
     uint32_t stored_len_and_flags,
     const CubeLevel2Anchor& cube_anchor,
-    const uint8_t* wire_blob,
+    const uint8_t* wire_data,
     size_t wire_len
 ) noexcept {
-    uint8_t blob[40]{};
-    std::memcpy(blob + 0, &geo_id, sizeof(geo_id));
-    std::memcpy(blob + 2, &vertex_base5_code, sizeof(vertex_base5_code));
-    std::memcpy(blob + 4, &slot_mask, sizeof(slot_mask));
-    std::memcpy(blob + 6, &raw_micro_bytes, sizeof(raw_micro_bytes));
-    std::memcpy(blob + 8, &stored_len_and_flags, sizeof(stored_len_and_flags));
-    std::memcpy(blob + 12, cube_anchor.data, ZVD_CUBE_ANCHOR_BYTES);
+    uint64_t h =
+        (static_cast<uint64_t>(geo_id) << 0u) |
+        (static_cast<uint64_t>(vertex_base5_code) << 16u) |
+        (static_cast<uint64_t>(slot_mask) << 32u) |
+        (static_cast<uint64_t>(raw_micro_bytes) << 48u);
+    h = horner_step_s5(h, static_cast<uint64_t>(stored_len_and_flags));
 
-    const uint64_t meta_h = zvd_fast_hash64(blob, 26u);
-    const uint64_t data_h = (wire_blob && wire_len > 0u)
-        ? zvd_fast_hash64(wire_blob, wire_len)
-        : (static_cast<uint64_t>(ZVD_CODEC_FACT_3) * static_cast<uint64_t>(ZVD_CODEC_FACT_4) * static_cast<uint64_t>(ZVD_CODEC_FACT_5));
-    const uint64_t mix = meta_h ^ (data_h * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE));
-    return static_cast<uint32_t>((mix ^ (mix >> 32)) & 0xFFFFFFFFu);
-}
+    uint64_t c_word = 0ULL;
+    std::memcpy(&c_word, cube_anchor.data, (ZVD_CUBE_ANCHOR_BYTES < 8u) ? ZVD_CUBE_ANCHOR_BYTES : 8u);
+    h = horner_step_s5(h, c_word);
 
-inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) noexcept {
-    MacroCellDiskHeader tmp = hdr;
-    tmp.header_hash64 = 0ULL;
-    tmp.cubes_hash64 = 0ULL;
-    tmp.directory_hash64 = 0ULL;
-    return zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&tmp), sizeof(MacroCellDiskHeader));
-}
-
-inline void build_icosa_anchor_120(
-    const uint8_t* input_data,
-    size_t input_len,
-    uint64_t root_hash64,
-    uint8_t out_icosa_120[ZVD_ICOSA_ANCHOR_BYTES]
-) noexcept {
-    if (!out_icosa_120) return;
-    zvd_ensure_luts();
-
-    uint64_t acc = root_hash64 ^ (static_cast<uint64_t>(ZVD_CODEC_FACT_5) * 125ULL);
-    if (input_data && input_len > 0u) {
-        acc ^= zvd_fast_hash64(input_data, input_len);
+    if (wire_data && wire_len > 0u) {
+        const uint64_t body_h = zvd_fast_hash64(wire_data, wire_len);
+        h = horner_step_s5(h, body_h);
     }
 
-    size_t data_pos = 0u;
-    for (size_t i = 0u; i < ZVD_ICOSA_ANCHOR_BYTES; ++i) {
-        const size_t elem_idx = (i * 7u) & 31u; // 32 icosahedral elements (20 faces + 12 vertices)
-        const bool is_face_elem = (elem_idx < ZVD_ICOSA_FACES);
-
-        uint8_t d_byte = static_cast<uint8_t>(i & 0xFFu);
-        if (input_data && input_len > 0u) {
-            d_byte = input_data[data_pos];
-            data_pos += 125u;
-            if (data_pos >= input_len) {
-                data_pos %= input_len;
-            }
-        }
-
-        int32_t geo_345 = 0;
-#if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        const uint8_t sec = is_face_elem
-            ? static_cast<uint8_t>((i * 23u) % 60u)
-            : static_cast<uint8_t>(60u + (((i * 37u) + 30u) % 60u));
-        const ZvdSphericalDetail::SphereNodeQ15 sn = ZvdSphericalDetail::zvd_c120_node_q15(sec);
-        const int32_t x = static_cast<int32_t>(sn.x);
-        const int32_t y = static_cast<int32_t>(sn.y);
-        const int32_t z = static_cast<int32_t>(sn.z);
-        geo_345 = (((x << 1) + x) + (y << 2) + ((z << 2) + z)) >> 8;
-#else
-        geo_345 = static_cast<int32_t>(elem_idx * (is_face_elem ? 3u : 5u));
-#endif
-
-        const int32_t w = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[i % ZVD_DIM_120]) >> 8;
-        const uint64_t step_term =
-            (static_cast<uint64_t>(d_byte) * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE)) ^
-            static_cast<uint64_t>(geo_345) ^
-            static_cast<uint64_t>(w) ^
-            static_cast<uint64_t>(elem_idx);
-        acc = (acc * static_cast<uint64_t>(ZVD_CODEC_FACT_4)) ^ step_term;
-        out_icosa_120[i] = static_cast<uint8_t>((acc ^ (acc >> 17)) & 0xFFu);
-    }
-}
-
-inline void build_cube_anchor_14(
-    const uint8_t* cube_data,
-    size_t cube_len,
-    const uint8_t icosa_120[ZVD_ICOSA_ANCHOR_BYTES],
-    uint16_t cube_idx,
-    CubeLevel2Anchor& out_cube
-) noexcept {
-    out_cube = CubeLevel2Anchor{};
-    uint64_t h = (static_cast<uint64_t>(cube_idx) * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE)) ^
-                 static_cast<uint64_t>(ZVD_CODEC_FACT_4) * 125ULL;
-    if (cube_data && cube_len > 0u) {
-        h ^= zvd_fast_hash64(cube_data, cube_len);
-    }
-
-    size_t p120 = static_cast<size_t>(cube_idx) * ZVD_CUBE_ANCHOR_BYTES;
-    while (p120 >= ZVD_ICOSA_ANCHOR_BYTES) {
-        p120 -= ZVD_ICOSA_ANCHOR_BYTES;
-    }
-
-    size_t c_pos = (cube_len > 0u) ? (static_cast<size_t>(cube_idx) % cube_len) : 0u;
-
-    for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
-        const uint8_t ib = icosa_120 ? icosa_120[p120] : 0u;
-        ++p120;
-        if (p120 == ZVD_ICOSA_ANCHOR_BYTES) {
-            p120 = 0u;
-        }
-
-        uint8_t cb = static_cast<uint8_t>(k);
-        if (cube_data && cube_len > 0u) {
-            cb = cube_data[c_pos];
-            c_pos += 17u;
-            if (c_pos >= cube_len) {
-                c_pos %= cube_len;
-            }
-        }
-
-        uint32_t elem_weight = 3u;
-        uint8_t sec = static_cast<uint8_t>((static_cast<size_t>(cube_idx) * 23u + k) % 60u);
-        if (k >= ZVD_CUBE_VERTICES) {
-            const size_t face_k = k - ZVD_CUBE_VERTICES;
-            elem_weight = ((face_k & 1u) == 0u) ? 4u : 5u;
-            sec = static_cast<uint8_t>(60u + (((static_cast<size_t>(cube_idx) * 37u) + face_k + 30u) % 60u));
-        }
-
-        int32_t sphere_term = static_cast<int32_t>(elem_weight) * static_cast<int32_t>(ib);
-#if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        const ZvdSphericalDetail::SphereNodeQ15 sn = ZvdSphericalDetail::zvd_c120_node_q15(sec);
-        const int32_t x = static_cast<int32_t>(sn.x);
-        const int32_t y = static_cast<int32_t>(sn.y);
-        const int32_t z = static_cast<int32_t>(sn.z);
-        sphere_term = (((x << 1) + x) + (y << 2) + ((z << 2) + z)) >> 8;
-#endif
-
-        const uint32_t weighted_cb = (elem_weight == 3u)
-            ? ((static_cast<uint32_t>(cb) << 1) + static_cast<uint32_t>(cb))
-            : (elem_weight == 4u)
-                ? (static_cast<uint32_t>(cb) << 2)
-                : ((static_cast<uint32_t>(cb) << 2) + static_cast<uint32_t>(cb));
-
-        h = (h * static_cast<uint64_t>(ZVD_CODEC_FACT_BRIDGE)) ^
-            static_cast<uint64_t>(weighted_cb) ^
-            static_cast<uint64_t>(ib) ^
-            static_cast<uint64_t>(sphere_term) ^
-            static_cast<uint64_t>(k);
-        out_cube.data[k] = static_cast<uint8_t>((h ^ (h >> 29)) & 0xFFu);
-    }
+    return static_cast<uint32_t>(h ^ (h >> 32u));
 }
 
 } // namespace ZvdNestedCodecDetail
