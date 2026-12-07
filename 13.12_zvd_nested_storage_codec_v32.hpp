@@ -959,15 +959,36 @@ namespace ZvdNestedCodecDetail {
 
 inline bool should_attempt_lz4_compress(const uint8_t* data, size_t len) noexcept {
     if (!data || len < 32u) return false;
-    const size_t step = (len > 2048u) ? 2u : 1u;
+
+    const size_t word_step = (len > 2048u) ? 2u : 1u;
+    const size_t total_words = len / 8u;
     size_t matches = 0u;
     size_t checked = 0u;
-    for (size_t i = 1u; i < len; i += step) {
+
+    uint64_t prev_w = 0ULL;
+    if (total_words > 0u) {
+        std::memcpy(&prev_w, data, 8u);
+    }
+
+    for (size_t w_idx = 1u; w_idx < total_words; w_idx += word_step) {
+        uint64_t cur_w = 0ULL;
+        std::memcpy(&cur_w, data + (w_idx * 8u), 8u);
         ++checked;
-        if (data[i] == data[i - 1u] || (i >= 4u && data[i] == data[i - 4u])) {
+        if (cur_w == prev_w || (cur_w ^ (cur_w >> 8u)) == 0ULL) {
             ++matches;
         }
+        prev_w = cur_w;
     }
+
+    if (checked == 0u) {
+        for (size_t i = 1u; i < len; ++i) {
+            ++checked;
+            if (data[i] == data[i - 1u] || (i >= 4u && data[i] == data[i - 4u])) {
+                ++matches;
+            }
+        }
+    }
+
     return (checked > 0u) && ((matches * 16u) >= checked);
 }
 
@@ -999,9 +1020,9 @@ inline bool pack_single_micro_tetra(
     if (slot_stride_bytes == 0u || slot_stride_bytes > ZVD_STELLA8_SLOT_BYTES) return false;
 
     static constexpr size_t kWorkCap = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
-    alignas(64) uint8_t buf_a[kWorkCap]{};
-    alignas(64) uint8_t buf_b[kWorkCap]{};
-    alignas(64) uint8_t len_table[ZVD_MICRO_LEN_TABLE_BYTES]{};
+    alignas(64) uint8_t buf_a[kWorkCap];
+    alignas(64) uint8_t buf_b[kWorkCap];
+    alignas(64) uint8_t len_table[ZVD_MICRO_LEN_TABLE_BYTES];
 
     size_t raw_total = 0u;
     for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
@@ -1069,7 +1090,7 @@ inline bool pack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    char slot_key[128]{};
+    char slot_key[128];
     build_coupled_slot_key(master_key, mode, geo_id, static_cast<uint16_t>(slot_mask & 0x0Fu), verts_p5, slot_key);
 
     std::memcpy(out_wire, len_table, ZVD_MICRO_LEN_TABLE_BYTES);
@@ -1141,13 +1162,13 @@ inline bool unpack_single_micro_tetra(
     if (out_tag_valid) *out_tag_valid = true;
 
     static constexpr size_t kWorkCap = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
-    alignas(64) uint8_t buf_a[kWorkCap]{};
-    alignas(64) uint8_t buf_b[kWorkCap]{};
+    alignas(64) uint8_t buf_a[kWorkCap];
+    alignas(64) uint8_t buf_b[kWorkCap];
 
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    char slot_key[128]{};
+    char slot_key[128];
     build_coupled_slot_key(master_key, mode, geo_id, static_cast<uint16_t>(slot_mask & 0x0Fu), verts_p5, slot_key);
 
     uint8_t* cur_ptr = buf_a;
@@ -1202,7 +1223,6 @@ inline bool unpack_single_micro_tetra(
             static_cast<uint16_t>(static_cast<uint16_t>(wire_blob[t_off + 1u]) << 8)
         );
         out_slot_lens[s] = slen;
-        std::memset(out_slot_slices[s], 0, ZVD_STELLA8_SLOT_BYTES);
 
         if ((slot_mask & static_cast<uint16_t>(1u << s)) == 0u) {
             if (slen != 0u) return false;
@@ -1217,6 +1237,13 @@ inline bool unpack_single_micro_tetra(
         if (slen > 0u) {
             std::memcpy(out_slot_slices[s], cur_ptr + cursor, static_cast<size_t>(slen));
             cursor += static_cast<size_t>(slen);
+        }
+        if (static_cast<size_t>(slen) < ZVD_STELLA8_SLOT_BYTES) {
+            std::memset(
+                out_slot_slices[s] + static_cast<size_t>(slen),
+                0,
+                ZVD_STELLA8_SLOT_BYTES - static_cast<size_t>(slen)
+            );
         }
     }
 
