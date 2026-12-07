@@ -1422,11 +1422,11 @@ inline bool zvd_nested_encode_macro_cell(
 
     static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
     static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
-    alignas(64) static thread_local std::array<uint8_t, ZVD_EDGE12_L2_CUBES * kCubeScratchStride> cube_scratch{};
-    alignas(64) static thread_local std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
-    alignas(64) static thread_local std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
-    alignas(64) static thread_local std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
-    alignas(64) static thread_local std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
+    alignas(64) static std::array<uint8_t, ZVD_EDGE12_L2_CUBES * kCubeScratchStride> cube_scratch{};
+    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
+    alignas(64) static std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
+    alignas(64) static std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
+    alignas(64) static std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
 
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
