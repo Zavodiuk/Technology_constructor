@@ -1923,7 +1923,8 @@ inline bool zvd_storage_put_nested_cell(
 #if defined(_WIN32)
         const int fd = ::_open(tmp_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-        const int fd = ::open(tmp_path, O_WRONLY | _O_CREAT | _O_TRUNC, 0644);
+        const int fd = ::open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
 #endif
         if (fd < 0) return false;
 
