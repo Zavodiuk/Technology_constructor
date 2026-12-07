@@ -1627,8 +1627,8 @@ inline bool zvd_nested_decode_macro_cell(
     const size_t active_micros = cell.active_micro_count;
     const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE;
 
-    alignas(64) static thread_local std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
-    alignas(64) static thread_local std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
+    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
+    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
 
     size_t running_raw = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
