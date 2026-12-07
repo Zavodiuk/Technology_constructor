@@ -80,6 +80,17 @@
   #endif
 #endif
 
+struct MacroCellDiskHeader;
+
+inline bool zvd_storage_search_by_vector(
+    const char* vault_dir,
+    const ZVD_Monolith334& query_monolith,
+    int8_t query_gl_inv,
+    char out_best_path[512],
+    double* out_best_score,
+    MacroCellDiskHeader* out_best_header
+) noexcept;
+
 #if !defined(ZVD_ROUTER_INCLUDING_NESTED_CODEC)
   #if defined(__has_include)
     #if __has_include("13.12_zvd_spherical_router_v32.hpp")
