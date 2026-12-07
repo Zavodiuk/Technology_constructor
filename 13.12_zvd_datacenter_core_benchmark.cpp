@@ -57,12 +57,7 @@
   #include "13.12_zvd_nested_storage_codec_v32.hpp"
 #endif
 
-#ifndef ZVD_GLOBAL_SHUTDOWN_DEFINED
-#define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
-extern "C" {
 std::atomic<bool> g_zvd_global_shutdown{false};
-}
-#endif
 
 namespace {
 
