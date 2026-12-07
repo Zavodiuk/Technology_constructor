@@ -2301,14 +2301,9 @@ inline double compute_radial_search_score(
     const ZVD_Monolith334& query_monolith,
     int8_t query_gl_inv
 ) noexcept {
-    const double base_score = zvd_nested_resonance_score(
+    return zvd_nested_resonance_score(
         hdr.root_monolith, hdr.root_gl_invariant, query_monolith, query_gl_inv
     );
-    const unsigned shell_diff = (static_cast<unsigned>(hdr.router_shell_id) > 0u)
-        ? static_cast<unsigned>(hdr.router_shell_id)
-        : 0u;
-    const double radial_bonus = 1.0 / (1.0 + static_cast<double>(shell_diff) * 0.125);
-    return 0.90 * base_score + 0.10 * radial_bonus;
 }
 
 inline void register_nested_codec_cartridge_once() noexcept {
