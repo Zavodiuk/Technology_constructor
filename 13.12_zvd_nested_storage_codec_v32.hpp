@@ -1755,6 +1755,11 @@ inline double zvd_nested_resonance_score(
     const ZVD_Monolith334& query_monolith,
     int8_t query_gl_inv
 ) noexcept {
+    if (std::memcmp(&cell_monolith, &query_monolith, sizeof(ZVD_Monolith334)) == 0 &&
+        cell_gl_inv == query_gl_inv) {
+        return 1.0;
+    }
+
     int64_t dot = 0;
     int64_t norm_a = 0;
     int64_t norm_b = 0;
