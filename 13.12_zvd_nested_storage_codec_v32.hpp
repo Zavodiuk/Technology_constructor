@@ -1532,16 +1532,33 @@ namespace ZvdNestedCodecDetail {
 
 inline bool should_attempt_lz4_compress(const uint8_t* data, size_t len) noexcept {
     if (!data || len < 32u) return false;
-    const size_t step = (len > 2048u) ? 4u : 2u;
-    size_t matches = 0u;
-    size_t checked = 0u;
-    for (size_t i = 4u; i < len; i += step) {
-        ++checked;
-        if (data[i] == data[i - 1u] || data[i] == data[i - 2u] || data[i] == data[i - 4u]) {
-            ++matches;
-        }
+    const size_t step = (len > 4096u) ? 2u : 1u;
+    uint32_t freq[256]{};
+    uint32_t sample_total = 0u;
+    for (size_t i = 0u; i < len; i += step) {
+        ++freq[data[i]];
+        ++sample_total;
     }
-    return (checked > 0u) && ((matches * 16u) >= checked);
+    if (sample_total == 0u) return false;
+    uint64_t entropy_sum_q16 = 0ULL;
+    for (size_t b = 0u; b < 256u; ++b) {
+        const uint32_t c = freq[b];
+        if (c == 0u) continue;
+        uint32_t shift = 0u;
+        uint32_t scaled_c = c;
+        while ((scaled_c << 1u) <= sample_total) {
+            scaled_c <<= 1u;
+            ++shift;
+        }
+        const uint64_t rem = static_cast<uint64_t>(sample_total - scaled_c);
+        const uint64_t f_u64 = (rem << 16u) / static_cast<uint64_t>(scaled_c);
+        const uint64_t frac_log2_q16 = f_u64 + ((f_u64 * (65536ULL - f_u64)) >> 17u);
+        const uint64_t log2_ratio_q16 = (static_cast<uint64_t>(shift) << 16u) + frac_log2_q16;
+        entropy_sum_q16 += static_cast<uint64_t>(c) * log2_ratio_q16;
+    }
+    const uint64_t entropy_q16 = entropy_sum_q16 / static_cast<uint64_t>(sample_total);
+    static constexpr uint64_t kMaxCompressibleEntropyQ16 = 488243ULL; // 7.45 * 65536
+    return (entropy_q16 <= kMaxCompressibleEntropyQ16);
 }
 
 inline bool pack_single_micro_tetra(
@@ -1642,13 +1659,22 @@ inline bool pack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    char slot_key[128];
-    build_coupled_slot_key(master_key, mode, geo_id, static_cast<uint16_t>(slot_mask & 0x0Fu), verts_p5, slot_key);
+    uint64_t slot_k0 = 0ULL;
+    uint64_t slot_k1 = 0ULL;
+    derive_coupled_slot_state64(
+        master_key,
+        mode,
+        geo_id,
+        static_cast<uint16_t>(slot_mask & 0x0Fu),
+        verts_p5,
+        slot_k0,
+        slot_k1
+    );
 
     std::memcpy(out_wire, len_table, ZVD_MICRO_LEN_TABLE_BYTES);
     uint8_t* body_dst = out_wire + ZVD_MICRO_LEN_TABLE_BYTES;
     std::memcpy(body_dst, cur_ptr, cur_len);
-    zvd_120d_moire_crypt_buffer(body_dst, cur_len, slot_key, static_cast<size_t>(geo_id), true);
+    wave64_huygens_lehmer_crypt_buffer(body_dst, cur_len, slot_k0, slot_k1, geo_id, true);
 
     const uint32_t stored_len_flags = (static_cast<uint32_t>(cur_len) & ZVD3_SLOT_SIZE_MASK) | (flags & ZVD3_SLOT_FLAGS_MASK);
     const uint16_t raw_micro_u16 = static_cast<uint16_t>(raw_total);
@@ -1720,14 +1746,23 @@ inline bool unpack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    char slot_key[128];
-    build_coupled_slot_key(master_key, mode, geo_id, static_cast<uint16_t>(slot_mask & 0x0Fu), verts_p5, slot_key);
+    uint64_t slot_k0 = 0ULL;
+    uint64_t slot_k1 = 0ULL;
+    derive_coupled_slot_state64(
+        master_key,
+        mode,
+        geo_id,
+        static_cast<uint16_t>(slot_mask & 0x0Fu),
+        verts_p5,
+        slot_k0,
+        slot_k1
+    );
 
     uint8_t* cur_ptr = buf_a;
     uint8_t* next_ptr = buf_b;
     size_t cur_len = body_len;
     std::memcpy(cur_ptr, wire_blob + ZVD_MICRO_LEN_TABLE_BYTES, body_len);
-    zvd_120d_moire_crypt_buffer(cur_ptr, cur_len, slot_key, static_cast<size_t>(geo_id), false);
+    wave64_huygens_lehmer_crypt_buffer(cur_ptr, cur_len, slot_k0, slot_k1, geo_id, false);
 
     const uint32_t flags = stored_len_and_flags & ZVD3_SLOT_FLAGS_MASK;
 
