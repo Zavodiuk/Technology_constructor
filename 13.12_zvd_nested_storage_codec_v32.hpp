@@ -1320,7 +1320,7 @@ inline bool unpack_single_micro_tetra(
 
 // === END OF SECTION 6 ===
 // =====================================================================
-// SECTION 7: OPENMP PARALLEL MACRO-CELL ENCODE / DECODE & C120 SYNERGY
+// SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
 // =====================================================================
 
 inline bool zvd_nested_encode_macro_cell(
@@ -1425,10 +1425,13 @@ inline bool zvd_nested_encode_macro_cell(
     alignas(64) static thread_local std::array<uint8_t, ZVD_EDGE12_L2_CUBES * kCubeScratchStride> cube_scratch{};
     alignas(64) static thread_local std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
     alignas(64) static thread_local std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
+    alignas(64) static thread_local std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
+    alignas(64) static thread_local std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
 
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
         cube_ok[c] = 1u;
+        staged_cubes[c] = CubeLevel2Anchor{};
     }
 
     const int active_cubes_i = static_cast<int>(active_cubes);
@@ -1447,12 +1450,14 @@ inline bool zvd_nested_encode_macro_cell(
             ? std::min<size_t>(micros_per_cube * per_micro_cap, len - cube_data_off)
             : 0u;
 
+        // Build cube anchor strictly in thread-local stack memory to avoid 64-byte cache-line false sharing
+        CubeLevel2Anchor local_cube{};
         ZvdNestedCodecDetail::build_cube_anchor_14(
             (cube_data_len > 0u) ? (data + cube_data_off) : nullptr,
             cube_data_len,
             out_cell.icosa_anchor_120.data(),
             static_cast<uint16_t>(c),
-            out_cell.cubes[c]
+            local_cube
         );
 
 #if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
@@ -1460,14 +1465,17 @@ inline bool zvd_nested_encode_macro_cell(
         const ZvdSphericalDetail::SphereNodeQ15 c_node = ZvdSphericalDetail::zvd_c120_node_q15(c_sec);
         const uint8_t c_mod = static_cast<uint8_t>((((static_cast<int>(c_node.x) + static_cast<int>(c_node.y) + static_cast<int>(c_node.z)) >> 8) & 0xFF));
         for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
-            out_cell.cubes[c].data[k] ^= static_cast<uint8_t>((c_mod + static_cast<uint8_t>(k)) & 0xFFu);
+            local_cube.data[k] ^= static_cast<uint8_t>((c_mod + static_cast<uint8_t>(k)) & 0xFFu);
         }
 #endif
+        staged_cubes[c] = local_cube;
 
+        std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
         uint8_t* cube_buf_base = cube_scratch.data() + (c * kCubeScratchStride);
         size_t cube_cursor = 0u;
 
         for (size_t m = micro_start; m < micro_end; ++m) {
+            const size_t local_m = m - micro_start;
             const uint16_t geo_id = static_cast<uint16_t>(m);
             int8_t vp[4]{0, 0, 0, 0};
             for (uint16_t vs = 0u; vs < 4u; ++vs) {
@@ -1516,7 +1524,7 @@ inline bool zvd_nested_encode_macro_cell(
                 lens,
                 out_cell.slot_bytes,
                 out_cell.icosa_anchor_120.data(),
-                out_cell.cubes[c],
+                local_cube,
                 cube_buf_base + cube_cursor,
                 kCubeScratchStride - cube_cursor,
                 wire_bytes,
@@ -1530,7 +1538,7 @@ inline bool zvd_nested_encode_macro_cell(
                 break;
             }
 
-            MicroTetraDirectoryEntry& dir_ent = out_cell.directory[m];
+            MicroTetraDirectoryEntry& dir_ent = local_dir[local_m];
             dir_ent.geo_id = geo_id;
             dir_ent.vertex_base5_code = v_code;
             dir_ent.slot_mask = mask;
@@ -1542,9 +1550,15 @@ inline bool zvd_nested_encode_macro_cell(
             cube_cursor += wire_bytes;
         }
 
+        if (cube_ok[c] != 0u) {
+            for (size_t m = micro_start; m < micro_end; ++m) {
+                staged_dir[m] = local_dir[m - micro_start];
+            }
+        }
         cube_wire_lens[c] = cube_cursor;
     }
 
+    // Phase 2 (single-threaded commit): commit staged cubes, directory entries, and wire payloads cleanly
     out_cell.payload_used = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         if (cube_ok[c] == 0u) {
@@ -1554,6 +1568,8 @@ inline bool zvd_nested_encode_macro_cell(
         if (out_cell.payload_used + c_wire_len > out_cell.payload_arena.size()) {
             return false;
         }
+
+        out_cell.cubes[c] = staged_cubes[c];
 
         const size_t cube_arena_base = out_cell.payload_used;
         if (c_wire_len > 0u) {
@@ -1568,9 +1584,11 @@ inline bool zvd_nested_encode_macro_cell(
         const size_t micro_end_raw = micro_start + micros_per_cube;
         const size_t micro_end = (micro_end_raw < total_micros_needed) ? micro_end_raw : total_micros_needed;
         for (size_t m = micro_start; m < micro_end; ++m) {
-            out_cell.directory[m].file_offset = static_cast<uint32_t>(
-                static_cast<size_t>(out_cell.directory[m].file_offset) + cube_arena_base
+            MicroTetraDirectoryEntry dir_ent = staged_dir[m];
+            dir_ent.file_offset = static_cast<uint32_t>(
+                static_cast<size_t>(dir_ent.file_offset) + cube_arena_base
             );
+            out_cell.directory[m] = dir_ent;
         }
 
         out_cell.payload_used += c_wire_len;
@@ -1578,6 +1596,11 @@ inline bool zvd_nested_encode_macro_cell(
 
     return (out_cell.payload_used > 0u);
 }
+
+// === END OF SECTION 7.1 ===
+// =====================================================================
+// SECTION 7.2: OPENMP PARALLEL MACRO-CELL DECODE & RESONANCE SCORING
+// =====================================================================
 
 inline bool zvd_nested_decode_macro_cell(
     const MacroCellWorkspace& cell,
@@ -1658,6 +1681,7 @@ inline bool zvd_nested_decode_macro_cell(
 
         size_t local_out_pos = cube_dst_offset[c];
         const size_t local_limit = cube_dst_offset[c] + cube_dst_bytes[c];
+        const CubeLevel2Anchor local_cube = cell.cubes[c];
 
         for (size_t m = m_start; m < m_end; ++m) {
             const MicroTetraDirectoryEntry& dir_ent = cell.directory[m];
@@ -1679,7 +1703,7 @@ inline bool zvd_nested_decode_macro_cell(
                 dir_ent.stored_len_and_flags,
                 dir_ent.coupled_micro_tag32,
                 cell.icosa_anchor_120.data(),
-                cell.cubes[c],
+                local_cube,
                 cell.payload_arena.data() + f_off,
                 wire_len,
                 out_slices,
@@ -1784,7 +1808,7 @@ inline double zvd_nested_resonance_score(
     return 0.85 * base_sim + 0.15 * inv_bonus;
 }
 
-// === END OF SECTION 7 ===
+// === END OF SECTION 7.2 / END OF SECTION 7 ===
 // =====================================================================
 // SECTION 8: ATOMIC .ZVD3 VAULT PUT & DEDUPLICATION
 // =====================================================================
