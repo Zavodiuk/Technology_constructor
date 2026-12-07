@@ -2523,8 +2523,8 @@ inline bool zvd_storage_pread_slot(
     uint8_t* out_slot_buf,
     size_t out_slot_cap,
     size_t& out_slot_len,
-    bool* out_asil_d_veto = nullptr,
-    bool* out_tag_valid = nullptr
+    bool* out_tag_valid = nullptr,
+    bool* out_asil_d_veto = nullptr
 ) noexcept {
     return zvd_storage_pread_slot(
         file_path,
