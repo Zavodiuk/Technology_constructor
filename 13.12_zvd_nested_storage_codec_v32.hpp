@@ -1771,366 +1771,338 @@ inline double zvd_nested_resonance_score(
 
 // === END OF SECTION 7.2 / END OF SECTION 7 ===
 // =====================================================================
-// SECTION 8: ATOMIC .ZVD3 VAULT PUT & DEDUPLICATION
+// SECTION 8: DISK CONTAINER FORMAT (.ZVD3) & PERSISTENCE
 // =====================================================================
+
+static constexpr uint32_t ZVD3_DISK_MAGIC = 0x3344565Au; // "ZVD3" little-endian
+static constexpr uint16_t ZVD3_DISK_VERSION = 3u;
+static constexpr uint64_t ZVD3_MAX_DISK_FILE_BYTES =
+    static_cast<uint64_t>(ZVD_MAX_MACRO_CELL_BYTES) + 262144ULL;
+
+struct MacroCellDiskHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t topology_mode;
+    uint64_t raw_payload_bytes;
+    uint64_t packed_payload_bytes;
+    uint64_t active_cube_count;
+    uint64_t active_micro_count;
+    uint64_t cubes_offset;
+    uint64_t cubes_hash64;
+    uint64_t directory_offset;
+    uint64_t directory_hash64;
+    uint64_t payload_base_offset;
+    uint64_t root_hash64;
+    int8_t root_gl_invariant;
+    uint8_t router_sector_id;
+    uint8_t router_shell_id;
+    uint8_t router_petal5[5];
+    uint8_t icosa_anchor_120[ZVD_ICOSA_ANCHOR_BYTES];
+    ZVD_Monolith334 root_monolith;
+    uint64_t header_hash64;
+};
 
 namespace ZvdNestedCodecDetail {
 
-inline bool ensure_dir_recursive(const char* path) noexcept {
-    if (!path || path[0] == '\0') return false;
-
-    char tmp[512]{};
-    const size_t len = std::strlen(path);
-    if (len == 0u || len >= sizeof(tmp)) return false;
-    std::memcpy(tmp, path, len + 1u);
-
-    for (size_t i = 1u; i < len; ++i) {
-        if (tmp[i] == '/' || tmp[i] == '\\') {
-            const char saved = tmp[i];
-            tmp[i] = '\0';
-            if (tmp[0] != '\0') {
-#if defined(_WIN32)
-                ::_mkdir(tmp);
-#else
-                ::mkdir(tmp, 0755);
-#endif
-            }
-            tmp[i] = saved;
-        }
-    }
-
-#if defined(_WIN32)
-    if (::_mkdir(tmp) == 0 || errno == EEXIST) return true;
-    struct _stat st {};
-    return (::_stat(tmp, &st) == 0 && (st.st_mode & _S_IFDIR) != 0);
-#else
-    if (::mkdir(tmp, 0755) == 0 || errno == EEXIST) return true;
-    struct stat st {};
-    return (::stat(tmp, &st) == 0 && S_ISDIR(st.st_mode));
-#endif
+inline uint64_t compute_disk_header_hash64(const MacroCellDiskHeader& hdr) noexcept {
+    MacroCellDiskHeader copy = hdr;
+    copy.header_hash64 = 0ULL;
+    return zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&copy), sizeof(MacroCellDiskHeader));
 }
 
-inline void fsync_vault_dir(const char* dir_path) noexcept {
-#if !defined(_WIN32)
-    if (!dir_path || dir_path[0] == '\0') return;
-    const int dfd = ::open(dir_path, O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        ::close(dfd);
-    }
-#else
-    (void)dir_path;
-#endif
-}
-
-inline bool write_all_fd(int fd, const uint8_t* buf, size_t len) noexcept {
+inline bool write_exact_at(int fd, uint64_t offset, const uint8_t* src, size_t len) noexcept {
+    if (fd < 0 || (!src && len > 0u)) return false;
     size_t done = 0u;
     while (done < len) {
 #if defined(_WIN32)
-        const unsigned chunk = static_cast<unsigned>(
-            std::min<size_t>(len - done, 16u * 1024u * 1024u)
+        const _off_t cur_off = static_cast<_off_t>(offset + static_cast<uint64_t>(done));
+        if (::_lseek(fd, cur_off, SEEK_SET) < 0) return false;
+        const unsigned int chunk = static_cast<unsigned int>(
+            std::min<size_t>(len - done, 1u << 20)
         );
-        const int n = ::_write(fd, buf + done, chunk);
-#else
-        const size_t chunk = std::min<size_t>(len - done, 16u * 1024u * 1024u);
-        const ssize_t n = ::write(fd, buf + done, chunk);
-#endif
+        const int n = ::_write(fd, src + done, chunk);
         if (n <= 0) return false;
         done += static_cast<size_t>(n);
+#else
+        const off_t cur_off = static_cast<off_t>(offset + static_cast<uint64_t>(done));
+        const size_t chunk = std::min<size_t>(len - done, 1u << 20);
+        const ssize_t n = ::pwrite(fd, src + done, chunk, cur_off);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+#endif
     }
     return true;
 }
 
 inline bool read_exact_at(int fd, uint64_t offset, uint8_t* dst, size_t len) noexcept {
+    if (fd < 0 || (!dst && len > 0u)) return false;
     size_t done = 0u;
     while (done < len) {
 #if defined(_WIN32)
-        const long pos_long = static_cast<long>(offset + static_cast<uint64_t>(done));
-        if (::_lseek(fd, pos_long, SEEK_SET) < 0) return false;
-        const unsigned chunk = static_cast<unsigned>(
-            std::min<size_t>(len - done, 16u * 1024u * 1024u)
+        const _off_t cur_off = static_cast<_off_t>(offset + static_cast<uint64_t>(done));
+        if (::_lseek(fd, cur_off, SEEK_SET) < 0) return false;
+        const unsigned int chunk = static_cast<unsigned int>(
+            std::min<size_t>(len - done, 1u << 20)
         );
         const int n = ::_read(fd, dst + done, chunk);
-#else
-        const off_t pos_off = static_cast<off_t>(offset + static_cast<uint64_t>(done));
-        const ssize_t n = ::pread(fd, dst + done, std::min<size_t>(len - done, 16u * 1024u * 1024u), pos_off);
-#endif
         if (n <= 0) return false;
         done += static_cast<size_t>(n);
+#else
+        const off_t cur_off = static_cast<off_t>(offset + static_cast<uint64_t>(done));
+        const size_t chunk = std::min<size_t>(len - done, 1u << 20);
+        const ssize_t n = ::pread(fd, dst + done, chunk, cur_off);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+#endif
     }
     return true;
 }
 
-inline bool read_and_verify_header(
-    int fd,
-    uint64_t file_size,
-    MacroCellDiskHeader& out_hdr
-) noexcept {
-    if (fd < 0 || file_size < sizeof(MacroCellDiskHeader)) return false;
+inline bool read_and_verify_header(int fd, uint64_t file_size, MacroCellDiskHeader& out_hdr) noexcept {
+    out_hdr = MacroCellDiskHeader{};
+    if (file_size < sizeof(MacroCellDiskHeader) || file_size > ZVD3_MAX_DISK_FILE_BYTES) {
+        return false;
+    }
 
     MacroCellDiskHeader hdr{};
     if (!read_exact_at(fd, 0ULL, reinterpret_cast<uint8_t*>(&hdr), sizeof(MacroCellDiskHeader))) {
         return false;
     }
 
-    if (hdr.magic != ZVD3_MAGIC) return false;
-    if (hdr.version != ZVD3_VERSION) return false;
-    if (hdr.topology_mode > static_cast<uint8_t>(ZvdCodecTopologyMode::EDGE12_TETRA)) return false;
-    if (hdr.raw_payload_bytes == 0ULL || hdr.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
-
-    const ZvdCodecTopologyMode mode = static_cast<ZvdCodecTopologyMode>(hdr.topology_mode);
-    size_t l1 = 0u, l2 = 0u, l3 = 0u, slot_b = 0u;
-    geometry_dims_for_mode(mode, l1, l2, l3, slot_b);
-    (void)l1;
-    (void)slot_b;
-
-    if (static_cast<size_t>(hdr.active_cube_count) > l2 ||
-        static_cast<size_t>(hdr.active_cube_count) > ZVD_EDGE12_L2_CUBES) {
-        return false;
-    }
-    if (static_cast<size_t>(hdr.active_micro_count) > l3 ||
-        static_cast<size_t>(hdr.active_micro_count) > ZVD_EDGE12_L3_MICROS) {
-        return false;
-    }
-    if (mode != ZvdCodecTopologyMode::FLAT_ZVDO &&
-        (hdr.active_cube_count == 0u || hdr.active_micro_count == 0u)) {
+    if (hdr.magic != ZVD3_DISK_MAGIC || hdr.version != ZVD3_DISK_VERSION) {
         return false;
     }
 
-    const uint64_t expected_cubes_off = static_cast<uint64_t>(sizeof(MacroCellDiskHeader));
-    if (static_cast<uint64_t>(hdr.cubes_offset) != expected_cubes_off) return false;
+    const uint64_t expected_hdr_hash = compute_disk_header_hash64(hdr);
+    if (hdr.header_hash64 != expected_hdr_hash) {
+        return false;
+    }
 
-    const uint64_t cubes_bytes =
-        static_cast<uint64_t>(hdr.active_cube_count) * static_cast<uint64_t>(sizeof(CubeLevel2Anchor));
-    const uint64_t expected_dir_off = expected_cubes_off + cubes_bytes;
-    if (static_cast<uint64_t>(hdr.directory_offset) != expected_dir_off) return false;
+    if (hdr.raw_payload_bytes == 0ULL ||
+        hdr.raw_payload_bytes > ZVD3_MAX_DISK_FILE_BYTES ||
+        hdr.packed_payload_bytes > ZVD3_MAX_DISK_FILE_BYTES) {
+        return false;
+    }
 
-    const uint64_t dir_bytes =
-        static_cast<uint64_t>(hdr.active_micro_count) * static_cast<uint64_t>(sizeof(MicroTetraDirectoryEntry));
-    const uint64_t expected_payload_off = expected_dir_off + dir_bytes;
-    if (static_cast<uint64_t>(hdr.payload_base_offset) != expected_payload_off) return false;
+    if (hdr.active_cube_count == 0ULL || hdr.active_cube_count > static_cast<uint64_t>(ZVD_EDGE12_L2_CUBES) ||
+        hdr.active_micro_count == 0ULL || hdr.active_micro_count > static_cast<uint64_t>(ZVD_EDGE12_L3_MICROS)) {
+        return false;
+    }
 
-    if (expected_payload_off + hdr.packed_payload_bytes != file_size) return false;
-
-    const uint64_t expected_hdr_hash = compute_header_integrity_hash(hdr);
-    if (hdr.header_hash64 != expected_hdr_hash) return false;
+    const uint64_t cubes_bytes = hdr.active_cube_count * static_cast<uint64_t>(sizeof(CubeLevel2Anchor));
+    const uint64_t dir_bytes = hdr.active_micro_count * static_cast<uint64_t>(sizeof(MicroTetraDirectoryEntry));
+    if (hdr.cubes_offset < sizeof(MacroCellDiskHeader) ||
+        hdr.directory_offset < hdr.cubes_offset + cubes_bytes ||
+        hdr.payload_base_offset < hdr.directory_offset + dir_bytes ||
+        hdr.payload_base_offset + hdr.packed_payload_bytes > file_size) {
+        return false;
+    }
 
     out_hdr = hdr;
     return true;
 }
 
-inline void build_cell_vault_path(
+inline void build_content_zvd3_path(
     const char* vault_dir,
     uint64_t root_hash64,
-    char out_path[512]
+    uint64_t raw_bytes,
+    char* out_path,
+    size_t out_cap
 ) noexcept {
-    if (!out_path) return;
+    if (!out_path || out_cap == 0u) return;
     out_path[0] = '\0';
-    if (!vault_dir || vault_dir[0] == '\0') return;
-    std::snprintf(out_path, 512u, "%s/cell_%016llx.zvd3", vault_dir, static_cast<unsigned long long>(root_hash64));
+
+    static constexpr char kHex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+
+    char name[48]{};
+    name[0] = 'z';
+    name[1] = 'v';
+    name[2] = 'd';
+    name[3] = '_';
+    for (size_t i = 0u; i < 16u; ++i) {
+        const size_t shift = (15u - i) * 4u;
+        name[4u + i] = kHex[static_cast<size_t>((root_hash64 >> shift) & 0x0FULL)];
+    }
+    name[20] = '_';
+    for (size_t i = 0u; i < 16u; ++i) {
+        const size_t shift = (15u - i) * 4u;
+        name[21u + i] = kHex[static_cast<size_t>((raw_bytes >> shift) & 0x0FULL)];
+    }
+    name[37] = '.';
+    name[38] = 'z';
+    name[39] = 'v';
+    name[40] = 'd';
+    name[41] = '3';
+    name[42] = '\0';
+
+    if (!vault_dir || vault_dir[0] == '\0') {
+        const size_t nlen = 42u;
+        if (nlen + 1u <= out_cap) {
+            std::memcpy(out_path, name, nlen + 1u);
+        }
+        return;
+    }
+
+    const size_t dlen = std::strlen(vault_dir);
+    const bool need_sep = (vault_dir[dlen - 1u] != '/' && vault_dir[dlen - 1u] != '\\');
+    const size_t sep_len = need_sep ? 1u : 0u;
+    const size_t total = dlen + sep_len + 42u;
+    if (total + 1u > out_cap) return;
+
+    std::memcpy(out_path, vault_dir, dlen);
+    if (need_sep) {
+        out_path[dlen] = '/';
+    }
+    std::memcpy(out_path + dlen + sep_len, name, 42u + 1u);
+}
+
+inline bool regular_file_exists_nonempty(const char* path) noexcept {
+    if (!path || path[0] == '\0') return false;
+#if defined(_WIN32)
+    struct _stat st {};
+    return (::_stat(path, &st) == 0 && (st.st_mode & _S_IFREG) != 0 && st.st_size > 0);
+#else
+    struct stat st {};
+    return (::stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+#endif
 }
 
 } // namespace ZvdNestedCodecDetail
+
+inline bool zvd_storage_save_nested_cell(
+    const char* file_path,
+    const MacroCellWorkspace& cell
+) noexcept {
+    if (!file_path || file_path[0] == '\0') return false;
+    if (cell.active_cube_count == 0u || cell.active_cube_count > ZVD_EDGE12_L2_CUBES) return false;
+    if (cell.active_micro_count == 0u || cell.active_micro_count > ZVD_EDGE12_L3_MICROS) return false;
+    if (cell.raw_payload_bytes == 0u ||
+        static_cast<uint64_t>(cell.raw_payload_bytes) > ZVD3_MAX_DISK_FILE_BYTES) {
+        return false;
+    }
+    if (cell.payload_used > cell.payload_arena.size() ||
+        static_cast<uint64_t>(cell.payload_used) > ZVD3_MAX_DISK_FILE_BYTES) {
+        return false;
+    }
+
+    const uint64_t cubes_offset = static_cast<uint64_t>(sizeof(MacroCellDiskHeader));
+    const size_t cubes_bytes = cell.active_cube_count * sizeof(CubeLevel2Anchor);
+    const uint64_t directory_offset = cubes_offset + static_cast<uint64_t>(cubes_bytes);
+    const size_t dir_bytes = cell.active_micro_count * sizeof(MicroTetraDirectoryEntry);
+    const uint64_t payload_base_offset = directory_offset + static_cast<uint64_t>(dir_bytes);
+    const uint64_t total_disk_bytes = payload_base_offset + static_cast<uint64_t>(cell.payload_used);
+
+    if (total_disk_bytes > ZVD3_MAX_DISK_FILE_BYTES) {
+        return false;
+    }
+
+    const uint64_t cubes_hash = (cubes_bytes > 0u)
+        ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(cell.cubes.data()), cubes_bytes)
+        : 0ULL;
+    const uint64_t dir_hash = (dir_bytes > 0u)
+        ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(cell.directory.data()), dir_bytes)
+        : 0ULL;
+
+    MacroCellDiskHeader hdr{};
+    hdr.magic = ZVD3_DISK_MAGIC;
+    hdr.version = ZVD3_DISK_VERSION;
+    hdr.topology_mode = static_cast<uint16_t>(cell.mode);
+    hdr.raw_payload_bytes = static_cast<uint64_t>(cell.raw_payload_bytes);
+    hdr.packed_payload_bytes = static_cast<uint64_t>(cell.payload_used);
+    hdr.active_cube_count = static_cast<uint64_t>(cell.active_cube_count);
+    hdr.active_micro_count = static_cast<uint64_t>(cell.active_micro_count);
+    hdr.cubes_offset = cubes_offset;
+    hdr.cubes_hash64 = cubes_hash;
+    hdr.directory_offset = directory_offset;
+    hdr.directory_hash64 = dir_hash;
+    hdr.payload_base_offset = payload_base_offset;
+    hdr.root_hash64 = cell.root_hash64;
+    hdr.root_gl_invariant = cell.root_gl_invariant;
+    hdr.router_sector_id = cell.router_sector_id;
+    hdr.router_shell_id = cell.router_shell_id;
+    for (size_t p = 0u; p < 5u; ++p) {
+        hdr.router_petal5[p] = static_cast<uint8_t>(
+            static_cast<int>(zvd_lukasiewicz_clamp(cell.router_petal5[p])) + 2
+        );
+    }
+    std::memcpy(hdr.icosa_anchor_120, cell.icosa_anchor_120.data(), ZVD_ICOSA_ANCHOR_BYTES);
+    hdr.root_monolith = cell.root_monolith;
+    hdr.header_hash64 = ZvdNestedCodecDetail::compute_disk_header_hash64(hdr);
+
+#if defined(_WIN32)
+    const int fd = ::_open(file_path, _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    const int fd = ::open(file_path, O_CREAT | _O_RDWR | _O_TRUNC, 0644);
+#endif
+    if (fd < 0) return false;
+
+    bool ok = ZvdNestedCodecDetail::write_exact_at(
+        fd, 0ULL, reinterpret_cast<const uint8_t*>(&hdr), sizeof(MacroCellDiskHeader)
+    );
+    if (ok && cubes_bytes > 0u) {
+        ok = ZvdNestedCodecDetail::write_exact_at(
+            fd, cubes_offset, reinterpret_cast<const uint8_t*>(cell.cubes.data()), cubes_bytes
+        );
+    }
+    if (ok && dir_bytes > 0u) {
+        ok = ZvdNestedCodecDetail::write_exact_at(
+            fd, directory_offset, reinterpret_cast<const uint8_t*>(cell.directory.data()), dir_bytes
+        );
+    }
+    if (ok && cell.payload_used > 0u) {
+        ok = ZvdNestedCodecDetail::write_exact_at(
+            fd, payload_base_offset, cell.payload_arena.data(), cell.payload_used
+        );
+    }
+
+#if defined(_WIN32)
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+    return ok;
+}
 
 inline bool zvd_storage_put_encoded_workspace(
     const char* vault_dir,
     const MacroCellWorkspace& cell,
     char out_path[512],
-    bool* out_dedup_hit = nullptr
+    bool* out_deduplicated = nullptr
 ) noexcept {
-    if (out_dedup_hit) *out_dedup_hit = false;
+    if (out_deduplicated) *out_deduplicated = false;
     if (!out_path) return false;
     out_path[0] = '\0';
 
-    if (!vault_dir || vault_dir[0] == '\0') return false;
-    if (cell.raw_payload_bytes == 0u || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
-    if (cell.active_cube_count > ZVD_EDGE12_L2_CUBES || cell.active_micro_count > ZVD_EDGE12_L3_MICROS) return false;
-    if (cell.payload_used > cell.payload_arena.size()) return false;
+    if (cell.active_cube_count == 0u || cell.active_micro_count == 0u || cell.raw_payload_bytes == 0u) {
+        return false;
+    }
 
-    if (!ZvdNestedCodecDetail::ensure_dir_recursive(vault_dir)) return false;
-
-    char final_path[512]{};
-    ZvdNestedCodecDetail::build_cell_vault_path(vault_dir, cell.root_hash64, final_path);
-    if (final_path[0] == '\0') return false;
-
-    const uint64_t cubes_bytes =
-        static_cast<uint64_t>(cell.active_cube_count) * static_cast<uint64_t>(sizeof(CubeLevel2Anchor));
-    const uint64_t dir_bytes =
-        static_cast<uint64_t>(cell.active_micro_count) * static_cast<uint64_t>(sizeof(MicroTetraDirectoryEntry));
-    const uint64_t total_file_bytes =
-        static_cast<uint64_t>(sizeof(MacroCellDiskHeader)) +
-        cubes_bytes +
-        dir_bytes +
-        static_cast<uint64_t>(cell.payload_used);
-
+    if (vault_dir && vault_dir[0] != '\0') {
 #if defined(_WIN32)
-    struct _stat existing_st {};
-    if (::_stat(final_path, &existing_st) == 0 && (existing_st.st_mode & _S_IFREG) != 0) {
-        const int efd = ::_open(final_path, _O_RDONLY | _O_BINARY);
-        if (efd >= 0) {
-            MacroCellDiskHeader existing_hdr{};
-            const bool valid_existing = ZvdNestedCodecDetail::read_and_verify_header(
-                efd, static_cast<uint64_t>(existing_st.st_size), existing_hdr
-            );
-            ::_close(efd);
-            if (valid_existing && existing_hdr.root_hash64 == cell.root_hash64) {
-                std::snprintf(out_path, 512u, "%s", final_path);
-                if (out_dedup_hit) *out_dedup_hit = true;
-                return true;
-            }
-        }
-    }
+        (void)::_mkdir(vault_dir);
 #else
-    struct stat existing_st {};
-    if (::stat(final_path, &existing_st) == 0 && S_ISREG(existing_st.st_mode)) {
-        const int efd = ::open(final_path, O_RDONLY);
-        if (efd >= 0) {
-            MacroCellDiskHeader existing_hdr{};
-            const bool valid_existing = ZvdNestedCodecDetail::read_and_verify_header(
-                efd, static_cast<uint64_t>(existing_st.st_size), existing_hdr
-            );
-            ::close(efd);
-            if (valid_existing && existing_hdr.root_hash64 == cell.root_hash64) {
-                std::snprintf(out_path, 512u, "%s", final_path);
-                if (out_dedup_hit) *out_dedup_hit = true;
-                return true;
-            }
-        }
-    }
+        (void)::mkdir(vault_dir, 0755);
 #endif
+    }
 
-    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> disk_dir{};
-    const uint32_t payload_base = static_cast<uint32_t>(
-        static_cast<uint64_t>(sizeof(MacroCellDiskHeader)) + cubes_bytes + dir_bytes
+    ZvdNestedCodecDetail::build_content_zvd3_path(
+        vault_dir,
+        cell.root_hash64,
+        static_cast<uint64_t>(cell.raw_payload_bytes),
+        out_path,
+        512u
     );
-    for (size_t m = 0u; m < cell.active_micro_count; ++m) {
-        disk_dir[m] = cell.directory[m];
-        disk_dir[m].file_offset = static_cast<uint32_t>(
-            static_cast<uint64_t>(payload_base) + static_cast<uint64_t>(cell.directory[m].file_offset)
-        );
+    if (out_path[0] == '\0') return false;
+
+    if (ZvdNestedCodecDetail::regular_file_exists_nonempty(out_path)) {
+        if (out_deduplicated) *out_deduplicated = true;
+        return true;
     }
 
-    MacroCellDiskHeader hdr{};
-    std::memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = ZVD3_MAGIC;
-    hdr.version = static_cast<uint16_t>(ZVD3_VERSION);
-    hdr.topology_mode = static_cast<uint8_t>(cell.mode);
-    hdr.router_sector_id = cell.router_sector_id;
-    hdr.router_shell_id = cell.router_shell_id;
-    for (size_t p = 0u; p < 5u; ++p) {
-        hdr.router_petal5[p] = static_cast<uint8_t>(static_cast<int>(cell.router_petal5[p]) + 2);
-    }
-    hdr.raw_payload_bytes = static_cast<uint64_t>(cell.raw_payload_bytes);
-    hdr.packed_payload_bytes = static_cast<uint64_t>(cell.payload_used);
-    hdr.root_hash64 = cell.root_hash64;
-    hdr.root_gl_invariant = cell.root_gl_invariant;
-    hdr.root_monolith = cell.root_monolith;
-    std::memcpy(hdr.icosa_anchor_120, cell.icosa_anchor_120.data(), ZVD_ICOSA_ANCHOR_BYTES);
-
-    hdr.active_cube_count = static_cast<uint32_t>(cell.active_cube_count);
-    hdr.cubes_offset = static_cast<uint32_t>(sizeof(MacroCellDiskHeader));
-    hdr.active_micro_count = static_cast<uint32_t>(cell.active_micro_count);
-    hdr.directory_offset = static_cast<uint32_t>(hdr.cubes_offset + cubes_bytes);
-    hdr.payload_base_offset = payload_base;
-
-    if (cell.active_cube_count > 0u) {
-        hdr.cubes_hash64 = zvd_fast_hash64(
-            reinterpret_cast<const uint8_t*>(cell.cubes.data()),
-            static_cast<size_t>(cubes_bytes)
-        );
-    }
-    if (cell.active_micro_count > 0u) {
-        hdr.directory_hash64 = zvd_fast_hash64(
-            reinterpret_cast<const uint8_t*>(disk_dir.data()),
-            static_cast<size_t>(dir_bytes)
-        );
-    }
-    hdr.header_hash64 = ZvdNestedCodecDetail::compute_header_integrity_hash(hdr);
-
-    static std::atomic<uint64_t> tmp_seq{1ULL};
-    const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
-
-    char tmp_path[560]{};
-#if defined(_WIN32)
-    std::snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_cell_%016llx_%u_%llu.zvd3",
-                  vault_dir, static_cast<unsigned long long>(cell.root_hash64),
-                  static_cast<unsigned>(::_getpid()), static_cast<unsigned long long>(seq));
-    const int fd = ::_open(tmp_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
-#else
-    std::snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_cell_%016llx_%u_%llu.zvd3",
-                  vault_dir, static_cast<unsigned long long>(cell.root_hash64),
-                  static_cast<unsigned>(::getpid()), static_cast<unsigned long long>(seq));
-    const int fd = ::open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-#endif
-    if (fd < 0) return false;
-
-    bool ok = ZvdNestedCodecDetail::write_all_fd(
-        fd, reinterpret_cast<const uint8_t*>(&hdr), sizeof(MacroCellDiskHeader)
-    );
-    if (ok && cubes_bytes > 0u) {
-        ok = ZvdNestedCodecDetail::write_all_fd(
-            fd, reinterpret_cast<const uint8_t*>(cell.cubes.data()), static_cast<size_t>(cubes_bytes)
-        );
-    }
-    if (ok && dir_bytes > 0u) {
-        ok = ZvdNestedCodecDetail::write_all_fd(
-            fd, reinterpret_cast<const uint8_t*>(disk_dir.data()), static_cast<size_t>(dir_bytes)
-        );
-    }
-    if (ok && cell.payload_used > 0u) {
-        ok = ZvdNestedCodecDetail::write_all_fd(
-            fd, cell.payload_arena.data(), cell.payload_used
-        );
-    }
-
-#if !defined(_WIN32)
-    if (ok && ::fsync(fd) != 0) ok = false;
-    ::close(fd);
-#else
-    ::_close(fd);
-#endif
-
-    if (!ok || total_file_bytes == 0ULL) {
-#if defined(_WIN32)
-        ::_unlink(tmp_path);
-#else
-        ::unlink(tmp_path);
-#endif
-        return false;
-    }
-
-#if defined(_WIN32)
-    ::_unlink(final_path);
-    if (::rename(tmp_path, final_path) != 0) {
-        ::_unlink(tmp_path);
-        return false;
-    }
-#else
-    if (::rename(tmp_path, final_path) != 0) {
-        ::unlink(tmp_path);
-        return false;
-    }
-    ZvdNestedCodecDetail::fsync_vault_dir(vault_dir);
-#endif
-
-    std::snprintf(out_path, 512u, "%s", final_path);
-    return true;
-}
-
-inline bool zvd_storage_put_nested_cell(
-    const char* vault_dir,
-    const uint8_t* data,
-    size_t len,
-    const char* master_key,
-    ZvdCodecTopologyMode mode,
-    char out_path[512],
-    bool* out_dedup_hit = nullptr
-) noexcept {
-    alignas(64) static thread_local MacroCellWorkspace ws{};
-    if (!zvd_nested_encode_macro_cell(data, len, master_key, mode, ws)) {
-        return false;
-    }
-    return zvd_storage_put_encoded_workspace(vault_dir, ws, out_path, out_dedup_hit);
+    return zvd_storage_save_nested_cell(out_path, cell);
 }
 
 // === END OF SECTION 8 ===
