@@ -2127,7 +2127,7 @@ inline bool zvd_storage_put_nested_cell(
 
 // === END OF SECTION 8 ===
 // =====================================================================
-// SECTION 9: LOAD, 14-SLOT PREAD_SLOT, RADIAL SEARCH & CARTRIDGE REGISTRATION
+// SECTION 9: LOAD NESTED CELL & 14-SLOT PREAD_SLOT
 // =====================================================================
 
 struct ZvdNestedSearchHit {
@@ -2319,13 +2319,13 @@ inline bool zvd_storage_pread_slot(
     uint16_t slot_idx,
     uint8_t* out_slot_buf,
     size_t out_slot_cap,
-    size_t& out_slot_len,
+    size_t* out_slot_len,
     bool* out_tag_valid = nullptr,
     bool* out_asil_d_veto = nullptr
 ) noexcept {
     if (out_tag_valid) *out_tag_valid = false;
     if (out_asil_d_veto) *out_asil_d_veto = false;
-    out_slot_len = 0u;
+    if (out_slot_len) *out_slot_len = 0u;
 
     if (!file_path || file_path[0] == '\0' || !out_slot_buf || out_slot_cap == 0u ||
         slot_idx >= ZVD_MICRO_SLOTS_COUNT) {
@@ -2508,9 +2508,14 @@ inline bool zvd_storage_pread_slot(
     if (slen > 0u) {
         std::memcpy(out_slot_buf, out_slices[slot_idx], slen);
     }
-    out_slot_len = slen;
+    if (out_slot_len) *out_slot_len = slen;
     return true;
 }
+
+// === END OF SECTION 9 ===
+// =====================================================================
+// SECTION 10: FULL CELL RESTORE, RADIAL SEARCH & CARTRIDGE REGISTRATION
+// =====================================================================
 
 inline bool zvd_storage_get_full_cell(
     const char* file_path,
@@ -2774,3 +2779,4 @@ ZVD_REGISTER_CARTRIDGE_CTX(
 );
 #endif
 
+// === END OF SECTION 10 / END OF FILE ===
