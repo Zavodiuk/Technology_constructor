@@ -1344,13 +1344,12 @@ inline bool zvd_nested_encode_macro_cell(
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
         cube_ok[c] = 1u;
-        staged_cubes[c] = CubeLevel2Anchor{};
     }
 
     const int active_cubes_i = static_cast<int>(active_cubes);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(active_cubes >= 4)
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         const size_t c = static_cast<size_t>(ci);
@@ -1396,7 +1395,7 @@ inline bool zvd_nested_encode_macro_cell(
             }
             const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
 
-            alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES]{};
+            alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
             uint16_t lens[ZVD_MICRO_SLOTS_COUNT]{};
             uint16_t mask = 0u;
 
