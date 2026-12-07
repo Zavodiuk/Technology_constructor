@@ -338,6 +338,14 @@ static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be 14 byte
 static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be 20 bytes");
 static_assert(sizeof(MacroCellDiskHeader) == 550u, "MacroCellDiskHeader must be 550 bytes");
 static_assert(alignof(MacroCellWorkspace) == 64u, "MacroCellWorkspace must be 64-byte aligned");
+inline bool zvd_nested_encode_macro_cell(
+    const uint8_t* data,
+    size_t len,
+    const char* master_key,
+    ZvdCodecTopologyMode mode,
+    MacroCellWorkspace& out_cell
+) noexcept;
+
 inline bool zvd_storage_put_encoded_workspace(
     const char* vault_dir,
     const MacroCellWorkspace& cell,
