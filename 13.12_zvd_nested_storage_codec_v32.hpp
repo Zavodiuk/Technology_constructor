@@ -1949,7 +1949,7 @@ inline bool regular_file_exists_nonempty(const char* path) noexcept {
 
 } // namespace ZvdNestedCodecDetail
 
-inline bool zvd_storage_put_nested_cell(
+inline bool zvd_storage_save_nested_cell(
     const char* file_path,
     const MacroCellWorkspace& cell
 ) noexcept {
@@ -2079,7 +2079,25 @@ inline bool zvd_storage_put_encoded_workspace(
         return true;
     }
 
-    return zvd_storage_put_nested_cell(out_path, cell);
+    return zvd_storage_save_nested_cell(out_path, cell);
+}
+
+inline bool zvd_storage_put_nested_cell(
+    const char* vault_dir,
+    const uint8_t* data,
+    size_t len,
+    const char* master_key,
+    ZvdCodecTopologyMode mode,
+    char out_path[512],
+    bool* out_deduplicated = nullptr
+) noexcept {
+    if (out_deduplicated) *out_deduplicated = false;
+    if (!vault_dir || !data || len == 0u || !out_path) return false;
+    static thread_local MacroCellWorkspace tls_ws{};
+    if (!zvd_nested_encode_macro_cell(data, len, master_key, mode, tls_ws)) {
+        return false;
+    }
+    return zvd_storage_put_encoded_workspace(vault_dir, tls_ws, out_path, out_deduplicated);
 }
 
 // === END OF SECTION 8 ===
