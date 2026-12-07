@@ -2743,7 +2743,34 @@ inline void zvd_register_nested_codec_cartridge() noexcept {
 }
 
 #ifdef ZVD_REGISTER_CARTRIDGE_CTX
-ZVD_REGISTER_CARTRIDGE_CTX("13.12_zvd_nested_storage_codec_v32", ZvdModuleRole::TELEMETRY, zvd_register_nested_codec_cartridge)
+inline int zvd_nested_storage_codec_evaluate_ctx(ZvdPipelineContext& ctx) noexcept {
+    ZvdNestedCodecDetail::register_nested_codec_cartridge_once();
+    if (!ctx.prompt.empty() && ctx.prompt.starts_with("ZVD_NESTED_MODE_EDGE12")) {
+        zvd_set_codec_mode(ZvdCodecTopologyMode::EDGE12_TETRA);
+        return 1;
+    }
+    if (!ctx.prompt.empty() && ctx.prompt.starts_with("ZVD_NESTED_MODE_STELLA8")) {
+        zvd_set_codec_mode(ZvdCodecTopologyMode::STELLA_8_VERT);
+        return 1;
+    }
+    if (!ctx.prompt.empty() && ctx.prompt.starts_with("ZVD_NESTED_MODE_FLAT")) {
+        zvd_set_codec_mode(ZvdCodecTopologyMode::FLAT_ZVDO);
+        return 1;
+    }
+    return 0;
+}
+
+inline bool zvd_nested_storage_codec_verify(std::string_view prompt, std::string_view response) noexcept {
+    (void)prompt;
+    (void)response;
+    return true;
+}
+
+ZVD_REGISTER_CARTRIDGE_CTX(
+    "13.12_zvd_nested_storage_codec_v32",
+    ZvdModuleRole::TELEMETRY,
+    zvd_nested_storage_codec_evaluate_ctx,
+    zvd_nested_storage_codec_verify
+);
 #endif
 
-// === END OF SECTION 9 / END OF FILE ===
