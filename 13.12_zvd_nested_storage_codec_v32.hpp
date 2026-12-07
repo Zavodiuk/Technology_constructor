@@ -959,36 +959,15 @@ namespace ZvdNestedCodecDetail {
 
 inline bool should_attempt_lz4_compress(const uint8_t* data, size_t len) noexcept {
     if (!data || len < 32u) return false;
-
-    const size_t word_step = (len > 2048u) ? 2u : 1u;
-    const size_t total_words = len / 8u;
+    const size_t step = (len > 2048u) ? 4u : 2u;
     size_t matches = 0u;
     size_t checked = 0u;
-
-    uint64_t prev_w = 0ULL;
-    if (total_words > 0u) {
-        std::memcpy(&prev_w, data, 8u);
-    }
-
-    for (size_t w_idx = 1u; w_idx < total_words; w_idx += word_step) {
-        uint64_t cur_w = 0ULL;
-        std::memcpy(&cur_w, data + (w_idx * 8u), 8u);
+    for (size_t i = 4u; i < len; i += step) {
         ++checked;
-        if (cur_w == prev_w || (cur_w ^ (cur_w >> 8u)) == 0ULL) {
+        if (data[i] == data[i - 1u] || data[i] == data[i - 2u] || data[i] == data[i - 4u]) {
             ++matches;
         }
-        prev_w = cur_w;
     }
-
-    if (checked == 0u) {
-        for (size_t i = 1u; i < len; ++i) {
-            ++checked;
-            if (data[i] == data[i - 1u] || (i >= 4u && data[i] == data[i - 4u])) {
-                ++matches;
-            }
-        }
-    }
-
     return (checked > 0u) && ((matches * 16u) >= checked);
 }
 
