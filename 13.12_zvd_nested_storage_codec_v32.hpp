@@ -2314,14 +2314,14 @@ inline bool zvd_storage_load_nested_cell(
 
 inline bool zvd_storage_pread_slot(
     const char* file_path,
-    const char* master_key,
     uint16_t geo_id,
     uint16_t slot_idx,
+    const char* master_key,
     uint8_t* out_slot_buf,
     size_t out_slot_cap,
     size_t* out_slot_len,
-    bool* out_tag_valid = nullptr,
-    bool* out_asil_d_veto = nullptr
+    bool* out_asil_d_veto = nullptr,
+    bool* out_tag_valid = nullptr
 ) noexcept {
     if (out_tag_valid) *out_tag_valid = false;
     if (out_asil_d_veto) *out_asil_d_veto = false;
