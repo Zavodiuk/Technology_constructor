@@ -2270,8 +2270,17 @@ inline bool zvd_storage_save_nested_cell(
     const uint64_t cubes_hash = (cubes_bytes > 0u)
         ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(cell.cubes.data()), cubes_bytes)
         : 0ULL;
+
+    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> disk_dir{};
+    for (size_t m = 0u; m < cell.active_micro_count; ++m) {
+        disk_dir[m] = cell.directory[m];
+        disk_dir[m].file_offset = static_cast<uint32_t>(
+            payload_base_offset + static_cast<uint64_t>(cell.directory[m].file_offset)
+        );
+    }
+
     const uint64_t dir_hash = (dir_bytes > 0u)
-        ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(cell.directory.data()), dir_bytes)
+        ? zvd_fast_hash64(reinterpret_cast<const uint8_t*>(disk_dir.data()), dir_bytes)
         : 0ULL;
 
     MacroCellDiskHeader hdr{};
@@ -2303,7 +2312,7 @@ inline bool zvd_storage_save_nested_cell(
 #if defined(_WIN32)
     const int fd = ::_open(file_path, _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-    const int fd = ::open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    const int fd = ::open(file_path, O_CREAT | _O_RDWR | _O_TRUNC, 0644);
 #endif
     if (fd < 0) return false;
 
@@ -2317,7 +2326,7 @@ inline bool zvd_storage_save_nested_cell(
     }
     if (ok && dir_bytes > 0u) {
         ok = ZvdNestedCodecDetail::write_exact_at(
-            fd, directory_offset, reinterpret_cast<const uint8_t*>(cell.directory.data()), dir_bytes
+            fd, directory_offset, reinterpret_cast<const uint8_t*>(disk_dir.data()), dir_bytes
         );
     }
     if (ok && cell.payload_used > 0u) {
