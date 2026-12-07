@@ -2575,8 +2575,8 @@ inline bool zvd_storage_get_full_cell(
     uint8_t* out_data,
     size_t out_cap,
     size_t* out_len,
-    bool* out_bit_perfect = nullptr,
-    bool* out_asil_d_veto = nullptr
+    bool* out_asil_d_veto = nullptr,
+    bool* out_bit_perfect = nullptr
 ) noexcept {
     if (out_bit_perfect) *out_bit_perfect = false;
     if (out_asil_d_veto) *out_asil_d_veto = false;
