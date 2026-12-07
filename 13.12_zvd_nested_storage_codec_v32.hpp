@@ -2473,7 +2473,7 @@ inline bool zvd_storage_pread_slot(
         return false;
     }
 
-    alignas(64) uint8_t out_slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES]{};
+    alignas(64) uint8_t out_slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
     uint16_t out_lens[ZVD_MICRO_SLOTS_COUNT]{};
     bool tag_valid = false;
 
@@ -2513,6 +2513,30 @@ inline bool zvd_storage_pread_slot(
     }
     if (out_slot_len) *out_slot_len = slen;
     return true;
+}
+
+inline bool zvd_storage_pread_slot(
+    const char* file_path,
+    const char* master_key,
+    uint16_t geo_id,
+    uint16_t slot_idx,
+    uint8_t* out_slot_buf,
+    size_t out_slot_cap,
+    size_t& out_slot_len,
+    bool* out_tag_valid = nullptr,
+    bool* out_asil_d_veto = nullptr
+) noexcept {
+    return zvd_storage_pread_slot(
+        file_path,
+        geo_id,
+        slot_idx,
+        master_key,
+        out_slot_buf,
+        out_slot_cap,
+        &out_slot_len,
+        out_asil_d_veto,
+        out_tag_valid
+    );
 }
 
 // === END OF SECTION 9 ===
