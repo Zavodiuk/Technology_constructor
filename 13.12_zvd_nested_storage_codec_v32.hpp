@@ -1256,9 +1256,8 @@ inline bool unpack_single_micro_tetra(
     }
 
     if ((flags & ZVD3_SLOT_FLAG_COMPRESSED) != 0u) {
-        size_t dec_sz = 0u;
-        if (!zvd_lz4_decompress_block_safe(cur_ptr, cur_len, next_ptr, kWorkCap, &dec_sz) ||
-            dec_sz == 0u || dec_sz > kWorkCap) {
+        const size_t dec_sz = zvd_lz4_decompress_block_stack(cur_ptr, cur_len, next_ptr, kWorkCap);
+        if (dec_sz == 0u || dec_sz > kWorkCap) {
             return false;
         }
         uint8_t* tmp_p = cur_ptr;
