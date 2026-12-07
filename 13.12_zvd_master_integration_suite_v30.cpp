@@ -69,14 +69,12 @@ std::atomic<bool> g_zvd_global_shutdown;
 // =====================================================================
 // SECTION 2: LAYER 1 — SPHERICAL ROUTER C120 & NESTED CODEC (13.12)
 // =====================================================================
-#ifndef ZVD_HAS_SPHERICAL_ROUTER
-  #if defined(__has_include)
-    #if __has_include("13.12_zvd_spherical_router_v32.hpp")
-      #define ZVD_HAS_SPHERICAL_ROUTER 1
-      #define ZVD_HAS_SPHERICAL_ROUTER_V32 1
-      #include "13.12_zvd_spherical_router_v32.hpp"
-    #endif
-  #endif
+// =====================================================================
+// SECTION 3: LAYER 2 — SOVEREIGN STORAGE FABRIC RESERVE (13.12)
+// =====================================================================
+#if 0
+#  include "13.12_zvd_sovereign_storage_fabric.cpp"
+#endif
 #elif !defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
   #define ZVD_HAS_SPHERICAL_ROUTER_V32 1
 #endif
