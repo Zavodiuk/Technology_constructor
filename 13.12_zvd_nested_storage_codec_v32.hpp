@@ -80,43 +80,6 @@
   #endif
 #endif
 
-struct MacroCellDiskHeader;
-
-inline bool zvd_storage_search_by_vector(
-    const char* vault_dir,
-    const ZVD_Monolith334& query_monolith,
-    int8_t query_gl_inv,
-    char out_best_path[512],
-    double* out_best_score,
-    MacroCellDiskHeader* out_best_header
-) noexcept;
-
-#if !defined(ZVD_ROUTER_INCLUDING_NESTED_CODEC)
-  #if defined(__has_include)
-    #if __has_include("13.12_zvd_spherical_router_v32.hpp")
-      #if !defined(ZVD_SPHERICAL_ROUTER_V32_INCLUDED)
-        #define ZVD_CODEC_INCLUDING_ROUTER 1
-        #include "13.12_zvd_spherical_router_v32.hpp"
-        #undef ZVD_CODEC_INCLUDING_ROUTER
-        #ifndef ZVD_HAS_SPHERICAL_ROUTER_V32
-          #define ZVD_HAS_SPHERICAL_ROUTER_V32 1
-        #endif
-      #endif
-    #endif
-  #endif
-#endif
-
-#if !defined(ZVD_HAS_SPHERICAL_ROUTER) && !defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-struct ZvdSphericalCoord {
-    uint8_t sector_id;
-    uint8_t shell_id;
-    uint8_t flags;
-    uint8_t reserved;
-    uint32_t aux_u32;
-};
-static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must be 8 bytes");
-#endif
-
 #ifndef ZVD_CODEC_NOEXCEPT
   #define ZVD_CODEC_NOEXCEPT noexcept
 #endif
