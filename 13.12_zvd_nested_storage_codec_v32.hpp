@@ -942,6 +942,11 @@ inline uint32_t compute_coupled_micro_tag32(
 
     return static_cast<uint32_t>(h ^ (h >> 32u));
 }
+inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) noexcept {
+    MacroCellDiskHeader copy = hdr;
+    copy.header_hash64 = 0ULL;
+    return zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
+}
 
 } // namespace ZvdNestedCodecDetail
 
