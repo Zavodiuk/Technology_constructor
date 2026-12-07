@@ -1579,7 +1579,7 @@ inline bool zvd_nested_decode_macro_cell(
     const int active_cubes_i = static_cast<int>(active_cubes);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(active_cubes >= 4)
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         if (!all_ok.load(std::memory_order_relaxed)) {
@@ -1601,7 +1601,7 @@ inline bool zvd_nested_decode_macro_cell(
             const size_t wire_len = ZVD_MICRO_LEN_TABLE_BYTES + body_len;
             const size_t f_off = static_cast<size_t>(dir_ent.file_offset);
 
-            alignas(64) uint8_t out_slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES]{};
+            alignas(64) uint8_t out_slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
             uint16_t out_lens[ZVD_MICRO_SLOTS_COUNT]{};
             bool tag_valid = false;
 
