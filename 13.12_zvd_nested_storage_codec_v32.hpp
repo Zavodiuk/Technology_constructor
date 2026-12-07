@@ -2312,7 +2312,7 @@ inline bool zvd_storage_save_nested_cell(
 #if defined(_WIN32)
     const int fd = ::_open(file_path, _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-    const int fd = ::open(file_path, O_CREAT | _O_RDWR | _O_TRUNC, 0644);
+    const int fd = ::open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
 #endif
     if (fd < 0) return false;
 
