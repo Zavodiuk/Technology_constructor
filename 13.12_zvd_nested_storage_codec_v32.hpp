@@ -390,7 +390,7 @@ static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must 
 
 // === END OF SECTION 3 ===
 // =====================================================================
-// SECTION 4: GEOMETRY DIMS, BASE-5 PACKING, LGZ345 & PYTH-3-4-5 TURBO
+// SECTION 4.1: GEOMETRY DIMS, BASE-5, TETRA SPLIT & LGZ345 ENCODE
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -444,14 +444,18 @@ inline uint16_t pack_vertices_base5(int8_t v0, int8_t v1, int8_t v2, int8_t v3) 
 }
 
 inline void unpack_vertices_base5(uint16_t code, int8_t out_v[4]) noexcept {
-    uint16_t q = static_cast<uint16_t>(code % 625u);
-    out_v[0] = static_cast<int8_t>(static_cast<int>(q % 5u) - 2);
-    q = static_cast<uint16_t>(q / 5u);
-    out_v[1] = static_cast<int8_t>(static_cast<int>(q % 5u) - 2);
-    q = static_cast<uint16_t>(q / 5u);
-    out_v[2] = static_cast<int8_t>(static_cast<int>(q % 5u) - 2);
-    q = static_cast<uint16_t>(q / 5u);
-    out_v[3] = static_cast<int8_t>(static_cast<int>(q % 5u) - 2);
+    const uint32_t q0 = static_cast<uint32_t>(code % 625u);
+    const uint32_t q1 = (q0 * 205u) >> 10u;
+    out_v[0] = static_cast<int8_t>(static_cast<int>(q0 - ((q1 << 2u) + q1)) - 2);
+
+    const uint32_t q2 = (q1 * 205u) >> 10u;
+    out_v[1] = static_cast<int8_t>(static_cast<int>(q1 - ((q2 << 2u) + q2)) - 2);
+
+    const uint32_t q3 = (q2 * 205u) >> 10u;
+    out_v[2] = static_cast<int8_t>(static_cast<int>(q2 - ((q3 << 2u) + q3)) - 2);
+
+    const uint32_t q4 = (q3 * 205u) >> 10u;
+    out_v[3] = static_cast<int8_t>(static_cast<int>(q3 - ((q4 << 2u) + q4)) - 2);
 }
 
 inline int8_t derive_vertex_p5_from_monolith(
@@ -527,6 +531,34 @@ inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
     }
 }
 
+inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
+    if (raw_len == 0u) return 0u;
+    switch (base_id) {
+        case 2u: {
+            const size_t blocks = raw_len >> 3u;
+            const size_t rem = raw_len & 7u;
+            return 4u + 2u + blocks + rem;
+        }
+        case 3u: {
+            const size_t blocks = raw_len / 5u;
+            const size_t rem = raw_len % 5u;
+            return 4u + blocks + rem;
+        }
+        case 4u: {
+            const size_t blocks = raw_len >> 2u;
+            const size_t rem = raw_len & 3u;
+            return 4u + blocks + rem;
+        }
+        case 5u: {
+            const size_t blocks = raw_len / 3u;
+            const size_t rem = raw_len % 3u;
+            return 4u + blocks + rem;
+        }
+        default:
+            return 0u;
+    }
+}
+
 inline bool lgz345_encode_adaptive(
     const uint8_t* src,
     size_t src_len,
@@ -535,44 +567,179 @@ inline bool lgz345_encode_adaptive(
     size_t& out_len
 ) noexcept {
     out_len = 0u;
-    if (!src || !dst || src_len < 24u || dst_cap < 16u) return false;
+    if (!src || !dst || src_len < 8u || dst_cap < 8u) return false;
 
-    const size_t pent_triplets = src_len / 3u;
-    const size_t pent_rem = src_len % 3u;
-    const size_t total_sz = 4u + pent_triplets + pent_rem;
-    if (total_sz >= src_len || total_sz > dst_cap) {
+    bool ok2 = true;
+    bool ok3 = true;
+    bool ok4 = true;
+    bool ok5 = true;
+
+    bool seen_v0 = false;
+    bool seen_v1 = false;
+    uint8_t v0 = 0u;
+    uint8_t v1 = 0u;
+
+    for (size_t i = 0u; i < src_len; ++i) {
+        const uint8_t u = src[i];
+        const int s = static_cast<int>(static_cast<int8_t>(u));
+
+        if (ok2) {
+            if (!seen_v0) {
+                v0 = u;
+                seen_v0 = true;
+            } else if (u != v0) {
+                if (!seen_v1) {
+                    v1 = u;
+                    seen_v1 = true;
+                } else if (u != v1) {
+                    ok2 = false;
+                }
+            }
+        }
+
+        if (ok3) {
+            const unsigned d3 = static_cast<unsigned>(s + 1);
+            if (d3 > 2u) ok3 = false;
+        }
+
+        if (ok4) {
+            const unsigned d4 = static_cast<unsigned>(s + 1);
+            if (d4 > 3u) ok4 = false;
+        }
+
+        if (ok5) {
+            const unsigned d5 = static_cast<unsigned>(s + 2);
+            if (d5 > 4u) ok5 = false;
+        }
+    }
+
+    uint8_t best_base = 0u;
+    size_t best_wire = src_len;
+
+    if (ok2) {
+        const size_t w2 = calc_lgz_wire_size(2u, src_len);
+        if (w2 > 0u && w2 < best_wire) {
+            best_base = 2u;
+            best_wire = w2;
+        }
+    }
+    if (ok3) {
+        const size_t w3 = calc_lgz_wire_size(3u, src_len);
+        if (w3 > 0u && w3 < best_wire) {
+            best_base = 3u;
+            best_wire = w3;
+        }
+    }
+    if (ok4) {
+        const size_t w4 = calc_lgz_wire_size(4u, src_len);
+        if (w4 > 0u && w4 < best_wire) {
+            best_base = 4u;
+            best_wire = w4;
+        }
+    }
+    if (ok5) {
+        const size_t w5 = calc_lgz_wire_size(5u, src_len);
+        if (w5 > 0u && w5 < best_wire) {
+            best_base = 5u;
+            best_wire = w5;
+        }
+    }
+
+    if (best_base == 0u || best_wire >= src_len || best_wire > dst_cap) {
         return false;
     }
 
-    // Fast single-pass Lukasiewicz-5 range check: [-2..+2] <=> uint8_t(b + 2) <= 4
-    const size_t scan_limit = pent_triplets * 3u;
-    for (size_t i = 0u; i < scan_limit; ++i) {
-        if (static_cast<uint8_t>(src[i] + 2u) > 4u) {
-            return false;
-        }
-    }
+    size_t rem = 0u;
+    if (best_base == 2u) rem = src_len & 7u;
+    else if (best_base == 3u) rem = src_len % 5u;
+    else if (best_base == 4u) rem = src_len & 3u;
+    else rem = src_len % 3u;
 
     dst[0] = 0x4Cu; // 'L'
     dst[1] = 0x47u; // 'G'
     dst[2] = 0x5Au; // 'Z'
-    dst[3] = static_cast<uint8_t>(0x05u | (static_cast<uint8_t>(pent_rem) << 4u));
+    dst[3] = static_cast<uint8_t>((best_base & 0x0Fu) | (static_cast<uint8_t>(rem) << 4u));
 
-    uint8_t* out_p = dst + 4u;
-    for (size_t t = 0u; t < pent_triplets; ++t) {
-        const size_t off = t * 3u;
-        const uint16_t u0 = static_cast<uint16_t>(static_cast<uint8_t>(src[off + 0u] + 2u));
-        const uint16_t u1 = static_cast<uint16_t>(static_cast<uint8_t>(src[off + 1u] + 2u));
-        const uint16_t u2 = static_cast<uint16_t>(static_cast<uint8_t>(src[off + 2u] + 2u));
-        out_p[t] = static_cast<uint8_t>(u0 + 5u * (u1 + 5u * u2));
+    size_t pos = 4u;
+
+    if (best_base == 2u) {
+        const uint8_t b0 = v0;
+        const uint8_t b1 = seen_v1 ? v1 : v0;
+        dst[pos++] = b0;
+        dst[pos++] = b1;
+
+        const size_t blocks = src_len >> 3u;
+        size_t idx = 0u;
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            uint8_t mask = 0u;
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                if (src[idx + bit] == b1) {
+                    mask = static_cast<uint8_t>(mask | static_cast<uint8_t>(1u << bit));
+                }
+            }
+            dst[pos++] = mask;
+            idx += 8u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + pos, src + idx, rem);
+            pos += rem;
+        }
+    } else if (best_base == 3u) {
+        const size_t blocks = src_len / 5u;
+        size_t idx = 0u;
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const unsigned t0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 1);
+            const unsigned t1 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 1u])) + 1);
+            const unsigned t2 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 2u])) + 1);
+            const unsigned t3 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 3u])) + 1);
+            const unsigned t4 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 4u])) + 1);
+            const unsigned code = t0 + 3u * (t1 + 3u * (t2 + 3u * (t3 + 3u * t4)));
+            dst[pos++] = static_cast<uint8_t>(code);
+            idx += 5u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + pos, src + idx, rem);
+            pos += rem;
+        }
+    } else if (best_base == 4u) {
+        const size_t blocks = src_len >> 2u;
+        size_t idx = 0u;
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const unsigned d0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 1) & 3u;
+            const unsigned d1 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 1u])) + 1) & 3u;
+            const unsigned d2 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 2u])) + 1) & 3u;
+            const unsigned d3 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 3u])) + 1) & 3u;
+            const unsigned code = d0 | (d1 << 2u) | (d2 << 4u) | (d3 << 6u);
+            dst[pos++] = static_cast<uint8_t>(code);
+            idx += 4u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + pos, src + idx, rem);
+            pos += rem;
+        }
+    } else {
+        const size_t blocks = src_len / 3u;
+        size_t idx = 0u;
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const unsigned u0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 2);
+            const unsigned u1 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 1u])) + 2);
+            const unsigned u2 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 2u])) + 2);
+            const unsigned code = u0 + 5u * (u1 + 5u * u2);
+            dst[pos++] = static_cast<uint8_t>(code);
+            idx += 3u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + pos, src + idx, rem);
+            pos += rem;
+        }
     }
 
-    for (size_t r = 0u; r < pent_rem; ++r) {
-        out_p[pent_triplets + r] = src[scan_limit + r];
-    }
-
-    out_len = total_sz;
-    return true;
+    out_len = pos;
+    return (pos == best_wire) && (pos < src_len);
 }
+// =====================================================================
+// SECTION 4.2: LGZ345 DECODE & HUYGENS DOUBLE-ICOSA TRANSFORM
+// =====================================================================
 
 inline bool lgz345_decode_stream(
     const uint8_t* src,
@@ -582,48 +749,135 @@ inline bool lgz345_decode_stream(
     size_t& out_len
 ) noexcept {
     out_len = 0u;
-    if (!src || !dst || src_len < 5u) return false;
-    if (src[0] != 0x4Cu || src[1] != 0x47u || src[2] != 0x5Au) {
-        return false;
-    }
+    if (!src || !dst || src_len < 5u || dst_cap == 0u) return false;
+    if (src[0] != 0x4Cu || src[1] != 0x47u || src[2] != 0x5Au) return false;
 
-    const uint8_t ver_byte = src[3];
-    if ((ver_byte & 0x0Fu) != 0x05u) {
-        return false;
-    }
-    const size_t pent_rem = static_cast<size_t>((ver_byte >> 4u) & 0x03u);
-    const size_t body_len = src_len - 4u;
-    if (body_len < pent_rem) {
-        return false;
-    }
+    const uint8_t hdr_byte = src[3];
+    const uint8_t base_id = static_cast<uint8_t>(hdr_byte & 0x0Fu);
+    const size_t rem = static_cast<size_t>((hdr_byte >> 4u) & 0x0Fu);
 
-    const size_t pent_triplets = body_len - pent_rem;
-    const uint8_t* in_p = src + 4u;
-    size_t pos = 0u;
+    size_t in_pos = 4u;
+    size_t out_pos = 0u;
 
-    for (size_t i = 0u; i < pent_triplets; ++i) {
-        const uint8_t code = in_p[i];
-        if (code >= 125u) {
-            return false;
+    if (base_id == 2u) {
+        if (rem >= 8u || in_pos + 2u + rem > src_len) return false;
+        const uint8_t b0 = src[in_pos++];
+        const uint8_t b1 = src[in_pos++];
+        const size_t body_bytes = src_len - in_pos;
+        if (body_bytes < rem) return false;
+        const size_t blocks = body_bytes - rem;
+        const size_t raw_len = (blocks << 3u) + rem;
+        if (raw_len == 0u || raw_len > dst_cap) return false;
+
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const uint8_t mask = src[in_pos++];
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                dst[out_pos++] = ((mask & static_cast<uint8_t>(1u << bit)) != 0u) ? b1 : b0;
+            }
         }
-        if (pos + 3u > dst_cap) return false;
-        const uint8_t d0 = static_cast<uint8_t>(code % 5u);
-        const uint8_t q1 = static_cast<uint8_t>(code / 5u);
-        const uint8_t d1 = static_cast<uint8_t>(q1 % 5u);
-        const uint8_t d2 = static_cast<uint8_t>(q1 / 5u);
-        dst[pos + 0u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(d0) - 2));
-        dst[pos + 1u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(d1) - 2));
-        dst[pos + 2u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(d2) - 2));
-        pos += 3u;
+        if (rem > 0u) {
+            std::memcpy(dst + out_pos, src + in_pos, rem);
+            out_pos += rem;
+            in_pos += rem;
+        }
+    } else if (base_id == 3u) {
+        if (rem >= 5u) return false;
+        const size_t body_bytes = src_len - in_pos;
+        if (body_bytes < rem) return false;
+        const size_t blocks = body_bytes - rem;
+        const size_t raw_len = blocks * 5u + rem;
+        if (raw_len == 0u || raw_len > dst_cap) return false;
+
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const unsigned code = static_cast<unsigned>(src[in_pos++]);
+            if (code >= 243u) return false;
+
+            const unsigned q1 = (code * 171u) >> 9u;
+            const unsigned t0 = code - ((q1 << 1u) + q1);
+
+            const unsigned q2 = (q1 * 171u) >> 9u;
+            const unsigned t1 = q1 - ((q2 << 1u) + q2);
+
+            const unsigned q3 = (q2 * 171u) >> 9u;
+            const unsigned t2 = q2 - ((q3 << 1u) + q3);
+
+            const unsigned q4 = (q3 * 171u) >> 9u;
+            const unsigned t3 = q3 - ((q4 << 1u) + q4);
+
+            const unsigned q5 = (q4 * 171u) >> 9u;
+            const unsigned t4 = q4 - ((q5 << 1u) + q5);
+
+            dst[out_pos + 0u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(t0) - 1));
+            dst[out_pos + 1u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(t1) - 1));
+            dst[out_pos + 2u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(t2) - 1));
+            dst[out_pos + 3u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(t3) - 1));
+            dst[out_pos + 4u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(t4) - 1));
+            out_pos += 5u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + out_pos, src + in_pos, rem);
+            out_pos += rem;
+            in_pos += rem;
+        }
+    } else if (base_id == 4u) {
+        if (rem >= 4u) return false;
+        const size_t body_bytes = src_len - in_pos;
+        if (body_bytes < rem) return false;
+        const size_t blocks = body_bytes - rem;
+        const size_t raw_len = (blocks << 2u) + rem;
+        if (raw_len == 0u || raw_len > dst_cap) return false;
+
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const uint8_t code = src[in_pos++];
+            dst[out_pos + 0u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(code & 3u) - 1));
+            dst[out_pos + 1u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((code >> 2u) & 3u) - 1));
+            dst[out_pos + 2u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((code >> 4u) & 3u) - 1));
+            dst[out_pos + 3u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((code >> 6u) & 3u) - 1));
+            out_pos += 4u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + out_pos, src + in_pos, rem);
+            out_pos += rem;
+            in_pos += rem;
+        }
+    } else if (base_id == 5u) {
+        if (rem >= 3u) return false;
+        const size_t body_bytes = src_len - in_pos;
+        if (body_bytes < rem) return false;
+        const size_t blocks = body_bytes - rem;
+        const size_t raw_len = blocks * 3u + rem;
+        if (raw_len == 0u || raw_len > dst_cap) return false;
+
+        for (size_t blk = 0u; blk < blocks; ++blk) {
+            const unsigned code = static_cast<unsigned>(src[in_pos++]);
+            if (code >= 125u) return false;
+
+            const unsigned q1 = (code * 205u) >> 10u;
+            const unsigned u0 = code - ((q1 << 2u) + q1);
+
+            const unsigned q2 = (q1 * 205u) >> 10u;
+            const unsigned u1 = q1 - ((q2 << 2u) + q2);
+
+            const unsigned q3 = (q2 * 205u) >> 10u;
+            const unsigned u2 = q2 - ((q3 << 2u) + q3);
+
+            dst[out_pos + 0u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(u0) - 2));
+            dst[out_pos + 1u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(u1) - 2));
+            dst[out_pos + 2u] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(u2) - 2));
+            out_pos += 3u;
+        }
+        if (rem > 0u) {
+            std::memcpy(dst + out_pos, src + in_pos, rem);
+            out_pos += rem;
+            in_pos += rem;
+        }
+    } else {
+        return false;
     }
 
-    for (size_t r = 0u; r < pent_rem; ++r) {
-        if (pos + 1u > dst_cap) return false;
-        dst[pos++] = in_p[pent_triplets + r];
-    }
-
-    out_len = pos;
-    return (out_len > 0u);
+    if (in_pos != src_len) return false;
+    out_len = out_pos;
+    return true;
 }
 
 inline void pyth_345_transform_buffer(
@@ -636,59 +890,83 @@ inline void pyth_345_transform_buffer(
     (void)forward; // Self-inverse involutory XOR stream
     if (!buf || len == 0u || !icosa_120) return;
 
-    // Factorial-Horner state seeded from 2! - 3! - 4! - 5! + 150 and geometric anchors
-    uint64_t h_state =
+    uint64_t anchor_lo = 0ULL;
+    uint64_t anchor_hi = 0ULL;
+    std::memcpy(&anchor_lo, cube_anchor.data, 8u);
+    std::memcpy(&anchor_hi, cube_anchor.data + 6u, 8u);
+
+    uint64_t h_code =
         (static_cast<uint64_t>(ZVD_CODEC_FACT_2) << 0u)  ^
         (static_cast<uint64_t>(ZVD_CODEC_FACT_3) << 8u)  ^
         (static_cast<uint64_t>(ZVD_CODEC_FACT_4) << 16u) ^
         (static_cast<uint64_t>(ZVD_CODEC_FACT_5) << 24u) ^
         (static_cast<uint64_t>(ZVD_CODEC_S5_BASE) << 32u) ^
+        anchor_lo ^
         0x9E3779B97F4A7C15ULL;
 
-    uint64_t anchor_lo = 0ULL;
-    uint64_t anchor_hi = 0ULL;
-    std::memcpy(&anchor_lo, cube_anchor.data, 8u);
-    std::memcpy(&anchor_hi, cube_anchor.data + 6u, 8u);
-    h_state ^= anchor_lo ^ ((anchor_hi << 13u) | (anchor_hi >> 51u));
+    uint64_t h_data =
+        (static_cast<uint64_t>(ZVD_CODEC_S5_BASE) << 0u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_5) << 8u)  ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_4) << 16u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_3) << 24u) ^
+        (static_cast<uint64_t>(ZVD_CODEC_FACT_2) << 32u) ^
+        ((anchor_hi << 13u) | (anchor_hi >> 51u)) ^
+        static_cast<uint64_t>(len) ^
+        0xBF58476D1CE4E5B9ULL;
 
     for (size_t j = 0u; j < 15u; ++j) {
         uint64_t w = 0ULL;
         std::memcpy(&w, icosa_120 + (j * 8u), 8u);
-        h_state = (h_state * 150ULL) + w + static_cast<uint64_t>(ZVD_CODEC_FACT_5);
-        h_state ^= (h_state >> 29u);
+        h_code = (h_code * static_cast<uint64_t>(ZVD_CODEC_S5_BASE)) +
+                 w + static_cast<uint64_t>(ZVD_CODEC_FACT_5);
+        h_code ^= (h_code >> 29u);
+
+        const uint64_t w_rev = icosa_120[(119u - (j * 8u)) % ZVD_ICOSA_ANCHOR_BYTES];
+        h_data = (h_data * static_cast<uint64_t>(ZVD_CODEC_S5_BASE)) +
+                 (w ^ (w_rev * static_cast<uint64_t>(ZVD_CODEC_FACT_3))) +
+                 static_cast<uint64_t>(ZVD_CODEC_FACT_4);
+        h_data ^= (h_data >> 23u);
     }
 
-    // Pythagorean 3-4-5 shift schedule packed into 64-bit word mask
     static constexpr uint32_t kPyth345[3] = {3u, 4u, 5u};
     size_t idx = 0u;
     size_t step_base = 0u;
+    size_t pos_code = 0u;
+    size_t pos_data = 0u;
 
     while (idx + 8u <= len) {
-        const uint8_t c0 = cube_anchor.data[(step_base + 0u) % ZVD_CUBE_ANCHOR_BYTES];
-        const uint8_t c1 = cube_anchor.data[(step_base + 1u) % ZVD_CUBE_ANCHOR_BYTES];
-        const uint8_t i0 = icosa_120[(step_base * 3u) % ZVD_ICOSA_ANCHOR_BYTES];
-        const uint8_t i1 = icosa_120[(step_base * 5u + 1u) % ZVD_ICOSA_ANCHOR_BYTES];
+        const uint8_t c0 = icosa_120[pos_code];
+        const uint8_t d0 = icosa_120[pos_data];
+        const uint8_t d_chord = icosa_120[(pos_data + 30u) % ZVD_ICOSA_ANCHOR_BYTES];
+        const uint8_t ca0 = cube_anchor.data[step_base % ZVD_CUBE_ANCHOR_BYTES];
+        const uint8_t ca1 = cube_anchor.data[(step_base + 1u) % ZVD_CUBE_ANCHOR_BYTES];
 
-        const uint32_t rot = ((kPyth345[step_base % 3u] * static_cast<uint32_t>(ZVD_CODEC_FACT_3)) +
-                              static_cast<uint32_t>((c0 ^ i0) & 0x1Fu)) & 63u;
-        const uint32_t r_hi = (64u - rot) & 63u;
+        const uint32_t rot_c = ((kPyth345[step_base % 3u] * static_cast<uint32_t>(ZVD_CODEC_FACT_3)) +
+                                static_cast<uint32_t>(c0 & 0x1Fu)) & 63u;
+        const uint32_t rot_d = ((kPyth345[(step_base + 1u) % 3u] * static_cast<uint32_t>(ZVD_CODEC_FACT_4)) +
+                                static_cast<uint32_t>((d0 ^ d_chord) & 0x1Fu)) & 63u;
 
-        // Horner step: h * 150 + 120 + 24 + 6 + 2
-        h_state = h_state * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
-                  static_cast<uint64_t>(ZVD_CODEC_FACT_5 + ZVD_CODEC_FACT_4 + ZVD_CODEC_FACT_3 + ZVD_CODEC_FACT_2);
-        h_state ^= ((h_state << rot) | (h_state >> r_hi));
+        h_code = h_code * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
+                 static_cast<uint64_t>(ZVD_CODEC_FACT_5 + ZVD_CODEC_FACT_3) +
+                 static_cast<uint64_t>(c0);
+        h_code = ((h_code << rot_c) | (h_code >> ((64u - rot_c) & 63u)));
+
+        h_data = h_data * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
+                 static_cast<uint64_t>(ZVD_CODEC_FACT_4 + ZVD_CODEC_FACT_2) +
+                 (static_cast<uint64_t>(d0) ^ (static_cast<uint64_t>(d_chord) << 8u));
+        h_data = ((h_data >> rot_d) | (h_data << ((64u - rot_d) & 63u)));
 
         const uint64_t sec_mix =
             (static_cast<uint64_t>(c0) << 0u)  |
-            (static_cast<uint64_t>(i0) << 8u)  |
-            (static_cast<uint64_t>(c1) << 16u) |
-            (static_cast<uint64_t>(i1) << 24u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_4) % ZVD_CODEC_S5_BASE)) << 32u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_5) % ZVD_CODEC_S5_BASE)) << 40u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_3) % ZVD_CODEC_S5_BASE)) << 48u) |
+            (static_cast<uint64_t>(d0) << 8u)  |
+            (static_cast<uint64_t>(d_chord) << 16u) |
+            (static_cast<uint64_t>(ca0) << 24u) |
+            (static_cast<uint64_t>(ca1) << 32u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_4) % ZVD_CODEC_S5_BASE)) << 40u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_5) % ZVD_CODEC_S5_BASE)) << 48u) |
             (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_2) % ZVD_CODEC_S5_BASE)) << 56u);
 
-        const uint64_t mask64 = h_state ^ sec_mix;
+        const uint64_t mask64 = (h_code ^ ((h_data << 17u) | (h_data >> 47u))) ^ sec_mix;
         uint64_t data64 = 0ULL;
         std::memcpy(&data64, buf + idx, 8u);
         data64 ^= mask64;
@@ -696,21 +974,34 @@ inline void pyth_345_transform_buffer(
 
         idx += 8u;
         step_base += 8u;
+        pos_code = (pos_code + 23u) % ZVD_ICOSA_ANCHOR_BYTES;
+        pos_data = (pos_data + 37u) % ZVD_ICOSA_ANCHOR_BYTES;
     }
 
     if (idx < len) {
-        h_state = h_state * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
-                  static_cast<uint64_t>(ZVD_CODEC_FACT_5 + ZVD_CODEC_FACT_4 + ZVD_CODEC_FACT_3 + ZVD_CODEC_FACT_2);
-        h_state ^= (h_state >> 27u);
+        const uint8_t c0 = icosa_120[pos_code];
+        const uint8_t d0 = icosa_120[pos_data];
+        const uint8_t d_chord = icosa_120[(pos_data + 30u) % ZVD_ICOSA_ANCHOR_BYTES];
 
+        h_code = h_code * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
+                 static_cast<uint64_t>(ZVD_CODEC_FACT_5 + ZVD_CODEC_FACT_3) +
+                 static_cast<uint64_t>(c0);
+        h_code ^= (h_code >> 27u);
+
+        h_data = h_data * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
+                 static_cast<uint64_t>(ZVD_CODEC_FACT_4 + ZVD_CODEC_FACT_2) +
+                 (static_cast<uint64_t>(d0) ^ (static_cast<uint64_t>(d_chord) << 8u));
+        h_data ^= (h_data >> 31u);
+
+        const uint64_t tail_word = h_code ^ ((h_data << 19u) | (h_data >> 45u));
         alignas(8) uint8_t tail_mask[8]{};
-        std::memcpy(tail_mask, &h_state, 8u);
+        std::memcpy(tail_mask, &tail_word, 8u);
 
         const size_t rem = len - idx;
         for (size_t r = 0u; r < rem; ++r) {
             const size_t k = idx + r;
             const uint8_t c_byte = cube_anchor.data[k % ZVD_CUBE_ANCHOR_BYTES];
-            const uint8_t i_byte = icosa_120[(k * 5u) % ZVD_ICOSA_ANCHOR_BYTES];
+            const uint8_t i_byte = icosa_120[(pos_data + r * 37u) % ZVD_ICOSA_ANCHOR_BYTES];
             const uint8_t f_mix = static_cast<uint8_t>(
                 ((k * static_cast<size_t>(ZVD_CODEC_FACT_4) + static_cast<size_t>(ZVD_CODEC_FACT_3)) %
                  static_cast<size_t>(ZVD_CODEC_S5_BASE)) ^ c_byte ^ i_byte
