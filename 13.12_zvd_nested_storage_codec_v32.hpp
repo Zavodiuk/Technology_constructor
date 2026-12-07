@@ -401,6 +401,10 @@ static constexpr uint8_t ZVD_CODEC_FACT_4 = 24u;    // 4! = 24
 static constexpr uint8_t ZVD_CODEC_FACT_5 = 120u;   // 5! = 120
 static constexpr uint8_t ZVD_CODEC_S5_BASE = 150u;  // 5! + 30 = 150 (S5 + Z5*Z6 cycle)
 
+static constexpr uint8_t TETRA_EDGE_PAIRS[6][2] = {
+    {0u, 1u}, {0u, 2u}, {0u, 3u}, {1u, 2u}, {1u, 3u}, {2u, 3u}
+};
+
 inline void geometry_dims_for_mode(
     ZvdCodecTopologyMode mode,
     size_t& out_l1,
