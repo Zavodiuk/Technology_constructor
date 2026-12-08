@@ -2131,9 +2131,13 @@ inline bool zvd_nested_encode_macro_cell(
 
     static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
     static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
-    if (active_cubes * kCubeScratchStride > out_cell.payload_arena.size()) {
+    static constexpr size_t kOverflowCubes = 8u;
+    const size_t direct_arena_cubes = out_cell.payload_arena.size() / kCubeScratchStride;
+    if (active_cubes > direct_arena_cubes + kOverflowCubes) {
         return false;
     }
+
+    alignas(64) static std::array<uint8_t, kOverflowCubes * kCubeScratchStride> overflow_cube_scratch{};
 
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
@@ -2199,8 +2203,9 @@ inline bool zvd_nested_encode_macro_cell(
         staged_cubes[c] = local_cube;
 
         std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
-        const size_t cube_slot_stride_off = c * kCubeScratchStride;
-        uint8_t* cube_buf_base = arena_base_ptr + cube_slot_stride_off;
+        uint8_t* cube_buf_base = (c < direct_arena_cubes)
+            ? (arena_base_ptr + (c * kCubeScratchStride))
+            : (overflow_cube_scratch.data() + ((c - direct_arena_cubes) * kCubeScratchStride));
         size_t cube_cursor = 0u;
         const size_t slot_b = out_cell.slot_bytes;
 
@@ -2296,7 +2301,7 @@ inline bool zvd_nested_encode_macro_cell(
         cube_wire_lens[c] = cube_cursor;
     }
 
-    // Phase 2 (single-threaded commit): compact cube wire blocks in-place and finalize directory offsets
+    // Phase 2 (single-threaded commit): compact cube wire blocks into payload_arena and finalize offsets
     out_cell.payload_used = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         if (cube_ok[c] == 0u) {
@@ -2304,21 +2309,37 @@ inline bool zvd_nested_encode_macro_cell(
         }
         const size_t c_wire_len = cube_wire_lens[c];
         const size_t cube_arena_base = out_cell.payload_used;
-        const size_t cube_stride_off = c * kCubeScratchStride;
 
-        if (cube_arena_base + c_wire_len > out_cell.payload_arena.size() ||
-            cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
+        if (cube_arena_base + c_wire_len > out_cell.payload_arena.size()) {
             return false;
         }
 
         out_cell.cubes[c] = staged_cubes[c];
 
-        if (c > 0u && cube_arena_base != cube_stride_off && c_wire_len > 0u) {
-            std::memmove(
-                arena_base_ptr + cube_arena_base,
-                arena_base_ptr + cube_stride_off,
-                c_wire_len
-            );
+        if (c_wire_len > 0u) {
+            if (c < direct_arena_cubes) {
+                const size_t cube_stride_off = c * kCubeScratchStride;
+                if (cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
+                    return false;
+                }
+                if (cube_arena_base != cube_stride_off) {
+                    std::memmove(
+                        arena_base_ptr + cube_arena_base,
+                        arena_base_ptr + cube_stride_off,
+                        c_wire_len
+                    );
+                }
+            } else {
+                const size_t ov_off = (c - direct_arena_cubes) * kCubeScratchStride;
+                if (ov_off + c_wire_len > overflow_cube_scratch.size()) {
+                    return false;
+                }
+                std::memcpy(
+                    arena_base_ptr + cube_arena_base,
+                    overflow_cube_scratch.data() + ov_off,
+                    c_wire_len
+                );
+            }
         }
 
         const size_t micro_start = c * micros_per_cube;
