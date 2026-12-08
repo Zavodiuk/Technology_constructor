@@ -28,6 +28,8 @@ jobs:
         run: |
           gcc -std=c17 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror 13.12_zvd_datacenter_node_v28_lite.c -lm -o zvd_node_c17
           ./zvd_node_c17 | tee zvd_c17_selftest.log
+          g++ -std=c++20 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fopenmp -Wall -Wextra -Werror 13.12_zvd_datacenter_core_benchmark.cpp -lm -o zvd_core_bench_asan
+          ./zvd_core_bench_asan
           g++ -std=c++20 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror 13.12_zvd_datacenter_core_benchmark.cpp -lm -o zvd_core_bench
 
       - name: Run C++20 benchmark and compare with lz4 / zstd
