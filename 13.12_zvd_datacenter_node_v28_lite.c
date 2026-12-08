@@ -2125,7 +2125,7 @@ bool zvd_node_ingest_monolith_only(
     zvd_ensure_luts();
 
     uint64_t h64 = zvd_fast_hash64(raw_data, len);
-    size_t ent_len = (len <= 9000U) ? len : 9000U;
+    size_t ent_len = (len <= 512U) ? len : 512U;
     double ent = zvd_shannon_entropy(raw_data, ent_len);
 
     zvd_bicore_update_rotation(bi_core, ent);
