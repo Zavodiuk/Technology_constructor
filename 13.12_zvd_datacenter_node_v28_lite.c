@@ -1355,7 +1355,11 @@ typedef struct {
     bool valid;
     uint64_t pass_hash;
     size_t block_index;
+#if defined(__cplusplus)
     alignas(64) int8_t synth_120[ZVD_DIM_120];
+#else
+    int8_t synth_120[ZVD_DIM_120];
+#endif
 } ZVD_MoireSynthSlot;
 
 static ZVD_TLS bool g_moire_cache_valid = false;
@@ -1363,7 +1367,11 @@ static ZVD_TLS uint64_t g_moire_cached_pass_hash = 0U;
 static ZVD_TLS size_t g_moire_cached_block_index = 0U;
 static ZVD_TLS const char *g_moire_cached_pass_ptr = NULL;
 static ZVD_TLS size_t g_moire_cached_pass_len = 0U;
+#if defined(__cplusplus)
 alignas(64) static ZVD_TLS int8_t g_moire_cached_synth_120[ZVD_DIM_120];
+#else
+static ZVD_TLS int8_t g_moire_cached_synth_120[ZVD_DIM_120];
+#endif
 static ZVD_TLS ZVD_MoireSynthSlot g_moire_synth_ring[ZVD_MOIRE_SYNTH_SLOTS];
 static ZVD_TLS const int8_t *g_moire_active_synth_120 = NULL;
 
@@ -1386,13 +1394,26 @@ static inline void zvd_moire_step_params(
     uint8_t * restrict out_inv_mul,
     uint8_t * restrict out_xor_mask
 ) {
-    size_t sub_block = i / (size_t)ZVD_DIM_120;
-    size_t idx120 = i % (size_t)ZVD_DIM_120;
+    uint32_t ui = (uint32_t)i;
+    uint32_t sub_block = (ui * 2185U) >> 18;
+    uint32_t idx120 = ui - (sub_block * 120U);
+    if (idx120 >= 120U) { idx120 -= 120U; sub_block++; }
 
-    int idx_p = (int)((i + sub_block * 13U) % (size_t)ZVD_DIM_120);
+    uint32_t raw_p = idx120 + (sub_block * 13U);
+    uint32_t qp = (raw_p * 2185U) >> 18;
+    int idx_p = (int)(raw_p - (qp * 120U));
+
+    uint32_t raw_p2 = (uint32_t)idx_p + 41U + (sub_block * 7U);
+    uint32_t qp2 = (raw_p2 * 2185U) >> 18;
+    int idx_p2 = (int)(raw_p2 - (qp2 * 120U));
+
+    uint32_t raw_p3 = (uint32_t)idx_p + 83U + (sub_block * 11U);
+    uint32_t qp3 = (raw_p3 * 2185U) >> 18;
+    int idx_p3 = (int)(raw_p3 - (qp3 * 120U));
+
     int p1 = (int)synth[idx_p];
-    int p2 = (int)synth[(idx_p + 41 + (int)(sub_block * 7U)) % ZVD_DIM_120];
-    int p3 = (int)synth[(idx_p + 83 + (int)(sub_block * 11U)) % ZVD_DIM_120];
+    int p2 = (int)synth[idx_p2];
+    int p3 = (int)synth[idx_p3];
 
     int a1 = (p1 < 0) ? -p1 : p1;
     int a2 = (p2 < 0) ? -p2 : p2;
@@ -1444,7 +1465,11 @@ static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase
     core.angle_deg_a = (core.angle_deg_a + total_shift) % 360;
     core.angle_deg_b = (core.angle_deg_b - total_shift + 360) % 360;
 
+#if defined(__cplusplus)
     alignas(64) float collapsed[ZVD_DIM_120];
+#else
+    float collapsed[ZVD_DIM_120];
+#endif
     for (int j = 0; j < ZVD_DIM_120; j++) {
         uint64_t val = p_hash ^ (block_index * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)j * 2654435761ULL);
         collapsed[j] = (float)(val & 0xFFU);
@@ -1466,23 +1491,30 @@ static inline void zvd_ensure_s5_perm_table(void) {
 }
 
 static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bool inverse) {
-    zvd_ensure_s5_perm_table();
-    uint32_t row = code120 % 120U;
-    const uint8_t *perm = ZVD_S5_PERM[row];
-    uint8_t src[5] = {p[0], p[1], p[2], p[3], p[4]};
+    uint32_t r = code120;
+    if (r >= 120U) {
+        uint32_t q = (r * 2185U) >> 18;
+        r = r - (q * 120U);
+        if (r >= 120U) r -= 120U;
+    }
+    uint32_t d4 = 0U;
+    while (r >= 24U) { r -= 24U; d4++; }
+    uint32_t d3 = 0U;
+    while (r >= 6U)  { r -= 6U;  d3++; }
+    uint32_t d2 = (r >= 2U) ? (r >> 1) : 0U;
+    uint32_t d1 = r - (d2 << 1);
 
+    uint8_t t;
     if (!inverse) {
-        p[0] = src[perm[0]];
-        p[1] = src[perm[1]];
-        p[2] = src[perm[2]];
-        p[3] = src[perm[3]];
-        p[4] = src[perm[4]];
+        if (d4 > 0U) { t = p[4]; p[4] = p[4U - d4]; p[4U - d4] = t; }
+        if (d3 > 0U) { t = p[3]; p[3] = p[3U - d3]; p[3U - d3] = t; }
+        if (d2 > 0U) { t = p[2]; p[2] = p[2U - d2]; p[2U - d2] = t; }
+        if (d1 > 0U) { t = p[1]; p[1] = p[1U - d1]; p[1U - d1] = t; }
     } else {
-        p[perm[0]] = src[0];
-        p[perm[1]] = src[1];
-        p[perm[2]] = src[2];
-        p[perm[3]] = src[3];
-        p[perm[4]] = src[4];
+        if (d1 > 0U) { t = p[1]; p[1] = p[1U - d1]; p[1U - d1] = t; }
+        if (d2 > 0U) { t = p[2]; p[2] = p[2U - d2]; p[2U - d2] = t; }
+        if (d3 > 0U) { t = p[3]; p[3] = p[3U - d3]; p[3U - d3] = t; }
+        if (d4 > 0U) { t = p[4]; p[4] = p[4U - d4]; p[4U - d4] = t; }
     }
 }
 
@@ -1494,27 +1526,17 @@ static void zvd_factorial_s5_permute_chunk(
     size_t abs_chunk_offset,
     bool inverse
 ) {
-    size_t full_pentads = chunk_len / 5U;
-    if (full_pentads == 0U) return;
+    if (!chunk || chunk_len < 5U) return;
 
-    zvd_ensure_s5_perm_table();
-    uint32_t perm_row = (uint32_t)((p_hash + (uint64_t)block_index * 37ULL + (uint64_t)(abs_chunk_offset / 5U)) % 120ULL);
+    uint64_t off_pentads = ((uint64_t)abs_chunk_offset * 205ULL) >> 10;
+    uint64_t raw_row = p_hash + ((uint64_t)block_index * 37ULL) + off_pentads;
+    uint32_t x120 = (uint32_t)((raw_row & 0xFFFFULL) + ((raw_row >> 16) & 0xFFFFULL) + ((raw_row >> 32) & 0xFFFFULL) + (raw_row >> 48));
+    uint32_t q120 = (x120 * 2185U) >> 18;
+    uint32_t perm_row = x120 - (q120 * 120U);
+    if (perm_row >= 120U) perm_row -= 120U;
 
-    for (size_t p = 0U; p < full_pentads; p++) {
-        uint8_t pent[5] = {
-            chunk[p * 5U + 0U],
-            chunk[p * 5U + 1U],
-            chunk[p * 5U + 2U],
-            chunk[p * 5U + 3U],
-            chunk[p * 5U + 4U]
-        };
-        zvd_lehmer_s5_apply_pentad(pent, perm_row, inverse);
-        chunk[p * 5U + 0U] = pent[0];
-        chunk[p * 5U + 1U] = pent[1];
-        chunk[p * 5U + 2U] = pent[2];
-        chunk[p * 5U + 3U] = pent[3];
-        chunk[p * 5U + 4U] = pent[4];
-
+    for (size_t off = 0U; off + 5U <= chunk_len; off += 5U) {
+        zvd_lehmer_s5_apply_pentad(chunk + off, perm_row, inverse);
         perm_row++;
         if (perm_row >= 120U) {
             perm_row = 0U;
@@ -1543,10 +1565,8 @@ void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const cha
     core->step_deg = (int)(3 + (p_hash % 17));
 }
 
-/* =====================================================================
- * END OF SUBSECTION 3A1
- * ===================================================================== */
-/* =====================================================================
+/* === END OF SUBSECTION 3A1 === */
+ * ===================================================================== *
  * SUBSECTION 3A2: 64-BIT LUKASIEWICZ-GODEL-ZAVODUK WAVE PIPELINE
  * ===================================================================== */
 
