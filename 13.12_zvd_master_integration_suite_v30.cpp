@@ -273,9 +273,6 @@ inline CliOptions zvd_parse_cli(int argc, char **argv) {
 /* ---------------------------------------------------------------------
  * SECTION 3: ASIL-D SAFETY VETO & 4-LOOP END-TO-END SELF-TEST
  * --------------------------------------------------------------------- */
-/* ---------------------------------------------------------------------
- * SECTION 3: ASIL-D SAFETY VETO & 4-LOOP END-TO-END SELF-TEST
- * --------------------------------------------------------------------- */
 
 namespace zvd::suite30 {
 
@@ -517,75 +514,7 @@ inline bool zvd_write_binary_file(const std::filesystem::path &path,
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         err_os << "[FILE] Failed to open for writing: " << path.string() << "\n";
-        return false;
-    }
-
-    if (size > 0u && data != nullptr) {
-        ofs.write(reinterpret_cast<const char *>(data),
-                  static_cast<std::streamsize>(size));
-        if (!ofs) {
-            err_os << "[FILE] Failed while writing to: " << path.string() << "\n";
-            return false;
-        }
-    }
-    ofs.flush();
-    if (!ofs) {
-        err_os << "[FILE] Failed to flush output: " << path.string() << "\n";
-        return false;
-    }
-    return true;
-}
-
-inline bool zvd_run_seal_file(const CliOptions &opts, std::ostream &os, std::ostream &err_os) {
-#if !ZVD_HAS_DATACENTER_CORE
-    (void)opts;
-    (void)os;
-    err_os << "[SEAL] FAIL: 13.12_zvd_datacenter_node_v28_lite.c is not available\n";
-    return false;
-#else
-    if (zvd_is_shutdown_requested()) {
-        err_os << "[SEAL] Aborted by shutdown signal\n";
-        return false;
-    }
-
-    std::vector<uint8_t> raw_data;
-    if (!zvd_read_binary_file(opts.input_path, raw_data, err_os)) {
-        return false;
-    }
-
-    const char *passphrase = (opts.has_passphrase && !opts.passphrase.empty())
-        ? opts.passphrase.c_str()
-        : nullptr;
-    const uint16_t src_rack = 101u;
-    const uint16_t dst_rack = 202u;
-
-    const std::size_t frames_est = raw_data.empty() ? 0u : (((raw_data.size() + 65535u) >> 16) + 4u);
-    const std::size_t per_frame_cap = sizeof(ZVD_OpticDatacenterHeader) + (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES;
-    const std::size_t out_cap = sizeof(ZVD_OpticStreamHeader) + (frames_est * per_frame_cap) + 65536u;
-    std::vector<uint8_t> sealed_buf(out_cap, 0u);
-    std::size_t sealed_sz = 0u;
-    ZVD_Monolith334 root_mono{};
-
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = zvd_optic_stream_pack(
-        src_rack,
-        dst_rack,
-        raw_data.empty() ? nullptr : raw_data.data(),
-        raw_data.size(),
-        passphrase,
-        sealed_buf.data(),
-        sealed_buf.size(),
-        &sealed_sz,
-        &root_mono
-    );
-    const auto t1 = std::chrono::steady_clock::now();
-
-    if (!ok) {
-        err_os << "[SEAL] FAIL: zvd_optic_stream_pack returned false\n";
-        return false;
-    }
-
-    if (!zvd_write_binary_file(opts.output_path, sealed_buf.data(), sealed_sz, err_os)) {
+        (opts.output_path, sealed_buf.data(), sealed_sz, err_os)) {
         return false;
     }
 
