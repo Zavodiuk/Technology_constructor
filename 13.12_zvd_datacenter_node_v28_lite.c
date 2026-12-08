@@ -2015,6 +2015,11 @@ ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
 
     zvd_ensure_luts();
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
+    uint64_t p_hash = zvd_moire_get_pass_hash(key);
+    zvd_moire_ensure_synth_cache(p_hash, key, 0U);
+    const int8_t *synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+    ZVD_Wave64Schedule base_sched;
+    zvd_build_wave64_schedule(synth, p_hash, 0U, 0x5AU, &base_sched);
 
     const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
     size_t num_monos = (len + payload_per_mono - 1U) / payload_per_mono;
@@ -2023,8 +2028,11 @@ ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
     ZVD_Monolith334 *monos = (ZVD_Monolith334 *)calloc(num_monos, sizeof(ZVD_Monolith334));
     if (!monos) return NULL;
 
-    uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(num_monos >= 16U)
+#endif
     for (size_t m = 0U; m < num_monos; m++) {
+        uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
         memset(raw_cube, 0, sizeof(raw_cube));
         size_t src_off = m * payload_per_mono;
         size_t chunk_sz = len - src_off;
@@ -2035,7 +2043,7 @@ ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
         memcpy(raw_cube + 8U, "ZVD3", 4U);
         memcpy(raw_cube + 12U, data + src_off, chunk_sz);
 
-        zvd_120d_moire_crypt_buffer(raw_cube, (size_t)ZVD_MONOLITH_SIZE, key, m, true);
+        zvd_codec345_crypt_monolith_334(raw_cube, &base_sched, p_hash, m, true);
 
         memcpy(monos[m].face_packed, raw_cube, (size_t)ZVD_LAYER_BYTES);
         memcpy(monos[m].vertex_packed, raw_cube + (size_t)ZVD_LAYER_BYTES, (size_t)ZVD_LAYER_BYTES);
@@ -2058,53 +2066,84 @@ uint8_t *zvd_codec345_decode_stream_keyed(
 
     zvd_ensure_luts();
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
+    uint64_t p_hash = zvd_moire_get_pass_hash(key);
+    zvd_moire_ensure_synth_cache(p_hash, key, 0U);
+    const int8_t *synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+    ZVD_Wave64Schedule base_sched;
+    zvd_build_wave64_schedule(synth, p_hash, 0U, 0x5AU, &base_sched);
 
     const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
     size_t max_cap = count * payload_per_mono;
-    uint8_t *out_buf = (uint8_t *)malloc(max_cap > 0U ? max_cap : 1U);
-    if (!out_buf) return NULL;
 
-    uint64_t expected_total = 0ULL;
-    size_t written = 0U;
-    bool all_ok = true;
-    uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+    uint8_t cube0[(size_t)ZVD_MONOLITH_SIZE];
+    memcpy(cube0, monoliths[0].face_packed, (size_t)ZVD_LAYER_BYTES);
+    memcpy(cube0 + (size_t)ZVD_LAYER_BYTES, monoliths[0].vertex_packed, (size_t)ZVD_LAYER_BYTES);
+    zvd_codec345_crypt_monolith_334(cube0, &base_sched, p_hash, 0U, false);
 
-    for (size_t m = 0U; m < count; m++) {
-        memcpy(raw_cube, monoliths[m].face_packed, (size_t)ZVD_LAYER_BYTES);
-        memcpy(raw_cube + (size_t)ZVD_LAYER_BYTES, monoliths[m].vertex_packed, (size_t)ZVD_LAYER_BYTES);
-
-        zvd_120d_moire_crypt_buffer(raw_cube, (size_t)ZVD_MONOLITH_SIZE, key, m, false);
-
-        if (memcmp(raw_cube + 8U, "ZVD3", 4U) != 0) {
-            all_ok = false;
-            break;
-        }
-
-        uint64_t hdr_len64 = 0ULL;
-        memcpy(&hdr_len64, raw_cube + 0U, 8U);
-        if (m == 0U) {
-            expected_total = hdr_len64;
-            if (expected_total == 0ULL || expected_total > (uint64_t)max_cap) {
-                all_ok = false;
-                break;
-            }
-        } else if (hdr_len64 != expected_total) {
-            all_ok = false;
-            break;
-        }
-
-        size_t rem_needed = (size_t)expected_total - written;
-        size_t take = (rem_needed < payload_per_mono) ? rem_needed : payload_per_mono;
-        memcpy(out_buf + written, raw_cube + 12U, take);
-        written += take;
+    if (memcmp(cube0 + 8U, "ZVD3", 4U) != 0) {
+        return NULL;
     }
 
-    if (!all_ok || written != (size_t)expected_total) {
+    uint64_t expected_total = 0ULL;
+    memcpy(&expected_total, cube0 + 0U, 8U);
+    if (expected_total == 0ULL || expected_total > (uint64_t)max_cap) {
+        return NULL;
+    }
+
+    size_t needed_monos = ((size_t)expected_total + payload_per_mono - 1U) / payload_per_mono;
+    if (needed_monos != count) {
+        return NULL;
+    }
+
+    uint8_t *out_buf = (uint8_t *)malloc((size_t)expected_total);
+    if (!out_buf) return NULL;
+
+    size_t first_take = ((size_t)expected_total < payload_per_mono) ? (size_t)expected_total : payload_per_mono;
+    memcpy(out_buf, cube0 + 12U, first_take);
+
+    int any_err = 0;
+    if (count > 1U) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(count >= 16U)
+#endif
+        for (size_t m = 1U; m < count; m++) {
+            int local_err = 0;
+#ifdef _OPENMP
+#pragma omp atomic read
+#endif
+            local_err = any_err;
+
+            if (!local_err) {
+                uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+                memcpy(raw_cube, monoliths[m].face_packed, (size_t)ZVD_LAYER_BYTES);
+                memcpy(raw_cube + (size_t)ZVD_LAYER_BYTES, monoliths[m].vertex_packed, (size_t)ZVD_LAYER_BYTES);
+
+                zvd_codec345_crypt_monolith_334(raw_cube, &base_sched, p_hash, m, false);
+
+                uint64_t hdr_len64 = 0ULL;
+                memcpy(&hdr_len64, raw_cube + 0U, 8U);
+
+                if (memcmp(raw_cube + 8U, "ZVD3", 4U) != 0 || hdr_len64 != expected_total) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                    any_err = 1;
+                } else {
+                    size_t dst_off = m * payload_per_mono;
+                    size_t rem_needed = (size_t)expected_total - dst_off;
+                    size_t take = (rem_needed < payload_per_mono) ? rem_needed : payload_per_mono;
+                    memcpy(out_buf + dst_off, raw_cube + 12U, take);
+                }
+            }
+        }
+    }
+
+    if (any_err != 0) {
         free(out_buf);
         return NULL;
     }
 
-    *out_len = written;
+    *out_len = (size_t)expected_total;
     if (out_bit_perfect) *out_bit_perfect = true;
     return out_buf;
 }
