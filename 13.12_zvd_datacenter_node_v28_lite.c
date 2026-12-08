@@ -1828,8 +1828,8 @@ void zvd_120d_moire_crypt_buffer(
     zvd_ensure_luts();
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
     uint64_t p_hash = zvd_moire_get_pass_hash(key);
-    zvd_moire_ensure_synth_cache(p_hash, key, block_index);
-    const int8_t *synth = g_moire_active_synth_120 ? g_moire_active_synth_120 : g_moire_cached_synth_120;
+    int8_t synth[ZVD_DIM_120];
+    zvd_moire_build_synth_120(p_hash, key, block_index, synth);
     ZVD_Wave64Schedule sched;
     zvd_build_wave64_schedule(synth, p_hash, block_index, (uint8_t)(block_index & 0xFFU), &sched);
 
