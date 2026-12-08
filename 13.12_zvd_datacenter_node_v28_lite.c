@@ -1900,20 +1900,38 @@ uint8_t *zvd_codec345_decode_stream(
  * SUBSECTION 3B: ZVDO HUYGENS OPTICS, NODE PIPELINE & BATCH PROCESSOR
  * ===================================================================== */
 
+#if defined(__cplusplus)
+#define ZVD_ALIGN64 alignas(64)
+#else
+#define ZVD_ALIGN64 _Alignas(64)
+#endif
+
+static inline uint32_t zvd_mod120_u32(uint32_t x) {
+    uint32_t q = (x * 2185U) >> 18;
+    uint32_t r = x - (q * 120U);
+    while (r >= 120U) {
+        r -= 120U;
+    }
+    return r;
+}
+
 static uint64_t zvd_huygens_optic_channel_wave(uint16_t src_rack, uint16_t dst_rack, const char *passphrase) {
     zvd_ensure_luts();
 
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
     uint64_t key_h = zvd_fast_hash64((const uint8_t *)key, strlen(key));
 
-    int idx_a = (int)((((uint32_t)src_rack * 12U) + ((uint32_t)key_h & 0xFFU)) % (uint32_t)ZVD_DIM_120);
-    int idx_b = (int)((((uint32_t)dst_rack * 24U) + (((uint32_t)(key_h >> 16)) & 0xFFU)) % (uint32_t)ZVD_DIM_120);
+    uint32_t raw_a = ((uint32_t)src_rack * 12U) + ((uint32_t)key_h & 0xFFU);
+    uint32_t raw_b = ((uint32_t)dst_rack * 24U) + (((uint32_t)(key_h >> 16)) & 0xFFU);
+    int idx_a = (int)zvd_mod120_u32(raw_a);
+    int idx_b = (int)zvd_mod120_u32(raw_b);
 
     int32_t w_a = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_a];
     int32_t w_b = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_b];
 
     uint64_t diff_u = (uint64_t)((w_a >= w_b) ? (w_a - w_b) : (w_b - w_a));
-    uint64_t coh_u = (uint64_t)(((w_a + w_b) / 2) + 32768);
+    uint64_t avg_ab = (uint64_t)(((int64_t)w_a + (int64_t)w_b) >> 1);
+    uint64_t coh_u = (uint64_t)((int64_t)avg_ab + 32768LL);
 
     uint64_t rack_bridge = (3ULL * (uint64_t)src_rack) +
                            (4ULL * (uint64_t)dst_rack) +
@@ -2002,7 +2020,6 @@ bool zvd_optic_frame_pack(
     *out_size = hdr_sz + body_len;
     return true;
 }
-
 bool zvd_optic_frame_unpack(
     const uint8_t *packet,
     size_t packet_size,
@@ -2041,7 +2058,7 @@ bool zvd_optic_frame_unpack(
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
     const uint8_t *body_src = packet + hdr_sz;
 
-    alignas(64) uint8_t work_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
+    ZVD_ALIGN64 uint8_t work_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
     if (body_len > 0U) {
         memcpy(work_buf, body_src, body_len);
     }
@@ -2056,7 +2073,7 @@ bool zvd_optic_frame_unpack(
     if (body_len == 0U) {
         actual_len = 0U;
     } else if (is_compressed) {
-        alignas(64) uint8_t decomp_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
+        ZVD_ALIGN64 uint8_t decomp_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
         if (!zvd_lz4_decompress_block_safe(work_buf, body_len, decomp_buf, sizeof(decomp_buf), &actual_len)) {
             return false;
         }
@@ -2072,7 +2089,7 @@ bool zvd_optic_frame_unpack(
         }
     }
 
-    uint64_t actual_hash = zvd_fast_hash64(out_payload, actual_len);
+    uint64_t actual_hash = (actual_len > 0U) ? zvd_fast_hash64(out_payload, actual_len) : zvd_fast_hash64(NULL, 0U);
     uint64_t channel_wave = zvd_huygens_optic_channel_wave(hdr.source_rack_id, hdr.target_rack_id, key);
     bool hash_ok = ((actual_hash ^ channel_wave) == hdr.optical_channel_hash);
 
@@ -2096,10 +2113,10 @@ bool zvd_node_ingest_monolith_only(
 
     zvd_bicore_update_rotation(bi_core, ent);
 
-    alignas(64) float collapsed[ZVD_DIM_120];
+    ZVD_ALIGN64 float collapsed[ZVD_DIM_120];
     zvd_stride_collapse_to_120(raw_data, len, collapsed);
 
-    alignas(64) int8_t vec_120[ZVD_DIM_120];
+    ZVD_ALIGN64 int8_t vec_120[ZVD_DIM_120];
     uint8_t lock_val = 0U;
     float synthesis_energy = zvd_enterprise_synthesis_120d(collapsed, bi_core, vec_120, &lock_val);
 
@@ -2115,8 +2132,21 @@ bool zvd_node_ingest_monolith_only(
     ZVD_Monolith334 monolith;
     zvd_cube_pack_monolith(&dual_cube, &monolith);
 
-    double dual_asym = 0.0;
-    (void)zvd_inspect_monolith(&monolith, &dual_asym);
+    int64_t face_energy = 0LL;
+    int64_t vertex_energy = 0LL;
+    int64_t diff_sq_sum = 0LL;
+    for (int i = 0; i < ZVD_CELLS_PER_LAYER; i++) {
+        int f = (int)dual_cube.face_data[i];
+        int v = (int)dual_cube.vertex_data[i];
+        int d = f - v;
+        face_energy += (int64_t)(f * f);
+        vertex_energy += (int64_t)(v * v);
+        diff_sq_sum += (int64_t)(d * d);
+    }
+    int64_t denom = 2LL * (face_energy + vertex_energy + 1LL);
+    double dual_asym = (double)diff_sq_sum / (double)denom;
+    if (dual_asym < 0.0) dual_asym = 0.0;
+    if (dual_asym > 1.0) dual_asym = 1.0;
 
     out_pkt->fast_hash64 = h64;
     out_pkt->gl_invariant = gl_inv;
@@ -2124,7 +2154,7 @@ bool zvd_node_ingest_monolith_only(
     out_pkt->entropy = ent;
     out_pkt->risk_index = audit.risk_index + (double)(fabsf(synthesis_energy) * 0.001f);
     out_pkt->dual_asymmetry = dual_asym + (double)(sym_score * 0.01f);
-    out_pkt->compression_ratio = (double)len / (double)ZVD_MONOLITH_SIZE;
+    out_pkt->compression_ratio = (double)len * (1.0 / (double)ZVD_MONOLITH_SIZE);
     out_pkt->resonance_lock = lock_val;
     out_pkt->monolith = monolith;
 
