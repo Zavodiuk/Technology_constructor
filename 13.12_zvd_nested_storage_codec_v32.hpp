@@ -2345,6 +2345,57 @@ inline bool zvd_nested_encode_macro_cell(
 
 namespace ZvdNestedCodecDetail {
 
+inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
+    if (n == 0ULL) return 0ULL;
+    if (n <= 3ULL) return 1ULL;
+    unsigned msb = 0u;
+    uint64_t tmp = n;
+    while (tmp > 1ULL) {
+        tmp >>= 1u;
+        ++msb;
+    }
+    const uint64_t hi = 1ULL << ((msb >> 1u) + 1u);
+    const uint64_t lo = 1ULL << (msb >> 1u);
+    const uint64_t approx_a = hi + (lo >> 1u);
+    const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
+    uint64_t x = (approx_a >= approx_b) ? approx_a : approx_b;
+    if (x == 0ULL) x = 1ULL;
+    for (int iter = 0; iter < 8; ++iter) {
+        const uint64_t next_x = (x + (n / x)) >> 1u;
+        if (next_x >= x) break;
+        x = next_x;
+    }
+    while ((x + 1ULL) > 0ULL && (n / (x + 1ULL)) >= (x + 1ULL)) {
+        ++x;
+    }
+    while (x > 0ULL && (n / x) < x) {
+        --x;
+    }
+    return x;
+}
+
+} // namespace ZvdNestedCodecDetail
+
+inline bool zvd_nested_decode_macro_cell(
+    const MacroCellWorkspace& cell,
+    const char* master_key,
+    uint8_t* out_data,
+    size_t out_cap,
+    size_t* out_len,
+    bool* out_bit_perfect = nullptr
+) noexcept {
+    if (out_bit_perfect) *out_bit_perfect = false;
+    if (!out_len) return false;
+    *out_len = 0u;
+
+    if (!out_data || cell.active_micro_count == 0u || cell.active_cube_count == 0u) return false;
+    if (cell.active_micro_count > cell.l3_micros || cell.active_micro_count > ZVD_EDGE12_L3_MICROS) return false;
+    if (cell.active_cube_count > cell.l2_cubes || cell.active_cube_count > ZVD_EDGE12_L2_CUBES) return false;
+    if (cell.slot_bytes == 0u || cell.slot_bytes > ZVD_STELLA8_SLOT_BYTES) return false;
+    if (cell.raw_payload_bytes > out_cap || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
+    if (cell.payload_used > cell.payload_arena.size()) return false;
+
+
     zvd_ensure_luts();
 
     const size_t active_cubes = cell.active_cube_count;
