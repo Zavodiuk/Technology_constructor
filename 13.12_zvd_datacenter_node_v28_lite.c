@@ -1397,19 +1397,22 @@ static inline void zvd_moire_step_params(
     uint32_t ui = (uint32_t)i;
     uint32_t sub_block = (ui * 2185U) >> 18;
     uint32_t idx120 = ui - (sub_block * 120U);
-    if (idx120 >= 120U) { idx120 -= 120U; sub_block++; }
+    while (idx120 >= 120U) { idx120 -= 120U; sub_block++; }
 
     uint32_t raw_p = idx120 + (sub_block * 13U);
     uint32_t qp = (raw_p * 2185U) >> 18;
     int idx_p = (int)(raw_p - (qp * 120U));
+    while (idx_p >= 120) idx_p -= 120;
 
     uint32_t raw_p2 = (uint32_t)idx_p + 41U + (sub_block * 7U);
     uint32_t qp2 = (raw_p2 * 2185U) >> 18;
     int idx_p2 = (int)(raw_p2 - (qp2 * 120U));
+    while (idx_p2 >= 120) idx_p2 -= 120;
 
     uint32_t raw_p3 = (uint32_t)idx_p + 83U + (sub_block * 11U);
     uint32_t qp3 = (raw_p3 * 2185U) >> 18;
     int idx_p3 = (int)(raw_p3 - (qp3 * 120U));
+    while (idx_p3 >= 120) idx_p3 -= 120;
 
     int p1 = (int)synth[idx_p];
     int p2 = (int)synth[idx_p2];
