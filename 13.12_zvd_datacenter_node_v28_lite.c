@@ -1408,22 +1408,21 @@ static void zvd_moire_build_synth_120(
     size_t block_index,
     int8_t out_synth_120[ZVD_DIM_120]
 ) {
-    ZVD_BiCore120D core;
-    zvd_bicore_init_from_key(&core, 0, passphrase);
-
-    int dynamic_step = (core.step_deg * 171) >> 9;
-    if (dynamic_step < 1) dynamic_step = 1;
-    size_t steps = (block_index + 1U) % 360U;
-    int total_shift = (int)((steps * (size_t)dynamic_step) % 360U);
-    core.angle_deg_a = (core.angle_deg_a + total_shift) % 360;
-    core.angle_deg_b = (core.angle_deg_b - total_shift + 360) % 360;
-
-    float collapsed[ZVD_DIM_120];
-    for (int j = 0; j < ZVD_DIM_120; j++) {
-        uint64_t val = p_hash ^ (block_index * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)j * 2654435761ULL);
-        collapsed[j] = (float)(val & 0xFFU);
+    (void)passphrase;
+    uint64_t st = p_hash ^ (((uint64_t)block_index + 1ULL) * 0x9E3779B97F4A7C15ULL);
+    for (int g = 0; g < 15; g++) {
+        st ^= st >> 30;
+        st *= 0xBF58476D1CE4E5B9ULL;
+        st ^= st >> 27;
+        st *= 0x94D049BB133111EBULL;
+        st ^= st >> 31;
+        uint64_t w = st;
+        int base = g << 3;
+        for (int b = 0; b < 8; b++) {
+            uint32_t u = (uint32_t)((w >> (b << 3)) & 0xFFU);
+            out_synth_120[base + b] = (int8_t)((int)((u * 5U) >> 8) - 2);
+        }
     }
-    zvd_enterprise_synthesis_120d(collapsed, &core, out_synth_120, NULL);
 }
 
 static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bool inverse) {
