@@ -2132,7 +2132,7 @@ inline bool zvd_nested_encode_macro_cell(
     const int active_cubes_i = static_cast<int>(active_cubes);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(active_cubes >= 4)
+#pragma omp parallel for schedule(static) if(active_cubes >= 2)
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         const size_t c = static_cast<size_t>(ci);
@@ -2155,6 +2155,7 @@ inline bool zvd_nested_encode_macro_cell(
             local_cube
         );
 
+        uint16_t cube_sphere_phase16 = 0u;
 #if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
         const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(out_cell.router_sector_id) + c * 23u) % 120u);
         const ZvdSphericalDetail::SphereNodeQ15 c_node = ZvdSphericalDetail::zvd_c120_node_q15(c_sec);
@@ -2162,6 +2163,18 @@ inline bool zvd_nested_encode_macro_cell(
         for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
             local_cube.data[k] ^= static_cast<uint8_t>((c_mod + static_cast<uint8_t>(k)) & 0xFFu);
         }
+        cube_sphere_phase16 = static_cast<uint16_t>(
+            (static_cast<uint16_t>(out_cell.router_shell_id & 0x0Fu) << 12u) |
+            (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(out_cell.root_gl_invariant + 2)) & 0x1Fu)
+        );
+#else
+        const uint8_t c_sec_fallback = static_cast<uint8_t>((static_cast<size_t>(out_cell.router_sector_id) + c * 23u) % 120u);
+        cube_sphere_phase16 = static_cast<uint16_t>(
+            (static_cast<uint16_t>(out_cell.router_shell_id & 0x0Fu) << 12u) |
+            (static_cast<uint16_t>(c_sec_fallback & 0x7Fu) << 5u) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(out_cell.root_gl_invariant + 2)) & 0x1Fu)
+        );
 #endif
         staged_cubes[c] = local_cube;
 
@@ -2225,7 +2238,8 @@ inline bool zvd_nested_encode_macro_cell(
                 wire_bytes,
                 raw_micro_u16,
                 stored_len_flags,
-                coupled_tag32
+                coupled_tag32,
+                cube_sphere_phase16
             );
 
             if (!packed || wire_bytes == 0u) {
