@@ -2581,11 +2581,6 @@ bool zvd_optic_stream_pack(
         bool use_meta_heap = (frame_count > (uint32_t)ZVD_STREAM_STACK_FRAMES);
 
         if (use_meta_heap) {
-            if ((size_t)frame_count > SIZE_MAX / sizeof(size_t) ||
-                (size_t)frame_count > SIZE_MAX / sizeof(uint64_t) ||
-                (size_t)frame_count > SIZE_MAX / sizeof(int)) {
-                return false;
-            }
             frame_sizes = (size_t *)malloc((size_t)frame_count * sizeof(size_t));
             frame_hashes = (uint64_t *)malloc((size_t)frame_count * sizeof(uint64_t));
             frame_ok = (int *)malloc((size_t)frame_count * sizeof(int));
@@ -2595,15 +2590,6 @@ bool zvd_optic_stream_pack(
                 free(frame_ok);
                 return false;
             }
-        }
-
-        if ((size_t)frame_count > SIZE_MAX / max_frame_sz) {
-            if (use_meta_heap) {
-                free(frame_sizes);
-                free(frame_hashes);
-                free(frame_ok);
-            }
-            return false;
         }
 
         uint8_t *flat_buf = (uint8_t *)malloc((size_t)frame_count * max_frame_sz);
@@ -2736,9 +2722,6 @@ bool zvd_optic_stream_unpack(
         bool use_heap = (f_count > (uint32_t)ZVD_UNPACK_STACK_FRAMES);
 
         if (use_heap) {
-            if ((size_t)f_count > SIZE_MAX / sizeof(size_t)) {
-                return false;
-            }
             frame_offsets = (size_t *)malloc((size_t)f_count * sizeof(size_t));
             frame_sizes = (size_t *)malloc((size_t)f_count * sizeof(size_t));
             if (!frame_offsets || !frame_sizes) {
@@ -2908,4 +2891,3 @@ int main(int argc, char **argv) {
 #endif /* ZVD_NO_MAIN */
 
 #endif /* ZVD_DATACENTER_NODE_V28_INCLUDED */
-
