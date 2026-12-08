@@ -3188,6 +3188,13 @@ inline bool zvd_storage_pread_slot(
         return false;
     }
 
+    const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(hdr.router_sector_id) + cube_idx * 23u) % 120u);
+    const uint16_t cube_sphere_phase16 = static_cast<uint16_t>(
+        (static_cast<uint16_t>(hdr.router_shell_id & 0x0Fu) << 12u) |
+        (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
+        (static_cast<uint16_t>(static_cast<uint8_t>(hdr.root_gl_invariant + 2)) & 0x1Fu)
+    );
+
     alignas(64) uint8_t out_slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
     uint16_t out_lens[ZVD_MICRO_SLOTS_COUNT]{};
     bool tag_valid = false;
@@ -3208,7 +3215,8 @@ inline bool zvd_storage_pread_slot(
         out_slices,
         out_lens,
         slot_b,
-        &tag_valid
+        &tag_valid,
+        cube_sphere_phase16
     );
 
     if (out_tag_valid) *out_tag_valid = tag_valid;
