@@ -968,13 +968,12 @@ int8_t zvd_godel_lukasiewicz_reduce(const int8_t * restrict vec_120) {
     for (int i = ZVD_DIM_60; i < ZVD_DIM_120; i++) {
         v_sum += (int64_t)zvd_lukasiewicz_clamp((int)vec_120[i]);
     }
-    int avg_vert = (int)((v_sum >= 0L)
-        ? ((v_sum + (ZVD_DIM_60 / 2)) / ZVD_DIM_60)
-        : ((v_sum - (ZVD_DIM_60 / 2)) / ZVD_DIM_60));
-
+    uint32_t u_sum = (uint32_t)((v_sum >= 0LL) ? (v_sum + 30LL) : (-v_sum + 30LL));
+    int mag = (int)((u_sum * 1093U) >> 16);
+    int avg_vert = (v_sum >= 0LL) ? mag : -mag;
     int godel_max = (min3_face > avg_vert) ? min3_face : avg_vert;
-    int luk_blend = (min3_face + avg_vert) / 2;
-    return zvd_lukasiewicz_clamp((godel_max + luk_blend) / 2);
+    int luk_blend = (min3_face + avg_vert) >> 1;
+    return zvd_lukasiewicz_clamp((godel_max + luk_blend) >> 1);
 }
 
 void zvd_pack_layer_lukasiewicz(const int8_t * restrict layer_500, uint8_t * restrict out_167) {
@@ -1045,7 +1044,9 @@ int zvd_pythagorean_directive_lock(int val) {
     /* Egyptian triple 3^2 + 4^2 = 5^2 round-to-multiple-of-5 lock */
     int sign = (val < 0) ? -1 : 1;
     int abs_v = (val < 0) ? -val : val;
-    int locked_abs = ((abs_v + 2) / 5) * 5;
+    uint32_t u = (uint32_t)(abs_v + 2);
+    uint32_t q = (u * 205U) >> 10;
+    int locked_abs = (int)((q << 2) + q);
     return sign * locked_abs;
 }
 
@@ -1117,8 +1118,8 @@ float zvd_enterprise_synthesis_120d(
     int32_t sin_b_q12 = (int32_t)(ZVD_SIN_360[ang_b] * 4096.0f);
     int32_t cos_b_q12 = (int32_t)(ZVD_COS_360[ang_b] * 4096.0f);
 
-    int shift_a = ang_a / ZVD_FACT_4;
-    int shift_b = ang_b / ZVD_FACT_3;
+    int shift_a = (ang_a * 171) >> 12;
+    int shift_b = (ang_b * 171) >> 10;
 
     int64_t energy_q12 = 0LL;
     int coherent_hits = 0;
@@ -1160,7 +1161,7 @@ float zvd_enterprise_synthesis_120d(
     }
 
     if (out_resonance_lock) {
-        uint32_t lock_scaled = ((uint32_t)coherent_hits * 255U + 60U) / 120U;
+        uint32_t lock_scaled = (((uint32_t)coherent_hits * 255U + 60U) * 2185U) >> 18;
         if (lock_scaled > 255U) lock_scaled = 255U;
         *out_resonance_lock = (uint8_t)lock_scaled;
     }
@@ -1298,7 +1299,7 @@ float zvd_verify_dual_symmetry(const ZVD_TetraCube120D * restrict cube) {
         }
     }
 
-    double score = (double)agree / (double)(ZVD_CELLS_PER_LAYER * 4);
+    double score = (double)agree * (1.0 / (double)(ZVD_CELLS_PER_LAYER * 4));
     if (score < 0.0) score = 0.0;
     if (score > 1.0) score = 1.0;
     return (float)score;
@@ -1336,6 +1337,7 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
     out_audit->risk_index = risk;
 }
 
+/* === END OF SUBSECTION 2B === */
 /* =====================================================================
  * END OF SUBSECTION 2B
  * ===================================================================== */
