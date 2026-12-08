@@ -2469,6 +2469,57 @@ void run_gateway_mode(int listen_port, const char *target_ip, int target_port) {
  * SUBSECTION 3C: MULTI-FRAME ZVDM STREAMING PROTOCOL (ZVD_OpticStreamHeader + ZVDO)
  * ===================================================================== */
 
+static inline uint64_t zvd_rotl64_3c(uint64_t x, unsigned int r) {
+    unsigned int s = r & 63U;
+    return (s == 0U) ? x : ((x << s) | (x >> (64U - s)));
+}
+
+static inline uint64_t zvd_huygens_stream_frame_wave(
+    uint32_t frame_idx,
+    uint32_t total_frames,
+    uint64_t channel_wave
+) {
+    uint32_t raw_idx = (frame_idx * 24U) + (total_frames * 6U) + 150U;
+    uint32_t q = (raw_idx * 2185U) >> 18;
+    uint32_t idx = raw_idx - (q * 120U);
+    while (idx >= 120U) {
+        idx -= 120U;
+    }
+
+    int32_t w_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx];
+    uint64_t w_u = (uint64_t)((int64_t)w_q15 + 32768LL);
+
+    uint64_t fact_bridge = (3ULL * (uint64_t)frame_idx) +
+                           (4ULL * (uint64_t)total_frames) +
+                           (5ULL * (uint64_t)(frame_idx ^ total_frames)) +
+                           150ULL;
+
+    uint64_t f_wave = channel_wave ^
+                      ((uint64_t)frame_idx << 32) ^
+                      ((uint64_t)total_frames << 16) ^
+                      (w_u * 0x9E3779B97F4A7C15ULL) ^
+                      (fact_bridge * 0x94D049BB133111EBULL);
+
+    f_wave ^= f_wave >> 30;
+    f_wave *= 0xBF58476D1CE4E5B9ULL;
+    f_wave ^= f_wave >> 27;
+    f_wave *= 0x94D049BB133111EBULL;
+    f_wave ^= f_wave >> 31;
+    return f_wave;
+}
+
+static inline uint64_t zvd_lgz345_fold_hash(uint64_t acc, uint64_t f_hash, uint64_t f_wave) {
+    uint64_t mix = (3ULL * f_hash) + (4ULL * f_wave) + (5ULL * (f_hash ^ f_wave)) + 150ULL;
+    uint64_t r6 = zvd_rotl64_3c(mix, 6U);
+    uint64_t r24 = zvd_rotl64_3c(f_hash ^ mix, 24U);
+    uint64_t r56 = zvd_rotl64_3c(f_wave ^ mix, 56U);
+    uint64_t next = acc ^ r6 ^ (r24 * 0x9E3779B97F4A7C15ULL) ^ (r56 * 0xBF58476D1CE4E5B9ULL);
+    next ^= next >> 30;
+    next *= 0x94D049BB133111EBULL;
+    next ^= next >> 27;
+    return next;
+}
+
 bool zvd_optic_stream_pack(
     uint16_t src_rack,
     uint16_t dst_rack,
@@ -2488,11 +2539,12 @@ bool zvd_optic_stream_pack(
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
     const size_t stream_hdr_sz = sizeof(ZVD_OpticStreamHeader);
     const size_t frame_hdr_sz = sizeof(ZVD_OpticDatacenterHeader);
+    const size_t max_frame_sz = frame_hdr_sz + (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES;
+
     if (out_buf_cap < stream_hdr_sz) return false;
 
     uint64_t root_hash = zvd_fast_hash64(payload, payload_len);
     uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
-    uint64_t sealed_root_hash = root_hash ^ channel_wave;
 
     if (out_root_monolith) {
         ZVD_BiCore120D root_core;
@@ -2509,36 +2561,120 @@ bool zvd_optic_stream_pack(
         *out_root_monolith = root_pkt.monolith;
     }
 
-    size_t out_pos = stream_hdr_sz;
-    size_t offset = 0U;
-    uint32_t frame_count = 0U;
+    uint32_t frame_count = (payload_len == 0U)
+        ? 0U
+        : (uint32_t)(((uint64_t)payload_len + 65535ULL) >> 16);
 
-    while (offset < payload_len) {
-        size_t chunk_len = payload_len - offset;
-        if (chunk_len > (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES) {
-            chunk_len = (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES;
+    uint64_t lgz_fold = 0xA5A55A5A12345678ULL;
+    size_t out_pos = stream_hdr_sz;
+
+    if (frame_count > 0U) {
+        enum { ZVD_STREAM_STACK_FRAMES = 256U };
+
+        size_t stack_sizes[ZVD_STREAM_STACK_FRAMES];
+        uint64_t stack_hashes[ZVD_STREAM_STACK_FRAMES];
+        int stack_ok[ZVD_STREAM_STACK_FRAMES];
+
+        size_t *frame_sizes = stack_sizes;
+        uint64_t *frame_hashes = stack_hashes;
+        int *frame_ok = stack_ok;
+        bool use_meta_heap = (frame_count > (uint32_t)ZVD_STREAM_STACK_FRAMES);
+
+        if (use_meta_heap) {
+            if ((size_t)frame_count > SIZE_MAX / sizeof(size_t) ||
+                (size_t)frame_count > SIZE_MAX / sizeof(uint64_t) ||
+                (size_t)frame_count > SIZE_MAX / sizeof(int)) {
+                return false;
+            }
+            frame_sizes = (size_t *)malloc((size_t)frame_count * sizeof(size_t));
+            frame_hashes = (uint64_t *)malloc((size_t)frame_count * sizeof(uint64_t));
+            frame_ok = (int *)malloc((size_t)frame_count * sizeof(int));
+            if (!frame_sizes || !frame_hashes || !frame_ok) {
+                free(frame_sizes);
+                free(frame_hashes);
+                free(frame_ok);
+                return false;
+            }
         }
-        if (out_pos > out_buf_cap || (out_buf_cap - out_pos) < frame_hdr_sz) {
+
+        if ((size_t)frame_count > SIZE_MAX / max_frame_sz) {
+            if (use_meta_heap) {
+                free(frame_sizes);
+                free(frame_hashes);
+                free(frame_ok);
+            }
             return false;
         }
 
-        size_t frame_sz = 0U;
-        if (!zvd_optic_frame_pack(
+        uint8_t *flat_buf = (uint8_t *)malloc((size_t)frame_count * max_frame_sz);
+        if (!flat_buf) {
+            if (use_meta_heap) {
+                free(frame_sizes);
+                free(frame_hashes);
+                free(frame_ok);
+            }
+            return false;
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(frame_count >= 4U)
+#endif
+        for (uint32_t f = 0U; f < frame_count; f++) {
+            size_t chunk_off = (size_t)f << 16;
+            size_t rem = payload_len - chunk_off;
+            size_t chunk_len = (rem > (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES)
+                ? (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES
+                : rem;
+
+            uint8_t *dst_slot = flat_buf + ((size_t)f * max_frame_sz);
+            size_t f_sz = 0U;
+            bool ok = zvd_optic_frame_pack(
                 src_rack,
                 dst_rack,
-                payload + offset,
+                payload + chunk_off,
                 chunk_len,
                 key,
-                out_buf + out_pos,
-                out_buf_cap - out_pos,
-                &frame_sz)) {
-            return false;
+                dst_slot,
+                max_frame_sz,
+                &f_sz
+            );
+
+            frame_sizes[f] = f_sz;
+            frame_hashes[f] = zvd_fast_hash64(payload + chunk_off, chunk_len);
+            frame_ok[f] = ok ? 1 : 0;
         }
 
-        out_pos += frame_sz;
-        offset += chunk_len;
-        frame_count++;
+        int all_frames_ok = 1;
+        for (uint32_t f = 0U; f < frame_count; f++) {
+            if (!frame_ok[f]) {
+                all_frames_ok = 0;
+                break;
+            }
+            size_t f_sz = frame_sizes[f];
+            if (out_pos > out_buf_cap || (out_buf_cap - out_pos) < f_sz) {
+                all_frames_ok = 0;
+                break;
+            }
+            memcpy(out_buf + out_pos, flat_buf + ((size_t)f * max_frame_sz), f_sz);
+            out_pos += f_sz;
+
+            uint64_t f_wave = zvd_huygens_stream_frame_wave(f, frame_count, channel_wave);
+            lgz_fold = zvd_lgz345_fold_hash(lgz_fold, frame_hashes[f], f_wave);
+        }
+
+        free(flat_buf);
+        if (use_meta_heap) {
+            free(frame_sizes);
+            free(frame_hashes);
+            free(frame_ok);
+        }
+
+        if (!all_frames_ok) {
+            return false;
+        }
     }
+
+    uint64_t sealed_root_hash = root_hash ^ channel_wave ^ lgz_fold;
 
     ZVD_OpticStreamHeader shdr;
     memcpy(shdr.magic, ZVD_STREAM_MAGIC, ZVD_STREAM_MAGIC_LEN);
@@ -2550,7 +2686,6 @@ bool zvd_optic_stream_pack(
     *out_size = out_pos;
     return true;
 }
-
 bool zvd_optic_stream_unpack(
     const uint8_t *stream_buf,
     size_t stream_size,
@@ -2586,71 +2721,163 @@ bool zvd_optic_stream_unpack(
     }
 
     const char *key = (passphrase && passphrase[0] != '\0') ? passphrase : ZVD_DEFAULT_MASTER_KEY;
+    uint32_t f_count = shdr.frame_count;
     size_t pos = stream_hdr_sz;
     size_t total_out = 0U;
     bool all_perfect = true;
 
-    for (uint32_t f = 0U; f < shdr.frame_count; f++) {
-        if (pos > stream_size || (stream_size - pos) < frame_hdr_sz) {
+    if (f_count > 0U) {
+        enum { ZVD_UNPACK_STACK_FRAMES = 256U };
+
+        size_t stack_offsets[ZVD_UNPACK_STACK_FRAMES];
+        size_t stack_sizes[ZVD_UNPACK_STACK_FRAMES];
+        size_t *frame_offsets = stack_offsets;
+        size_t *frame_sizes = stack_sizes;
+        bool use_heap = (f_count > (uint32_t)ZVD_UNPACK_STACK_FRAMES);
+
+        if (use_heap) {
+            if ((size_t)f_count > SIZE_MAX / sizeof(size_t)) {
+                return false;
+            }
+            frame_offsets = (size_t *)malloc((size_t)f_count * sizeof(size_t));
+            frame_sizes = (size_t *)malloc((size_t)f_count * sizeof(size_t));
+            if (!frame_offsets || !frame_sizes) {
+                free(frame_offsets);
+                free(frame_sizes);
+                return false;
+            }
+        }
+
+        bool scan_ok = true;
+        for (uint32_t f = 0U; f < f_count; f++) {
+            if (pos > stream_size || (stream_size - pos) < frame_hdr_sz) {
+                scan_ok = false;
+                break;
+            }
+
+            ZVD_OpticDatacenterHeader fhdr;
+            memcpy(&fhdr, stream_buf + pos, frame_hdr_sz);
+            if (memcmp(fhdr.magic, ZVD_OPTIC_MAGIC, ZVD_OPTIC_MAGIC_LEN) != 0) {
+                scan_ok = false;
+                break;
+            }
+
+            size_t body_len = (size_t)(fhdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
+            if (body_len > (stream_size - pos - frame_hdr_sz)) {
+                scan_ok = false;
+                break;
+            }
+
+            size_t frame_total_sz = frame_hdr_sz + body_len;
+            frame_offsets[f] = pos;
+            frame_sizes[f] = frame_total_sz;
+            pos += frame_total_sz;
+        }
+
+        if (!scan_ok) {
+            if (use_heap) {
+                free(frame_offsets);
+                free(frame_sizes);
+            }
             return false;
         }
 
-        ZVD_OpticDatacenterHeader fhdr;
-        memcpy(&fhdr, stream_buf + pos, frame_hdr_sz);
-        if (memcmp(fhdr.magic, ZVD_OPTIC_MAGIC, ZVD_OPTIC_MAGIC_LEN) != 0) {
-            return false;
-        }
+        int unpack_fail = 0;
+        int mismatch_flag = 0;
 
-        size_t body_len = (size_t)(fhdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
-        if (body_len > (stream_size - pos - frame_hdr_sz)) {
-            return false;
-        }
-        size_t frame_total_sz = frame_hdr_sz + body_len;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(f_count >= 4U)
+#endif
+        for (uint32_t f = 0U; f < f_count; f++) {
+            size_t chunk_off = (size_t)f << 16;
+            size_t max_chunk_cap = (expected_total > chunk_off) ? (expected_total - chunk_off) : 0U;
+            size_t chunk_out_len = 0U;
+            bool frame_perfect = false;
+            uint16_t f_src = 0U, f_dst = 0U;
+            uint8_t *dst_ptr = (out_payload && chunk_off < out_cap) ? (out_payload + chunk_off) : NULL;
+            size_t dst_avail = (out_payload && out_cap > chunk_off) ? (out_cap - chunk_off) : 0U;
+            if (dst_avail > max_chunk_cap) {
+                dst_avail = max_chunk_cap;
+            }
 
-        size_t chunk_out_len = 0U;
-        bool frame_perfect = false;
-        uint16_t f_src = 0U, f_dst = 0U;
-        uint8_t *dst_ptr = (out_payload && out_cap > total_out) ? (out_payload + total_out) : NULL;
-        size_t dst_avail = (out_payload && out_cap >= total_out) ? (out_cap - total_out) : 0U;
-
-        if (!zvd_optic_frame_unpack(
-                stream_buf + pos,
-                frame_total_sz,
+            bool ok = zvd_optic_frame_unpack(
+                stream_buf + frame_offsets[f],
+                frame_sizes[f],
                 key,
                 dst_ptr,
                 dst_avail,
                 &f_src,
                 &f_dst,
                 &chunk_out_len,
-                &frame_perfect)) {
+                &frame_perfect
+            );
+
+            if (!ok) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                unpack_fail = 1;
+            } else {
+                if (f_src != src_rack || f_dst != dst_rack || !frame_perfect) {
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                    mismatch_flag = 1;
+                }
+            }
+        }
+
+        if (use_heap) {
+            free(frame_offsets);
+            free(frame_sizes);
+        }
+
+        if (unpack_fail) {
             return false;
         }
-
-        if (f_src != src_rack || f_dst != dst_rack) {
-            all_perfect = false;
-        }
-        if (!frame_perfect) {
+        if (mismatch_flag) {
             all_perfect = false;
         }
 
-        total_out += chunk_out_len;
-        pos += frame_total_sz;
-    }
+        total_out = expected_total;
 
-    if (total_out != expected_total) {
-        return false;
-    }
+        uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
+        uint64_t lgz_fold = 0xA5A55A5A12345678ULL;
+        for (uint32_t f = 0U; f < f_count; f++) {
+            size_t chunk_off = (size_t)f << 16;
+            size_t rem = total_out - chunk_off;
+            size_t chunk_len = (rem > (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES)
+                ? (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES
+                : rem;
+            uint64_t f_hash = zvd_fast_hash64(out_payload + chunk_off, chunk_len);
+            uint64_t f_wave = zvd_huygens_stream_frame_wave(f, f_count, channel_wave);
+            lgz_fold = zvd_lgz345_fold_hash(lgz_fold, f_hash, f_wave);
+        }
 
-    uint64_t actual_root_hash = zvd_fast_hash64(out_payload, total_out);
-    uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
-    if ((actual_root_hash ^ channel_wave) != shdr.stream_root_hash64) {
-        all_perfect = false;
+        uint64_t actual_root_hash = zvd_fast_hash64(out_payload, total_out);
+        if ((actual_root_hash ^ channel_wave ^ lgz_fold) != shdr.stream_root_hash64) {
+            all_perfect = false;
+        }
+    } else {
+        if (expected_total != 0U) {
+            return false;
+        }
+        uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
+        uint64_t actual_root_hash = zvd_fast_hash64(NULL, 0U);
+        uint64_t empty_fold = 0xA5A55A5A12345678ULL;
+        if ((actual_root_hash ^ channel_wave ^ empty_fold) != shdr.stream_root_hash64) {
+            all_perfect = false;
+        }
     }
 
     if (out_payload_len) *out_payload_len = total_out;
     if (bit_perfect) *bit_perfect = all_perfect;
     return true;
 }
+
+/* =====================================================================
+ * END OF SUBSECTION 3C
+ * ===================================================================== */
 
 #ifndef ZVD_NO_MAIN
 int main(int argc, char **argv) {
@@ -2681,3 +2908,4 @@ int main(int argc, char **argv) {
 #endif /* ZVD_NO_MAIN */
 
 #endif /* ZVD_DATACENTER_NODE_V28_INCLUDED */
+
