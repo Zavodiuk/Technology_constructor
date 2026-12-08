@@ -1,8 +1,17 @@
-/* =====================================================================
- * ZVD-120D MASTER INTEGRATION SUITE (V30.6-13.12-BOXED-C20)
- * Author: Vladimir Zavodiuk, Varna, Bulgaria, EU
- * Standard: C++20 (-std=c++20 -O3 -Wall -Wextra -Werror -fopenmp)
- * ===================================================================== */
+/* =============================================================================
+ *  PROJECT:    ZVD-120D MASTER INTEGRATION SUITE (PRODUCTION READY)
+ *              (13.12_zvd_master_integration_suite_v30.cpp - V30.6-13.12-BOXED-C20)
+ *  FILENAME:   13.12_zvd_master_integration_suite_v30.cpp
+ *  VERSION:    2026.12-V30.6-13.12-BOXED-C20
+ *
+ *  AUTHOR:     Vladimir Zavodiuk
+ *              Root-Architect / Varna, Bulgaria
+ *
+ *  COPYRIGHT:  Copyright (c) 2026 Vladimir Zavodiuk
+ *              ALL RIGHTS RESERVED
+ *
+ *  LICENSE:    Proprietary. All rights reserved.
+ * ============================================================================= */
 
 /* ---------------------------------------------------------------------
  * SECTION 0: AUTHOR HEADER, C++20 HEADERS, SHUTDOWN STATE & PORTABILITY
