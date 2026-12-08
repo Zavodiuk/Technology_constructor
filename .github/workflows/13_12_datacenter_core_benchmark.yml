@@ -10,6 +10,7 @@ on:
     - '13.12_zvd_datacenter_core_benchmark.cpp'
     - '13.12_zvd_spherical_router_v32.hpp'
     - '13.12_zvd_nested_storage_codec_v32.hpp'
+    - '13.12_zvd_master_integration_suite_v30.cpp'
     - '.github/workflows/13_12_datacenter_core_benchmark.yml'
 
 jobs:
@@ -29,6 +30,9 @@ jobs:
           gcc -std=c17 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror 13.12_zvd_datacenter_node_v28_lite.c -lm -o zvd_node_c17
           ./zvd_node_c17 | tee zvd_c17_selftest.log
           g++ -std=c++20 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror 13.12_zvd_datacenter_core_benchmark.cpp -lm -o zvd_core_bench
+          g++ -std=c++20 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror 13.12_zvd_master_integration_suite_v30.cpp -lm -o zvd_master_suite
+          ./zvd_master_suite --selftest
+          ./zvd_master_suite --plugins
 
       - name: Run C++20 benchmark and compare with lz4 / zstd
         run: |
