@@ -2311,6 +2311,44 @@ inline bool zvd_nested_encode_macro_cell(
 // SECTION 7.2: OPENMP PARALLEL MACRO-CELL DECODE & RESONANCE SCORING
 // =====================================================================
 
+namespace ZvdNestedCodecDetail {
+
+inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
+    if (n == 0ULL) return 0ULL;
+    if (n <= 3ULL) return 1ULL;
+
+    // Seed from highest bit + Egyptian 3-4-5 / bit-halving estimate (no floating point)
+    unsigned msb = 0u;
+    uint64_t tmp = n;
+    while (tmp > 1ULL) {
+        tmp >>= 1u;
+        ++msb;
+    }
+
+    const uint64_t hi = 1ULL << ((msb >> 1u) + 1u);
+    const uint64_t lo = 1ULL << (msb >> 1u);
+    const uint64_t approx_a = hi + (lo >> 1u);
+    const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
+    uint64_t x = (approx_a >= approx_b) ? approx_a : approx_b;
+    if (x == 0ULL) x = 1ULL;
+
+    // Integer Newton-Raphson refinement without std::sqrt
+    for (int iter = 0; iter < 8; ++iter) {
+        const uint64_t next_x = (x + (n / x)) >> 1u;
+        if (next_x >= x) break;
+        x = next_x;
+    }
+    while ((x + 1ULL) > 0ULL && (n / (x + 1ULL)) >= (x + 1ULL)) {
+        ++x;
+    }
+    while (x > 0ULL && (n / x) < x) {
+        --x;
+    }
+    return x;
+}
+
+} // namespace ZvdNestedCodecDetail
+
 inline bool zvd_nested_decode_macro_cell(
     const MacroCellWorkspace& cell,
     const char* master_key,
@@ -2376,7 +2414,7 @@ inline bool zvd_nested_decode_macro_cell(
     const int active_cubes_i = static_cast<int>(active_cubes);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(active_cubes >= 4)
+#pragma omp parallel for schedule(static) if(active_cubes >= 2)
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         if (!all_ok.load(std::memory_order_relaxed)) {
@@ -2391,6 +2429,13 @@ inline bool zvd_nested_decode_macro_cell(
         size_t local_out_pos = cube_dst_offset[c];
         const size_t local_limit = cube_dst_offset[c] + cube_dst_bytes[c];
         const CubeLevel2Anchor local_cube = cell.cubes[c];
+
+        const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(cell.router_sector_id) + c * 23u) % 120u);
+        const uint16_t cube_sphere_phase16 = static_cast<uint16_t>(
+            (static_cast<uint16_t>(cell.router_shell_id & 0x0Fu) << 12u) |
+            (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(cell.root_gl_invariant + 2)) & 0x1Fu)
+        );
 
         for (size_t m = m_start; m < m_end; ++m) {
             const MicroTetraDirectoryEntry& dir_ent = cell.directory[m];
@@ -2418,7 +2463,8 @@ inline bool zvd_nested_decode_macro_cell(
                 out_slices,
                 out_lens,
                 cell.slot_bytes,
-                &tag_valid
+                &tag_valid,
+                cube_sphere_phase16
             );
 
             if (!ok || !tag_valid) {
@@ -2509,9 +2555,28 @@ inline double zvd_nested_resonance_score(
 
     double base_sim = 0.0;
     if (norm_a > 0 && norm_b > 0) {
-        const double denom = std::sqrt(static_cast<double>(norm_a) * static_cast<double>(norm_b));
-        if (denom > 0.0) {
-            base_sim = static_cast<double>(dot) / denom;
+        const uint64_t ua = static_cast<uint64_t>(norm_a);
+        const uint64_t ub = static_cast<uint64_t>(norm_b);
+        const uint64_t hi = (ua >= ub) ? ua : ub;
+        const uint64_t lo = (ua >= ub) ? ub : ua;
+        const uint64_t approx_a = hi + (lo >> 1u);
+        const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
+        const uint64_t egypt_hyp = (approx_a >= approx_b) ? approx_a : approx_b;
+        (void)egypt_hyp;
+
+        // Avoid 128-bit overflow in (ua * ub) by shifting both operands equally if needed
+        unsigned shift_pairs = 0u;
+        uint64_t sa = ua;
+        uint64_t sb = ub;
+        while ((sa > 0xFFFFFFFFULL || sb > 0xFFFFFFFFULL) && shift_pairs < 32u) {
+            sa >>= 1u;
+            sb >>= 1u;
+            ++shift_pairs;
+        }
+        const uint64_t denom_scaled = ZvdNestedCodecDetail::isqrt64_egypt(sa * sb);
+        const uint64_t denom_u64 = (denom_scaled << shift_pairs);
+        if (denom_u64 > 0ULL) {
+            base_sim = static_cast<double>(dot) / static_cast<double>(denom_u64);
         }
     }
 
@@ -2522,7 +2587,7 @@ inline double zvd_nested_resonance_score(
     return 0.85 * base_sim + 0.15 * inv_bonus;
 }
 
-// === END OF SECTION 7.2 / END OF SECTION 7 ===
+// === END OF SECTION 7.2 ===
 // =====================================================================
 // SECTION 8: DISK CONTAINER FORMAT (.ZVD3) & PERSISTENCE
 // =====================================================================
