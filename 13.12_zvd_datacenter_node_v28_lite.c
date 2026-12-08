@@ -1058,18 +1058,34 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
     }
 
     if (len < (size_t)ZVD_DIM_120) {
+        uint32_t ulen = (uint32_t)len;
+        uint32_t acc = 0U;
+        uint32_t src_idx = 0U;
         for (int i = 0; i < ZVD_DIM_120; i++) {
-            size_t src_idx = ((size_t)i * len) / (size_t)ZVD_DIM_120;
-            if (src_idx >= len) src_idx = len - 1U;
-            float v = (float)data[src_idx];
-            out_120[i] = (v - 127.5f) / 127.5f;
+            uint32_t v = (uint32_t)data[src_idx];
+            /* Equation: (2*v - 255) / 255 in Q16 via (2^8 - 1)(2^8 + 1) = 2^16 - 1 */
+            int32_t centered = (int32_t)(v << 1) - 255;
+            int32_t q16 = centered * 257;
+            out_120[i] = ldexpf((float)q16, -16);
+
+            acc += ulen;
+            while (acc >= (uint32_t)ZVD_DIM_120) {
+                acc -= (uint32_t)ZVD_DIM_120;
+                if (src_idx + 1U < ulen) src_idx++;
+            }
         }
         return;
     }
 
+    size_t start = 0U;
+    size_t acc = 0U;
     for (int i = 0; i < ZVD_DIM_120; i++) {
-        size_t start = ((size_t)i * len) / (size_t)ZVD_DIM_120;
-        size_t end = (((size_t)i + 1U) * len) / (size_t)ZVD_DIM_120;
+        acc += len;
+        size_t end = start;
+        while (acc >= (size_t)ZVD_DIM_120) {
+            acc -= (size_t)ZVD_DIM_120;
+            end++;
+        }
         if (end <= start) end = start + 1U;
         if (end > len) end = len;
 
@@ -1079,10 +1095,11 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
             sum += (uint64_t)data[k];
         }
         float avg = (float)sum / (float)count;
-        out_120[i] = (avg - 127.5f) / 127.5f;
+        float centered = (avg * 2.0f) - 255.0f;
+        out_120[i] = ldexpf(centered * 257.0f, -16);
+        start = end;
     }
 }
-
 static inline int32_t zvd_sem_base_q10(int32_t x_q12, int32_t wave_q15, int32_t triad_step) {
     int32_t x = x_q12 >> 2;
     int32_t w = wave_q15 >> 5;
@@ -1166,7 +1183,7 @@ float zvd_enterprise_synthesis_120d(
         *out_resonance_lock = (uint8_t)lock_scaled;
     }
 
-    double norm_energy = ((double)energy_q12 / (double)ZVD_DIM_120) / (4096.0 * 4096.0);
+    double norm_energy = ldexp((double)energy_q12, -24) / (double)ZVD_FACT_5;
     return (float)norm_energy;
 }
 
