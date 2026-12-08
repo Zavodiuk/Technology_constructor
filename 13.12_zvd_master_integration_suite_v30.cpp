@@ -119,6 +119,84 @@ static_assert(sizeof(ZVD_Monolith334) == 334u, "ZVD_Monolith334 must be exactly 
 static_assert(ZVD_DIM_120 == 120, "ZVD_DIM_120 must equal 120");
 #endif
 
+#if defined(__has_include) && __has_include("13.11_zvd_ddos_aegis_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_DDOS_AEGIS_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_DDOS_AEGIS_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_cognitive_theatre.hpp")
+#define ZVD_PLUGIN_DETECTED_COGNITIVE_THEATRE true
+#else
+#define ZVD_PLUGIN_DETECTED_COGNITIVE_THEATRE false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_ZVD_QR_Messenger_v34.hpp")
+#define ZVD_PLUGIN_DETECTED_QR_MESSENGER_V34 true
+#else
+#define ZVD_PLUGIN_DETECTED_QR_MESSENGER_V34 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_moire_radio_modem_v10.hpp")
+#define ZVD_PLUGIN_DETECTED_MOIRE_RADIO_MODEM_V10 true
+#else
+#define ZVD_PLUGIN_DETECTED_MOIRE_RADIO_MODEM_V10 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_turbo_optic_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_TURBO_OPTIC_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_TURBO_OPTIC_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_android_mobile_accel_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_ANDROID_MOBILE_ACCEL_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_ANDROID_MOBILE_ACCEL_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_apple_silicon_accel_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_APPLE_SILICON_ACCEL_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_APPLE_SILICON_ACCEL_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_chromeos_web_accel_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_CHROMEOS_WEB_ACCEL_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_CHROMEOS_WEB_ACCEL_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_windows_desktop_accel_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_WINDOWS_DESKTOP_ACCEL_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_WINDOWS_DESKTOP_ACCEL_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_aero_jet_fadec_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_AERO_JET_FADEC_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_AERO_JET_FADEC_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_ev_inverter_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_EV_INVERTER_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_EV_INVERTER_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_quant_financial_arbiter_v30.hpp")
+#define ZVD_PLUGIN_DETECTED_QUANT_FINANCIAL_ARBITER_V30 true
+#else
+#define ZVD_PLUGIN_DETECTED_QUANT_FINANCIAL_ARBITER_V30 false
+#endif
+
+#if defined(__has_include) && __has_include("13.11_zvd_industry_bridge_v33.hpp")
+#define ZVD_PLUGIN_DETECTED_INDUSTRY_BRIDGE_V33 true
+#else
+#define ZVD_PLUGIN_DETECTED_INDUSTRY_BRIDGE_V33 false
+#endif
+
 namespace zvd::suite30 {
 
 struct PluginDescriptor {
@@ -127,31 +205,21 @@ struct PluginDescriptor {
     bool detected;
 };
 
-#if defined(__has_include)
-#define ZVD_PROBE_PLUGIN(hdr, mod_id) \
-    PluginDescriptor{ (hdr), (mod_id), (__has_include(hdr) != 0) }
-#else
-#define ZVD_PROBE_PLUGIN(hdr, mod_id) \
-    PluginDescriptor{ (hdr), (mod_id), false }
-#endif
-
 inline PluginDescriptor ZVD_PLUGIN_REGISTRY[] = {
-    ZVD_PROBE_PLUGIN("13.11_zvd_ddos_aegis_v30.hpp", "DDOS_AEGIS_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_cognitive_theatre.hpp", "COGNITIVE_THEATRE"),
-    ZVD_PROBE_PLUGIN("13.11_ZVD_QR_Messenger_v34.hpp", "QR_MESSENGER_V34"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_moire_radio_modem_v10.hpp", "MOIRE_RADIO_MODEM_V10"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_turbo_optic_v30.hpp", "TURBO_OPTIC_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_android_mobile_accel_v30.hpp", "ANDROID_MOBILE_ACCEL_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_apple_silicon_accel_v30.hpp", "APPLE_SILICON_ACCEL_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_chromeos_web_accel_v30.hpp", "CHROMEOS_WEB_ACCEL_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_windows_desktop_accel_v30.hpp", "WINDOWS_DESKTOP_ACCEL_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_aero_jet_fadec_v30.hpp", "AERO_JET_FADEC_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_ev_inverter_v30.hpp", "EV_INVERTER_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_quant_financial_arbiter_v30.hpp", "QUANT_FINANCIAL_ARBITER_V30"),
-    ZVD_PROBE_PLUGIN("13.11_zvd_industry_bridge_v33.hpp", "INDUSTRY_BRIDGE_V33"),
+    PluginDescriptor{ "13.11_zvd_ddos_aegis_v30.hpp", "DDOS_AEGIS_V30", ZVD_PLUGIN_DETECTED_DDOS_AEGIS_V30 },
+    PluginDescriptor{ "13.11_zvd_cognitive_theatre.hpp", "COGNITIVE_THEATRE", ZVD_PLUGIN_DETECTED_COGNITIVE_THEATRE },
+    PluginDescriptor{ "13.11_ZVD_QR_Messenger_v34.hpp", "QR_MESSENGER_V34", ZVD_PLUGIN_DETECTED_QR_MESSENGER_V34 },
+    PluginDescriptor{ "13.11_zvd_moire_radio_modem_v10.hpp", "MOIRE_RADIO_MODEM_V10", ZVD_PLUGIN_DETECTED_MOIRE_RADIO_MODEM_V10 },
+    PluginDescriptor{ "13.11_zvd_turbo_optic_v30.hpp", "TURBO_OPTIC_V30", ZVD_PLUGIN_DETECTED_TURBO_OPTIC_V30 },
+    PluginDescriptor{ "13.11_zvd_android_mobile_accel_v30.hpp", "ANDROID_MOBILE_ACCEL_V30", ZVD_PLUGIN_DETECTED_ANDROID_MOBILE_ACCEL_V30 },
+    PluginDescriptor{ "13.11_zvd_apple_silicon_accel_v30.hpp", "APPLE_SILICON_ACCEL_V30", ZVD_PLUGIN_DETECTED_APPLE_SILICON_ACCEL_V30 },
+    PluginDescriptor{ "13.11_zvd_chromeos_web_accel_v30.hpp", "CHROMEOS_WEB_ACCEL_V30", ZVD_PLUGIN_DETECTED_CHROMEOS_WEB_ACCEL_V30 },
+    PluginDescriptor{ "13.11_zvd_windows_desktop_accel_v30.hpp", "WINDOWS_DESKTOP_ACCEL_V30", ZVD_PLUGIN_DETECTED_WINDOWS_DESKTOP_ACCEL_V30 },
+    PluginDescriptor{ "13.11_zvd_aero_jet_fadec_v30.hpp", "AERO_JET_FADEC_V30", ZVD_PLUGIN_DETECTED_AERO_JET_FADEC_V30 },
+    PluginDescriptor{ "13.11_zvd_ev_inverter_v30.hpp", "EV_INVERTER_V30", ZVD_PLUGIN_DETECTED_EV_INVERTER_V30 },
+    PluginDescriptor{ "13.11_zvd_quant_financial_arbiter_v30.hpp", "QUANT_FINANCIAL_ARBITER_V30", ZVD_PLUGIN_DETECTED_QUANT_FINANCIAL_ARBITER_V30 },
+    PluginDescriptor{ "13.11_zvd_industry_bridge_v33.hpp", "INDUSTRY_BRIDGE_V33", ZVD_PLUGIN_DETECTED_INDUSTRY_BRIDGE_V33 },
 };
-
-#undef ZVD_PROBE_PLUGIN
 
 constexpr std::size_t ZVD_PLUGIN_REGISTRY_COUNT =
     sizeof(ZVD_PLUGIN_REGISTRY) / sizeof(ZVD_PLUGIN_REGISTRY[0]);
@@ -322,6 +390,9 @@ inline CliOptions zvd_parse_cli(int argc, char **argv) {
 /* ---------------------------------------------------------------------
  * SECTION 3: ASIL-D SAFETY VETO & 4-LOOP END-TO-END SELF-TEST
  * --------------------------------------------------------------------- */
+/* ---------------------------------------------------------------------
+ * SECTION 3: ASIL-D SAFETY VETO & 4-LOOP END-TO-END SELF-TEST
+ * --------------------------------------------------------------------- */
 
 namespace zvd::suite30 {
 
@@ -450,7 +521,7 @@ inline bool zvd_run_4loop_selftest(std::ostream &os) {
         passphrase, tampered_out.data(), tampered_out.size(),
         &tampered_len, &tampered_perfect
     );
-    bool tamper_detected = (!tamper_unpack_ok) || (!tamper_perfect) ||
+    bool tamper_detected = (!tamper_unpack_ok) || (!tampered_perfect) ||
                            (std::memcmp(payload.data(), tampered_out.data(), payload.size()) != 0);
     if (!tamper_detected) {
         os << "[LOOP-3 STREAM] FAIL: 1-byte tamper was not detected\n";
