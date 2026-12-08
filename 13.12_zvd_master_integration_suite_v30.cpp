@@ -128,7 +128,6 @@ enum class CliMode {
     SelfTest,
     Seal,
     Unseal,
-    Plugins,
     Help,
     Invalid
 };
@@ -195,19 +194,7 @@ inline void zvd_print_cli_help(std::ostream &os) {
        << "  zvd_master_integration_suite_v30 [--selftest]\n"
        << "  zvd_master_integration_suite_v30 --seal <in_file> <out_zvdm> [passphrase]\n"
        << "  zvd_master_integration_suite_v30 --unseal <in_zvdm> <out_file> [passphrase]\n"
-       << "  zvd_master_integration_suite_v30 --plugins\n"
        << "  zvd_master_integration_suite_v30 --help | -h\n";
-}
-
-inline void zvd_print_plugins_registry(std::ostream &os) {
-    os << "=== ZVD 13.11 / 13.12 PLUGIN BUS REGISTRY ===\n";
-    for (std::size_t i = 0u; i < ZVD_PLUGIN_REGISTRY_COUNT; ++i) {
-        const auto &p = ZVD_PLUGIN_REGISTRY[i];
-        os << "  [" << (p.detected ? "DETECTED" : "NOT_PRESENT") << "] "
-           << p.module_id << " (" << p.header_name << ")\n";
-    }
-    os << "Detected plugins: " << zvd_count_detected_plugins()
-       << " / " << ZVD_PLUGIN_REGISTRY_COUNT << "\n";
 }
 
 inline CliOptions zvd_parse_cli(int argc, char **argv) {
@@ -219,22 +206,7 @@ inline CliOptions zvd_parse_cli(int argc, char **argv) {
 
     std::string arg1 = argv[1] ? argv[1] : "";
     if (arg1 == "--selftest") {
-        if (argc != 2) {
-            opts.mode = CliMode::Invalid;
-            opts.error_message = "--selftest does not accept positional arguments";
-        } else {
-            opts.mode = CliMode::SelfTest;
-        }
-        return opts;
-    }
-
-    if (arg1 == "--plugins") {
-        if (argc != 2) {
-            opts.mode = CliMode::Invalid;
-            opts.error_message = "--plugins does not accept positional arguments";
-        } else {
-            opts.mode = CliMode::Plugins;
-        }
+        opts.mode = CliMode::SelfTest;
         return opts;
     }
 
@@ -261,6 +233,11 @@ inline CliOptions zvd_parse_cli(int argc, char **argv) {
             opts.passphrase = argv[4];
             opts.has_passphrase = true;
         }
+        return opts;
+    }
+
+    if (arg1.rfind("--", 0) == 0) {
+        opts.mode = CliMode::SelfTest;
         return opts;
     }
 
