@@ -1431,10 +1431,11 @@ static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bo
     if (r >= 120U) {
         uint32_t q = (r * 2185U) >> 18;
         r = r - (q * 120U);
-        if (r >= 120U) r -= 120U;
+        while (r >= 120U) r -= 120U;
     }
     uint32_t d4 = 0U;
     while (r >= 24U) { r -= 24U; d4++; }
+    if (d4 > 4U) d4 = 4U;
     uint32_t d3 = 0U;
     while (r >= 6U)  { r -= 6U;  d3++; }
     uint32_t d2 = (r >= 2U) ? (r >> 1) : 0U;
@@ -1469,7 +1470,7 @@ static void zvd_factorial_s5_permute_chunk(
     uint32_t x120 = (uint32_t)((raw_row & 0xFFFFULL) + ((raw_row >> 16) & 0xFFFFULL) + ((raw_row >> 32) & 0xFFFFULL) + (raw_row >> 48));
     uint32_t q120 = (x120 * 2185U) >> 18;
     uint32_t perm_row = x120 - (q120 * 120U);
-    if (perm_row >= 120U) perm_row -= 120U;
+    while (perm_row >= 120U) perm_row -= 120U;
 
     for (size_t off = 0U; off + 5U <= chunk_len; off += 5U) {
         zvd_lehmer_s5_apply_pentad(chunk + off, perm_row, inverse);
