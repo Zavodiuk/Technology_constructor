@@ -1970,7 +1970,7 @@ inline bool unpack_single_micro_tetra(
 
 } // namespace ZvdNestedCodecDetail
 
-// === END OF SECTION 6 ===
+// === END OF SECTION 6 ==
 // =====================================================================
 // SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
 // =====================================================================
