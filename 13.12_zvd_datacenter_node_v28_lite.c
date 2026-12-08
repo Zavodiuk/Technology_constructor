@@ -531,18 +531,20 @@ static inline void zvd_ensure_luts(void)
 
 uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len) {
     uint64_t h = 0x9E3779B97F4A7C15ULL ^ (uint64_t)len;
-    size_t n_blocks = len / 8;
-    for (size_t i = 0; i < n_blocks; i++) {
+    size_t n_blocks = len >> 3;
+    const uint8_t *p = data;
+    const uint8_t *end = data + (n_blocks << 3);
+    for (; p < end; p += 8U) {
         uint64_t w;
-        memcpy(&w, data + i * 8, 8);
+        memcpy(&w, p, 8);
         h ^= w;
         h *= 0xBF58476D1CE4E5B9ULL;
         h ^= h >> 31;
     }
-    size_t tail_len = len % 8;
+    size_t tail_len = len & 7U;
     if (tail_len > 0) {
         uint64_t tail_val = 0;
-        memcpy(&tail_val, data + n_blocks * 8, tail_len);
+        memcpy(&tail_val, data + (n_blocks << 3), tail_len);
         h ^= tail_val;
         h *= 0xBF58476D1CE4E5B9ULL;
         h ^= h >> 31;
@@ -576,8 +578,8 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
 
     int64_t sum_q16 = 0LL;
 
-    if (len <= 65535U) {
-        alignas(64) uint16_t counts16[256] = {0};
+    if (len <= 65536U) {
+        uint32_t counts32[256] = {0};
 
         size_t i = 0U;
         size_t word_end = len & ~(size_t)7U;
@@ -585,28 +587,42 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
         for (; i < word_end; i += 8U) {
             uint64_t w = 0ULL;
             memcpy(&w, data + i, 8U);
-            counts16[(w >> 0) & 0xFFU]++;
-            counts16[(w >> 8) & 0xFFU]++;
-            counts16[(w >> 16) & 0xFFU]++;
-            counts16[(w >> 24) & 0xFFU]++;
-            counts16[(w >> 32) & 0xFFU]++;
-            counts16[(w >> 40) & 0xFFU]++;
-            counts16[(w >> 48) & 0xFFU]++;
-            counts16[(w >> 56) & 0xFFU]++;
+            counts32[(w >> 0) & 0xFFU]++;
+            counts32[(w >> 8) & 0xFFU]++;
+            counts32[(w >> 16) & 0xFFU]++;
+            counts32[(w >> 24) & 0xFFU]++;
+            counts32[(w >> 32) & 0xFFU]++;
+            counts32[(w >> 40) & 0xFFU]++;
+            counts32[(w >> 48) & 0xFFU]++;
+            counts32[(w >> 56) & 0xFFU]++;
         }
 
         for (; i < len; i++) {
-            counts16[data[i]]++;
+            counts32[data[i]]++;
         }
 
-        uint64_t inv_len_q48 = (1ULL << 48) / (uint64_t)len;
-
         for (int b = 0; b < 256; b++) {
-            uint16_t c = counts16[b];
-            if (c != 0U) {
-                uint64_t scaled = ((uint64_t)c * inv_len_q48) >> 32;
-                uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
-                sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
+            if (counts32[b] == (uint32_t)len) {
+                return 0.0;
+            }
+        }
+
+        if (len == 65536U) {
+            for (int b = 0; b < 256; b++) {
+                uint32_t c = counts32[b];
+                if (c != 0U) {
+                    sum_q16 += zvd_q16_x_log2_inv_x(c);
+                }
+            }
+        } else {
+            uint64_t inv_len_q48 = (1ULL << 48) / (uint64_t)len;
+            for (int b = 0; b < 256; b++) {
+                uint32_t c = counts32[b];
+                if (c != 0U) {
+                    uint64_t scaled = ((uint64_t)c * inv_len_q48) >> 32;
+                    uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
+                    sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
+                }
             }
         }
     } else {
@@ -652,12 +668,13 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
         }
     }
 
-    double entropy = (double)sum_q16 / 65536.0;
+    double entropy = (double)sum_q16 * (1.0 / 65536.0);
     if (entropy < 0.0) entropy = 0.0;
     if (entropy > 8.0) entropy = 8.0;
     return entropy;
 }
 
+/* === END OF SUBSECTION 2A === */
 /* =====================================================================
  * ZERO-ALLOC STACK LZ4-COMPATIBLE LOSSLESS BLOCK CODEC
  * ===================================================================== */
