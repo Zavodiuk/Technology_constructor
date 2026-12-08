@@ -1342,30 +1342,9 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
  * END OF SUBSECTION 2B
  * ===================================================================== */
 /* =====================================================================
+ /* =====================================================================
  * SUBSECTION 3A1: FORMULAIC MOIRE HELPERS, LEHMER S5 & BICORE INIT
  * ===================================================================== */
-
-#if defined(__cplusplus)
-#define ZVD_TLS thread_local
-#else
-#define ZVD_TLS _Thread_local
-#endif
-
-typedef struct {
-    bool valid;
-    uint64_t pass_hash;
-    size_t block_index;
-    int8_t synth_120[ZVD_DIM_120];
-} ZVD_MoireSynthSlot;
-
-static ZVD_TLS bool g_moire_cache_valid = false;
-static ZVD_TLS uint64_t g_moire_cached_pass_hash = 0U;
-static ZVD_TLS size_t g_moire_cached_block_index = 0U;
-static ZVD_TLS const char *g_moire_cached_pass_ptr = NULL;
-static ZVD_TLS size_t g_moire_cached_pass_len = 0U;
-static ZVD_TLS int8_t g_moire_cached_synth_120[ZVD_DIM_120];
-static ZVD_TLS ZVD_MoireSynthSlot g_moire_synth_ring[ZVD_MOIRE_SYNTH_SLOTS];
-static ZVD_TLS const int8_t *g_moire_active_synth_120 = NULL;
 
 static inline uint8_t zvd_inv_mod256_newton(uint8_t mul) {
     uint8_t inv_mul = mul;
@@ -1423,66 +1402,32 @@ static inline void zvd_moire_step_params(
 }
 
 static inline uint64_t zvd_moire_get_pass_hash(const char *passphrase) {
-    if (passphrase == g_moire_cached_pass_ptr && g_moire_cache_valid) {
-        return g_moire_cached_pass_hash;
-    }
-    size_t plen = (passphrase == g_moire_cached_pass_ptr && g_moire_cached_pass_len > 0U)
-        ? g_moire_cached_pass_len
-        : strlen(passphrase);
-    uint64_t h = zvd_fast_hash64((const uint8_t *)passphrase, plen);
-    g_moire_cached_pass_ptr = passphrase;
-    g_moire_cached_pass_len = plen;
-    g_moire_cached_pass_hash = h;
-    return h;
+    if (!passphrase) return 0ULL;
+    return zvd_fast_hash64((const uint8_t *)passphrase, strlen(passphrase));
 }
 
-static void zvd_moire_ensure_synth_cache(uint64_t p_hash, const char *passphrase, size_t block_index) {
-    size_t slot_idx = block_index & (ZVD_MOIRE_SYNTH_SLOTS - 1U);
-    ZVD_MoireSynthSlot *slot = &g_moire_synth_ring[slot_idx];
-
-    if (slot->valid &&
-        slot->pass_hash == p_hash &&
-        slot->block_index == block_index) {
-        g_moire_active_synth_120 = slot->synth_120;
-        g_moire_cache_valid = true;
-        g_moire_cached_pass_hash = p_hash;
-        g_moire_cached_block_index = block_index;
-        return;
-    }
-
+static void zvd_moire_build_synth_120(
+    uint64_t p_hash,
+    const char *passphrase,
+    size_t block_index,
+    int8_t out_synth_120[ZVD_DIM_120]
+) {
     ZVD_BiCore120D core;
     zvd_bicore_init_from_key(&core, 0, passphrase);
 
-    int dynamic_step = (int)((float)core.step_deg / 3.0f);
+    int dynamic_step = (core.step_deg * 171) >> 9;
     if (dynamic_step < 1) dynamic_step = 1;
     size_t steps = (block_index + 1U) % 360U;
     int total_shift = (int)((steps * (size_t)dynamic_step) % 360U);
     core.angle_deg_a = (core.angle_deg_a + total_shift) % 360;
     core.angle_deg_b = (core.angle_deg_b - total_shift + 360) % 360;
 
-#if defined(__cplusplus)
-    alignas(64) float collapsed[ZVD_DIM_120];
-#else
     float collapsed[ZVD_DIM_120];
-#endif
     for (int j = 0; j < ZVD_DIM_120; j++) {
         uint64_t val = p_hash ^ (block_index * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)j * 2654435761ULL);
         collapsed[j] = (float)(val & 0xFFU);
     }
-    zvd_enterprise_synthesis_120d(collapsed, &core, slot->synth_120, NULL);
-    memcpy(g_moire_cached_synth_120, slot->synth_120, sizeof(g_moire_cached_synth_120));
-
-    slot->valid = true;
-    slot->pass_hash = p_hash;
-    slot->block_index = block_index;
-    g_moire_active_synth_120 = slot->synth_120;
-    g_moire_cache_valid = true;
-    g_moire_cached_pass_hash = p_hash;
-    g_moire_cached_block_index = block_index;
-}
-
-static inline void zvd_ensure_s5_perm_table(void) {
-    zvd_ensure_luts();
+    zvd_enterprise_synthesis_120d(collapsed, &core, out_synth_120, NULL);
 }
 
 static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bool inverse) {
