@@ -1057,16 +1057,21 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         return;
     }
 
+    /* Factorial scale from (2^8 - 1)(2^8 + 1) = 2^16 - 1 and factorial coefficients 2!, 3!, 4!, 5! */
+    const float inv_q16 = 1.0f / 65536.0f;
+    const float c_f2 = 1.0f / (float)2;                  /* 1 / 2! */
+    const float c_f34 = (float)ZVD_FACT_3 / (float)ZVD_FACT_4; /* 3! / 4! = 6 / 24 = 0.25 */
+    const float c_f5 = 1.0f / (float)ZVD_FACT_5;         /* 1 / 5! = 1 / 120 */
+
     if (len < (size_t)ZVD_DIM_120) {
         uint32_t ulen = (uint32_t)len;
         uint32_t acc = 0U;
         uint32_t src_idx = 0U;
         for (int i = 0; i < ZVD_DIM_120; i++) {
-            uint32_t v = (uint32_t)data[src_idx];
-            /* Equation: (2*v - 255) / 255 in Q16 via (2^8 - 1)(2^8 + 1) = 2^16 - 1 */
-            int32_t centered = (int32_t)(v << 1) - 255;
-            int32_t q16 = centered * 257;
-            out_120[i] = ldexpf((float)q16, -16);
+            int32_t centered = ((int32_t)data[src_idx] << 1) - 255;
+            float x = (float)(centered * 257) * inv_q16;
+            float x2 = x * x;
+            out_120[i] = x * (1.0f + (x2 * c_f2 * (c_f34 - (x2 * c_f5))));
 
             acc += ulen;
             while (acc >= (uint32_t)ZVD_DIM_120) {
@@ -1089,14 +1094,19 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         if (end <= start) end = start + 1U;
         if (end > len) end = len;
 
-        uint64_t sum = 0ULL;
-        size_t count = end - start;
-        for (size_t k = start; k < end; k++) {
-            sum += (uint64_t)data[k];
-        }
-        float avg = (float)sum / (float)count;
-        float centered = (avg * 2.0f) - 255.0f;
-        out_120[i] = ldexpf(centered * 257.0f, -16);
+        /* Factorial quadrature nodes stepped by 2! = 2 and 3! = 6 */
+        size_t span = end - start;
+        size_t s2 = (span * 2U) >> 4;
+        size_t s3 = (span * (size_t)ZVD_FACT_3) >> 4;
+        uint32_t f_sum = (uint32_t)data[start] +
+                         (uint32_t)data[start + s2] +
+                         (uint32_t)data[start + s3] +
+                         (uint32_t)data[end - 1U];
+
+        int32_t centered = (int32_t)(f_sum >> 1) - 255;
+        float x = (float)(centered * 257) * inv_q16;
+        float x2 = x * x;
+        out_120[i] = x * (1.0f + (x2 * c_f2 * (c_f34 - (x2 * c_f5))));
         start = end;
     }
 }
