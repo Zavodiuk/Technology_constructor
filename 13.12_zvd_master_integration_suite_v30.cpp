@@ -611,9 +611,6 @@ inline void zvd_print_node_passport(std::ostream &os) {
         os << "  [" << (entry.present ? "READY" : "MISSING") << "] "
            << entry.role_name << " (" << entry.file_name << ")\n";
     }
-
-    os << "Plugins  : " << zvd_count_detected_plugins()
-       << " / " << ZVD_PLUGIN_REGISTRY_COUNT << " detected (13.11 / 13.12)\n";
 }
 
 inline int zvd_suite_main(int argc, char **argv) {
@@ -637,10 +634,6 @@ inline int zvd_suite_main(int argc, char **argv) {
     zvd_print_node_passport(std::cout);
 
     switch (opts.mode) {
-        case CliMode::Plugins:
-            zvd_print_plugins_registry(std::cout);
-            return 0;
-
         case CliMode::SelfTest:
             return zvd_run_4loop_selftest(std::cout) ? 0 : 1;
 
@@ -664,3 +657,4 @@ int main(int argc, char **argv) {
     return zvd::suite30::zvd_suite_main(argc, argv);
 }
 #endif
+
