@@ -1425,61 +1425,6 @@ static void zvd_moire_build_synth_120(
     }
 }
 
-static inline void zvd_lehmer_s5_apply_pentad(uint8_t p[5], uint32_t code120, bool inverse) {
-    uint32_t r = code120;
-    if (r >= 120U) {
-        uint32_t q = (r * 2185U) >> 18;
-        r = r - (q * 120U);
-        while (r >= 120U) r -= 120U;
-    }
-    uint32_t d4 = 0U;
-    while (r >= 24U) { r -= 24U; d4++; }
-    if (d4 > 4U) d4 = 4U;
-    uint32_t d3 = 0U;
-    while (r >= 6U)  { r -= 6U;  d3++; }
-    uint32_t d2 = (r >= 2U) ? (r >> 1) : 0U;
-    uint32_t d1 = r - (d2 << 1);
-
-    uint8_t t;
-    if (!inverse) {
-        if (d4 > 0U) { t = p[4]; p[4] = p[4U - d4]; p[4U - d4] = t; }
-        if (d3 > 0U) { t = p[3]; p[3] = p[3U - d3]; p[3U - d3] = t; }
-        if (d2 > 0U) { t = p[2]; p[2] = p[2U - d2]; p[2U - d2] = t; }
-        if (d1 > 0U) { t = p[1]; p[1] = p[1U - d1]; p[1U - d1] = t; }
-    } else {
-        if (d1 > 0U) { t = p[1]; p[1] = p[1U - d1]; p[1U - d1] = t; }
-        if (d2 > 0U) { t = p[2]; p[2] = p[2U - d2]; p[2U - d2] = t; }
-        if (d3 > 0U) { t = p[3]; p[3] = p[3U - d3]; p[3U - d3] = t; }
-        if (d4 > 0U) { t = p[4]; p[4] = p[4U - d4]; p[4U - d4] = t; }
-    }
-}
-
-static void zvd_factorial_s5_permute_chunk(
-    uint8_t * restrict chunk,
-    size_t chunk_len,
-    uint64_t p_hash,
-    size_t block_index,
-    size_t abs_chunk_offset,
-    bool inverse
-) {
-    if (!chunk || chunk_len < 5U) return;
-
-    uint64_t off_pentads = ((uint64_t)abs_chunk_offset * 205ULL) >> 10;
-    uint64_t raw_row = p_hash + ((uint64_t)block_index * 37ULL) + off_pentads;
-    uint32_t x120 = (uint32_t)((raw_row & 0xFFFFULL) + ((raw_row >> 16) & 0xFFFFULL) + ((raw_row >> 32) & 0xFFFFULL) + (raw_row >> 48));
-    uint32_t q120 = (x120 * 2185U) >> 18;
-    uint32_t perm_row = x120 - (q120 * 120U);
-    while (perm_row >= 120U) perm_row -= 120U;
-
-    for (size_t off = 0U; off + 5U <= chunk_len; off += 5U) {
-        zvd_lehmer_s5_apply_pentad(chunk + off, perm_row, inverse);
-        perm_row++;
-        if (perm_row >= 120U) {
-            perm_row = 0U;
-        }
-    }
-}
-
 void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const char *passphrase) {
     if (!core || !passphrase) return;
     int mid = ZVD_CUBE / 2;
