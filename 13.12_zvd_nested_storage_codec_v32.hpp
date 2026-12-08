@@ -2018,17 +2018,19 @@ inline bool zvd_nested_encode_macro_cell(
     }
 
     uint64_t h_acc = ZvdNestedCodecDetail::horner_step_s5(key_seed, static_cast<uint64_t>(len));
-    const size_t total_words = len / 8u;
+    const size_t total_words = len >> 3u;
     static constexpr size_t kSampleWords = 64u;
+    size_t b_idx = 0u;
 
     for (size_t s = 0u; s < kSampleWords; ++s) {
         uint64_t w = root_hash64 ^ (static_cast<uint64_t>(s + 1u) * 0x9E3779B97F4A7C15ULL);
         if (total_words > 0u) {
-            const size_t w_idx = (s * total_words) / kSampleWords;
-            std::memcpy(&w, data + (w_idx * 8u), 8u);
+            const size_t w_idx = (s * total_words) >> 6u;
+            std::memcpy(&w, data + (w_idx << 3u), 8u);
         } else {
-            const size_t b_idx = s % len;
             w ^= static_cast<uint64_t>(data[b_idx]) << ((s & 7u) * 8u);
+            ++b_idx;
+            if (b_idx == len) b_idx = 0u;
         }
         h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, w ^ static_cast<uint64_t>(s));
     }
@@ -2065,9 +2067,18 @@ inline bool zvd_nested_encode_macro_cell(
     mono.vertex_packed[166] = static_cast<uint8_t>(m25_v);
 
     out_cell.root_monolith = mono;
-    out_cell.root_gl_invariant = zvd_lukasiewicz_clamp(
-        static_cast<int8_t>(static_cast<int>((h_acc >> 8u) % 5ULL) - 2)
-    );
+
+    auto mod5_u32 = [](uint32_t x) noexcept -> int {
+        const uint32_t q = (x * 205u) >> 10u;
+        return static_cast<int>(x - ((q << 2u) + q));
+    };
+
+    uint64_t x5 = (h_acc >> 8u);
+    x5 = (x5 >> 32u) + (x5 & 0xFFFFFFFFULL);
+    x5 = (x5 >> 16u) + (x5 & 0xFFFFULL);
+    const uint32_t v5 = static_cast<uint32_t>((x5 >> 8u) + (x5 & 0xFFULL));
+    const int rem5 = mod5_u32(v5);
+    out_cell.root_gl_invariant = zvd_lukasiewicz_clamp(static_cast<int8_t>(rem5 - 2));
 
     ZvdNestedCodecDetail::build_icosa_anchor_120(
         data, len, out_cell.root_hash64, out_cell.icosa_anchor_120.data()
@@ -2091,11 +2102,11 @@ inline bool zvd_nested_encode_macro_cell(
 
         uint8_t nbs[3]{0u, 0u, 0u};
         ZvdSphericalDetail::zvd_c120_neighbors(rc.sector_id, nbs);
-        out_cell.router_petal5[0] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(rc.sector_id % 5u) - 2));
-        out_cell.router_petal5[1] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(nbs[0] % 5u) - 2));
-        out_cell.router_petal5[2] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(nbs[1] % 5u) - 2));
-        out_cell.router_petal5[3] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(nbs[2] % 5u) - 2));
-        out_cell.router_petal5[4] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(rc.shell_id % 5u) - 2));
+        out_cell.router_petal5[0] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(rc.sector_id)) - 2));
+        out_cell.router_petal5[1] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(nbs[0])) - 2));
+        out_cell.router_petal5[2] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(nbs[1])) - 2));
+        out_cell.router_petal5[3] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(nbs[2])) - 2));
+        out_cell.router_petal5[4] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(rc.shell_id)) - 2));
     }
 #else
     {
@@ -2104,11 +2115,20 @@ inline bool zvd_nested_encode_macro_cell(
         const unsigned shl = static_cast<unsigned>((h >> 33) & 0x0Fu);
         out_cell.router_sector_id = static_cast<uint8_t>(sec);
         out_cell.router_shell_id = static_cast<uint8_t>(shl);
-        out_cell.router_petal5[0] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(sec % 5u) - 2));
-        out_cell.router_petal5[1] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(((sec + 1u) % 120u) % 5u) - 2));
-        out_cell.router_petal5[2] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(((sec + 2u) % 120u) % 5u) - 2));
-        out_cell.router_petal5[3] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(((sec + 3u) % 120u) % 5u) - 2));
-        out_cell.router_petal5[4] = zvd_lukasiewicz_clamp(static_cast<int8_t>(static_cast<int>(shl % 5u) - 2));
+
+        uint32_t s0 = static_cast<uint32_t>(sec);
+        uint32_t s1 = s0 + 1u;
+        if (s1 >= 120u) s1 -= 120u;
+        uint32_t s2 = s0 + 2u;
+        if (s2 >= 120u) s2 -= 120u;
+        uint32_t s3 = s0 + 3u;
+        if (s3 >= 120u) s3 -= 120u;
+
+        out_cell.router_petal5[0] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(s0) - 2));
+        out_cell.router_petal5[1] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(s1) - 2));
+        out_cell.router_petal5[2] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(s2) - 2));
+        out_cell.router_petal5[3] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(s3) - 2));
+        out_cell.router_petal5[4] = zvd_lukasiewicz_clamp(static_cast<int8_t>(mod5_u32(static_cast<uint32_t>(shl)) - 2));
     }
 #endif
 
@@ -2179,27 +2199,23 @@ inline bool zvd_nested_encode_macro_cell(
             local_cube
         );
 
+        const uint32_t raw_sec = static_cast<uint32_t>(out_cell.router_sector_id) + static_cast<uint32_t>(c) * 23u;
+        const uint32_t q120 = (raw_sec * 2185u) >> 18u;
+        const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
+
         uint16_t cube_sphere_phase16 = 0u;
 #if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(out_cell.router_sector_id) + c * 23u) % 120u);
         const ZvdSphericalDetail::SphereNodeQ15 c_node = ZvdSphericalDetail::zvd_c120_node_q15(c_sec);
         const uint8_t c_mod = static_cast<uint8_t>((((static_cast<int>(c_node.x) + static_cast<int>(c_node.y) + static_cast<int>(c_node.z)) >> 8) & 0xFF));
         for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
             local_cube.data[k] ^= static_cast<uint8_t>((c_mod + static_cast<uint8_t>(k)) & 0xFFu);
         }
+#endif
         cube_sphere_phase16 = static_cast<uint16_t>(
             (static_cast<uint16_t>(out_cell.router_shell_id & 0x0Fu) << 12u) |
             (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
             (static_cast<uint16_t>(static_cast<uint8_t>(out_cell.root_gl_invariant + 2)) & 0x1Fu)
         );
-#else
-        const uint8_t c_sec_fallback = static_cast<uint8_t>((static_cast<size_t>(out_cell.router_sector_id) + c * 23u) % 120u);
-        cube_sphere_phase16 = static_cast<uint16_t>(
-            (static_cast<uint16_t>(out_cell.router_shell_id & 0x0Fu) << 12u) |
-            (static_cast<uint16_t>(c_sec_fallback & 0x7Fu) << 5u) |
-            (static_cast<uint16_t>(static_cast<uint8_t>(out_cell.root_gl_invariant + 2)) & 0x1Fu)
-        );
-#endif
         staged_cubes[c] = local_cube;
 
         std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
@@ -2212,11 +2228,12 @@ inline bool zvd_nested_encode_macro_cell(
         for (size_t m = micro_start; m < micro_end; ++m) {
             const size_t local_m = m - micro_start;
             const uint16_t geo_id = static_cast<uint16_t>(m);
-            int8_t vp[4]{0, 0, 0, 0};
-            for (uint16_t vs = 0u; vs < 4u; ++vs) {
-                vp[vs] = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, vs);
-            }
-            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
+
+            const int8_t vp0 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 0u);
+            const int8_t vp1 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 1u);
+            const int8_t vp2 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 2u);
+            const int8_t vp3 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 3u);
+            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp0, vp1, vp2, vp3);
 
             alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
             uint16_t lens[ZVD_MICRO_SLOTS_COUNT];
@@ -2226,23 +2243,33 @@ inline bool zvd_nested_encode_macro_cell(
             size_t m_rem = (m_base_off < len) ? (len - m_base_off) : 0u;
             if (m_rem > per_micro_cap) m_rem = per_micro_cap;
 
-            size_t m_pos = 0u;
-            for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-                if (m_pos < m_rem) {
-                    const size_t avail = m_rem - m_pos;
-                    if (avail >= slot_b) {
-                        std::memcpy(slices[s], data + m_base_off + m_pos, slot_b);
-                        lens[s] = static_cast<uint16_t>(slot_b);
-                        mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
-                        m_pos += slot_b;
+            if (m_rem == per_micro_cap) {
+                mask = static_cast<uint16_t>((1u << ZVD_MICRO_SLOTS_COUNT) - 1u);
+                const uint8_t* src_ptr = data + m_base_off;
+                for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
+                    std::memcpy(slices[s], src_ptr, slot_b);
+                    lens[s] = static_cast<uint16_t>(slot_b);
+                    src_ptr += slot_b;
+                }
+            } else {
+                size_t m_pos = 0u;
+                for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
+                    if (m_pos < m_rem) {
+                        const size_t avail = m_rem - m_pos;
+                        if (avail >= slot_b) {
+                            std::memcpy(slices[s], data + m_base_off + m_pos, slot_b);
+                            lens[s] = static_cast<uint16_t>(slot_b);
+                            mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
+                            m_pos += slot_b;
+                        } else {
+                            std::memcpy(slices[s], data + m_base_off + m_pos, avail);
+                            lens[s] = static_cast<uint16_t>(avail);
+                            mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
+                            m_pos += avail;
+                        }
                     } else {
-                        std::memcpy(slices[s], data + m_base_off + m_pos, avail);
-                        lens[s] = static_cast<uint16_t>(avail);
-                        mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
-                        m_pos += avail;
+                        lens[s] = 0u;
                     }
-                } else {
-                    lens[s] = 0u;
                 }
             }
 
