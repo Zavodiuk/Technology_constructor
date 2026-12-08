@@ -2036,17 +2036,33 @@ inline bool zvd_nested_encode_macro_cell(
     ZVD_Monolith334 mono{};
     for (size_t i = 0u; i < 166u; ++i) {
         h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, root_hash64 ^ static_cast<uint64_t>(i));
-        mono.face_packed[i] = static_cast<uint8_t>(h_acc % 125ULL);
+        const uint32_t r1 = static_cast<uint32_t>(h_acc & 0xFFFFu);
+        const uint32_t q1 = (r1 * 525u) >> 16u;
+        uint32_t m1 = r1 - (q1 * 125u);
+        if (m1 >= 125u) m1 -= 125u;
+        mono.face_packed[i] = static_cast<uint8_t>(m1);
 
         h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, h_acc ^ static_cast<uint64_t>(i * 131u + 7u));
-        mono.vertex_packed[i] = static_cast<uint8_t>(h_acc % 125ULL);
+        const uint32_t r2 = static_cast<uint32_t>(h_acc & 0xFFFFu);
+        const uint32_t q2 = (r2 * 525u) >> 16u;
+        uint32_t m2 = r2 - (q2 * 125u);
+        if (m2 >= 125u) m2 -= 125u;
+        mono.vertex_packed[i] = static_cast<uint8_t>(m2);
     }
 
     h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, static_cast<uint64_t>(len) ^ 0xA5A5A5A5A5A5A5A5ULL);
-    mono.face_packed[166] = static_cast<uint8_t>(h_acc % 25ULL);
+    const uint32_t r25_f = static_cast<uint32_t>(h_acc & 0xFFu);
+    const uint32_t q25_f = (r25_f * 2622u) >> 16u;
+    uint32_t m25_f = r25_f - (q25_f * 25u);
+    if (m25_f >= 25u) m25_f -= 25u;
+    mono.face_packed[166] = static_cast<uint8_t>(m25_f);
 
     h_acc = ZvdNestedCodecDetail::horner_step_s5(h_acc, key_seed ^ 0x5A5A5A5A5A5A5A5AULL);
-    mono.vertex_packed[166] = static_cast<uint8_t>(h_acc % 25ULL);
+    const uint32_t r25_v = static_cast<uint32_t>(h_acc & 0xFFu);
+    const uint32_t q25_v = (r25_v * 2622u) >> 16u;
+    uint32_t m25_v = r25_v - (q25_v * 25u);
+    if (m25_v >= 25u) m25_v -= 25u;
+    mono.vertex_packed[166] = static_cast<uint8_t>(m25_v);
 
     out_cell.root_monolith = mono;
     out_cell.root_gl_invariant = zvd_lukasiewicz_clamp(
@@ -2113,16 +2129,19 @@ inline bool zvd_nested_encode_macro_cell(
         return false;
     }
 
+    static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
+    static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
+    if (active_cubes * kCubeScratchStride > out_cell.payload_arena.size()) {
+        return false;
+    }
+
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
 
-    static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
-    static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
-    alignas(64) static std::array<uint8_t, ZVD_EDGE12_L2_CUBES * kCubeScratchStride> cube_scratch{};
-    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
-    alignas(64) static std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
-    alignas(64) static std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
-    alignas(64) static std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
+    alignas(64) std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
+    alignas(64) std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
+    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
 
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
@@ -2130,6 +2149,7 @@ inline bool zvd_nested_encode_macro_cell(
     }
 
     const int active_cubes_i = static_cast<int>(active_cubes);
+    uint8_t* const arena_base_ptr = out_cell.payload_arena.data();
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(active_cubes >= 2)
@@ -2179,8 +2199,10 @@ inline bool zvd_nested_encode_macro_cell(
         staged_cubes[c] = local_cube;
 
         std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
-        uint8_t* cube_buf_base = cube_scratch.data() + (c * kCubeScratchStride);
+        const size_t cube_slot_stride_off = c * kCubeScratchStride;
+        uint8_t* cube_buf_base = arena_base_ptr + cube_slot_stride_off;
         size_t cube_cursor = 0u;
+        const size_t slot_b = out_cell.slot_bytes;
 
         for (size_t m = micro_start; m < micro_end; ++m) {
             const size_t local_m = m - micro_start;
@@ -2192,7 +2214,7 @@ inline bool zvd_nested_encode_macro_cell(
             const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
 
             alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
-            uint16_t lens[ZVD_MICRO_SLOTS_COUNT]{};
+            uint16_t lens[ZVD_MICRO_SLOTS_COUNT];
             uint16_t mask = 0u;
 
             const size_t m_base_off = m * per_micro_cap;
@@ -2202,11 +2224,18 @@ inline bool zvd_nested_encode_macro_cell(
             size_t m_pos = 0u;
             for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
                 if (m_pos < m_rem) {
-                    const size_t chunk = std::min<size_t>(out_cell.slot_bytes, m_rem - m_pos);
-                    std::memcpy(slices[s], data + m_base_off + m_pos, chunk);
-                    lens[s] = static_cast<uint16_t>(chunk);
-                    mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
-                    m_pos += chunk;
+                    const size_t avail = m_rem - m_pos;
+                    if (avail >= slot_b) {
+                        std::memcpy(slices[s], data + m_base_off + m_pos, slot_b);
+                        lens[s] = static_cast<uint16_t>(slot_b);
+                        mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
+                        m_pos += slot_b;
+                    } else {
+                        std::memcpy(slices[s], data + m_base_off + m_pos, avail);
+                        lens[s] = static_cast<uint16_t>(avail);
+                        mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
+                        m_pos += avail;
+                    }
                 } else {
                     lens[s] = 0u;
                 }
@@ -2230,7 +2259,7 @@ inline bool zvd_nested_encode_macro_cell(
                 mask,
                 slices,
                 lens,
-                out_cell.slot_bytes,
+                slot_b,
                 out_cell.icosa_anchor_120.data(),
                 local_cube,
                 cube_buf_base + cube_cursor,
@@ -2267,24 +2296,27 @@ inline bool zvd_nested_encode_macro_cell(
         cube_wire_lens[c] = cube_cursor;
     }
 
-    // Phase 2 (single-threaded commit): commit staged cubes, directory entries, and wire payloads cleanly
+    // Phase 2 (single-threaded commit): compact cube wire blocks in-place and finalize directory offsets
     out_cell.payload_used = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         if (cube_ok[c] == 0u) {
             return false;
         }
         const size_t c_wire_len = cube_wire_lens[c];
-        if (out_cell.payload_used + c_wire_len > out_cell.payload_arena.size()) {
+        const size_t cube_arena_base = out_cell.payload_used;
+        const size_t cube_stride_off = c * kCubeScratchStride;
+
+        if (cube_arena_base + c_wire_len > out_cell.payload_arena.size() ||
+            cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
             return false;
         }
 
         out_cell.cubes[c] = staged_cubes[c];
 
-        const size_t cube_arena_base = out_cell.payload_used;
-        if (c_wire_len > 0u) {
-            std::memcpy(
-                out_cell.payload_arena.data() + cube_arena_base,
-                cube_scratch.data() + (c * kCubeScratchStride),
+        if (c > 0u && cube_arena_base != cube_stride_off && c_wire_len > 0u) {
+            std::memmove(
+                arena_base_ptr + cube_arena_base,
+                arena_base_ptr + cube_stride_off,
                 c_wire_len
             );
         }
@@ -2312,61 +2344,6 @@ inline bool zvd_nested_encode_macro_cell(
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
-
-inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
-    if (n == 0ULL) return 0ULL;
-    if (n <= 3ULL) return 1ULL;
-
-    // Seed from highest bit + Egyptian 3-4-5 / bit-halving estimate (no floating point)
-    unsigned msb = 0u;
-    uint64_t tmp = n;
-    while (tmp > 1ULL) {
-        tmp >>= 1u;
-        ++msb;
-    }
-
-    const uint64_t hi = 1ULL << ((msb >> 1u) + 1u);
-    const uint64_t lo = 1ULL << (msb >> 1u);
-    const uint64_t approx_a = hi + (lo >> 1u);
-    const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
-    uint64_t x = (approx_a >= approx_b) ? approx_a : approx_b;
-    if (x == 0ULL) x = 1ULL;
-
-    // Integer Newton-Raphson refinement without std::sqrt
-    for (int iter = 0; iter < 8; ++iter) {
-        const uint64_t next_x = (x + (n / x)) >> 1u;
-        if (next_x >= x) break;
-        x = next_x;
-    }
-    while ((x + 1ULL) > 0ULL && (n / (x + 1ULL)) >= (x + 1ULL)) {
-        ++x;
-    }
-    while (x > 0ULL && (n / x) < x) {
-        --x;
-    }
-    return x;
-}
-
-} // namespace ZvdNestedCodecDetail
-
-inline bool zvd_nested_decode_macro_cell(
-    const MacroCellWorkspace& cell,
-    const char* master_key,
-    uint8_t* out_data,
-    size_t out_cap,
-    size_t* out_len,
-    bool* out_bit_perfect = nullptr
-) noexcept {
-    if (out_bit_perfect) *out_bit_perfect = false;
-    if (!out_len) return false;
-    *out_len = 0u;
-
-    if (!out_data || cell.active_micro_count == 0u || cell.active_cube_count == 0u) return false;
-    if (cell.active_micro_count > cell.l3_micros || cell.active_micro_count > ZVD_EDGE12_L3_MICROS) return false;
-    if (cell.active_cube_count > cell.l2_cubes || cell.active_cube_count > ZVD_EDGE12_L2_CUBES) return false;
-    if (cell.slot_bytes == 0u || cell.slot_bytes > ZVD_STELLA8_SLOT_BYTES) return false;
-    if (cell.raw_payload_bytes > out_cap || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
-    if (cell.payload_used > cell.payload_arena.size()) return false;
 
     zvd_ensure_luts();
 
