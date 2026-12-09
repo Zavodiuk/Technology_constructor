@@ -781,8 +781,6 @@ inline EndToEndFlowReport run_end_to_end_system_flow(
 // SECTION 3: COMPRESSION DUEL, ROUTER, WAVE64 AONT & INDUSTRY SYNERGY
 // =====================================================================
 
-namespace zvd::sys120 {
-
 struct CorpusCompressionRow {
     std::string corpus_name;
     std::string algo_name;
