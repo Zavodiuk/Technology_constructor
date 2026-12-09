@@ -982,13 +982,25 @@ int8_t zvd_godel_lukasiewicz_reduce(const int8_t * restrict vec_120) {
 void zvd_pack_layer_lukasiewicz(const int8_t * restrict layer_500, uint8_t * restrict out_167) {
     if (!layer_500 || !out_167) return;
     zvd_ensure_luts();
-
+    alignas(64) int8_t clamped[ZVD_CELLS_PER_LAYER];
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256i lo = _mm256_set1_epi8(-2);
+    const __m256i hi = _mm256_set1_epi8(2);
+    for (; i + 32 <= ZVD_CELLS_PER_LAYER; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(layer_500 + i));
+        __m256i c = _mm256_min_epi8(_mm256_max_epi8(v, lo), hi);
+        _mm256_store_si256((__m256i *)(void *)(clamped + i), c);
+    }
+#endif
+    for (; i < ZVD_CELLS_PER_LAYER; i++) {
+        clamped[i] = zvd_lukasiewicz_clamp((int)layer_500[i]);
+    }
     for (int b = 0; b < ZVD_LAYER_BYTES; b++) {
         int base_idx = b * 3;
-        int d0 = (base_idx + 0 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 0]) + 2) : 0;
-        int d1 = (base_idx + 1 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 1]) + 2) : 0;
-        int d2 = (base_idx + 2 < ZVD_CELLS_PER_LAYER) ? ((int)zvd_lukasiewicz_clamp((int)layer_500[base_idx + 2]) + 2) : 0;
-
+        int d0 = (base_idx + 0 < ZVD_CELLS_PER_LAYER) ? ((int)clamped[base_idx + 0] + 2) : 0;
+        int d1 = (base_idx + 1 < ZVD_CELLS_PER_LAYER) ? ((int)clamped[base_idx + 1] + 2) : 0;
+        int d2 = (base_idx + 2 < ZVD_CELLS_PER_LAYER) ? ((int)clamped[base_idx + 2] + 2) : 0;
         unsigned int code = ((unsigned int)d2 * 25U) + ((unsigned int)d1 * 5U) + (unsigned int)d0;
         out_167[b] = (uint8_t)(code & 0xFFU);
     }
