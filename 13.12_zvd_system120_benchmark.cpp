@@ -1388,6 +1388,7 @@ inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &
 }
 
 } // namespace detail
+} // namespace zvd::sys120
 
 inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCorpora &corpora) {
     std::vector<SynergySpeedupRow> rows;
