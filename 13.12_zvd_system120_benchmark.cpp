@@ -1450,7 +1450,119 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
 
     return rep;
 }
+inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &corpora) {
+    constexpr std::size_t kCorpusBytes = 1u * 1024u * 1024u;
+    constexpr std::size_t kSlotBytes = 512u;
+    constexpr std::size_t kLookups = 100u;
+    constexpr uint16_t kMicroSlotsCount = 14u;
+    constexpr const char *kKey = "ZVD-120D-SYNERGY-ZVD3-2026";
+    constexpr const char *kTmpPath = "sys120_synergy_lookup_tmp.zvd3";
 
+    std::vector<uint8_t> buf(kCorpusBytes, 0u);
+    if (!corpora.telemetry.empty()) {
+        for (std::size_t off = 0u; off < kCorpusBytes; off += corpora.telemetry.size()) {
+            const std::size_t n = std::min(corpora.telemetry.size(), kCorpusBytes - off);
+            std::memcpy(buf.data() + off, corpora.telemetry.data(), n);
+        }
+    }
+
+    /* Prepare ZSTD-1 block */
+    const std::size_t z_bound = ZSTD_compressBound(buf.size());
+    std::vector<uint8_t> z_cmp(z_bound, 0u);
+    const std::size_t z_cmp_sz = ZSTD_compress(
+        z_cmp.data(), z_cmp.size(), buf.data(), buf.size(), 1
+    );
+    if (ZSTD_isError(z_cmp_sz)) {
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+
+    /* Prepare .zvd3 nested macro-cell file */
+    auto ws_ptr = std::make_unique<MacroCellWorkspace>();
+    if (!zvd_nested_encode_macro_cell(
+            buf.data(), buf.size(), kKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws_ptr)) {
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+    if (!zvd_storage_save_nested_cell(kTmpPath, *ws_ptr)) {
+        std::remove(kTmpPath);
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+
+    const uint16_t active_micro = (ws_ptr->active_micro_count > 0u)
+        ? ws_ptr->active_micro_count
+        : 1u;
+
+    std::vector<std::size_t> slot_offsets(kLookups, 0u);
+    std::vector<uint16_t> geo_ids(kLookups, 0u);
+    std::vector<uint16_t> slot_idxs(kLookups, 0u);
+    uint64_t rng = 0x52414E44534C4F54ULL;
+    const std::size_t max_off = kCorpusBytes - kSlotBytes;
+
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        const uint64_t r1 = splitmix64_next(rng);
+        const uint64_t r2 = splitmix64_next(rng);
+        const uint64_t r3 = splitmix64_next(rng);
+        slot_offsets[i] = static_cast<std::size_t>(r1 % (max_off + 1u));
+        geo_ids[i] = static_cast<uint16_t>(r2 % static_cast<uint64_t>(active_micro));
+        slot_idxs[i] = static_cast<uint16_t>(r3 % static_cast<uint64_t>(kMicroSlotsCount));
+    }
+
+    /* Baseline: full ZSTD decompress per 512B record lookup */
+    std::vector<uint8_t> full_dec(kCorpusBytes, 0u);
+    std::vector<uint8_t> rec_out(kSlotBytes, 0u);
+
+    const uint64_t b0 = now_ns();
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        const std::size_t d_sz = ZSTD_decompress(
+            full_dec.data(), full_dec.size(), z_cmp.data(), z_cmp_sz
+        );
+        if (ZSTD_isError(d_sz) || d_sz < slot_offsets[i] + kSlotBytes) {
+            std::remove(kTmpPath);
+            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+        }
+        std::memcpy(rec_out.data(), full_dec.data() + slot_offsets[i], kSlotBytes);
+        do_not_optimize_bytes(rec_out.data(), rec_out.size());
+    }
+    const uint64_t b1 = now_ns();
+
+    /* Synergy: targeted slot pread with crypto-tag check on .zvd3 */
+    const uint64_t s0 = now_ns();
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        std::size_t out_len = 0u;
+        bool tag_ok = false;
+        const bool ok = zvd_storage_pread_slot(
+            kTmpPath,
+            kKey,
+            geo_ids[i],
+            slot_idxs[i],
+            rec_out.data(),
+            kSlotBytes,
+            out_len,
+            &tag_ok
+        );
+        if (!ok || !tag_ok || out_len == 0u) {
+            std::remove(kTmpPath);
+            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+        }
+        do_not_optimize_bytes(rec_out.data(), out_len);
+    }
+    const uint64_t s1 = now_ns();
+
+    std::remove(kTmpPath);
+
+    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
+    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
+
+    const double b_kops = (static_cast<double>(kLookups) / b_sec) / 1e3;
+    const double s_kops = (static_cast<double>(kLookups) / s_sec) / 1e3;
+
+    return finalize_synergy_row(
+        "3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)",
+        b_kops,
+        s_kops,
+        "kOps/s",
+        "Direct slot pread + per-slot crypto tag verification"
+    );
+}
 } // namespace zvd::sys120
 
 // === END OF SECTION 3 ===
