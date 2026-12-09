@@ -147,6 +147,7 @@ constexpr void zvd_sincos_q15_from_phase32(uint32_t phase32, int32_t* out_sin_q1
     *out_sin_q15 = s;
     *out_cos_q15 = c;
 }
+
 constexpr SphereNodeQ15 zvd_c120_node_q15(uint8_t sector_id) noexcept {
     const uint16_t sec = static_cast<uint16_t>(sector_id % ZVD_SPHERE_SECTORS);
     const bool south = (sec >= ZVD_SPHERE_HEMISPHERE_SECTORS);
@@ -202,13 +203,13 @@ inline uint8_t nearest_hemisphere_node(
     ZvdSphereDomain domain
 ) noexcept {
     constexpr int M = static_cast<int>(ZVD_SPHERE_HEMISPHERE_SECTORS);
+    constexpr int FACT_3 = 6; // 3! = 6 -> 10 coarse samples across 60 nodes
     const uint8_t base = (domain == ZvdSphereDomain::DATA) ? static_cast<uint8_t>(M) : 0U;
 
     const int64_t px14 = px >> 1;
     const int64_t py14 = py >> 1;
     const int64_t pz14 = pz >> 1;
 
-    // Initial index estimate along z: z goes from +1 (i=0) to -1 (i=59)
     int64_t clamped_z = pz;
     if (clamped_z > 32767LL) clamped_z = 32767LL;
     if (clamped_z < -32767LL) clamped_z = -32767LL;
@@ -218,51 +219,75 @@ inline uint8_t nearest_hemisphere_node(
     if (est >= static_cast<int64_t>(M)) est = static_cast<int64_t>(M - 1);
     const int i0 = static_cast<int>(est);
 
-    constexpr int FIB_OFFSETS[17] = {
-        -34, -21, -13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13, 21, 34
-    };
+    // Level 1: Coarse scan with factorial step FACT_3 = 6 (i = 0, 6, ..., 54)
+    int best1_i = 0;
+    int best2_i = FACT_3;
+    uint64_t best1_err = ~0ULL;
+    uint64_t best2_err = ~0ULL;
 
-    uint8_t best_sector = static_cast<uint8_t>(base + static_cast<uint8_t>(i0));
-    int64_t best_dot = (-9223372036854775807LL - 1);
-
-    for (int k = 0; k < 17; ++k) {
-        int cand = i0 + FIB_OFFSETS[k];
-        while (cand < 0) cand += M;
-        while (cand >= M) cand -= M;
-        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(cand));
+    for (int i = 0; i < M; i += FACT_3) {
+        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
         const SphereNodeQ15 node = zvd_c120_node_q15(sec);
 
-        const int64_t d = px14 * static_cast<int64_t>(node.x) +
-                          py14 * static_cast<int64_t>(node.y) +
-                          pz14 * static_cast<int64_t>(node.z);
-        if (d > best_dot) {
-            best_dot = d;
-            best_sector = sec;
+        const int64_t dx = px - static_cast<int64_t>(node.x);
+        const int64_t dy = py - static_cast<int64_t>(node.y);
+        const int64_t dz = pz - static_cast<int64_t>(node.z);
+
+        const uint64_t ax = static_cast<uint64_t>(dx < 0LL ? -dx : dx);
+        const uint64_t ay = static_cast<uint64_t>(dy < 0LL ? -dy : dy);
+        const uint64_t az = static_cast<uint64_t>(dz < 0LL ? -dz : dz);
+
+        // err_345 = 3*|dx| + 4*|dy| + 5*|dz| using shifts and additions only
+        const uint64_t term3 = (ax << 1) + ax;
+        const uint64_t term4 = ay << 2;
+        const uint64_t term5 = (az << 2) + az;
+        const uint64_t err_345 = term3 + term4 + term5;
+
+        if (err_345 < best1_err) {
+            best2_err = best1_err;
+            best2_i = best1_i;
+            best1_err = err_345;
+            best1_i = i;
+        } else if (err_345 < best2_err && i != best1_i) {
+            best2_err = err_345;
+            best2_i = i;
         }
     }
 
-    for (int step = 0; step < 2; ++step) {
-        uint8_t nb[3]{0U, 0U, 0U};
-        zvd_c120_neighbors(best_sector, nb);
+    // Level 2: Refine around {best1_i, best2_i, i0} with offsets {-3..+3} and 60-bit visited mask
+    constexpr int REFINEMENT_OFFSETS[7] = {-3, -2, -1, 0, 1, 2, 3};
+    const int anchors[3] = {best1_i, best2_i, i0};
 
-        bool improved = false;
-        for (int n = 0; n < 3; ++n) {
-            const SphereNodeQ15 node = zvd_c120_node_q15(nb[n]);
+    uint64_t visited_mask = 0ULL;
+    int best_i = best1_i;
+    int64_t best_dot = (-9223372036854775807LL - 1);
+
+    for (int a = 0; a < 3; ++a) {
+        const int anchor = anchors[a];
+        for (int k = 0; k < 7; ++k) {
+            int cand = (anchor + REFINEMENT_OFFSETS[k]) % M;
+            if (cand < 0) cand += M;
+
+            const uint64_t bit = 1ULL << static_cast<unsigned>(cand);
+            if ((visited_mask & bit) != 0ULL) {
+                continue;
+            }
+            visited_mask |= bit;
+
+            const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(cand));
+            const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+
             const int64_t d = px14 * static_cast<int64_t>(node.x) +
                               py14 * static_cast<int64_t>(node.y) +
                               pz14 * static_cast<int64_t>(node.z);
             if (d > best_dot) {
                 best_dot = d;
-                best_sector = nb[n];
-                improved = true;
+                best_i = cand;
             }
-        }
-        if (!improved) {
-            break;
         }
     }
 
-    return best_sector;
+    return static_cast<uint8_t>(base + static_cast<uint8_t>(best_i));
 }
 
 } // namespace ZvdSphericalDetail
