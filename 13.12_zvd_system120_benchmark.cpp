@@ -1079,10 +1079,10 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
     for (std::size_t i = 0u; i < kProbes; ++i) {
         const uint64_t t0 = now_ns();
         const ZvdSphericalCoord c0 = zvd_spherical_route_120d_fast(
-            vecs[i].data(), hashes[i], 0u, 0, ZvdSphereDomain::AUTO
+            vecs[i].data(), hashes[i], 180u, 0, ZvdSphereDomain::AUTO
         );
         const ZvdSphericalCoord c1 = zvd_spherical_route_120d_fast(
-            mutated[i].data(), mut_hashes[i], 0u, 0, ZvdSphereDomain::AUTO
+            mutated[i].data(), mut_hashes[i], 180u, 0, ZvdSphereDomain::AUTO
         );
         const uint64_t t1 = now_ns();
 
