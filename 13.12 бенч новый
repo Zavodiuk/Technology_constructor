@@ -1,3 +1,18 @@
+/* =============================================================================
+ *  PROJECT:    ZVD-120D END-TO-END SYSTEM BENCHMARK & INDUSTRY REFERENCE SUITE
+ *              (13.12_zvd_system120_benchmark.cpp - V1.0-13.12-SYSTEM120-C20)
+ *  FILENAME:   13.12_zvd_system120_benchmark.cpp
+ *  VERSION:    2026.12-V1.0-13.12-SYSTEM120-C20
+ *
+ *  AUTHOR:     Vladimir Zavodiuk
+ *              Root-Architect / Varna, Bulgaria
+ *
+ *  COPYRIGHT:  Copyright (c) 2026 Vladimir Zavodiuk
+ *              ALL RIGHTS RESERVED.
+ *
+ *  LICENSE:    Proprietary. All rights reserved.
+ * ============================================================================
+
 // =====================================================================
 // SECTION 2: END-TO-END ZVD-120 SYSTEM FLOW WITH PACKING MULTIPLIER
 // =====================================================================
