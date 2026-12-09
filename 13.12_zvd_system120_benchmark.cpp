@@ -1402,9 +1402,15 @@ inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCor
 
 } // namespace zvd::sys120
 
+// =====================================================================
+// SECTION 3.2.1: COMPRESSION SUITE, LSH ROUTER & WAVE64 AONT
+// =====================================================================
+
 namespace zvd::sys120 {
 
- inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
+using namespace zvd::sys120::detail;
+
+inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
 ) {
     struct CorpusEntry {
@@ -1423,11 +1429,11 @@ namespace zvd::sys120 {
     rows.reserve(16u);
 
     for (const auto &e : entries) {
-        const std::vector<uint8_t> buf1m = detail::take_or_fill_1mib(*e.data);
-        rows.push_back(detail::bench_lz4_1mib(e.label, buf1m));
-        rows.push_back(detail::bench_zstd_1mib(e.label, buf1m, 1));
-        rows.push_back(detail::bench_zstd_1mib(e.label, buf1m, 3));
-        rows.push_back(detail::bench_zvd_nested_1mib(e.label, buf1m));
+        const std::vector<uint8_t> buf1m = take_or_fill_1mib(*e.data);
+        rows.push_back(bench_lz4_1mib(e.label, buf1m));
+        rows.push_back(bench_zstd_1mib(e.label, buf1m, 1));
+        rows.push_back(bench_zstd_1mib(e.label, buf1m, 3));
+        rows.push_back(bench_zvd_nested_1mib(e.label, buf1m));
     }
 
     return rows;
@@ -1453,8 +1459,8 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
         const std::size_t flip_d = (i * 37u) % 120u;
         mutated[i][flip_d] = static_cast<int8_t>(mutated[i][flip_d] ^ 1);
 
-        hashes[i] = detail::fnv1a_64_bytes(vecs[i].data(), 120u);
-        mut_hashes[i] = detail::fnv1a_64_bytes(mutated[i].data(), 120u);
+        hashes[i] = fnv1a_64_bytes(vecs[i].data(), 120u);
+        mut_hashes[i] = fnv1a_64_bytes(mutated[i].data(), 120u);
     }
 
     /* FNV1a-64 latency & locality */
@@ -1463,8 +1469,8 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
 
     for (std::size_t i = 0u; i < kProbes; ++i) {
         const uint64_t t0 = now_ns();
-        const uint64_t h0 = detail::fnv1a_64_bytes(vecs[i].data(), 120u);
-        const uint64_t h1 = detail::fnv1a_64_bytes(mutated[i].data(), 120u);
+        const uint64_t h0 = fnv1a_64_bytes(vecs[i].data(), 120u);
+        const uint64_t h1 = fnv1a_64_bytes(mutated[i].data(), 120u);
         const uint64_t t1 = now_ns();
 
         fnv_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
@@ -1513,12 +1519,12 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
         }
 
         int64_t qx = 0LL, qy = 0LL, qz = 0LL;
-        detail::vector120_to_q15_unit(vecs[i], qx, qy, qz);
+        vector120_to_q15_unit(vecs[i], qx, qy, qz);
         const ZvdSphereDomain dom =
             (c0.sector_id >= ZVD_SPHERE_HEMISPHERE_SECTORS)
                 ? ZvdSphereDomain::DATA
                 : ZvdSphereDomain::CODE;
-        const uint8_t ref_sec = detail::exhaustive_hemisphere_best_node_q15(qx, qy, qz, dom);
+        const uint8_t ref_sec = exhaustive_hemisphere_best_node_q15(qx, qy, qz, dom);
         if (c0.sector_id == ref_sec) {
             ++exact_matches;
         }
@@ -1670,7 +1676,7 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
     zvd_120d_moire_crypt_buffer(buf_a.data(), buf_a.size(), kKey, 0u, true);
     zvd_120d_moire_crypt_buffer(buf_b.data(), buf_b.size(), kKey, 0u, true);
 
-    const unsigned flipped_bits = detail::count_bit_flips(
+    const unsigned flipped_bits = count_bit_flips(
         buf_a.data() + kHalfOffset,
         buf_b.data() + kHalfOffset,
         kMeasureBytes
@@ -1679,8 +1685,8 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
     rep.avalanche_bit_flip_pct = (static_cast<double>(flipped_bits) / total_bits) * 100.0;
 
     return rep;
-
 }
+
 } // namespace zvd::sys120
 
 // === END OF SECTION 3 ===
