@@ -1389,6 +1389,8 @@ inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &
 
 } // namespace detail
 
+namespace zvd::sys120 {
+
 inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCorpora &corpora) {
     std::vector<SynergySpeedupRow> rows;
     rows.reserve(3u);
@@ -1396,6 +1398,10 @@ inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCor
     rows.push_back(detail::synergy_cache_aware_load_balancer(corpora));
     rows.push_back(detail::synergy_random_record_lookup_zvd3(corpora));
     return rows;
+}
+
+} // namespace zvd::sys120
+
 }
  inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
@@ -1802,8 +1808,7 @@ int main() {
     const auto comp_rows = zvd::sys120::benchmark_compression_vs_industry(corpora);
     const auto router_rep = zvd::sys120::benchmark_geodesic_lsh_vs_hash();
     const auto wave_rep = zvd::sys120::benchmark_wave64_aont(passport);
-    const auto synergy_rows = benchmark_industry_synergy(corpora);
-
+    const auto synergy_rows = zvd::sys120::benchmark_industry_synergy(corpora);
 
     zvd::sys120::print_markdown_report(
         std::cout,
