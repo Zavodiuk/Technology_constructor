@@ -147,7 +147,6 @@ constexpr void zvd_sincos_q15_from_phase32(uint32_t phase32, int32_t* out_sin_q1
     *out_sin_q15 = s;
     *out_cos_q15 = c;
 }
-
 constexpr SphereNodeQ15 zvd_c120_node_q15(uint8_t sector_id) noexcept {
     const uint16_t sec = static_cast<uint16_t>(sector_id % ZVD_SPHERE_SECTORS);
     const bool south = (sec >= ZVD_SPHERE_HEMISPHERE_SECTORS);
@@ -219,15 +218,17 @@ inline uint8_t nearest_hemisphere_node(
     if (est >= static_cast<int64_t>(M)) est = static_cast<int64_t>(M - 1);
     const int i0 = static_cast<int>(est);
 
-    constexpr int FIB_OFFSETS[11] = {-8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8};
+    constexpr int FIB_OFFSETS[17] = {
+        -34, -21, -13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13, 21, 34
+    };
 
     uint8_t best_sector = static_cast<uint8_t>(base + static_cast<uint8_t>(i0));
-    int64_t best_dot = -9223372036854775807LL;
+    int64_t best_dot = (-9223372036854775807LL - 1);
 
-    for (int k = 0; k < 11; ++k) {
+    for (int k = 0; k < 17; ++k) {
         int cand = i0 + FIB_OFFSETS[k];
-        if (cand < 0) cand += M;
-        else if (cand >= M) cand -= M;
+        while (cand < 0) cand += M;
+        while (cand >= M) cand -= M;
         const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(cand));
         const SphereNodeQ15 node = zvd_c120_node_q15(sec);
 
@@ -237,6 +238,27 @@ inline uint8_t nearest_hemisphere_node(
         if (d > best_dot) {
             best_dot = d;
             best_sector = sec;
+        }
+    }
+
+    for (int step = 0; step < 2; ++step) {
+        uint8_t nb[3]{0U, 0U, 0U};
+        zvd_c120_neighbors(best_sector, nb);
+
+        bool improved = false;
+        for (int n = 0; n < 3; ++n) {
+            const SphereNodeQ15 node = zvd_c120_node_q15(nb[n]);
+            const int64_t d = px14 * static_cast<int64_t>(node.x) +
+                              py14 * static_cast<int64_t>(node.y) +
+                              pz14 * static_cast<int64_t>(node.z);
+            if (d > best_dot) {
+                best_dot = d;
+                best_sector = nb[n];
+                improved = true;
+            }
+        }
+        if (!improved) {
+            break;
         }
     }
 
