@@ -29,10 +29,24 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 * [`13.12_zvd_nested_storage_codec_v32.hpp`](https://github.com) — 3-level polyhedral `.zvd3` container (14 micro-tetra slots, Tetra-Plane Split, adaptive base-2/3/4/5 LGZ345 encoder, authenticated `pread_slot`).
 * [`13.12_zvd_master_integration_suite_v30.cpp`](https://github.com) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
 
-## 4. Quick Build & Verification + Licensing
+## 4. Quick Build & Verification
 
 Compile and run the `System120` synergy benchmark:
 
 ```bash
-g++ -std=c++20 -O3 -march=x86-64-v3 -fopenmp -Wall -Wextra -Werror -pedantic \
-  13.12_zvd_system120_benchmark.cpp -lzstd -o sys120_bench && ./sys120_bench
+g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+  13.12_zvd_system120_benchmark.cpp -llz4 -lzstd -o zvd_system120_benchmark && ./zvd_system120_benchmark
+```
+
+Compile and run the standalone `Core Triad 13.12` integration suite (`--selftest`, `--seal`, `--unseal`):
+
+```bash
+g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+  13.12_zvd_master_integration_suite_v30.cpp -o zvd_master_suite && ./zvd_master_suite --selftest
+```
+
+## Licensing & Contact
+
+Copyright © 2026 **Vladimir Zavodiuk** (Varna, Bulgaria, EU). All rights reserved. Proprietary architecture and source code.
+For enterprise evaluation and commercial licensing: `+359877724745` · `glovesandfactories@gmail.com`
+
