@@ -1600,7 +1600,8 @@ inline void print_markdown_report(
     const EndToEndFlowReport &flow,
     const std::vector<CorpusCompressionRow> &comp_rows,
     const RouterComparisonReport &router_rep,
-    const Wave64AontReport &wave_rep
+    const Wave64AontReport &wave_rep,
+    const std::vector<SynergySpeedupRow> &synergy_rows
 ) {
     os << "### ZVD-120D End-to-End System Benchmark Report (V1.0-13.12)\n\n";
     os << "- **Host OS:** " << passport.os_name << "\n";
@@ -1653,6 +1654,20 @@ inline void print_markdown_report(
     os << "| Wave64 Roundtrip Integrity | - | "
        << (wave_rep.roundtrip_verified ? "PASS" : "FAIL")
        << " | 1T & MT exact byte match |\n\n";
+
+    os << "#### 4. Drop-In Industry Synergy & Speedup (ZVD-120D Co-Processor + Existing Stack)\n\n";
+    os << "| Workload / Existing Stack | Without ZVD (Baseline) | With ZVD-120D Synergy | Speedup | CPU Energy Saved | Added ZVD Capability |\n";
+    os << "| :--- | :--- | :--- | :--- | :--- | :--- |\n";
+    for (const auto &row : synergy_rows) {
+        os << "| " << row.workload_name
+           << " | " << std::fixed << std::setprecision(2) << row.baseline_speed << " " << row.unit
+           << " | " << std::fixed << std::setprecision(2) << row.synergy_speed << " " << row.unit
+           << " | " << std::fixed << std::setprecision(2) << row.speedup_x << "x"
+           << " | " << std::fixed << std::setprecision(1) << row.cpu_energy_saved_pct << "%"
+           << " | " << row.bonus_capability
+           << " |\n";
+    }
+    os << "\n";
 }
 
 } // namespace zvd::sys120
@@ -1667,6 +1682,7 @@ int main() {
     const auto comp_rows = zvd::sys120::benchmark_compression_vs_industry(corpora);
     const auto router_rep = zvd::sys120::benchmark_geodesic_lsh_vs_hash();
     const auto wave_rep = zvd::sys120::benchmark_wave64_aont(passport);
+    const auto synergy_rows = zvd::sys120::benchmark_industry_synergy(corpora);
 
     zvd::sys120::print_markdown_report(
         std::cout,
@@ -1674,13 +1690,22 @@ int main() {
         flow,
         comp_rows,
         router_rep,
-        wave_rep
+        wave_rep,
+        synergy_rows
     );
 
     bool all_comp_verified = !comp_rows.empty();
     for (const auto &row : comp_rows) {
         if (!row.verified) {
             all_comp_verified = false;
+            break;
+        }
+    }
+
+    bool synergy_ok = (synergy_rows.size() == 3u);
+    for (const auto &row : synergy_rows) {
+        if (!(row.synergy_speed > 0.0) || !(row.speedup_x > 1.0)) {
+            synergy_ok = false;
             break;
         }
     }
@@ -1696,6 +1721,7 @@ int main() {
     const bool passed =
         flow.all_bit_perfect &&
         all_comp_verified &&
+        synergy_ok &&
         wave_rep.roundtrip_verified &&
         router_ok &&
         avalanche_ok;
