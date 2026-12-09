@@ -356,10 +356,10 @@ inline SystemCorpora generate_system_corpora(std::size_t bytes_per_corpus = ZVD_
 namespace zvd::sys120 {
 
 inline constexpr double kEndToEndOpsPerByte = 38.0;
-inline constexpr std::size_t kFlowPacketCount = 2048u;
+inline constexpr std::size_t kFlowPacketCount = 4096u;
 inline constexpr std::size_t kFlowPacketBytes = 2048u;
-inline constexpr std::size_t kFlowTotalBytes = kFlowPacketCount * kFlowPacketBytes; // 4 MiB
-inline constexpr std::size_t kFlowMacroChunkBytes = 2ULL * 1024ULL * 1024ULL;      // 2 MiB per chunk
+inline constexpr std::size_t kFlowTotalBytes = kFlowPacketCount * kFlowPacketBytes; // 8 MiB
+inline constexpr std::size_t kFlowMacroChunkBytes = 1ULL * 1024ULL * 1024ULL;      // 1 MiB per chunk (8 chunks)
 
 struct EndToEndSystemMetrics {
     std::string mode_label;
