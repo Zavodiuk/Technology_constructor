@@ -1402,7 +1402,8 @@ inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCor
 
 } // namespace zvd::sys120
 
-}
+namespace zvd::sys120 {
+
  inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
 ) {
@@ -1805,11 +1806,10 @@ int main() {
     const zvd::sys120::SystemCorpora corpora = zvd::sys120::generate_system_corpora();
 
     const auto flow = zvd::sys120::run_end_to_end_system_flow(corpora, passport);
-    const auto comp_rows = benchmark_compression_vs_industry(corpora);
-    const auto router_rep = benchmark_geodesic_lsh_vs_hash();
-    const auto wave_rep = benchmark_wave64_aont(passport);
+        const auto comp_rows = zvd::sys120::benchmark_compression_vs_industry(corpora);
+    const auto router_rep = zvd::sys120::benchmark_geodesic_lsh_vs_hash();
+    const auto wave_rep = zvd::sys120::benchmark_wave64_aont(passport);
     const auto synergy_rows = zvd::sys120::benchmark_industry_synergy(corpora);
-
 
     zvd::sys120::print_markdown_report(
         std::cout,
