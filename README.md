@@ -4,7 +4,8 @@ Topological Co-Processor Overlay for Existing AI Clusters, Network Gateways & Co
 
 Root-Architect: Vladimir Zavodiuk (Varna, Bulgaria, EU) · Standard: C++20 / C17 · Zero-Heap Hot Path · alignas(64) Cache-Line Aligned · OpenMP
 
-[![System120 Synergy Benchmark](.github/workflows/13_12_system120_benchmark.yml/badge.svg)](../../actions/workflows/13_12_system120_benchmark.yml)
+[![System120 Synergy Benchmark](../../actions/workflows/13_12_system120_benchmark.yml/badge.svg)](../../actions/workflows/13_12_system120_benchmark.yml)
+
 
 **[Live Benchmark Runs & Logs (`13_12_system120_benchmark.yml`)](../../actions/workflows/13_12_system120_benchmark.yml)** · **[Benchmark Source (`13.12_zvd_system120_benchmark.cpp`)](13.12_zvd_system120_benchmark.cpp)**
 
