@@ -1682,7 +1682,7 @@ inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCor
     rows.push_back(detail::synergy_random_record_lookup_zvd3(corpora));
     return rows;
 }
-
+} // namespace zvd::sys120
 } // namespace zvd::sys120
 
 // === END OF SECTION 3 ===
