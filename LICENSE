@@ -1,0 +1,24 @@
+PROPRIETARY SOFTWARE LICENSE — ZVD-120D ARCHITECTURE
+Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria, European Union).
+All rights reserved.
+
+1. PROPRIETARY SCOPE (SEPTEMBER 2026 — PRESENT)
+All source code, algorithms, mathematical formulations, headers, and benchmarks
+created or updated from September 2026 onward—including the 13.11 and 13.12
+product lines (Core Triad, Datacenter Node, Spherical Router C120, Nested
+Storage Codec .zvd3, Master Integration Suite, and System120 Benchmark)—are
+proprietary intellectual property of Vladimir Zavodiuk.
+
+Viewing this repository on GitHub is permitted solely for technical evaluation
+and benchmark verification. Copying, modifying, distributing, sublicensing, or
+commercial deployment without a prior written commercial license from the
+author is strictly prohibited.
+
+2. LEGACY ARCHIVE EXCEPTION (PRE-SEPTEMBER 2026)
+Early experimental files published prior to September 2026 that explicitly
+contain an MIT License notice in their file header remain governed by the MIT
+License strictly for those historical versions.
+
+3. LICENSING INQUIRIES
+Vladimir Zavodiuk — Root-Architect (Varna, Bulgaria, EU)
+Email: glovesandfactories@gmail.com | Tel: +359877724745
