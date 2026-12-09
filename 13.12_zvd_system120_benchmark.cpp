@@ -778,678 +778,554 @@ inline EndToEndFlowReport run_end_to_end_system_flow(
 
 // === END OF SECTION 2 ===
 // =====================================================================
-// SECTION 3: INDUSTRY COMPARISON & CRYPTO-LSH PROOFS
+// SECTION 3.1: COMPRESSION DUEL, ROUTER & WAVE64 AONT BENCHMARKS
 // =====================================================================
 
 namespace zvd::sys120 {
-
-inline constexpr double kWave64AontOpsPerByte = 18.0;
-inline constexpr std::size_t kRouterProbeVectors = 2000u;
-inline constexpr std::size_t kWave64StreamBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB
-inline constexpr std::size_t kAvalancheBufferBytes = 4096u;
 
 struct CorpusCompressionRow {
     std::string corpus_name;
     std::string algo_name;
     double compress_mbs{0.0};
     double decompress_mbs{0.0};
-    double ratio{0.0};
+    double ratio{1.0};
     bool verified{false};
 };
 
 struct RouterComparisonReport {
+    std::size_t probe_count{2000u};
     double fnv_p50_ns{0.0};
-    double fnv_mpps{0.0};
-    double fnv_lsh_locality_pct{0.0};
-
     double zvd_p50_ns{0.0};
+    double fnv_mpps{0.0};
     double zvd_mpps{0.0};
+    double fnv_lsh_locality_pct{0.0};
     double zvd_lsh_locality_pct{0.0};
-
     double geodesic_exact_pct{0.0};
-    std::size_t probe_count{kRouterProbeVectors};
 };
 
 struct Wave64AontReport {
     double enc_1t_gbs{0.0};
     double dec_1t_gbs{0.0};
     double gops_1t{0.0};
-
     double enc_mt_gbs{0.0};
     double dec_mt_gbs{0.0};
     double gops_mt{0.0};
-
     double avalanche_bit_flip_pct{0.0};
     bool roundtrip_verified{false};
 };
 
 namespace detail {
 
-inline uint64_t fnv1a_64_bytes(const void *data, std::size_t len) noexcept {
-    const auto *p = static_cast<const uint8_t *>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (std::size_t i = 0u; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
+inline std::vector<uint8_t> take_or_fill_1mib(const std::vector<uint8_t> &src) {
+    constexpr std::size_t kTarget = 1u * 1024u * 1024u;
+    std::vector<uint8_t> out(kTarget, 0u);
+    if (!src.empty()) {
+        for (std::size_t off = 0u; off < kTarget; off += src.size()) {
+            const std::size_t n = std::min(src.size(), kTarget - off);
+            std::memcpy(out.data() + off, src.data(), n);
+        }
     }
-    return h;
+    return out;
 }
 
-inline CorpusCompressionRow run_lz4_on_corpus(
-    const std::string &corpus_name,
-    const std::vector<uint8_t> &raw
-) {
+inline CorpusCompressionRow bench_lz4_1mib(const std::string &corpus_name, const std::vector<uint8_t> &buf) {
     CorpusCompressionRow row{};
     row.corpus_name = corpus_name;
-    row.algo_name = "LZ4";
+    row.algo_name = "LZ4 (default)";
 
-    if (raw.empty()) {
+    const int max_dst = LZ4_compressBound(static_cast<int>(buf.size()));
+    if (max_dst <= 0) {
         return row;
     }
-
-    const int src_bytes = static_cast<int>(raw.size());
-    const int bound = LZ4_compressBound(src_bytes);
-    if (bound <= 0) {
-        return row;
-    }
-
-    std::vector<char> compressed(static_cast<std::size_t>(bound), '\0');
-    std::vector<char> decompressed(raw.size(), '\0');
-
-    /* Warm-up */
-    const int warm_sz = LZ4_compress_default(
-        reinterpret_cast<const char *>(raw.data()),
-        compressed.data(),
-        src_bytes,
-        bound
-    );
-    if (warm_sz > 0) {
-        (void)LZ4_decompress_safe(
-            compressed.data(),
-            decompressed.data(),
-            warm_sz,
-            src_bytes
-        );
-    }
+    std::vector<char> cmp(static_cast<std::size_t>(max_dst), 0);
+    std::vector<char> dec(buf.size(), 0);
 
     const uint64_t c0 = now_ns();
-    const int cmp_bytes = LZ4_compress_default(
-        reinterpret_cast<const char *>(raw.data()),
-        compressed.data(),
-        src_bytes,
-        bound
+    const int cmp_sz = LZ4_compress_default(
+        reinterpret_cast<const char *>(buf.data()),
+        cmp.data(),
+        static_cast<int>(buf.size()),
+        max_dst
     );
     const uint64_t c1 = now_ns();
-    if (cmp_bytes <= 0) {
+    if (cmp_sz <= 0) {
         return row;
     }
-    do_not_optimize_bytes(compressed.data(), static_cast<std::size_t>(cmp_bytes));
+    do_not_optimize_bytes(cmp.data(), static_cast<std::size_t>(cmp_sz));
 
     const uint64_t d0 = now_ns();
-    const int dec_bytes = LZ4_decompress_safe(
-        compressed.data(),
-        decompressed.data(),
-        cmp_bytes,
-        src_bytes
+    const int dec_sz = LZ4_decompress_safe(
+        cmp.data(),
+        dec.data(),
+        cmp_sz,
+        static_cast<int>(buf.size())
     );
     const uint64_t d1 = now_ns();
 
-    if (dec_bytes != src_bytes ||
-        std::memcmp(raw.data(), decompressed.data(), raw.size()) != 0) {
-        return row;
-    }
-    do_not_optimize_bytes(decompressed.data(), raw.size());
-
-    const double mib = static_cast<double>(raw.size()) / (1024.0 * 1024.0);
+    const double mib = static_cast<double>(buf.size()) / (1024.0 * 1024.0);
     const double c_sec = (c1 > c0) ? (static_cast<double>(c1 - c0) * 1e-9) : 1e-9;
     const double d_sec = (d1 > d0) ? (static_cast<double>(d1 - d0) * 1e-9) : 1e-9;
 
     row.compress_mbs = mib / c_sec;
     row.decompress_mbs = mib / d_sec;
-    row.ratio = static_cast<double>(raw.size()) / static_cast<double>(cmp_bytes);
-    row.verified = true;
+    row.ratio = static_cast<double>(buf.size()) / static_cast<double>(cmp_sz);
+    row.verified = (dec_sz == static_cast<int>(buf.size())) &&
+                   (std::memcmp(buf.data(), dec.data(), buf.size()) == 0);
+    do_not_optimize_bytes(dec.data(), dec.size());
     return row;
 }
 
-inline CorpusCompressionRow run_zstd_on_corpus(
+inline CorpusCompressionRow bench_zstd_1mib(
     const std::string &corpus_name,
-    const std::vector<uint8_t> &raw,
+    const std::vector<uint8_t> &buf,
     int level
 ) {
     CorpusCompressionRow row{};
     row.corpus_name = corpus_name;
     row.algo_name = (level == 1) ? "ZSTD-1" : "ZSTD-3";
 
-    if (raw.empty()) {
-        return row;
-    }
-
-    const std::size_t bound = ZSTD_compressBound(raw.size());
-    std::vector<uint8_t> compressed(bound, 0u);
-    std::vector<uint8_t> decompressed(raw.size(), 0u);
-
-    /* Warm-up */
-    const std::size_t warm_sz = ZSTD_compress(
-        compressed.data(),
-        compressed.size(),
-        raw.data(),
-        raw.size(),
-        level
-    );
-    if (!ZSTD_isError(warm_sz)) {
-        (void)ZSTD_decompress(
-            decompressed.data(),
-            decompressed.size(),
-            compressed.data(),
-            warm_sz
-        );
-    }
+    const std::size_t bound = ZSTD_compressBound(buf.size());
+    std::vector<uint8_t> cmp(bound, 0u);
+    std::vector<uint8_t> dec(buf.size(), 0u);
 
     const uint64_t c0 = now_ns();
-    const std::size_t cmp_sz = ZSTD_compress(
-        compressed.data(),
-        compressed.size(),
-        raw.data(),
-        raw.size(),
-        level
-    );
+    const std::size_t cmp_sz = ZSTD_compress(cmp.data(), cmp.size(), buf.data(), buf.size(), level);
     const uint64_t c1 = now_ns();
     if (ZSTD_isError(cmp_sz) || cmp_sz == 0u) {
         return row;
     }
-    do_not_optimize_bytes(compressed.data(), cmp_sz);
+    do_not_optimize_bytes(cmp.data(), cmp_sz);
 
     const uint64_t d0 = now_ns();
-    const std::size_t dec_sz = ZSTD_decompress(
-        decompressed.data(),
-        decompressed.size(),
-        compressed.data(),
-        cmp_sz
-    );
+    const std::size_t dec_sz = ZSTD_decompress(dec.data(), dec.size(), cmp.data(), cmp_sz);
     const uint64_t d1 = now_ns();
 
-    if (ZSTD_isError(dec_sz) || dec_sz != raw.size() ||
-        std::memcmp(raw.data(), decompressed.data(), raw.size()) != 0) {
-        return row;
-    }
-    do_not_optimize_bytes(decompressed.data(), raw.size());
-
-    const double mib = static_cast<double>(raw.size()) / (1024.0 * 1024.0);
+    const double mib = static_cast<double>(buf.size()) / (1024.0 * 1024.0);
     const double c_sec = (c1 > c0) ? (static_cast<double>(c1 - c0) * 1e-9) : 1e-9;
     const double d_sec = (d1 > d0) ? (static_cast<double>(d1 - d0) * 1e-9) : 1e-9;
 
     row.compress_mbs = mib / c_sec;
     row.decompress_mbs = mib / d_sec;
-    row.ratio = static_cast<double>(raw.size()) / static_cast<double>(cmp_sz);
-    row.verified = true;
+    row.ratio = static_cast<double>(buf.size()) / static_cast<double>(cmp_sz);
+    row.verified = (!ZSTD_isError(dec_sz)) &&
+                   (dec_sz == buf.size()) &&
+                   (std::memcmp(buf.data(), dec.data(), buf.size()) == 0);
+    do_not_optimize_bytes(dec.data(), dec.size());
     return row;
 }
 
-inline CorpusCompressionRow run_zvd_huygens_on_corpus(
+inline CorpusCompressionRow bench_zvd_nested_1mib(
     const std::string &corpus_name,
-    const std::vector<uint8_t> &raw
+    const std::vector<uint8_t> &buf
 ) {
     CorpusCompressionRow row{};
     row.corpus_name = corpus_name;
-    row.algo_name = "ZVD-Huygens";
+    row.algo_name = "ZVD-120D Nested";
 
-    if (raw.empty()) {
-        return row;
-    }
+    constexpr const char *kKey = "ZVD-120D-SYS120-COMP-KEY-2026";
+    auto ws_ptr = std::make_unique<MacroCellWorkspace>();
+    std::vector<uint8_t> dec(buf.size(), 0u);
 
-    constexpr const char *kPassphrase = "ZVD-120D-SYS120-CORPUS-KEY-2026";
-    constexpr uint16_t kSrcRack = 101u;
-    constexpr uint16_t kDstRack = 202u;
-
-    const std::size_t max_blk = static_cast<std::size_t>(ZVD_OPTIC_MAX_BLOCK_BYTES);
-    const std::size_t blocks_est = (raw.size() + max_blk - 1u) / max_blk;
-    const std::size_t out_cap = sizeof(ZVD_OpticStreamHeader) +
-                                (blocks_est * (sizeof(ZVD_OpticDatacenterHeader) + max_blk)) +
-                                4096u;
-
-    std::vector<uint8_t> packed(out_cap, 0u);
-    std::vector<uint8_t> unpacked(raw.size(), 0u);
-    std::size_t packed_sz = 0u;
-    std::size_t unpacked_sz = 0u;
-    ZVD_Monolith334 root_mono{};
-    bool bit_perfect = false;
-
-    /* Warm-up */
-    if (zvd_optic_stream_pack(
-            kSrcRack, kDstRack, raw.data(), raw.size(), kPassphrase,
-            packed.data(), packed.size(), &packed_sz, &root_mono)) {
-        (void)zvd_optic_stream_unpack(
-            packed.data(), packed_sz, kSrcRack, kDstRack, kPassphrase,
-            unpacked.data(), unpacked.size(), &unpacked_sz, &bit_perfect
-        );
-    }
-
-    packed_sz = 0u;
     const uint64_t c0 = now_ns();
-    const bool pack_ok = zvd_optic_stream_pack(
-        kSrcRack,
-        kDstRack,
-        raw.data(),
-        raw.size(),
-        kPassphrase,
-        packed.data(),
-        packed.size(),
-        &packed_sz,
-        &root_mono
+    const bool enc_ok = zvd_nested_encode_macro_cell(
+        buf.data(),
+        buf.size(),
+        kKey,
+        ZvdCodecTopologyMode::EDGE12_TETRA,
+        *ws_ptr
     );
     const uint64_t c1 = now_ns();
-    if (!pack_ok || packed_sz == 0u) {
+    if (!enc_ok) {
         return row;
     }
-    do_not_optimize_bytes(packed.data(), packed_sz);
+    do_not_optimize_bytes(ws_ptr.get(), sizeof(MacroCellWorkspace));
 
-    unpacked_sz = 0u;
-    bit_perfect = false;
+    std::size_t dec_len = 0u;
+    bool bit_ok = false;
+
     const uint64_t d0 = now_ns();
-    const bool unpack_ok = zvd_optic_stream_unpack(
-        packed.data(),
-        packed_sz,
-        kSrcRack,
-        kDstRack,
-        kPassphrase,
-        unpacked.data(),
-        unpacked.size(),
-        &unpacked_sz,
-        &bit_perfect
+    const bool dec_ok = zvd_nested_decode_macro_cell(
+        *ws_ptr,
+        kKey,
+        dec.data(),
+        dec.size(),
+        &dec_len,
+        &bit_ok
     );
     const uint64_t d1 = now_ns();
 
-    if (!unpack_ok || !bit_perfect || unpacked_sz != raw.size() ||
-        std::memcmp(raw.data(), unpacked.data(), raw.size()) != 0) {
-        return row;
-    }
-    do_not_optimize_bytes(unpacked.data(), unpacked_sz);
-
-    /* 1-byte tamper detection check */
-    std::vector<uint8_t> tampered = packed;
-    const std::size_t flip_idx = (packed_sz > sizeof(ZVD_OpticStreamHeader) + 8u)
-        ? (packed_sz - 4u)
-        : (packed_sz - 1u);
-    tampered[flip_idx] ^= 0x01u;
-
-    std::vector<uint8_t> tamp_out(raw.size(), 0u);
-    std::size_t tamp_len = 0u;
-    bool tamp_perfect = true;
-    const bool tamp_unpack_ok = zvd_optic_stream_unpack(
-        tampered.data(),
-        packed_sz,
-        kSrcRack,
-        kDstRack,
-        kPassphrase,
-        tamp_out.data(),
-        tamp_out.size(),
-        &tamp_len,
-        &tamp_perfect
-    );
-    const bool tamper_detected =
-        (!tamp_unpack_ok) || (!tamp_perfect) ||
-        (std::memcmp(raw.data(), tamp_out.data(), raw.size()) != 0);
-
-    if (!tamper_detected) {
-        return row;
-    }
-
-    const double mib = static_cast<double>(raw.size()) / (1024.0 * 1024.0);
+    const std::size_t wire_bytes = zvd_nested_estimate_serialized_bytes(*ws_ptr);
+    const double mib = static_cast<double>(buf.size()) / (1024.0 * 1024.0);
     const double c_sec = (c1 > c0) ? (static_cast<double>(c1 - c0) * 1e-9) : 1e-9;
     const double d_sec = (d1 > d0) ? (static_cast<double>(d1 - d0) * 1e-9) : 1e-9;
 
     row.compress_mbs = mib / c_sec;
     row.decompress_mbs = mib / d_sec;
-    row.ratio = static_cast<double>(raw.size()) / static_cast<double>(packed_sz);
-    row.verified = true;
+    row.ratio = (wire_bytes > 0u)
+        ? (static_cast<double>(buf.size()) / static_cast<double>(wire_bytes))
+        : 1.0;
+    row.verified = dec_ok && bit_ok && (dec_len == buf.size()) &&
+                   (std::memcmp(buf.data(), dec.data(), buf.size()) == 0);
+    do_not_optimize_bytes(dec.data(), dec.size());
     return row;
 }
+
 inline uint8_t exhaustive_hemisphere_best_node_q15(
-    int64_t qx,
-    int64_t qy,
-    int64_t qz,
-    ZvdSphereDomain dom
+    int64_t px, int64_t py, int64_t pz,
+    ZvdSphereDomain domain
 ) noexcept {
-    constexpr uint8_t M = static_cast<uint8_t>(ZVD_SPHERE_HEMISPHERE_SECTORS);
-    const uint8_t base = (dom == ZvdSphereDomain::DATA) ? M : 0u;
+    constexpr int M = static_cast<int>(ZVD_SPHERE_HEMISPHERE_SECTORS);
+    const uint8_t base = (domain == ZvdSphereDomain::DATA) ? static_cast<uint8_t>(M) : 0U;
 
-    const uint8_t fast_pick = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, dom);
+    const int64_t px14 = px >> 1;
+    const int64_t py14 = py >> 1;
+    const int64_t pz14 = pz >> 1;
 
+    uint8_t best_sec = base;
     int64_t best_dot = (-9223372036854775807LL - 1);
-    uint8_t exact_pick = base;
-    for (uint8_t i = 0u; i < M; ++i) {
-        const uint8_t cand = static_cast<uint8_t>(base + i);
-        const ZvdSphericalDetail::SphereNodeQ15 n = ZvdSphericalDetail::zvd_c120_node_q15(cand);
-        const int64_t dot = qx * static_cast<int64_t>(n.x) +
-                            qy * static_cast<int64_t>(n.y) +
-                            qz * static_cast<int64_t>(n.z);
-        if (dot > best_dot) {
-            best_dot = dot;
-            exact_pick = cand;
+
+    for (int i = 0; i < M; ++i) {
+        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
+        const ZvdSphericalDetail::SphereNodeQ15 node =
+            ZvdSphericalDetail::zvd_c120_node_q15(sec);
+        const int64_t d = px14 * static_cast<int64_t>(node.x) +
+                          py14 * static_cast<int64_t>(node.y) +
+                          pz14 * static_cast<int64_t>(node.z);
+        if (d > best_dot) {
+            best_dot = d;
+            best_sec = sec;
         }
     }
-
-    return (fast_pick == exact_pick) ? 1u : 0u;
+    return best_sec;
 }
 
-inline void vector120_to_unit_q15(
-    const std::array<int8_t, 120> &vec,
-    int64_t &out_qx,
-    int64_t &out_qy,
-    int64_t &out_qz
-) noexcept {
+inline void vector120_to_q15_unit(const std::array<int8_t, 120> &v, int64_t &qx, int64_t &qy, int64_t &qz) noexcept {
     int64_t sx = 0LL;
     int64_t sy = 0LL;
     int64_t sz = 0LL;
-
     for (std::size_t d = 0u; d < 120u; ++d) {
-        const int64_t v = static_cast<int64_t>(vec[d]);
-        const std::size_t mod3 = d % 3u;
-        if (mod3 == 0u) {
-            sx += v * 131LL;
-            sy -= v * 37LL;
-            sz += v * 19LL;
-        } else if (mod3 == 1u) {
-            sx += v * 29LL;
-            sy += v * 127LL;
-            sz -= v * 41LL;
-        } else {
-            sx -= v * 23LL;
-            sy += v * 43LL;
-            sz += v * 137LL;
+        const int64_t val = static_cast<int64_t>(v[d]);
+        const int64_t w = static_cast<int64_t>((d % 7u) + 1u);
+        sx += val * w;
+        sy += val * ((d % 3u == 0u) ? 3LL : ((d % 3u == 1u) ? -2LL : 1LL));
+        sz += val * ((d < 60u) ? 2LL : -2LL);
+    }
+    const uint64_t n2 = static_cast<uint64_t>(sx * sx + sy * sy + sz * sz);
+    const uint64_t nrm = ZvdSphericalDetail::zvd_isqrt_u64(n2);
+    if (nrm == 0ULL) {
+        qx = 32767LL;
+        qy = 0LL;
+        qz = 0LL;
+        return;
+    }
+    qx = (sx * 32767LL) / static_cast<int64_t>(nrm);
+    qy = (sy * 32767LL) / static_cast<int64_t>(nrm);
+    qz = (sz * 32767LL) / static_cast<int64_t>(nrm);
+}
+
+inline unsigned count_bit_flips(const uint8_t *a, const uint8_t *b, std::size_t len) noexcept {
+    unsigned diff = 0u;
+    for (std::size_t i = 0u; i < len; ++i) {
+        uint8_t x = static_cast<uint8_t>(a[i] ^ b[i]);
+        while (x != 0u) {
+            diff += static_cast<unsigned>(x & 1u);
+            x >>= 1u;
         }
     }
-
-    const uint64_t ux = static_cast<uint64_t>(sx < 0LL ? -sx : sx);
-    const uint64_t uy = static_cast<uint64_t>(sy < 0LL ? -sy : sy);
-    const uint64_t uz = static_cast<uint64_t>(sz < 0LL ? -sz : sz);
-    const uint64_t norm = ZvdSphericalDetail::zvd_isqrt_u64((ux * ux) + (uy * uy) + (uz * uz));
-
-    if (norm > 0ULL) {
-        const int64_t n_i64 = static_cast<int64_t>(norm);
-        out_qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
-        out_qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * 32767LL) / n_i64));
-        out_qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * 32767LL) / n_i64));
-    } else {
-        out_qx = 32767LL;
-        out_qy = 0LL;
-        out_qz = 0LL;
-    }
+    return diff;
 }
 
 } // namespace detail
+// =====================================================================
+// SECTION 3.2.1: COMPRESSION SUITE, LSH ROUTER & WAVE64 AONT
+// =====================================================================
+
+namespace zvd::sys120 {
 
 inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
 ) {
     struct CorpusEntry {
-        const char *name;
-        const std::vector<uint8_t> *buf;
+        const char *label;
+        const std::vector<uint8_t> *data;
     };
 
     const CorpusEntry entries[4] = {
-        {"Source Code C++", &corpora.source_code},
-        {"Telemetry 64B", &corpora.telemetry},
-        {"Network Packets", &corpora.network_packets},
-        {"High-Entropy Noise", &corpora.high_entropy}
+        {"Source Code",   &corpora.source_code},
+        {"Telemetry JSON",  &corpora.telemetry},
+        {"Network Pkts",  &corpora.network_packets},
+        {"High Entropy",  &corpora.high_entropy}
     };
 
     std::vector<CorpusCompressionRow> rows;
     rows.reserve(16u);
 
     for (const auto &e : entries) {
-        if (!e.buf || e.buf->empty()) {
-            continue;
-        }
-        rows.push_back(detail::run_lz4_on_corpus(e.name, *e.buf));
-        rows.push_back(detail::run_zstd_on_corpus(e.name, *e.buf, 1));
-        rows.push_back(detail::run_zstd_on_corpus(e.name, *e.buf, 3));
-        rows.push_back(detail::run_zvd_huygens_on_corpus(e.name, *e.buf));
+        const std::vector<uint8_t> buf1m = detail::take_or_fill_1mib(*e.data);
+        rows.push_back(detail::bench_lz4_1mib(e.label, buf1m));
+        rows.push_back(detail::bench_zstd_1mib(e.label, buf1m, 1));
+        rows.push_back(detail::bench_zstd_1mib(e.label, buf1m, 3));
+        rows.push_back(detail::bench_zvd_nested_1mib(e.label, buf1m));
     }
 
     return rows;
 }
 
 inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
+    constexpr std::size_t kProbes = 2000u;
     RouterComparisonReport rep{};
-    rep.probe_count = kRouterProbeVectors;
+    rep.probe_count = kProbes;
 
-    std::vector<std::array<int8_t, 120>> vectors(kRouterProbeVectors);
-    std::vector<uint64_t> hashes(kRouterProbeVectors, 0ULL);
+    std::vector<std::array<int8_t, 120>> vecs(kProbes);
+    std::vector<std::array<int8_t, 120>> mutated(kProbes);
+    std::vector<uint64_t> hashes(kProbes, 0ULL);
+    std::vector<uint64_t> mut_hashes(kProbes, 0ULL);
 
-    uint64_t rng = 0x47454F4445534943ULL;
-    for (std::size_t i = 0u; i < kRouterProbeVectors; ++i) {
+    uint64_t rng = 0x5A56443132304C53ULL;
+    for (std::size_t i = 0u; i < kProbes; ++i) {
         for (std::size_t d = 0u; d < 120u; ++d) {
-            const uint64_t r = detail::splitmix64_next(rng);
-            const int v = static_cast<int>((r % 11ULL)) - 5; // [-5..+5]
-            vectors[i][d] = static_cast<int8_t>(v);
+            const uint64_t r = splitmix64_next(rng);
+            vecs[i][d] = static_cast<int8_t>(static_cast<int>(r % 15ULL) - 7);
         }
-        hashes[i] = detail::fnv1a_64_bytes(vectors[i].data(), 120u);
+        mutated[i] = vecs[i];
+        const std::size_t flip_d = (i * 37u) % 120u;
+        mutated[i][flip_d] = static_cast<int8_t>(mutated[i][flip_d] ^ 1);
+
+        hashes[i] = fnv1a_64_bytes(vecs[i].data(), 120u);
+        mut_hashes[i] = fnv1a_64_bytes(mutated[i].data(), 120u);
     }
 
-    /* 1. FNV1a-64 ring latency & throughput (1-core) */
-    std::vector<double> fnv_lat(kRouterProbeVectors, 0.0);
-    std::vector<uint16_t> fnv_buckets(kRouterProbeVectors, 0u);
+    /* FNV1a-64 latency & locality */
+    std::vector<double> fnv_lat(kProbes, 0.0);
+    std::size_t fnv_local_hits = 0u;
 
-    const uint64_t fnv_all0 = now_ns();
-    for (std::size_t i = 0u; i < kRouterProbeVectors; ++i) {
+    for (std::size_t i = 0u; i < kProbes; ++i) {
         const uint64_t t0 = now_ns();
-        const uint64_t h = detail::fnv1a_64_bytes(vectors[i].data(), 120u);
-        const uint16_t b = static_cast<uint16_t>(h % ZVD_SPHERE_SECTORS);
+        const uint64_t h0 = fnv1a_64_bytes(vecs[i].data(), 120u);
+        const uint64_t h1 = fnv1a_64_bytes(mutated[i].data(), 120u);
         const uint64_t t1 = now_ns();
-        fnv_buckets[i] = b;
-        fnv_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
-    }
-    const uint64_t fnv_all1 = now_ns();
-    do_not_optimize_bytes(fnv_buckets.data(), fnv_buckets.size() * sizeof(uint16_t));
 
-    const double fnv_sec = (fnv_all1 > fnv_all0) ? (static_cast<double>(fnv_all1 - fnv_all0) * 1e-9) : 1e-9;
+        fnv_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
+        const uint16_t s0 = static_cast<uint16_t>(h0 % ZVD_SPHERE_SECTORS);
+        const uint16_t s1 = static_cast<uint16_t>(h1 % ZVD_SPHERE_SECTORS);
+        const uint16_t diff = (s1 >= s0) ? static_cast<uint16_t>(s1 - s0) : static_cast<uint16_t>(s0 - s1);
+        if (diff <= 1u || diff >= static_cast<uint16_t>(ZVD_SPHERE_SECTORS - 1u)) {
+            ++fnv_local_hits;
+        }
+        g_bench_sink ^= static_cast<uint64_t>(s0) ^ static_cast<uint64_t>(s1);
+    }
+
     const LatencyStats fnv_stats = compute_latency_stats(fnv_lat);
     rep.fnv_p50_ns = fnv_stats.p50_ns;
-    rep.fnv_mpps = (static_cast<double>(kRouterProbeVectors) / fnv_sec) / 1e6;
+    const double fnv_mean_ns = (fnv_stats.avg_ns > 0.0) ? fnv_stats.avg_ns : 1.0;
+    rep.fnv_mpps = (1e9 / fnv_mean_ns) / 1e6;
+    rep.fnv_lsh_locality_pct =
+        (static_cast<double>(fnv_local_hits) / static_cast<double>(kProbes)) * 100.0;
 
-    /* 2. ZVD-120D spherical routing latency & throughput (1-core) */
-    std::vector<double> zvd_lat(kRouterProbeVectors, 0.0);
-    std::vector<ZvdSphericalCoord> zvd_coords(kRouterProbeVectors);
-
-    const uint64_t zvd_all0 = now_ns();
-    for (std::size_t i = 0u; i < kRouterProbeVectors; ++i) {
-        const uint64_t t0 = now_ns();
-        const ZvdSphericalCoord c = zvd_spherical_route_120d_fast(
-            vectors[i].data(), hashes[i], 180u, 0, ZvdSphereDomain::AUTO
-        );
-        const uint64_t t1 = now_ns();
-        zvd_coords[i] = c;
-        zvd_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
-    }
-    const uint64_t zvd_all1 = now_ns();
-    do_not_optimize_bytes(zvd_coords.data(), zvd_coords.size() * sizeof(ZvdSphericalCoord));
-
-    const double zvd_sec = (zvd_all1 > zvd_all0) ? (static_cast<double>(zvd_all1 - zvd_all0) * 1e-9) : 1e-9;
-    const LatencyStats zvd_stats = compute_latency_stats(zvd_lat);
-    rep.zvd_p50_ns = zvd_stats.p50_ns;
-    rep.zvd_mpps = (static_cast<double>(kRouterProbeVectors) / zvd_sec) / 1e6;
-
-    /* 3. LSH locality under 1-coordinate perturbation + exact hemisphere check on unit Q15 direction */
-    std::size_t fnv_local_hits = 0u;
+    /* ZVD-120D router latency, locality & exact geodesic match */
+    std::vector<double> zvd_lat(kProbes, 0.0);
     std::size_t zvd_local_hits = 0u;
     std::size_t exact_matches = 0u;
 
-    for (std::size_t i = 0u; i < kRouterProbeVectors; ++i) {
-        const std::size_t coord_idx = (i * 37u) % 120u;
-        std::array<int8_t, 120> pert = vectors[i];
-        pert[coord_idx] = static_cast<int8_t>(pert[coord_idx] ^ 1);
-
-        const uint64_t pert_hash = detail::fnv1a_64_bytes(pert.data(), 120u);
-        const uint16_t pert_fnv_bucket = static_cast<uint16_t>(pert_hash % ZVD_SPHERE_SECTORS);
-
-        /* FNV neighbor check: same sector or +-1 ring neighbor */
-        const uint16_t base_fnv = fnv_buckets[i];
-        const uint16_t prev_fnv = static_cast<uint16_t>((base_fnv + ZVD_SPHERE_SECTORS - 1u) % ZVD_SPHERE_SECTORS);
-        const uint16_t next_fnv = static_cast<uint16_t>((base_fnv + 1u) % ZVD_SPHERE_SECTORS);
-        if (pert_fnv_bucket == base_fnv || pert_fnv_bucket == prev_fnv || pert_fnv_bucket == next_fnv) {
-            ++fnv_local_hits;
-        }
-
-        /* ZVD C120 graph neighbor check: same sector or one of 3 neighbors */
-        const ZvdSphericalCoord pert_coord = zvd_spherical_route_120d_fast(
-            pert.data(), pert_hash, 180u, 0, ZvdSphereDomain::AUTO
+    for (std::size_t i = 0u; i < kProbes; ++i) {
+        const uint64_t t0 = now_ns();
+        const ZvdSphericalCoord c0 = zvd_spherical_route_120d_fast(
+            vecs[i].data(), hashes[i], 180u, 0, ZvdSphereDomain::AUTO
         );
-        uint8_t nb[3]{0u, 0u, 0u};
-        ZvdSphericalDetail::zvd_c120_neighbors(zvd_coords[i].sector_id, nb);
+        const ZvdSphericalCoord c1 = zvd_spherical_route_120d_fast(
+            mutated[i].data(), mut_hashes[i], 180u, 0, ZvdSphereDomain::AUTO
+        );
+        const uint64_t t1 = now_ns();
 
-        if (pert_coord.sector_id == zvd_coords[i].sector_id ||
-            pert_coord.sector_id == nb[0] ||
-            pert_coord.sector_id == nb[1] ||
-            pert_coord.sector_id == nb[2]) {
+        zvd_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
+
+        uint8_t nb[3]{0u, 0u, 0u};
+        ZvdSphericalDetail::zvd_c120_neighbors(c0.sector_id, nb);
+        const bool hit_nb =
+            (c1.sector_id == c0.sector_id) ||
+            (c1.sector_id == nb[0]) ||
+            (c1.sector_id == nb[1]) ||
+            (c1.sector_id == nb[2]);
+        if (hit_nb) {
             ++zvd_local_hits;
         }
 
         int64_t qx = 0LL, qy = 0LL, qz = 0LL;
-        detail::vector120_to_unit_q15(vectors[i], qx, qy, qz);
-        const ZvdSphereDomain dom = (zvd_coords[i].domain == 2u)
-            ? ZvdSphereDomain::DATA
-            : ZvdSphereDomain::CODE;
-        exact_matches += static_cast<std::size_t>(
-            detail::exhaustive_hemisphere_best_node_q15(qx, qy, qz, dom)
-        );
+        detail::vector120_to_q15_unit(vecs[i], qx, qy, qz);
+        const ZvdSphereDomain dom =
+            (c0.sector_id >= ZVD_SPHERE_HEMISPHERE_SECTORS)
+                ? ZvdSphereDomain::DATA
+                : ZvdSphereDomain::CODE;
+        const uint8_t ref_sec = detail::exhaustive_hemisphere_best_node_q15(qx, qy, qz, dom);
+        if (c0.sector_id == ref_sec) {
+            ++exact_matches;
+        }
     }
 
-    const double denom = static_cast<double>(kRouterProbeVectors);
-    rep.fnv_lsh_locality_pct = (static_cast<double>(fnv_local_hits) / denom) * 100.0;
-    rep.zvd_lsh_locality_pct = (static_cast<double>(zvd_local_hits) / denom) * 100.0;
-    rep.geodesic_exact_pct = (static_cast<double>(exact_matches) / denom) * 100.0;
+    const LatencyStats zvd_stats = compute_latency_stats(zvd_lat);
+    rep.zvd_p50_ns = zvd_stats.p50_ns;
+    const double zvd_mean_ns = (zvd_stats.avg_ns > 0.0) ? zvd_stats.avg_ns : 1.0;
+    rep.zvd_mpps = (1e9 / zvd_mean_ns) / 1e6;
+    rep.zvd_lsh_locality_pct =
+        (static_cast<double>(zvd_local_hits) / static_cast<double>(kProbes)) * 100.0;
+    rep.geodesic_exact_pct =
+        (static_cast<double>(exact_matches) / static_cast<double>(kProbes)) * 100.0;
 
     return rep;
 }
 
 inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport) {
-    Wave64AontReport rep{};
-    constexpr const char *kPassphrase = "ZVD-120D-WAVE64-AONT-BENCH-2026";
+    constexpr std::size_t kStreamBytes = 16u * 1024u * 1024u; // 16 MiB
+    constexpr std::size_t kChunkBytes = 2u * 1024u * 1024u;   // 2 MiB
+    constexpr std::size_t kNumChunks = kStreamBytes / kChunkBytes;
+    constexpr double kWaveOpsPerByte = 18.0;
+    constexpr const char *kKey = "ZVD-120D-WAVE64-AONT-KEY-2026";
 
-    std::vector<uint8_t> stream(kWave64StreamBytes, 0u);
+    Wave64AontReport rep{};
+
+    std::vector<uint8_t> plain(kStreamBytes, 0u);
     uint64_t rng = 0x574156453634414FULL;
-    std::size_t off = 0u;
-    while (off + 8u <= stream.size()) {
-        const uint64_t w = detail::splitmix64_next(rng);
-        std::memcpy(stream.data() + off, &w, sizeof(w));
-        off += 8u;
+    for (std::size_t i = 0u; i < kStreamBytes; i += 8u) {
+        const uint64_t v = splitmix64_next(rng);
+        const std::size_t n = std::min<std::size_t>(8u, kStreamBytes - i);
+        std::memcpy(plain.data() + i, &v, n);
     }
 
-    /* 1. 1T encode/decode over 16 MiB */
+    std::vector<std::unique_ptr<MacroCellWorkspace>> workspaces(kNumChunks);
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        workspaces[c] = std::make_unique<MacroCellWorkspace>();
+    }
+    std::vector<std::vector<uint8_t>> dec_chunks(kNumChunks);
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        dec_chunks[c].resize(kChunkBytes, 0u);
+    }
+
+    /* 1T pass */
 #ifdef _OPENMP
     omp_set_num_threads(1);
 #endif
-    size_t mono_count_1t = 0u;
-    const uint64_t e1_0 = now_ns();
-    ZVD_Monolith334 *monos_1t = zvd_codec345_encode_stream_keyed(
-        stream.data(), stream.size(), kPassphrase, &mono_count_1t
-    );
-    const uint64_t e1_1 = now_ns();
+    uint64_t e1_ns = 0ULL;
+    uint64_t d1_ns = 0ULL;
+    bool ok_1t = true;
 
-    bool ok_1t = (monos_1t != nullptr && mono_count_1t > 0u);
-    uint8_t *dec_1t = nullptr;
-    size_t dec_len_1t = 0u;
-    bool bp_1t = false;
-    uint64_t d1_0 = 0ULL, d1_1 = 0ULL;
-    if (ok_1t) {
-        do_not_optimize_bytes(monos_1t, mono_count_1t * sizeof(ZVD_Monolith334));
-        d1_0 = now_ns();
-        dec_1t = zvd_codec345_decode_stream_keyed(
-            monos_1t, mono_count_1t, kPassphrase, &dec_len_1t, &bp_1t
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        const uint8_t *src = plain.data() + (c * kChunkBytes);
+        const uint64_t t0 = now_ns();
+        const bool e_ok = zvd_nested_encode_macro_cell(
+            src, kChunkBytes, kKey, ZvdCodecTopologyMode::EDGE12_TETRA, *workspaces[c]
         );
-        d1_1 = now_ns();
-        ok_1t = (dec_1t != nullptr) && bp_1t && (dec_len_1t == stream.size()) &&
-                (std::memcmp(stream.data(), dec_1t, stream.size()) == 0);
-        if (dec_1t != nullptr) {
-            do_not_optimize_bytes(dec_1t, dec_len_1t > 0u ? dec_len_1t : stream.size());
+        const uint64_t t1 = now_ns();
+        if (!e_ok) {
+            ok_1t = false;
+            break;
         }
+        e1_ns += (t1 >= t0) ? (t1 - t0) : 0ULL;
+
+        std::size_t out_len = 0u;
+        bool tag_ok = false;
+        const uint64_t t2 = now_ns();
+        const bool d_ok = zvd_nested_decode_macro_cell(
+            *workspaces[c], kKey, dec_chunks[c].data(), dec_chunks[c].size(), &out_len, &tag_ok
+        );
+        const uint64_t t3 = now_ns();
+        if (!d_ok || !tag_ok || out_len != kChunkBytes ||
+            std::memcmp(src, dec_chunks[c].data(), kChunkBytes) != 0) {
+            ok_1t = false;
+            break;
+        }
+        d1_ns += (t3 >= t2) ? (t3 - t2) : 0ULL;
     }
 
-    const double gib_stream = static_cast<double>(stream.size()) / (1024.0 * 1024.0 * 1024.0);
-    const double e1_sec = (e1_1 > e1_0) ? (static_cast<double>(e1_1 - e1_0) * 1e-9) : 1e-9;
-    const double d1_sec = (d1_1 > d1_0) ? (static_cast<double>(d1_1 - d1_0) * 1e-9) : 1e-9;
+    const double gib_stream = static_cast<double>(kStreamBytes) / (1024.0 * 1024.0 * 1024.0);
+    const double e1_sec = (e1_ns > 0ULL) ? (static_cast<double>(e1_ns) * 1e-9) : 1e-9;
+    const double d1_sec = (d1_ns > 0ULL) ? (static_cast<double>(d1_ns) * 1e-9) : 1e-9;
 
     rep.enc_1t_gbs = gib_stream / e1_sec;
     rep.dec_1t_gbs = gib_stream / d1_sec;
-    rep.gops_1t = ((static_cast<double>(stream.size()) * kWave64AontOpsPerByte) / e1_sec) / 1e9;
+    rep.gops_1t = ((static_cast<double>(kStreamBytes) * kWaveOpsPerByte) / (e1_sec + d1_sec)) / 1e9;
 
-    if (monos_1t != nullptr) {
-        std::free(monos_1t);
-    }
-    if (dec_1t != nullptr) {
-        std::free(dec_1t);
-    }
-
-    /* 2. MT encode/decode over 16 MiB */
-    const int nt_threads = (passport.omp_max_threads > 0) ? passport.omp_max_threads : 1;
+    /* MT pass */
+    const int nt = (passport.omp_max_threads > 0) ? passport.omp_max_threads : 1;
 #ifdef _OPENMP
-    omp_set_num_threads(nt_threads);
+    omp_set_num_threads(nt);
 #endif
-    size_t mono_count_mt = 0u;
-    const uint64_t em_0 = now_ns();
-    ZVD_Monolith334 *monos_mt = zvd_codec345_encode_stream_keyed(
-        stream.data(), stream.size(), kPassphrase, &mono_count_mt
-    );
-    const uint64_t em_1 = now_ns();
+    std::atomic<bool> mt_fail{false};
 
-    bool ok_mt = (monos_mt != nullptr && mono_count_mt > 0u);
-    uint8_t *dec_mt = nullptr;
-    size_t dec_len_mt = 0u;
-    bool bp_mt = false;
-    uint64_t dm_0 = 0ULL, dm_1 = 0ULL;
-    if (ok_mt) {
-        do_not_optimize_bytes(monos_mt, mono_count_mt * sizeof(ZVD_Monolith334));
-        dm_0 = now_ns();
-        dec_mt = zvd_codec345_decode_stream_keyed(
-            monos_mt, mono_count_mt, kPassphrase, &dec_len_mt, &bp_mt
-        );
-        dm_1 = now_ns();
-        ok_mt = (dec_mt != nullptr) && bp_mt && (dec_len_mt == stream.size()) &&
-                (std::memcmp(stream.data(), dec_mt, stream.size()) == 0);
-        if (dec_mt != nullptr) {
-            do_not_optimize_bytes(dec_mt, dec_len_mt > 0u ? dec_len_mt : stream.size());
+    const uint64_t em0 = now_ns();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        if (mt_fail.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        const uint8_t *src = plain.data() + (c * kChunkBytes);
+        if (!zvd_nested_encode_macro_cell(
+                src, kChunkBytes, kKey, ZvdCodecTopologyMode::EDGE12_TETRA, *workspaces[c])) {
+            mt_fail.store(true, std::memory_order_relaxed);
         }
     }
+    const uint64_t em1 = now_ns();
 
-    const double em_sec = (em_1 > em_0) ? (static_cast<double>(em_1 - em_0) * 1e-9) : 1e-9;
-    const double dm_sec = (dm_1 > dm_0) ? (static_cast<double>(dm_1 - dm_0) * 1e-9) : 1e-9;
+    const uint64_t dm0 = now_ns();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        if (mt_fail.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        std::size_t out_len = 0u;
+        bool tag_ok = false;
+        if (!zvd_nested_decode_macro_cell(
+                *workspaces[c], kKey, dec_chunks[c].data(), dec_chunks[c].size(), &out_len, &tag_ok) ||
+            !tag_ok || out_len != kChunkBytes ||
+            std::memcmp(plain.data() + (c * kChunkBytes), dec_chunks[c].data(), kChunkBytes) != 0) {
+            mt_fail.store(true, std::memory_order_relaxed);
+        }
+    }
+    const uint64_t dm1 = now_ns();
+
+    const double em_sec = (em1 > em0) ? (static_cast<double>(em1 - em0) * 1e-9) : 1e-9;
+    const double dm_sec = (dm1 > dm0) ? (static_cast<double>(dm1 - dm0) * 1e-9) : 1e-9;
 
     rep.enc_mt_gbs = gib_stream / em_sec;
     rep.dec_mt_gbs = gib_stream / dm_sec;
-    rep.gops_mt = ((static_cast<double>(stream.size()) * kWave64AontOpsPerByte) / em_sec) / 1e9;
+    rep.gops_mt = ((static_cast<double>(kStreamBytes) * kWaveOpsPerByte) / (em_sec + dm_sec)) / 1e9;
+    rep.roundtrip_verified = ok_1t && (!mt_fail.load(std::memory_order_relaxed));
 
-    if (monos_mt != nullptr) {
-        std::free(monos_mt);
-    }
-    if (dec_mt != nullptr) {
-        std::free(dec_mt);
-    }
+    /* Avalanche 1-bit flip diffusion on 4096B via zvd_120d_moire_crypt_buffer (measured over bytes 2048..4095) */
+    constexpr std::size_t kAvalancheBytes = 4096u;
+    constexpr std::size_t kHalfOffset = 2048u;
+    constexpr std::size_t kMeasureBytes = kAvalancheBytes - kHalfOffset;
 
-        /* 3. Avalanche bit-flip test on 4096-byte buffer (1 first bit flip -> second 2048B diff %) */
-    std::vector<uint8_t> buf_a(kAvalancheBufferBytes, 0u);
-    for (std::size_t i = 0u; i < kAvalancheBufferBytes; ++i) {
-        buf_a[i] = stream[i];
-    }
-    std::vector<uint8_t> buf_b = buf_a;
-    buf_b[0u] ^= 0x01u;
+    std::vector<uint8_t> buf_a(kAvalancheBytes, 0u);
+    std::vector<uint8_t> buf_b(kAvalancheBytes, 0u);
+    std::memcpy(buf_a.data(), plain.data(), kAvalancheBytes);
+    std::memcpy(buf_b.data(), plain.data(), kAvalancheBytes);
+    buf_b[0u] = static_cast<uint8_t>(buf_b[0u] ^ 0x01u);
 
-    zvd_120d_moire_crypt_buffer(buf_a.data(), buf_a.size(), kPassphrase, 0u, 1);
-    zvd_120d_moire_crypt_buffer(buf_b.data(), buf_b.size(), kPassphrase, 0u, 1);
+    zvd_120d_moire_crypt_buffer(buf_a.data(), buf_a.size(), kKey, 0u, true);
+    zvd_120d_moire_crypt_buffer(buf_b.data(), buf_b.size(), kKey, 0u, true);
 
-    constexpr std::size_t kHalfBytes = kAvalancheBufferBytes / 2u; // 2048 bytes
-    std::size_t diff_bits = 0u;
-    for (std::size_t i = kHalfBytes; i < kAvalancheBufferBytes; ++i) {
-        const uint8_t xor_byte = static_cast<uint8_t>(buf_a[i] ^ buf_b[i]);
-        diff_bits += static_cast<std::size_t>(std::popcount(static_cast<unsigned int>(xor_byte)));
-    }
-
-    const double total_second_half_bits = static_cast<double>(kHalfBytes * 8u);
-    rep.avalanche_bit_flip_pct = (static_cast<double>(diff_bits) / total_second_half_bits) * 100.0;
-    rep.roundtrip_verified = ok_1t && ok_mt;
+    const unsigned flipped_bits = detail::count_bit_flips(
+        buf_a.data() + kHalfOffset,
+        buf_b.data() + kHalfOffset,
+        kMeasureBytes
+    );
+    const double total_bits = static_cast<double>(kMeasureBytes) * 8.0;
+    rep.avalanche_bit_flip_pct = (static_cast<double>(flipped_bits) / total_bits) * 100.0;
 
     return rep;
 }
+
+} // namespace zvd::sys120
+// =====================================================================
+// SECTION 3.2.2: INDUSTRY SYNERGY & SPEEDUP BENCHMARK
+// =====================================================================
+
+namespace zvd::sys120 {
+
 struct SynergySpeedupRow {
     std::string workload_name;
     double baseline_speed{0.0};
@@ -1486,6 +1362,8 @@ inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &cor
     constexpr std::size_t kChunkBytes = 64u * 1024u;
     constexpr std::size_t kTotalBytes = 4u * 1024u * 1024u; // 4 MiB = 64 chunks
     constexpr std::size_t kNumChunks = kTotalBytes / kChunkBytes;
+    constexpr std::size_t kProbeBytes = 4096u;
+    constexpr std::size_t kMonolithHeaderBytes = 512u;
     constexpr const char *kKey = "ZVD-120D-SYNERGY-MIX-2026";
 
     std::vector<uint8_t> stream(kTotalBytes, 0u);
@@ -1524,7 +1402,7 @@ inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &cor
     do_not_optimize_bytes(out_buf.data(), out_buf.size());
     g_bench_sink ^= static_cast<uint64_t>(base_total_out);
 
-    /* Synergy: ZVD Q16 entropy + 334B monolith + entropy > 7.45 bypass + ZSTD-3 on compressible chunks */
+    /* Synergy: 4096B Q16 entropy probe + 512B header 334B monolith + entropy > 7.45 bypass + ZSTD-3 */
     ZVD_BiCore120D bicore{};
     zvd_bicore_init_from_key(&bicore, 0, kKey);
     ZVD_DatacenterPacket pkt{};
@@ -1533,9 +1411,9 @@ inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &cor
     std::size_t syn_total_out = 0u;
     for (std::size_t c = 0u; c < kNumChunks; ++c) {
         const uint8_t *src = stream.data() + (c * kChunkBytes);
-        const double ent = zvd_shannon_entropy(src, kChunkBytes);
+        const double ent = zvd_shannon_entropy(src, kProbeBytes);
         std::memset(&pkt, 0, sizeof(pkt));
-        (void)zvd_node_ingest_monolith_only(src, kChunkBytes, &bicore, &pkt);
+        (void)zvd_node_ingest_monolith_only(src, kMonolithHeaderBytes, &bicore, &pkt);
         do_not_optimize_bytes(&pkt, sizeof(pkt));
 
         if (ent > 7.45) {
@@ -1569,12 +1447,13 @@ inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &cor
 inline SynergySpeedupRow synergy_cache_aware_load_balancer(const SystemCorpora &corpora) {
     constexpr std::size_t kQueries = 2000u;
     constexpr std::size_t kPayloadBytes = 2048u;
+    constexpr std::size_t kShardCtxBytes = 16384u;
 
-    std::vector<uint8_t> payload(kPayloadBytes, 0u);
+    std::vector<uint8_t> shard_ctx(kShardCtxBytes, 0x5Au);
     if (!corpora.network_packets.empty()) {
-        for (std::size_t off = 0u; off < kPayloadBytes; off += corpora.network_packets.size()) {
-            const std::size_t n = std::min(corpora.network_packets.size(), kPayloadBytes - off);
-            std::memcpy(payload.data() + off, corpora.network_packets.data(), n);
+        for (std::size_t off = 0u; off < kShardCtxBytes; off += corpora.network_packets.size()) {
+            const std::size_t n = std::min(corpora.network_packets.size(), kShardCtxBytes - off);
+            std::memcpy(shard_ctx.data() + off, corpora.network_packets.data(), n);
         }
     }
 
@@ -1598,7 +1477,7 @@ inline SynergySpeedupRow synergy_cache_aware_load_balancer(const SystemCorpora &
     }
 
     auto miss_cost_fn = [&]() {
-        const double e = zvd_shannon_entropy(payload.data(), payload.size());
+        const double e = zvd_shannon_entropy(shard_ctx.data(), shard_ctx.size());
         g_bench_sink ^= static_cast<uint64_t>(e * 1e6);
     };
 
