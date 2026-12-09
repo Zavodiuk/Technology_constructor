@@ -78,7 +78,23 @@ constexpr uint16_t ZVD_SPHERE_TRIAD_BYTES = 166U;
 // =====================================================================
 // SECTION 2A: ZERO-LUT SPHERE Q15, FIBONACCI O(1) SEARCH & C120 GRAPH
 // =====================================================================
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace ZvdSphericalDetail {
+
+#if defined(__AVX512F__)
+inline constexpr int ZVD_ROUTER_SIMD_LANES = 16;
+#elif defined(__AVX2__)
+inline constexpr int ZVD_ROUTER_SIMD_LANES = 8;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+inline constexpr int ZVD_ROUTER_SIMD_LANES = 4;
+#else
+inline constexpr int ZVD_ROUTER_SIMD_LANES = 1;
+#endif
 
 struct alignas(8) SphereNodeQ15 {
     int16_t  x;
@@ -198,6 +214,132 @@ inline void zvd_c120_neighbors(uint8_t sector_id, uint8_t out_nb[3]) noexcept {
     out_nb[2] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 30U) % M));
 }
 
+namespace simd_detail {
+
+inline uint64_t err345_scalar_u64(
+    int64_t px, int64_t py, int64_t pz,
+    const SphereNodeQ15& node
+) noexcept {
+    const int64_t dx = px - static_cast<int64_t>(node.x);
+    const int64_t dy = py - static_cast<int64_t>(node.y);
+    const int64_t dz = pz - static_cast<int64_t>(node.z);
+
+    const uint64_t ax = static_cast<uint64_t>(dx < 0LL ? -dx : dx);
+    const uint64_t ay = static_cast<uint64_t>(dy < 0LL ? -dy : dy);
+    const uint64_t az = static_cast<uint64_t>(dz < 0LL ? -dz : dz);
+
+    const uint64_t term3 = (ax << 1) + ax;
+    const uint64_t term4 = ay << 2;
+    const uint64_t term5 = (az << 2) + az;
+    return term3 + term4 + term5;
+}
+
+inline void consider_top2_err(
+    int cand_i,
+    uint64_t err,
+    int& best1_i,
+    int& best2_i,
+    uint64_t& best1_err,
+    uint64_t& best2_err
+) noexcept {
+    if (err < best1_err) {
+        best2_err = best1_err;
+        best2_i = best1_i;
+        best1_err = err;
+        best1_i = cand_i;
+    } else if (err < best2_err && cand_i != best1_i) {
+        best2_err = err;
+        best2_i = cand_i;
+    }
+}
+
+#if defined(__AVX2__)
+inline void eval_err345_x8_avx2(
+    int64_t px, int64_t py, int64_t pz,
+    const int32_t nx[8], const int32_t ny[8], const int32_t nz[8],
+    uint64_t out_err[8]
+) noexcept {
+    const __m256i v_px = _mm256_set1_epi32(static_cast<int32_t>(px));
+    const __m256i v_py = _mm256_set1_epi32(static_cast<int32_t>(py));
+    const __m256i v_pz = _mm256_set1_epi32(static_cast<int32_t>(pz));
+
+    const __m256i v_nx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nx));
+    const __m256i v_ny = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ny));
+    const __m256i v_nz = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nz));
+
+    const __m256i ax = _mm256_abs_epi32(_mm256_sub_epi32(v_px, v_nx));
+    const __m256i ay = _mm256_abs_epi32(_mm256_sub_epi32(v_py, v_ny));
+    const __m256i az = _mm256_abs_epi32(_mm256_sub_epi32(v_pz, v_nz));
+
+    const __m256i term3 = _mm256_add_epi32(_mm256_slli_epi32(ax, 1), ax);
+    const __m256i term4 = _mm256_slli_epi32(ay, 2);
+    const __m256i term5 = _mm256_add_epi32(_mm256_slli_epi32(az, 2), az);
+    const __m256i sum32 = _mm256_add_epi32(_mm256_add_epi32(term3, term4), term5);
+
+    alignas(32) int32_t tmp[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), sum32);
+    for (int k = 0; k < 8; ++k) {
+        out_err[k] = static_cast<uint64_t>(static_cast<uint32_t>(tmp[k]));
+    }
+}
+
+inline void eval_dot_x8_avx2(
+    int64_t px14, int64_t py14, int64_t pz14,
+    const int32_t cx[8], const int32_t cy[8], const int32_t cz[8],
+    int64_t out_dot[8]
+) noexcept {
+    const __m256i v_px14 = _mm256_set1_epi32(static_cast<int32_t>(px14));
+    const __m256i v_py14 = _mm256_set1_epi32(static_cast<int32_t>(py14));
+    const __m256i v_pz14 = _mm256_set1_epi32(static_cast<int32_t>(pz14));
+
+    const __m256i v_cx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cx));
+    const __m256i v_cy = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cy));
+    const __m256i v_cz = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cz));
+
+    const __m256i px_cx = _mm256_mullo_epi32(v_px14, v_cx);
+    const __m256i py_cy = _mm256_mullo_epi32(v_py14, v_cy);
+    const __m256i pz_cz = _mm256_mullo_epi32(v_pz14, v_cz);
+    const __m256i dot32 = _mm256_add_epi32(_mm256_add_epi32(px_cx, py_cy), pz_cz);
+
+    alignas(32) int32_t tmp[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), dot32);
+    for (int k = 0; k < 8; ++k) {
+        out_dot[k] = static_cast<int64_t>(tmp[k]);
+    }
+}
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+inline void eval_err345_x4_neon(
+    int64_t px, int64_t py, int64_t pz,
+    const int32_t nx[4], const int32_t ny[4], const int32_t nz[4],
+    uint64_t out_err[4]
+) noexcept {
+    const int32x4_t v_px = vdupq_n_s32(static_cast<int32_t>(px));
+    const int32x4_t v_py = vdupq_n_s32(static_cast<int32_t>(py));
+    const int32x4_t v_pz = vdupq_n_s32(static_cast<int32_t>(pz));
+
+    const int32x4_t v_nx = vld1q_s32(nx);
+    const int32x4_t v_ny = vld1q_s32(ny);
+    const int32x4_t v_nz = vld1q_s32(nz);
+
+    const int32x4_t ax = vabsq_s32(vsubq_s32(v_px, v_nx));
+    const int32x4_t ay = vabsq_s32(vsubq_s32(v_py, v_ny));
+    const int32x4_t az = vabsq_s32(vsubq_s32(v_pz, v_nz));
+
+    const int32x4_t term3 = vaddq_s32(vshlq_n_s32(ax, 1), ax);
+    const int32x4_t term4 = vshlq_n_s32(ay, 2);
+    const int32x4_t term5 = vaddq_s32(vshlq_n_s32(az, 2), az);
+    const int32x4_t sum32 = vaddq_s32(vaddq_s32(term3, term4), term5);
+
+    int32_t tmp[4]{0, 0, 0, 0};
+    vst1q_s32(tmp, sum32);
+    for (int k = 0; k < 4; ++k) {
+        out_err[k] = static_cast<uint64_t>(static_cast<uint32_t>(tmp[k]));
+    }
+}
+#endif
+
+} // namespace simd_detail
+
 inline uint8_t nearest_hemisphere_node(
     int64_t px, int64_t py, int64_t pz,
     ZvdSphereDomain domain
@@ -219,48 +361,92 @@ inline uint8_t nearest_hemisphere_node(
     if (est >= static_cast<int64_t>(M)) est = static_cast<int64_t>(M - 1);
     const int i0 = static_cast<int>(est);
 
-    // Level 1: Coarse scan with factorial step FACT_3 = 6 (i = 0, 6, ..., 54)
     int best1_i = 0;
     int best2_i = FACT_3;
     uint64_t best1_err = ~0ULL;
     uint64_t best2_err = ~0ULL;
 
-    for (int i = 0; i < M; i += FACT_3) {
+#if defined(__AVX2__)
+    int32_t nx8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t ny8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t nz8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    int idx8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int lane = 0; lane < 8; ++lane) {
+        const int ci = lane * FACT_3;
+        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(ci));
+        const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+        idx8[lane] = ci;
+        nx8[lane] = static_cast<int32_t>(node.x);
+        ny8[lane] = static_cast<int32_t>(node.y);
+        nz8[lane] = static_cast<int32_t>(node.z);
+    }
+
+    uint64_t errs8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    simd_detail::eval_err345_x8_avx2(px, py, pz, nx8, ny8, nz8, errs8);
+    for (int lane = 0; lane < 8; ++lane) {
+        simd_detail::consider_top2_err(
+            idx8[lane], errs8[lane], best1_i, best2_i, best1_err, best2_err
+        );
+    }
+
+    for (int i = 8 * FACT_3; i < M; i += FACT_3) {
         const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
         const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+        const uint64_t err = simd_detail::err345_scalar_u64(px, py, pz, node);
+        simd_detail::consider_top2_err(i, err, best1_i, best2_i, best1_err, best2_err);
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    for (int i = 0; i + (4 * FACT_3) <= M; i += (4 * FACT_3)) {
+        int32_t nx4[4]{0, 0, 0, 0};
+        int32_t ny4[4]{0, 0, 0, 0};
+        int32_t nz4[4]{0, 0, 0, 0};
+        int idx4[4]{0, 0, 0, 0};
 
-        const int64_t dx = px - static_cast<int64_t>(node.x);
-        const int64_t dy = py - static_cast<int64_t>(node.y);
-        const int64_t dz = pz - static_cast<int64_t>(node.z);
+        for (int lane = 0; lane < 4; ++lane) {
+            const int ci = i + lane * FACT_3;
+            const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(ci));
+            const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+            idx4[lane] = ci;
+            nx4[lane] = static_cast<int32_t>(node.x);
+            ny4[lane] = static_cast<int32_t>(node.y);
+            nz4[lane] = static_cast<int32_t>(node.z);
+        }
 
-        const uint64_t ax = static_cast<uint64_t>(dx < 0LL ? -dx : dx);
-        const uint64_t ay = static_cast<uint64_t>(dy < 0LL ? -dy : dy);
-        const uint64_t az = static_cast<uint64_t>(dz < 0LL ? -dz : dz);
-
-        // err_345 = 3*|dx| + 4*|dy| + 5*|dz| using shifts and additions only
-        const uint64_t term3 = (ax << 1) + ax;
-        const uint64_t term4 = ay << 2;
-        const uint64_t term5 = (az << 2) + az;
-        const uint64_t err_345 = term3 + term4 + term5;
-
-        if (err_345 < best1_err) {
-            best2_err = best1_err;
-            best2_i = best1_i;
-            best1_err = err_345;
-            best1_i = i;
-        } else if (err_345 < best2_err && i != best1_i) {
-            best2_err = err_345;
-            best2_i = i;
+        uint64_t errs4[4]{0, 0, 0, 0};
+        simd_detail::eval_err345_x4_neon(px, py, pz, nx4, ny4, nz4, errs4);
+        for (int lane = 0; lane < 4; ++lane) {
+            simd_detail::consider_top2_err(
+                idx4[lane], errs4[lane], best1_i, best2_i, best1_err, best2_err
+            );
         }
     }
 
-    // Level 2: Refine around {best1_i, best2_i, i0} with offsets {-3..+3} and 60-bit visited mask
+    for (int i = (M / (4 * FACT_3)) * (4 * FACT_3); i < M; i += FACT_3) {
+        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
+        const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+        const uint64_t err = simd_detail::err345_scalar_u64(px, py, pz, node);
+        simd_detail::consider_top2_err(i, err, best1_i, best2_i, best1_err, best2_err);
+    }
+#else
+    for (int i = 0; i < M; i += FACT_3) {
+        const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
+        const SphereNodeQ15 node = zvd_c120_node_q15(sec);
+        const uint64_t err = simd_detail::err345_scalar_u64(px, py, pz, node);
+        simd_detail::consider_top2_err(i, err, best1_i, best2_i, best1_err, best2_err);
+    }
+#endif
+
+    // Level 2: Collect unique candidates around {best1_i, best2_i, i0} with offsets {-3..+3}
     constexpr int REFINEMENT_OFFSETS[7] = {-3, -2, -1, 0, 1, 2, 3};
     const int anchors[3] = {best1_i, best2_i, i0};
 
     uint64_t visited_mask = 0ULL;
-    int best_i = best1_i;
-    int64_t best_dot = (-9223372036854775807LL - 1);
+    int cand_indices[21]{};
+    int32_t cx[21]{};
+    int32_t cy[21]{};
+    int32_t cz[21]{};
+    int num_cands = 0;
 
     for (int a = 0; a < 3; ++a) {
         const int anchor = anchors[a];
@@ -277,15 +463,51 @@ inline uint8_t nearest_hemisphere_node(
             const uint8_t sec = static_cast<uint8_t>(base + static_cast<uint8_t>(cand));
             const SphereNodeQ15 node = zvd_c120_node_q15(sec);
 
-            const int64_t d = px14 * static_cast<int64_t>(node.x) +
-                              py14 * static_cast<int64_t>(node.y) +
-                              pz14 * static_cast<int64_t>(node.z);
-            if (d > best_dot) {
-                best_dot = d;
-                best_i = cand;
+            cand_indices[num_cands] = cand;
+            cx[num_cands] = static_cast<int32_t>(node.x);
+            cy[num_cands] = static_cast<int32_t>(node.y);
+            cz[num_cands] = static_cast<int32_t>(node.z);
+            ++num_cands;
+        }
+    }
+
+    int best_i = best1_i;
+    int64_t best_dot = (-9223372036854775807LL - 1);
+
+#if defined(__AVX2__)
+    int idx = 0;
+    for (; idx + 8 <= num_cands; idx += 8) {
+        int64_t dots8[8]{0, 0, 0, 0, 0, 0, 0, 0};
+        simd_detail::eval_dot_x8_avx2(
+            px14, py14, pz14, &cx[idx], &cy[idx], &cz[idx], dots8
+        );
+        for (int lane = 0; lane < 8; ++lane) {
+            if (dots8[lane] > best_dot) {
+                best_dot = dots8[lane];
+                best_i = cand_indices[idx + lane];
             }
         }
     }
+    for (; idx < num_cands; ++idx) {
+        const int64_t d = px14 * static_cast<int64_t>(cx[idx]) +
+                          py14 * static_cast<int64_t>(cy[idx]) +
+                          pz14 * static_cast<int64_t>(cz[idx]);
+        if (d > best_dot) {
+            best_dot = d;
+            best_i = cand_indices[idx];
+        }
+    }
+#else
+    for (int idx = 0; idx < num_cands; ++idx) {
+        const int64_t d = px14 * static_cast<int64_t>(cx[idx]) +
+                          py14 * static_cast<int64_t>(cy[idx]) +
+                          pz14 * static_cast<int64_t>(cz[idx]);
+        if (d > best_dot) {
+            best_dot = d;
+            best_i = cand_indices[idx];
+        }
+    }
+#endif
 
     return static_cast<uint8_t>(base + static_cast<uint8_t>(best_i));
 }
