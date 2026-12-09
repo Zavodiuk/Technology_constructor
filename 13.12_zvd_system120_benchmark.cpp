@@ -1802,7 +1802,8 @@ int main() {
     const auto comp_rows = zvd::sys120::benchmark_compression_vs_industry(corpora);
     const auto router_rep = zvd::sys120::benchmark_geodesic_lsh_vs_hash();
     const auto wave_rep = zvd::sys120::benchmark_wave64_aont(passport);
-    const auto synergy_rows = zvd::sys120::benchmark_industry_synergy(corpora);
+    const auto synergy_rows = benchmark_industry_synergy(corpora);
+
 
     zvd::sys120::print_markdown_report(
         std::cout,
