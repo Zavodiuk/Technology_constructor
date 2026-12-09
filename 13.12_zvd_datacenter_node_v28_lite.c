@@ -40,6 +40,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #ifdef __cplusplus
 #include <atomic>
