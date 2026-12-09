@@ -1,0 +1,24 @@
+name: ZVD-120D SIMD AVX2 Vectorization Lab (13.12)
+
+on:
+  push:
+    paths:
+      - 13.12_zvd_simd_bench.cpp
+      - .github/workflows/13_12_simd_bench.yml
+  workflow_dispatch:
+
+jobs:
+  simd-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build SIMD benchmark with AVX2 (-march=x86-64-v3)
+        run: >
+          g++ -std=c++20 -O3 -march=x86-64-v3 -Wall -Wextra -Werror -pedantic
+          13.12_zvd_simd_bench.cpp -o zvd_simd_bench
+
+      - name: Run SIMD benchmark and publish summary
+        run: ./zvd_simd_bench | tee simd_report.md && cat simd_report.md >> "$GITHUB_STEP_SUMMARY"
+        
