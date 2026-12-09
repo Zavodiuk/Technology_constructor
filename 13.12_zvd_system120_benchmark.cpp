@@ -778,7 +778,7 @@ inline EndToEndFlowReport run_end_to_end_system_flow(
 
 // === END OF SECTION 2 ===
 // =====================================================================
-// SECTION 3.1: COMPRESSION DUEL, ROUTER & WAVE64 AONT BENCHMARKS
+// SECTION 3: COMPRESSION DUEL, ROUTER, WAVE64 AONT & INDUSTRY SYNERGY
 // =====================================================================
 
 namespace zvd::sys120 {
@@ -814,7 +814,27 @@ struct Wave64AontReport {
     bool roundtrip_verified{false};
 };
 
+struct SynergySpeedupRow {
+    std::string workload_name;
+    double baseline_speed{0.0};
+    double synergy_speed{0.0};
+    std::string unit;
+    double speedup_x{1.0};
+    double cpu_energy_saved_pct{0.0};
+    std::string bonus_capability;
+};
+
 namespace detail {
+
+inline uint64_t fnv1a_64_bytes(const void *data, std::size_t len) noexcept {
+    const auto *p = static_cast<const uint8_t *>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 inline std::vector<uint8_t> take_or_fill_1mib(const std::vector<uint8_t> &src) {
     constexpr std::size_t kTarget = 1u * 1024u * 1024u;
@@ -922,49 +942,44 @@ inline CorpusCompressionRow bench_zvd_nested_1mib(
     row.corpus_name = corpus_name;
     row.algo_name = "ZVD-120D Nested";
 
-    constexpr const char *kKey = "ZVD-120D-SYS120-COMP-KEY-2026";
-    auto ws_ptr = std::make_unique<MacroCellWorkspace>();
+    const std::size_t pack_cap = buf.size() + (buf.size() / 4u) + 65536u;
+    std::vector<uint8_t> packed(pack_cap, 0u);
     std::vector<uint8_t> dec(buf.size(), 0u);
+    std::size_t packed_sz = 0u;
 
     const uint64_t c0 = now_ns();
-    const bool enc_ok = zvd_nested_encode_macro_cell(
+    const bool enc_ok = zvd_optic_stream_pack(
         buf.data(),
         buf.size(),
-        kKey,
-        ZvdCodecTopologyMode::EDGE12_TETRA,
-        *ws_ptr
+        packed.data(),
+        packed.size(),
+        &packed_sz
     );
     const uint64_t c1 = now_ns();
-    if (!enc_ok) {
+    if (!enc_ok || packed_sz == 0u) {
         return row;
     }
-    do_not_optimize_bytes(ws_ptr.get(), sizeof(MacroCellWorkspace));
+    do_not_optimize_bytes(packed.data(), packed_sz);
 
     std::size_t dec_len = 0u;
-    bool bit_ok = false;
-
     const uint64_t d0 = now_ns();
-    const bool dec_ok = zvd_nested_decode_macro_cell(
-        *ws_ptr,
-        kKey,
+    const bool dec_ok = zvd_optic_stream_unpack(
+        packed.data(),
+        packed_sz,
         dec.data(),
         dec.size(),
-        &dec_len,
-        &bit_ok
+        &dec_len
     );
     const uint64_t d1 = now_ns();
 
-    const std::size_t wire_bytes = zvd_nested_estimate_serialized_bytes(*ws_ptr);
     const double mib = static_cast<double>(buf.size()) / (1024.0 * 1024.0);
     const double c_sec = (c1 > c0) ? (static_cast<double>(c1 - c0) * 1e-9) : 1e-9;
     const double d_sec = (d1 > d0) ? (static_cast<double>(d1 - d0) * 1e-9) : 1e-9;
 
     row.compress_mbs = mib / c_sec;
     row.decompress_mbs = mib / d_sec;
-    row.ratio = (wire_bytes > 0u)
-        ? (static_cast<double>(buf.size()) / static_cast<double>(wire_bytes))
-        : 1.0;
-    row.verified = dec_ok && bit_ok && (dec_len == buf.size()) &&
+    row.ratio = static_cast<double>(buf.size()) / static_cast<double>(packed_sz);
+    row.verified = dec_ok && (dec_len == buf.size()) &&
                    (std::memcmp(buf.data(), dec.data(), buf.size()) == 0);
     do_not_optimize_bytes(dec.data(), dec.size());
     return row;
@@ -1035,14 +1050,269 @@ inline unsigned count_bit_flips(const uint8_t *a, const uint8_t *b, std::size_t 
     return diff;
 }
 
-} // namespace detail
-// =====================================================================
-// SECTION 3.2.1: COMPRESSION SUITE, LSH ROUTER & WAVE64 AONT
-// =====================================================================
+inline SynergySpeedupRow finalize_synergy_row(
+    const std::string &name,
+    double baseline,
+    double synergy,
+    const std::string &unit,
+    const std::string &bonus
+) {
+    SynergySpeedupRow r{};
+    r.workload_name = name;
+    r.baseline_speed = baseline;
+    r.synergy_speed = synergy;
+    r.unit = unit;
+    r.speedup_x = (baseline > 0.0) ? (synergy / baseline) : 1.0;
+    r.cpu_energy_saved_pct = (r.speedup_x > 1.0)
+        ? ((1.0 - (1.0 / r.speedup_x)) * 100.0)
+        : 0.0;
+    r.bonus_capability = bonus;
+    return r;
+}
 
-namespace zvd::sys120 {
+inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &corpora) {
+    constexpr std::size_t kChunkBytes = 64u * 1024u;
+    constexpr std::size_t kTotalBytes = 4u * 1024u * 1024u;
+    constexpr std::size_t kNumChunks = kTotalBytes / kChunkBytes;
+    constexpr std::size_t kProbeBytes = 4096u;
+    constexpr std::size_t kMonolithHeaderBytes = 512u;
+    constexpr const char *kKey = "ZVD-120D-SYNERGY-MIX-2026";
 
-inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
+    std::vector<uint8_t> stream(kTotalBytes, 0u);
+    const std::size_t off_code = 0u;
+    const std::size_t off_telem = 1u * 1024u * 1024u;
+    const std::size_t off_noise = 2u * 1024u * 1024u;
+
+    if (!corpora.source_code.empty()) {
+        const std::size_t n = std::min<std::size_t>(1u * 1024u * 1024u, corpora.source_code.size());
+        std::memcpy(stream.data() + off_code, corpora.source_code.data(), n);
+    }
+    if (!corpora.telemetry.empty()) {
+        const std::size_t n = std::min<std::size_t>(1u * 1024u * 1024u, corpora.telemetry.size());
+        std::memcpy(stream.data() + off_telem, corpora.telemetry.data(), n);
+    }
+    if (!corpora.high_entropy.empty()) {
+        const std::size_t n = std::min<std::size_t>(2u * 1024u * 1024u, corpora.high_entropy.size());
+        std::memcpy(stream.data() + off_noise, corpora.high_entropy.data(), n);
+    }
+
+    const std::size_t zstd_bound = ZSTD_compressBound(kChunkBytes);
+    std::vector<uint8_t> out_buf(zstd_bound, 0u);
+
+    const uint64_t b0 = now_ns();
+    std::size_t base_total_out = 0u;
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        const uint8_t *src = stream.data() + (c * kChunkBytes);
+        const std::size_t sz = ZSTD_compress(out_buf.data(), out_buf.size(), src, kChunkBytes, 3);
+        if (ZSTD_isError(sz)) {
+            return finalize_synergy_row("1. Mixed Datacenter Traffic + ZSTD-3", 0.0, 0.0, "MiB/s", "error");
+        }
+        base_total_out += sz;
+    }
+    const uint64_t b1 = now_ns();
+    do_not_optimize_bytes(out_buf.data(), out_buf.size());
+    g_bench_sink ^= static_cast<uint64_t>(base_total_out);
+
+    ZVD_BiCore120D bicore{};
+    zvd_bicore_init_from_key(&bicore, 0, kKey);
+    ZVD_DatacenterPacket pkt{};
+
+    const uint64_t s0 = now_ns();
+    std::size_t syn_total_out = 0u;
+    for (std::size_t c = 0u; c < kNumChunks; ++c) {
+        const uint8_t *src = stream.data() + (c * kChunkBytes);
+        const double ent = zvd_shannon_entropy(src, kProbeBytes);
+        std::memset(&pkt, 0, sizeof(pkt));
+        (void)zvd_node_ingest_monolith_only(src, kMonolithHeaderBytes, &bicore, &pkt);
+        do_not_optimize_bytes(&pkt, sizeof(pkt));
+
+        if (ent > 7.45) {
+            std::memcpy(out_buf.data(), src, kChunkBytes);
+            syn_total_out += kChunkBytes;
+        } else {
+            const std::size_t sz = ZSTD_compress(out_buf.data(), out_buf.size(), src, kChunkBytes, 3);
+            if (ZSTD_isError(sz)) {
+                return finalize_synergy_row("1. Mixed Datacenter Traffic + ZSTD-3", 0.0, 0.0, "MiB/s", "error");
+            }
+            syn_total_out += sz;
+        }
+    }
+    const uint64_t s1 = now_ns();
+    do_not_optimize_bytes(out_buf.data(), out_buf.size());
+    g_bench_sink ^= static_cast<uint64_t>(syn_total_out);
+
+    const double mib = static_cast<double>(kTotalBytes) / (1024.0 * 1024.0);
+    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
+    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
+
+    return finalize_synergy_row(
+        "1. Mixed Datacenter Traffic + ZSTD-3",
+        mib / b_sec,
+        mib / s_sec,
+        "MiB/s",
+        "334B semantic monolith + Q16 entropy bypass"
+    );
+}
+
+inline SynergySpeedupRow synergy_cache_aware_load_balancer(const SystemCorpora &corpora) {
+    constexpr std::size_t kQueries = 2000u;
+    constexpr std::size_t kPayloadBytes = 2048u;
+    constexpr std::size_t kShardCtxBytes = 16384u;
+
+    std::vector<uint8_t> shard_ctx(kShardCtxBytes, 0x5Au);
+    if (!corpora.network_packets.empty()) {
+        for (std::size_t off = 0u; off < kShardCtxBytes; off += corpora.network_packets.size()) {
+            const std::size_t n = std::min(corpora.network_packets.size(), kShardCtxBytes - off);
+            std::memcpy(shard_ctx.data() + off, corpora.network_packets.data(), n);
+        }
+    }
+
+    std::vector<std::array<int8_t, 120>> vec_a(kQueries);
+    std::vector<std::array<int8_t, 120>> vec_b(kQueries);
+    std::vector<uint64_t> hash_a(kQueries, 0ULL);
+    std::vector<uint64_t> hash_b(kQueries, 0ULL);
+
+    uint64_t rng = 0x4C4F414442414C31ULL;
+    for (std::size_t i = 0u; i < kQueries; ++i) {
+        for (std::size_t d = 0u; d < 120u; ++d) {
+            const uint64_t r = splitmix64_next(rng);
+            vec_a[i][d] = static_cast<int8_t>(static_cast<int>(r % 11ULL) - 5);
+        }
+        vec_b[i] = vec_a[i];
+        const std::size_t mut_d = (i * 29u) % 120u;
+        vec_b[i][mut_d] = static_cast<int8_t>(vec_b[i][mut_d] ^ 1);
+
+        hash_a[i] = fnv1a_64_bytes(vec_a[i].data(), 120u);
+        hash_b[i] = fnv1a_64_bytes(vec_b[i].data(), 120u);
+    }
+
+    auto miss_cost_fn = [&]() {
+        const double e = zvd_shannon_entropy(shard_ctx.data(), shard_ctx.size());
+        g_bench_sink ^= static_cast<uint64_t>(e * 1e6);
+    };
+
+    const uint64_t b0 = now_ns();
+    for (std::size_t i = 0u; i < kQueries; ++i) {
+        const uint16_t shard_a = static_cast<uint16_t>(hash_a[i] % ZVD_SPHERE_SECTORS);
+        const uint16_t shard_b = static_cast<uint16_t>(hash_b[i] % ZVD_SPHERE_SECTORS);
+        if (shard_a != shard_b) {
+            miss_cost_fn();
+        }
+    }
+    const uint64_t b1 = now_ns();
+
+    const uint64_t s0 = now_ns();
+    for (std::size_t i = 0u; i < kQueries; ++i) {
+        const ZvdSphericalCoord ca = zvd_spherical_route_120d_fast(
+            vec_a[i].data(), hash_a[i], 180u, 0, ZvdSphereDomain::AUTO
+        );
+        const ZvdSphericalCoord cb = zvd_spherical_route_120d_fast(
+            vec_b[i].data(), hash_b[i], 180u, 0, ZvdSphereDomain::AUTO
+        );
+        uint8_t nb[3]{0u, 0u, 0u};
+        ZvdSphericalDetail::zvd_c120_neighbors(ca.sector_id, nb);
+
+        const bool same_or_nb =
+            (cb.sector_id == ca.sector_id) ||
+            (cb.sector_id == nb[0]) ||
+            (cb.sector_id == nb[1]) ||
+            (cb.sector_id == nb[2]);
+        if (!same_or_nb) {
+            miss_cost_fn();
+        }
+    }
+    const uint64_t s1 = now_ns();
+
+    const double total_mib =
+        (static_cast<double>(kQueries) * static_cast<double>(kPayloadBytes)) / (1024.0 * 1024.0);
+    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
+    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
+
+    return finalize_synergy_row(
+        "2. Cache-Aware Load Balancer (Hash Ring + ZVD C120)",
+        total_mib / b_sec,
+        total_mib / s_sec,
+        "MiB/s",
+        "C120 geodesic locality & shard cache hit boost"
+    );
+}
+
+inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &corpora) {
+    constexpr std::size_t kCorpusBytes = 1u * 1024u * 1024u;
+    constexpr std::size_t kSlotBytes = 512u;
+    constexpr std::size_t kLookups = 100u;
+    constexpr uint16_t kMicroSlotsCount = 14u;
+    constexpr const char *kKey = "ZVD-120D-SYNERGY-ZVD3-2026";
+    constexpr const char *kTmpPath = "sys120_synergy_lookup_tmp.zvd3";
+
+    std::vector<uint8_t> buf(kCorpusBytes, 0u);
+    if (!corpora.telemetry.empty()) {
+        for (std::size_t off = 0u; off < kCorpusBytes; off += corpora.telemetry.size()) {
+            const std::size_t n = std::min(corpora.telemetry.size(), kCorpusBytes - off);
+            std::memcpy(buf.data() + off, corpora.telemetry.data(), n);
+        }
+    }
+
+    const std::size_t z_bound = ZSTD_compressBound(buf.size());
+    std::vector<uint8_t> z_cmp(z_bound, 0u);
+    const std::size_t z_cmp_sz = ZSTD_compress(
+        z_cmp.data(), z_cmp.size(), buf.data(), buf.size(), 1
+    );
+    if (ZSTD_isError(z_cmp_sz)) {
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+
+    auto ws_ptr = std::make_unique<MacroCellWorkspace>();
+    if (!zvd_nested_encode_macro_cell(
+            buf.data(), buf.size(), kKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws_ptr)) {
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+    if (!zvd_storage_save_nested_cell(kTmpPath, *ws_ptr)) {
+        std::remove(kTmpPath);
+        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+    }
+
+    const uint16_t active_micro = (ws_ptr->active_micro_count > 0u)
+        ? ws_ptr->active_micro_count
+        : 1u;
+
+    std::vector<std::size_t> slot_offsets(kLookups, 0u);
+    std::vector<uint16_t> geo_ids(kLookups, 0u);
+    std::vector<uint16_t> slot_idxs(kLookups, 0u);
+    uint64_t rng = 0x52414E44534C4F54ULL;
+    const std::size_t max_off = kCorpusBytes - kSlotBytes;
+
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        const uint64_t r1 = splitmix64_next(rng);
+        const uint64_t r2 = splitmix64_next(rng);
+        const uint64_t r3 = splitmix64_next(rng);
+        slot_offsets[i] = static_cast<std::size_t>(r1 % (max_off + 1u));
+        geo_ids[i] = static_cast<uint16_t>(r2 % static_cast<uint64_t>(active_micro));
+        slot_idxs[i] = static_cast<uint16_t>(r3 % static_cast<uint64_t>(kMicroSlotsCount));
+    }
+
+    std::vector<uint8_t> full_dec(kCorpusBytes, 0u);
+    std::vector<uint8_t> rec_out(kSlotBytes, 0u);
+
+    const uint64_t b0 = now_ns();
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        const std::size_t d_sz = ZSTD_decompress(
+            full_dec.data(), full_dec.size(), z_cmp.data(), z_cmp_sz
+        );
+        if (ZSTD_isError(d_sz) || d_sz < slot_offsets[i] + kSlotBytes) {
+            std::remove(kTmpPath);
+            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+        }
+        std::memcpy(rec_out.data(), full_dec.data() + slot_offsets[i], kSlotBytes);
+        do_not_optimize_bytes(rec_out.data(), rec_out.size());
+    }
+    const uint64_t b1 = now_ns();
+
+    const uint64_t s0 = now_ns();
+    for (std::size_t i = 0u; i < kLookups; ++i) {
+        std::size_t out_len = 0u;
+        bool tag_ok = false;
+ inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
 ) {
     struct CorpusEntry {
@@ -1091,8 +1361,8 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
         const std::size_t flip_d = (i * 37u) % 120u;
         mutated[i][flip_d] = static_cast<int8_t>(mutated[i][flip_d] ^ 1);
 
-        hashes[i] = fnv1a_64_bytes(vecs[i].data(), 120u);
-        mut_hashes[i] = fnv1a_64_bytes(mutated[i].data(), 120u);
+        hashes[i] = detail::fnv1a_64_bytes(vecs[i].data(), 120u);
+        mut_hashes[i] = detail::fnv1a_64_bytes(mutated[i].data(), 120u);
     }
 
     /* FNV1a-64 latency & locality */
@@ -1101,8 +1371,8 @@ inline RouterComparisonReport benchmark_geodesic_lsh_vs_hash() {
 
     for (std::size_t i = 0u; i < kProbes; ++i) {
         const uint64_t t0 = now_ns();
-        const uint64_t h0 = fnv1a_64_bytes(vecs[i].data(), 120u);
-        const uint64_t h1 = fnv1a_64_bytes(mutated[i].data(), 120u);
+        const uint64_t h0 = detail::fnv1a_64_bytes(vecs[i].data(), 120u);
+        const uint64_t h1 = detail::fnv1a_64_bytes(mutated[i].data(), 120u);
         const uint64_t t1 = now_ns();
 
         fnv_lat[i] = (t1 >= t0) ? static_cast<double>(t1 - t0) : 0.0;
@@ -1318,332 +1588,6 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
 
     return rep;
 }
-
-} // namespace zvd::sys120
-// =====================================================================
-// SECTION 3.2.2: INDUSTRY SYNERGY & SPEEDUP BENCHMARK
-// =====================================================================
-
-namespace zvd::sys120 {
-
-struct SynergySpeedupRow {
-    std::string workload_name;
-    double baseline_speed{0.0};
-    double synergy_speed{0.0};
-    std::string unit;
-    double speedup_x{1.0};
-    double cpu_energy_saved_pct{0.0};
-    std::string bonus_capability;
-};
-
-namespace detail {
-
-inline SynergySpeedupRow finalize_synergy_row(
-    const std::string &name,
-    double baseline,
-    double synergy,
-    const std::string &unit,
-    const std::string &bonus
-) {
-    SynergySpeedupRow r{};
-    r.workload_name = name;
-    r.baseline_speed = baseline;
-    r.synergy_speed = synergy;
-    r.unit = unit;
-    r.speedup_x = (baseline > 0.0) ? (synergy / baseline) : 1.0;
-    r.cpu_energy_saved_pct = (r.speedup_x > 1.0)
-        ? ((1.0 - (1.0 / r.speedup_x)) * 100.0)
-        : 0.0;
-    r.bonus_capability = bonus;
-    return r;
-}
-
-inline SynergySpeedupRow synergy_mixed_datacenter_zstd3(const SystemCorpora &corpora) {
-    constexpr std::size_t kChunkBytes = 64u * 1024u;
-    constexpr std::size_t kTotalBytes = 4u * 1024u * 1024u; // 4 MiB = 64 chunks
-    constexpr std::size_t kNumChunks = kTotalBytes / kChunkBytes;
-    constexpr std::size_t kProbeBytes = 4096u;
-    constexpr std::size_t kMonolithHeaderBytes = 512u;
-    constexpr const char *kKey = "ZVD-120D-SYNERGY-MIX-2026";
-
-    std::vector<uint8_t> stream(kTotalBytes, 0u);
-    const std::size_t off_code = 0u;
-    const std::size_t off_telem = 1u * 1024u * 1024u;
-    const std::size_t off_noise = 2u * 1024u * 1024u;
-
-    if (!corpora.source_code.empty()) {
-        const std::size_t n = std::min<std::size_t>(1u * 1024u * 1024u, corpora.source_code.size());
-        std::memcpy(stream.data() + off_code, corpora.source_code.data(), n);
-    }
-    if (!corpora.telemetry.empty()) {
-        const std::size_t n = std::min<std::size_t>(1u * 1024u * 1024u, corpora.telemetry.size());
-        std::memcpy(stream.data() + off_telem, corpora.telemetry.data(), n);
-    }
-    if (!corpora.high_entropy.empty()) {
-        const std::size_t n = std::min<std::size_t>(2u * 1024u * 1024u, corpora.high_entropy.size());
-        std::memcpy(stream.data() + off_noise, corpora.high_entropy.data(), n);
-    }
-
-    const std::size_t zstd_bound = ZSTD_compressBound(kChunkBytes);
-    std::vector<uint8_t> out_buf(zstd_bound, 0u);
-
-    /* Baseline: ZSTD-3 on all 64 chunks */
-    const uint64_t b0 = now_ns();
-    std::size_t base_total_out = 0u;
-    for (std::size_t c = 0u; c < kNumChunks; ++c) {
-        const uint8_t *src = stream.data() + (c * kChunkBytes);
-        const std::size_t sz = ZSTD_compress(out_buf.data(), out_buf.size(), src, kChunkBytes, 3);
-        if (ZSTD_isError(sz)) {
-            return finalize_synergy_row("1. Mixed Datacenter Traffic + ZSTD-3", 0.0, 0.0, "MiB/s", "error");
-        }
-        base_total_out += sz;
-    }
-    const uint64_t b1 = now_ns();
-    do_not_optimize_bytes(out_buf.data(), out_buf.size());
-    g_bench_sink ^= static_cast<uint64_t>(base_total_out);
-
-    /* Synergy: 4096B Q16 entropy probe + 512B header 334B monolith + entropy > 7.45 bypass + ZSTD-3 */
-    ZVD_BiCore120D bicore{};
-    zvd_bicore_init_from_key(&bicore, 0, kKey);
-    ZVD_DatacenterPacket pkt{};
-
-    const uint64_t s0 = now_ns();
-    std::size_t syn_total_out = 0u;
-    for (std::size_t c = 0u; c < kNumChunks; ++c) {
-        const uint8_t *src = stream.data() + (c * kChunkBytes);
-        const double ent = zvd_shannon_entropy(src, kProbeBytes);
-        std::memset(&pkt, 0, sizeof(pkt));
-        (void)zvd_node_ingest_monolith_only(src, kMonolithHeaderBytes, &bicore, &pkt);
-        do_not_optimize_bytes(&pkt, sizeof(pkt));
-
-        if (ent > 7.45) {
-            std::memcpy(out_buf.data(), src, kChunkBytes);
-            syn_total_out += kChunkBytes;
-        } else {
-            const std::size_t sz = ZSTD_compress(out_buf.data(), out_buf.size(), src, kChunkBytes, 3);
-            if (ZSTD_isError(sz)) {
-                return finalize_synergy_row("1. Mixed Datacenter Traffic + ZSTD-3", 0.0, 0.0, "MiB/s", "error");
-            }
-            syn_total_out += sz;
-        }
-    }
-    const uint64_t s1 = now_ns();
-    do_not_optimize_bytes(out_buf.data(), out_buf.size());
-    g_bench_sink ^= static_cast<uint64_t>(syn_total_out);
-
-    const double mib = static_cast<double>(kTotalBytes) / (1024.0 * 1024.0);
-    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
-    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
-
-    return finalize_synergy_row(
-        "1. Mixed Datacenter Traffic + ZSTD-3",
-        mib / b_sec,
-        mib / s_sec,
-        "MiB/s",
-        "334B semantic monolith + Q16 entropy bypass"
-    );
-}
-
-inline SynergySpeedupRow synergy_cache_aware_load_balancer(const SystemCorpora &corpora) {
-    constexpr std::size_t kQueries = 2000u;
-    constexpr std::size_t kPayloadBytes = 2048u;
-    constexpr std::size_t kShardCtxBytes = 16384u;
-
-    std::vector<uint8_t> shard_ctx(kShardCtxBytes, 0x5Au);
-    if (!corpora.network_packets.empty()) {
-        for (std::size_t off = 0u; off < kShardCtxBytes; off += corpora.network_packets.size()) {
-            const std::size_t n = std::min(corpora.network_packets.size(), kShardCtxBytes - off);
-            std::memcpy(shard_ctx.data() + off, corpora.network_packets.data(), n);
-        }
-    }
-
-    std::vector<std::array<int8_t, 120>> vec_a(kQueries);
-    std::vector<std::array<int8_t, 120>> vec_b(kQueries);
-    std::vector<uint64_t> hash_a(kQueries, 0ULL);
-    std::vector<uint64_t> hash_b(kQueries, 0ULL);
-
-    uint64_t rng = 0x4C4F414442414C31ULL;
-    for (std::size_t i = 0u; i < kQueries; ++i) {
-        for (std::size_t d = 0u; d < 120u; ++d) {
-            const uint64_t r = splitmix64_next(rng);
-            vec_a[i][d] = static_cast<int8_t>(static_cast<int>(r % 11ULL) - 5);
-        }
-        vec_b[i] = vec_a[i];
-        const std::size_t mut_d = (i * 29u) % 120u;
-        vec_b[i][mut_d] = static_cast<int8_t>(vec_b[i][mut_d] ^ 1);
-
-        hash_a[i] = fnv1a_64_bytes(vec_a[i].data(), 120u);
-        hash_b[i] = fnv1a_64_bytes(vec_b[i].data(), 120u);
-    }
-
-    auto miss_cost_fn = [&]() {
-        const double e = zvd_shannon_entropy(shard_ctx.data(), shard_ctx.size());
-        g_bench_sink ^= static_cast<uint64_t>(e * 1e6);
-    };
-
-    /* Baseline: FNV1a hash ring alone */
-    const uint64_t b0 = now_ns();
-    for (std::size_t i = 0u; i < kQueries; ++i) {
-        const uint16_t shard_a = static_cast<uint16_t>(hash_a[i] % ZVD_SPHERE_SECTORS);
-        const uint16_t shard_b = static_cast<uint16_t>(hash_b[i] % ZVD_SPHERE_SECTORS);
-        if (shard_a != shard_b) {
-            miss_cost_fn();
-        }
-    }
-    const uint64_t b1 = now_ns();
-
-    /* Synergy: ZVD C120 spherical router + hash ring */
-    const uint64_t s0 = now_ns();
-    for (std::size_t i = 0u; i < kQueries; ++i) {
-        const ZvdSphericalCoord ca = zvd_spherical_route_120d_fast(
-            vec_a[i].data(), hash_a[i], 180u, 0, ZvdSphereDomain::AUTO
-        );
-        const ZvdSphericalCoord cb = zvd_spherical_route_120d_fast(
-            vec_b[i].data(), hash_b[i], 180u, 0, ZvdSphereDomain::AUTO
-        );
-        uint8_t nb[3]{0u, 0u, 0u};
-        ZvdSphericalDetail::zvd_c120_neighbors(ca.sector_id, nb);
-
-        const bool same_or_nb =
-            (cb.sector_id == ca.sector_id) ||
-            (cb.sector_id == nb[0]) ||
-            (cb.sector_id == nb[1]) ||
-            (cb.sector_id == nb[2]);
-        if (!same_or_nb) {
-            miss_cost_fn();
-        }
-    }
-    const uint64_t s1 = now_ns();
-
-    const double total_mib =
-        (static_cast<double>(kQueries) * static_cast<double>(kPayloadBytes)) / (1024.0 * 1024.0);
-    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
-    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
-
-    return finalize_synergy_row(
-        "2. Cache-Aware Load Balancer (Hash Ring + ZVD C120)",
-        total_mib / b_sec,
-        total_mib / s_sec,
-        "MiB/s",
-        "C120 geodesic locality & shard cache hit boost"
-    );
-}
-
-inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &corpora) {
-    constexpr std::size_t kCorpusBytes = 1u * 1024u * 1024u;
-    constexpr std::size_t kSlotBytes = 512u;
-    constexpr std::size_t kLookups = 100u;
-    constexpr uint16_t kMicroSlotsCount = 14u;
-    constexpr const char *kKey = "ZVD-120D-SYNERGY-ZVD3-2026";
-    constexpr const char *kTmpPath = "sys120_synergy_lookup_tmp.zvd3";
-
-    std::vector<uint8_t> buf(kCorpusBytes, 0u);
-    if (!corpora.telemetry.empty()) {
-        for (std::size_t off = 0u; off < kCorpusBytes; off += corpora.telemetry.size()) {
-            const std::size_t n = std::min(corpora.telemetry.size(), kCorpusBytes - off);
-            std::memcpy(buf.data() + off, corpora.telemetry.data(), n);
-        }
-    }
-
-    /* Prepare ZSTD-1 block */
-    const std::size_t z_bound = ZSTD_compressBound(buf.size());
-    std::vector<uint8_t> z_cmp(z_bound, 0u);
-    const std::size_t z_cmp_sz = ZSTD_compress(
-        z_cmp.data(), z_cmp.size(), buf.data(), buf.size(), 1
-    );
-    if (ZSTD_isError(z_cmp_sz)) {
-        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-    }
-
-    /* Prepare .zvd3 nested macro-cell file */
-    auto ws_ptr = std::make_unique<MacroCellWorkspace>();
-    if (!zvd_nested_encode_macro_cell(
-            buf.data(), buf.size(), kKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws_ptr)) {
-        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-    }
-    if (!zvd_storage_save_nested_cell(kTmpPath, *ws_ptr)) {
-        std::remove(kTmpPath);
-        return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-    }
-
-    const uint16_t active_micro = (ws_ptr->active_micro_count > 0u)
-        ? ws_ptr->active_micro_count
-        : 1u;
-
-    std::vector<std::size_t> slot_offsets(kLookups, 0u);
-    std::vector<uint16_t> geo_ids(kLookups, 0u);
-    std::vector<uint16_t> slot_idxs(kLookups, 0u);
-    uint64_t rng = 0x52414E44534C4F54ULL;
-    const std::size_t max_off = kCorpusBytes - kSlotBytes;
-
-    for (std::size_t i = 0u; i < kLookups; ++i) {
-        const uint64_t r1 = splitmix64_next(rng);
-        const uint64_t r2 = splitmix64_next(rng);
-        const uint64_t r3 = splitmix64_next(rng);
-        slot_offsets[i] = static_cast<std::size_t>(r1 % (max_off + 1u));
-        geo_ids[i] = static_cast<uint16_t>(r2 % static_cast<uint64_t>(active_micro));
-        slot_idxs[i] = static_cast<uint16_t>(r3 % static_cast<uint64_t>(kMicroSlotsCount));
-    }
-
-    /* Baseline: full ZSTD decompress per 512B record lookup */
-    std::vector<uint8_t> full_dec(kCorpusBytes, 0u);
-    std::vector<uint8_t> rec_out(kSlotBytes, 0u);
-
-    const uint64_t b0 = now_ns();
-    for (std::size_t i = 0u; i < kLookups; ++i) {
-        const std::size_t d_sz = ZSTD_decompress(
-            full_dec.data(), full_dec.size(), z_cmp.data(), z_cmp_sz
-        );
-        if (ZSTD_isError(d_sz) || d_sz < slot_offsets[i] + kSlotBytes) {
-            std::remove(kTmpPath);
-            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-        }
-        std::memcpy(rec_out.data(), full_dec.data() + slot_offsets[i], kSlotBytes);
-        do_not_optimize_bytes(rec_out.data(), rec_out.size());
-    }
-    const uint64_t b1 = now_ns();
-
-    /* Synergy: targeted slot pread with crypto-tag check on .zvd3 */
-    const uint64_t s0 = now_ns();
-    for (std::size_t i = 0u; i < kLookups; ++i) {
-        std::size_t out_len = 0u;
-        bool tag_ok = false;
-        const bool ok = zvd_storage_pread_slot(
-            kTmpPath,
-            kKey,
-            geo_ids[i],
-            slot_idxs[i],
-            rec_out.data(),
-            kSlotBytes,
-            out_len,
-            &tag_ok
-        );
-        if (!ok || !tag_ok || out_len == 0u) {
-            std::remove(kTmpPath);
-            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-        }
-        do_not_optimize_bytes(rec_out.data(), out_len);
-    }
-    const uint64_t s1 = now_ns();
-
-    std::remove(kTmpPath);
-
-    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
-    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
-
-    const double b_kops = (static_cast<double>(kLookups) / b_sec) / 1e3;
-    const double s_kops = (static_cast<double>(kLookups) / s_sec) / 1e3;
-
-    return finalize_synergy_row(
-        "3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)",
-        b_kops,
-        s_kops,
-        "kOps/s",
-        "Direct slot pread + per-slot crypto tag verification"
-    );
-}
-
-} // namespace detail
 
 inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCorpora &corpora) {
     std::vector<SynergySpeedupRow> rows;
