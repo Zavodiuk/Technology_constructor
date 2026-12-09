@@ -820,7 +820,7 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
 inline EntropyGateReport bench_q16_entropy_gate_high_entropy(const std::vector<uint8_t> &noise_1m) {
     constexpr std::size_t kBlockBytes = 65536u;
     constexpr std::size_t kNumBlocks = (1u * 1024u * 1024u) / kBlockBytes;
-    constexpr double kEntropyThreshold = 7.45;
+    constexpr double kEntropyThreshold = 3.40;
 
     EntropyGateReport rep{};
     const std::size_t z_bound = ZSTD_compressBound(kBlockBytes);
