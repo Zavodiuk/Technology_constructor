@@ -667,6 +667,41 @@ inline std::vector<uint8_t> make_1mib_pentary_stream() {
     return out;
 }
 
+inline bool should_use_tetra_plane_split(const uint8_t *block, std::size_t len) noexcept {
+    const std::size_t probe_len = (len < 256u) ? len : 256u;
+    if (probe_len < 5u) {
+        return false;
+    }
+
+    bool all_pentary = true;
+    for (std::size_t i = 0u; i < probe_len; ++i) {
+        const int v = static_cast<int>(static_cast<int8_t>(block[i]));
+        if (v < -2 || v > 2) {
+            all_pentary = false;
+            break;
+        }
+    }
+    if (all_pentary) {
+        return true;
+    }
+
+    std::size_t stride1_matches = 0u;
+    for (std::size_t i = 0u; i + 1u < probe_len; ++i) {
+        if (block[i] == block[i + 1u]) {
+            ++stride1_matches;
+        }
+    }
+
+    std::size_t stride4_matches = 0u;
+    for (std::size_t i = 0u; i + 4u < probe_len; ++i) {
+        if (block[i] == block[i + 4u]) {
+            ++stride4_matches;
+        }
+    }
+
+    return stride4_matches > stride1_matches;
+}
+
 inline PackingSynergyRow bench_preconditioned_zstd3(
     const std::string &corpus_name,
     const std::vector<uint8_t> &stream
@@ -700,7 +735,7 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
     }
     const uint64_t b1 = now_ns();
 
-    /* Synergy: Tetra-Plane Split + LGZ345 + ZSTD-3 */
+    /* Synergy: structural selector + Tetra-Plane Split + LGZ345 + ZSTD-3 */
     std::vector<uint8_t> split_buf(kBlockBytes, 0u);
     std::vector<uint8_t> lgz_buf(kBlockBytes + 1024u, 0u);
     std::vector<uint8_t> lgz_dec(kBlockBytes + 1024u, 0u);
@@ -712,7 +747,11 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
     for (std::size_t b = 0u; b < kNumBlocks && syn_ok; ++b) {
         const uint8_t *src = stream.data() + (b * kBlockBytes);
         std::memcpy(split_buf.data(), src, kBlockBytes);
-        ZvdNestedCodecDetail::tetra_plane_split_forward(split_buf.data(), kBlockBytes);
+
+        const bool used_split = should_use_tetra_plane_split(src, kBlockBytes);
+        if (used_split) {
+            ZvdNestedCodecDetail::tetra_plane_split_forward(split_buf.data(), kBlockBytes);
+        }
 
         std::size_t lgz_sz = 0u;
         const bool used_lgz = ZvdNestedCodecDetail::lgz345_encode_adaptive(
@@ -734,7 +773,7 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
             break;
         }
 
-        const uint8_t *split_out = z_dec.data();
+        const uint8_t *plane_out = z_dec.data();
         if (used_lgz) {
             std::size_t raw_lgz_sz = 0u;
             if (!ZvdNestedCodecDetail::lgz345_decode_stream(
@@ -743,11 +782,17 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
                 syn_ok = false;
                 break;
             }
-            split_out = lgz_dec.data();
+            plane_out = lgz_dec.data();
         }
-        std::memcpy(unsplit_buf.data(), split_out, kBlockBytes);
-        ZvdNestedCodecDetail::tetra_plane_split_inverse(unsplit_buf.data(), kBlockBytes);
-        if (std::memcmp(src, unsplit_buf.data(), kBlockBytes) != 0) {
+
+        const uint8_t *final_out = plane_out;
+        if (used_split) {
+            std::memcpy(unsplit_buf.data(), plane_out, kBlockBytes);
+            ZvdNestedCodecDetail::tetra_plane_split_inverse(unsplit_buf.data(), kBlockBytes);
+            final_out = unsplit_buf.data();
+        }
+
+        if (std::memcmp(src, final_out, kBlockBytes) != 0) {
             syn_ok = false;
             break;
         }
@@ -773,7 +818,7 @@ inline PackingSynergyRow bench_preconditioned_zstd3(
 }
 
 inline EntropyGateReport bench_q16_entropy_gate_high_entropy(const std::vector<uint8_t> &noise_1m) {
-    constexpr std::size_t kBlockBytes = 4096u;
+    constexpr std::size_t kBlockBytes = 65536u;
     constexpr std::size_t kNumBlocks = (1u * 1024u * 1024u) / kBlockBytes;
     constexpr double kEntropyThreshold = 7.45;
 
