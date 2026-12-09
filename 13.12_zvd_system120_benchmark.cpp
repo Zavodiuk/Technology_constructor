@@ -1352,42 +1352,6 @@ inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &
 }
 
 } // namespace detail
-        const bool ok = zvd_storage_pread_slot(
-            kTmpPath,
-            kKey,
-            geo_ids[i],
-            slot_idxs[i],
-            rec_out.data(),
-            kSlotBytes,
-            out_len,
-            &tag_ok
-        );
-        if (!ok || !tag_ok || out_len == 0u) {
-            std::remove(kTmpPath);
-            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
-        }
-        do_not_optimize_bytes(rec_out.data(), out_len);
-    }
-    const uint64_t s1 = now_ns();
-
-    std::remove(kTmpPath);
-
-    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
-    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
-
-    const double b_kops = (static_cast<double>(kLookups) / b_sec) / 1e3;
-    const double s_kops = (static_cast<double>(kLookups) / s_sec) / 1e3;
-
-    return finalize_synergy_row(
-        "3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)",
-        b_kops,
-        s_kops,
-        "kOps/s",
-        "Direct slot pread + per-slot crypto tag verification"
-    );
-}
-
-} // namespace detail
 
 namespace zvd::sys120 {
 
