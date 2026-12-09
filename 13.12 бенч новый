@@ -12,7 +12,341 @@
  *
  *  LICENSE:    Proprietary. All rights reserved.
  * ============================================================================
+// =====================================================================
+// SECTION 1: HEADERS, HOST PASSPORT, TIMERS & 4-CLASS CORPORA
+// =====================================================================
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include <lz4.h>
+#include <zstd.h>
+
+#ifndef ZVD_NO_MAIN
+#define ZVD_NO_MAIN 1
+#endif
+
+extern "C" {
+std::atomic<bool> g_zvd_global_shutdown{false};
+}
+
+#include "13.12_zvd_datacenter_node_v28_lite.c"
+#include "13.12_zvd_spherical_router_v32.hpp"
+#include "13.12_zvd_nested_storage_codec_v32.hpp"
+
+namespace zvd::sys120 {
+
+inline volatile uint64_t g_bench_sink = 0ULL;
+
+#ifndef ZVD_ENTROPY_BYPASS_THRESHOLD
+inline constexpr double ZVD_ENTROPY_BYPASS_THRESHOLD = 7.45;
+#endif
+
+inline constexpr std::size_t ZVD_CORPUS_BYTES = 1024ULL * 1024ULL;
+
+struct SystemHostPassport {
+    const char *os_name{"Unknown"};
+    unsigned int hw_threads{1u};
+    int omp_max_threads{1};
+};
+
+inline const char *detect_os_name() noexcept {
+#if defined(_WIN32) || defined(_WIN64)
+    return "Windows";
+#elif defined(__APPLE__) || defined(__MACH__)
+    return "macOS";
+#elif defined(__ANDROID__)
+    return "Android";
+#elif defined(__linux__)
+    return "Linux";
+#else
+    return "Unknown";
+#endif
+}
+
+inline SystemHostPassport detect_host_passport() noexcept {
+    SystemHostPassport p{};
+    p.os_name = detect_os_name();
+    const unsigned int hc = std::thread::hardware_concurrency();
+    p.hw_threads = (hc > 0u) ? hc : 1u;
+#ifdef _OPENMP
+    const int ot = omp_get_max_threads();
+    p.omp_max_threads = (ot > 0) ? ot : static_cast<int>(p.hw_threads);
+#else
+    p.omp_max_threads = 1;
+#endif
+    return p;
+}
+
+inline uint64_t now_ns() noexcept {
+    const auto tp = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(tp).count()
+    );
+}
+
+inline void do_not_optimize_bytes(const void *ptr, std::size_t len) noexcept {
+    const auto *bytes = static_cast<const uint8_t *>(ptr);
+    uint64_t acc = g_bench_sink;
+    if (bytes != nullptr && len > 0u) {
+        acc ^= static_cast<uint64_t>(bytes[0]);
+        acc ^= static_cast<uint64_t>(bytes[len >> 1]) << 8;
+        acc ^= static_cast<uint64_t>(bytes[len - 1u]) << 16;
+        acc ^= static_cast<uint64_t>(len) << 32;
+    }
+    g_bench_sink = acc;
+}
+
+struct LatencyStats {
+    double min_ns{0.0};
+    double p50_ns{0.0};
+    double p99_ns{0.0};
+    double avg_ns{0.0};
+};
+
+inline LatencyStats compute_latency_stats(std::vector<double> &samples_ns) {
+    LatencyStats stats{};
+    if (samples_ns.empty()) {
+        return stats;
+    }
+
+    std::sort(samples_ns.begin(), samples_ns.end());
+    const std::size_t n = samples_ns.size();
+
+    stats.min_ns = samples_ns.front();
+    const std::size_t idx_p50 = (n * 50u) / 100u;
+    const std::size_t raw_p99 = (n * 99u) / 100u;
+    const std::size_t idx_p99 = (raw_p99 < n) ? raw_p99 : (n - 1u);
+
+    stats.p50_ns = samples_ns[idx_p50];
+    stats.p99_ns = samples_ns[idx_p99];
+
+    const double sum = std::accumulate(samples_ns.begin(), samples_ns.end(), 0.0);
+    stats.avg_ns = sum / static_cast<double>(n);
+    return stats;
+}
+
+struct SystemCorpora {
+    std::vector<uint8_t> source_code;
+    std::vector<uint8_t> telemetry;
+    std::vector<uint8_t> network_packets;
+    std::vector<uint8_t> high_entropy;
+};
+
+namespace detail {
+
+inline uint64_t splitmix64_next(uint64_t &state) noexcept {
+    state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline std::vector<uint8_t> build_source_code_corpus(std::size_t target_bytes) {
+    static constexpr const char *kTypes[] = {
+        "uint64_t", "int32_t", "size_t", "double", "bool", "const char*"
+    };
+    static constexpr const char *kFuncs[] = {
+        "route_sector", "pack_monolith", "eval_harmonic", "verify_frame", "step_lattice"
+    };
+    static constexpr const char *kVars[] = {
+        "rack_id", "node_idx", "delta_q", "energy_acc", "seq_num", "flags"
+    };
+
+    std::vector<uint8_t> out;
+    out.reserve(target_bytes + 512u);
+    uint64_t rng = 0x1312C0DE20260001ULL;
+    uint64_t line_no = 1u;
+
+    while (out.size() < target_bytes) {
+        const uint64_t r = splitmix64_next(rng);
+        const char *ty = kTypes[(r >> 0) % 6u];
+        const char *fn = kFuncs[(r >> 8) % 5u];
+        const char *va = kVars[(r >> 16) % 6u];
+
+        std::ostringstream oss;
+        switch (r & 0x7ULL) {
+            case 0u:
+                oss << "/* node_" << line_no << " sector=" << ((r >> 24) & 0x7Fu)
+                    << " hash=0x" << std::hex << ((r >> 32) & 0xFFFFFFFFULL) << std::dec << " */\n";
+                break;
+            case 1u:
+                oss << "inline " << ty << " " << fn << "_" << (line_no & 0xFFu)
+                    << "(" << ty << " " << va << ") noexcept {\n";
+                break;
+            case 2u:
+                oss << "    " << ty << " " << va << "_" << line_no
+                    << " = static_cast<" << ty << ">((" << ((r >> 20) & 0x3FFFu)
+                    << "ULL + " << (line_no * 17u) << "ULL));\n";
+                break;
+            case 3u:
+                oss << "    if ((" << va << "_" << (line_no > 1u ? line_no - 1u : 1u)
+                    << " & 0xFFu) == " << ((r >> 28) & 0xFFu) << "u) { return 0; }\n";
+                break;
+            case 4u:
+                oss << "    for (size_t k_" << line_no << " = 0u; k_" << line_no
+                    << " < " << (16u + ((r >> 36) & 0x3Fu)) << "u; ++k_" << line_no << ") {}\n";
+                break;
+            case 5u:
+                oss << "    const uint64_t tag_" << line_no
+                    << " = (0xA5A50000ULL ^ " << (r & 0xFFFFULL) << "ULL) + " << line_no << "ULL;\n";
+                break;
+            case 6u:
+                oss << "}\n";
+                break;
+            default:
+                oss << "// telemetry_hook_" << line_no << ": q15_scale="
+                    << ((r >> 40) & 0x7FFFULL) << "\n";
+                break;
+        }
+
+        const std::string line = oss.str();
+        out.insert(out.end(), line.begin(), line.end());
+        ++line_no;
+    }
+
+    out.resize(target_bytes);
+    return out;
+}
+
+inline std::vector<uint8_t> build_telemetry_corpus(std::size_t target_bytes) {
+    constexpr std::size_t kRecBytes = 64u;
+    std::vector<uint8_t> out(target_bytes, 0u);
+    uint64_t rng = 0x54454C454D313200ULL;
+    uint64_t ts_ns = 1765274940000000000ULL;
+    uint64_t pkt_counter = 0ULL;
+
+    std::size_t offset = 0u;
+    uint16_t rec_idx = 0u;
+
+    while (offset < target_bytes) {
+        uint8_t rec[kRecBytes]{};
+        const uint64_t r0 = splitmix64_next(rng);
+        const uint64_t r1 = splitmix64_next(rng);
+
+        ts_ns += 500000ULL + ((r0 >> 44) * 1999ULL);
+        const uint16_t rack_id = static_cast<uint16_t>(100u + ((rec_idx + (r0 & 0x1Fu)) % 64u));
+        const uint16_t sensor_id = static_cast<uint16_t>(rec_idx % 128u);
+
+        const float temp_c = 19.5f + static_cast<float>((r0 >> 16) & 0x1FFu) * 0.05f
+                           + static_cast<float>((rec_idx % 17u)) * 0.12f;
+        const float voltage_v = 11.85f + static_cast<float>((r1 >> 16) & 0xFFu) * 0.002f;
+        pkt_counter += 1ULL + ((r1 >> 48) & 0x3FULL);
+
+        std::memcpy(rec + 0,  &ts_ns, sizeof(ts_ns));
+        std::memcpy(rec + 8,  &rack_id, sizeof(rack_id));
+        std::memcpy(rec + 10, &sensor_id, sizeof(sensor_id));
+        std::memcpy(rec + 12, &rec_idx, sizeof(rec_idx));
+        std::memcpy(rec + 14, &temp_c, sizeof(temp_c));
+        std::memcpy(rec + 18, &voltage_v, sizeof(voltage_v));
+        std::memcpy(rec + 22, &pkt_counter, sizeof(pkt_counter));
+
+        for (std::size_t b = 30u; b < kRecBytes; ++b) {
+            const uint64_t mix = splitmix64_next(rng);
+            rec[b] = static_cast<uint8_t>((mix >> ((b & 7u) * 8u)) ^ (rec_idx + b));
+        }
+
+        const std::size_t chunk = std::min(kRecBytes, target_bytes - offset);
+        std::memcpy(out.data() + offset, rec, chunk);
+        offset += chunk;
+        ++rec_idx;
+    }
+
+    return out;
+}
+
+inline std::vector<uint8_t> build_network_packets_corpus(std::size_t target_bytes) {
+    std::vector<uint8_t> out;
+    out.reserve(target_bytes + 2048u);
+    uint64_t rng = 0x4E4554504B543132ULL;
+    uint16_t seq = 1u;
+
+    while (out.size() < target_bytes) {
+        const uint64_t h = splitmix64_next(rng);
+        const bool is_tcp = ((h & 1ULL) == 0ULL);
+        const std::size_t hdr_len = is_tcp ? 20u : 8u;
+        const std::size_t pay_len = 32u + static_cast<std::size_t>((h >> 8) % 225u);
+
+        std::vector<uint8_t> pkt(hdr_len + pay_len, 0u);
+        pkt[0] = is_tcp ? 0x45u : 0x11u;
+        pkt[1] = static_cast<uint8_t>(h & 0xFFu);
+        pkt[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        pkt[3] = static_cast<uint8_t>(seq & 0xFFu);
+
+        for (std::size_t i = 4u; i < hdr_len; ++i) {
+            pkt[i] = static_cast<uint8_t>(((h >> ((i & 7u) * 8u)) + i * 13u + seq) & 0xFFu);
+        }
+
+        const uint8_t pattern_mode = static_cast<uint8_t>((h >> 24) & 0x3u);
+        for (std::size_t p = 0u; p < pay_len; ++p) {
+            const uint64_t pr = splitmix64_next(rng);
+            if (pattern_mode == 0u) {
+                pkt[hdr_len + p] = static_cast<uint8_t>((p * 11u + seq) & 0xFFu);
+            } else if (pattern_mode == 1u) {
+                pkt[hdr_len + p] = static_cast<uint8_t>((pr & 0xFFu) ^ ((p & 0xFu) == 0u ? 0x5Au : 0x00u));
+            } else {
+                pkt[hdr_len + p] = static_cast<uint8_t>(((pr >> ((p & 3u) * 8u)) + seq + p) & 0xFFu);
+            }
+        }
+
+        out.insert(out.end(), pkt.begin(), pkt.end());
+        ++seq;
+    }
+
+    out.resize(target_bytes);
+    return out;
+}
+
+inline std::vector<uint8_t> build_high_entropy_corpus(std::size_t target_bytes) {
+    std::vector<uint8_t> out(target_bytes, 0u);
+    uint64_t state = 0x9E3779B97F4A7C15ULL ^ 0x1312783912ULL;
+
+    std::size_t i = 0u;
+    while (i + 8u <= target_bytes) {
+        const uint64_t w = splitmix64_next(state);
+        std::memcpy(out.data() + i, &w, sizeof(w));
+        i += 8u;
+    }
+    if (i < target_bytes) {
+        const uint64_t w = splitmix64_next(state);
+        std::memcpy(out.data() + i, &w, target_bytes - i);
+    }
+    return out;
+}
+
+} // namespace detail
+
+inline SystemCorpora generate_system_corpora(std::size_t bytes_per_corpus = ZVD_CORPUS_BYTES) {
+    SystemCorpora corpora{};
+    corpora.source_code = detail::build_source_code_corpus(bytes_per_corpus);
+    corpora.telemetry = detail::build_telemetry_corpus(bytes_per_corpus);
+    corpora.network_packets = detail::build_network_packets_corpus(bytes_per_corpus);
+    corpora.high_entropy = detail::build_high_entropy_corpus(bytes_per_corpus);
+    return corpora;
+}
+
+} // namespace zvd::sys120
+
+// === END OF SECTION 1 ===
 // =====================================================================
 // SECTION 2: END-TO-END ZVD-120 SYSTEM FLOW WITH PACKING MULTIPLIER
 // =====================================================================
