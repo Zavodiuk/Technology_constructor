@@ -940,20 +940,22 @@ inline CorpusCompressionRow bench_zvd_nested_1mib(
 ) {
     CorpusCompressionRow row{};
     row.corpus_name = corpus_name;
-    row.algo_name = "ZVD-120D Nested";
+        row.algo_name = "ZVD-Huygens";
+    constexpr const char *kKey = "ZVD-120D-SYS120-OPTIC-2026";
 
-    const std::size_t pack_cap = buf.size() + (buf.size() / 4u) + 65536u;
+    const std::size_t pack_cap = buf.size() + 65536u;
     std::vector<uint8_t> packed(pack_cap, 0u);
     std::vector<uint8_t> dec(buf.size(), 0u);
     std::size_t packed_sz = 0u;
+    ZVD_Monolith334 root_mono{};
 
     const uint64_t c0 = now_ns();
     const bool enc_ok = zvd_optic_stream_pack(
-        buf.data(),
-        buf.size(),
-        packed.data(),
-        packed.size(),
-        &packed_sz
+        101u, 202u,
+        buf.data(), buf.size(),
+        kKey,
+        packed.data(), packed.size(),
+        &packed_sz, &root_mono
     );
     const uint64_t c1 = now_ns();
     if (!enc_ok || packed_sz == 0u) {
@@ -962,13 +964,14 @@ inline CorpusCompressionRow bench_zvd_nested_1mib(
     do_not_optimize_bytes(packed.data(), packed_sz);
 
     std::size_t dec_len = 0u;
+    bool bit_ok = false;
     const uint64_t d0 = now_ns();
     const bool dec_ok = zvd_optic_stream_unpack(
-        packed.data(),
-        packed_sz,
-        dec.data(),
-        dec.size(),
-        &dec_len
+        packed.data(), packed_sz,
+        101u, 202u,
+        kKey,
+        dec.data(), dec.size(),
+        &dec_len, &bit_ok
     );
     const uint64_t d1 = now_ns();
 
@@ -979,8 +982,9 @@ inline CorpusCompressionRow bench_zvd_nested_1mib(
     row.compress_mbs = mib / c_sec;
     row.decompress_mbs = mib / d_sec;
     row.ratio = static_cast<double>(buf.size()) / static_cast<double>(packed_sz);
-    row.verified = dec_ok && (dec_len == buf.size()) &&
+        row.verified = dec_ok && bit_ok && (dec_len == buf.size()) &&
                    (std::memcmp(buf.data(), dec.data(), buf.size()) == 0);
+    
     do_not_optimize_bytes(dec.data(), dec.size());
     return row;
 }
@@ -1308,10 +1312,91 @@ inline SynergySpeedupRow synergy_random_record_lookup_zvd3(const SystemCorpora &
     }
     const uint64_t b1 = now_ns();
 
-    const uint64_t s0 = now_ns();
+            const uint64_t s0 = now_ns();
     for (std::size_t i = 0u; i < kLookups; ++i) {
         std::size_t out_len = 0u;
         bool tag_ok = false;
+        const bool ok = zvd_storage_pread_slot(
+            kTmpPath,
+            kKey,
+            geo_ids[i],
+            slot_idxs[i],
+            rec_out.data(),
+            kSlotBytes,
+            out_len,
+            &tag_ok
+        );
+        if (!ok || !tag_ok || out_len == 0u) {
+            std::remove(kTmpPath);
+            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+        }
+        do_not_optimize_bytes(rec_out.data(), out_len);
+    }
+    const uint64_t s1 = now_ns();
+
+    std::remove(kTmpPath);
+
+    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
+    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
+
+    const double b_kops = (static_cast<double>(kLookups) / b_sec) / 1e3;
+    const double s_kops = (static_cast<double>(kLookups) / s_sec) / 1e3;
+
+    return finalize_synergy_row(
+        "3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)",
+        b_kops,
+        s_kops,
+        "kOps/s",
+        "Direct slot pread + per-slot crypto tag verification"
+    );
+}
+
+} // namespace detail
+        const bool ok = zvd_storage_pread_slot(
+            kTmpPath,
+            kKey,
+            geo_ids[i],
+            slot_idxs[i],
+            rec_out.data(),
+            kSlotBytes,
+            out_len,
+            &tag_ok
+        );
+        if (!ok || !tag_ok || out_len == 0u) {
+            std::remove(kTmpPath);
+            return finalize_synergy_row("3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)", 0.0, 0.0, "kOps/s", "error");
+        }
+        do_not_optimize_bytes(rec_out.data(), out_len);
+    }
+    const uint64_t s1 = now_ns();
+
+    std::remove(kTmpPath);
+
+    const double b_sec = (b1 > b0) ? (static_cast<double>(b1 - b0) * 1e-9) : 1e-9;
+    const double s_sec = (s1 > s0) ? (static_cast<double>(s1 - s0) * 1e-9) : 1e-9;
+
+    const double b_kops = (static_cast<double>(kLookups) / b_sec) / 1e3;
+    const double s_kops = (static_cast<double>(kLookups) / s_sec) / 1e3;
+
+    return finalize_synergy_row(
+        "3. Random Record Lookup in Compressed Storage (.zvd3 + LZ4)",
+        b_kops,
+        s_kops,
+        "kOps/s",
+        "Direct slot pread + per-slot crypto tag verification"
+    );
+}
+
+} // namespace detail
+
+inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCorpora &corpora) {
+    std::vector<SynergySpeedupRow> rows;
+    rows.reserve(3u);
+    rows.push_back(detail::synergy_mixed_datacenter_zstd3(corpora));
+    rows.push_back(detail::synergy_cache_aware_load_balancer(corpora));
+    rows.push_back(detail::synergy_random_record_lookup_zvd3(corpora));
+    return rows;
+}
  inline std::vector<CorpusCompressionRow> benchmark_compression_vs_industry(
     const SystemCorpora &corpora
 ) {
