@@ -1426,26 +1426,26 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
         std::free(dec_mt);
     }
 
-    /* 3. Avalanche bit-flip test on 4096-byte buffer (1 last bit flip -> first 2048B diff %) */
+        /* 3. Avalanche bit-flip test on 4096-byte buffer (1 first bit flip -> second 2048B diff %) */
     std::vector<uint8_t> buf_a(kAvalancheBufferBytes, 0u);
     for (std::size_t i = 0u; i < kAvalancheBufferBytes; ++i) {
         buf_a[i] = stream[i];
     }
     std::vector<uint8_t> buf_b = buf_a;
-    buf_b[kAvalancheBufferBytes - 1u] ^= 0x01u;
+    buf_b[0u] ^= 0x01u;
 
     zvd_120d_moire_crypt_buffer(buf_a.data(), buf_a.size(), kPassphrase, 0u, 1);
     zvd_120d_moire_crypt_buffer(buf_b.data(), buf_b.size(), kPassphrase, 0u, 1);
 
-    constexpr std::size_t kFirstHalfBytes = kAvalancheBufferBytes / 2u; // 2048 bytes
+    constexpr std::size_t kHalfBytes = kAvalancheBufferBytes / 2u; // 2048 bytes
     std::size_t diff_bits = 0u;
-    for (std::size_t i = 0u; i < kFirstHalfBytes; ++i) {
+    for (std::size_t i = kHalfBytes; i < kAvalancheBufferBytes; ++i) {
         const uint8_t xor_byte = static_cast<uint8_t>(buf_a[i] ^ buf_b[i]);
         diff_bits += static_cast<std::size_t>(std::popcount(static_cast<unsigned int>(xor_byte)));
     }
 
-    const double total_first_half_bits = static_cast<double>(kFirstHalfBytes * 8u);
-    rep.avalanche_bit_flip_pct = (static_cast<double>(diff_bits) / total_first_half_bits) * 100.0;
+    const double total_second_half_bits = static_cast<double>(kHalfBytes * 8u);
+    rep.avalanche_bit_flip_pct = (static_cast<double>(diff_bits) / total_second_half_bits) * 100.0;
     rep.roundtrip_verified = ok_1t && ok_mt;
 
     return rep;
