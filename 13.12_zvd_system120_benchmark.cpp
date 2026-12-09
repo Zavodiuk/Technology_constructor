@@ -1679,17 +1679,8 @@ inline Wave64AontReport benchmark_wave64_aont(const SystemHostPassport &passport
     rep.avalanche_bit_flip_pct = (static_cast<double>(flipped_bits) / total_bits) * 100.0;
 
     return rep;
-}
 
-inline std::vector<SynergySpeedupRow> benchmark_industry_synergy(const SystemCorpora &corpora) {
-    std::vector<SynergySpeedupRow> rows;
-    rows.reserve(3u);
-    rows.push_back(detail::synergy_mixed_datacenter_zstd3(corpora));
-    rows.push_back(detail::synergy_cache_aware_load_balancer(corpora));
-    rows.push_back(detail::synergy_random_record_lookup_zvd3(corpora));
-    return rows;
 }
-} // namespace zvd::sys120
 } // namespace zvd::sys120
 
 // === END OF SECTION 3 ===
