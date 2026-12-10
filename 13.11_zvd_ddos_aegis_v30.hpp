@@ -594,7 +594,7 @@ inline int zvd_aegis_evaluate_ctx(ZvdPipelineContext& ctx) noexcept {
         }
         ctx.routing_directive = "AEGIS_POW_CHAL";
         return -1;
-    } else if (tier == 1 && ctx.entropy > 6.0) {
+    } else if (tier == 1 && ctx.entropy > 3.10) {
         ctx.routing_directive = "AEGIS_FLOOD_DROP";
         return -1;
     }
@@ -688,15 +688,13 @@ inline bool zvd_aegis_verify_response(std::string_view prompt, std::string_view 
 
     return true;
 }
-
 // =========================================================================
 // 7. CARTRIDGE BUS REGISTRATION
 // =========================================================================
-
 #ifdef ZVD_REGISTER_CARTRIDGE_CTX
 ZVD_REGISTER_CARTRIDGE_CTX("ZVD-Aegis-DDoS-Shield-120D", ZvdModuleRole::FILTER, zvd_aegis_evaluate_ctx, zvd_aegis_verify_response);
 #elif defined(ZVD_REGISTER_CARTRIDGE)
 ZVD_REGISTER_CARTRIDGE("ZVD-Aegis-DDoS-Shield-120D", zvd_aegis_evaluate_legacy, zvd_aegis_verify_response);
 #endif
 
-#endif // ZVD_DDOS_AEGIS_V30_HPP
+#endif // ZVD_DDOS_AEGIS_V33_HPP
