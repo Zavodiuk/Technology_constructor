@@ -398,7 +398,7 @@ inline bool evaluate_echelon1_press(std::string_view payload, uint64_t& out_sig,
     uint32_t density_pct = (matches * 100u) / active_count;
 
     int base_cutoff = ZvdAegisDDoS::get_cached_cutoff_pct();
-    double entropy_limit = (payload.size() < 256u) ? 3.20 : 3.38;
+            double entropy_limit = (payload.size() < 256u) ? 3.30 : ZvdAegisDDoS::AEGIS_DEFAULT_ENTROPY_LIMIT;
 
     if (ctx.entropy > entropy_limit || ctx.gl_invariant < 0) {
         base_cutoff = std::min(base_cutoff, 8);
