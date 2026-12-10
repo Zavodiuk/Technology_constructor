@@ -107,11 +107,11 @@ inline BusEvalResult evaluate_perimeter_bus(std::string_view prompt, ZVD_BiCore1
     const ZvdSphericalCoord coord = zvd_spherical_route_packet(pkt, ZvdSphereDomain::AUTO);
     res.ctx.target_sector = coord.sector_id;
 
-        if (res.ctx.entropy > 3.38) {
-        res.ctx.routing_directive = "DATACENTER_Q16_VETO";
-        res.verdict = -1;
-        return res;
-    }
+                if (res.ctx.entropy > 3.45) {
+            res.ctx.routing_directive = "DATACENTER_Q16_VETO";
+            res.verdict = -1;
+            return res;
+                }
 
 #if defined(ZVD_HAS_COGNITIVE_THEATRE_1312)
     res.verdict = zvd_ai_module_evaluate_ctx(res.ctx);
