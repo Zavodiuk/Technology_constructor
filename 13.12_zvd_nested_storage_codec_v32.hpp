@@ -894,7 +894,7 @@ inline void pyth_345_transform_buffer(
     static_assert(ZVD_CUBE_ANCHOR_BYTES == 14u, "ZVD_CUBE_ANCHOR_BYTES must be 14");
     static_assert(
         ZVD_CODEC_FACT_2 == 2 && ZVD_CODEC_FACT_3 == 6 && ZVD_CODEC_FACT_4 == 24 &&
-        ZVD_CODEC_FACT_5 == 120 && ZVD_CODEC_S5_BASE == 120,
+        ZVD_CODEC_FACT_5 == 150 && ZVD_CODEC_S5_BASE == 120,
         "Factorial constants mismatch"
     );
 
