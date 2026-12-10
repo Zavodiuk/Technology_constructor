@@ -12,9 +12,7 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-extern "C" {
 #include "13.12_zvd_datacenter_node_v28_lite.c"
-}
 #pragma GCC diagnostic pop
 
 #include "13.12_zvd_spherical_router_v32.hpp"
