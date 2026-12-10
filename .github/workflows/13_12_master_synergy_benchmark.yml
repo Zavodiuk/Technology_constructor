@@ -4,10 +4,22 @@ on:
   push:
     paths:
       - '13.12_zvd_master_integration_suite_v30.cpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_ddos_aegis_v33.hpp'
+      - '13.12_zvd_cognitive_theatre_v33.hpp'
+      - '13.12_zvd_local_ai_proxy_v33.cpp'
       - '.github/workflows/13_12_master_synergy_benchmark.yml'
   pull_request:
     paths:
       - '13.12_zvd_master_integration_suite_v30.cpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_ddos_aegis_v33.hpp'
+      - '13.12_zvd_cognitive_theatre_v33.hpp'
+      - '13.12_zvd_local_ai_proxy_v33.cpp'
       - '.github/workflows/13_12_master_synergy_benchmark.yml'
   workflow_dispatch:
 
@@ -17,7 +29,7 @@ concurrency:
 
 jobs:
   master-13-12-audit:
-    name: ZVD-120D 13.12 Master Orchestrator & 3-Module Synergy Suite
+    name: ZVD-120D 13.12 Master Orchestrator & 7-Module Synergy Suite
     runs-on: ubuntu-latest
 
     steps:
@@ -41,10 +53,10 @@ jobs:
             -o /tmp/zvd_13_12_master/zvd_master_release -lm -lpthread
           ZVD_STORAGE_ROOT=/tmp/zvd_13_12_master/vault_rel \
             /tmp/zvd_13_12_master/zvd_master_release --selftest | tee /tmp/zvd_13_12_master/selftest.log
-          grep -q "13.12 Module Manifest (4/5 compiled in):" /tmp/zvd_13_12_master/selftest.log
-          grep -q "13.12 3-Module Synergy POST (Node -> Router C120 -> Codec .zvd3): VERIFIED" /tmp/zvd_13_12_master/selftest.log
+          grep -q "\[LOOP-5 PERIMETER\] OK:" /tmp/zvd_13_12_master/selftest.log
+          grep -q "\[LOOP-6 SYNERGY\] OK: 7-module chain BIT-PERFECT" /tmp/zvd_13_12_master/selftest.log
 
-      - name: Measure End-to-End 3-Module Synergy Throughput & Compression (1000 x 4 KB)
+      - name: Measure End-to-End 7-Module Synergy Throughput & Compression (1000 x 4 KB)
         run: |
           cat << 'EOF' > /tmp/zvd_13_12_master/synergy_bench.cpp
           #define main zvd_orchestrator_prod_main
@@ -52,6 +64,7 @@ jobs:
           #undef main
 
           #include <chrono>
+          #include <string_view>
 
           int main() {
               zvd_ensure_luts();
@@ -60,6 +73,12 @@ jobs:
 
               constexpr size_t PKT_BYTES = 4096u;
               constexpr size_t ITERS = 1000u;
+              constexpr std::string_view http_req =
+                  "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+                  "{\"cluster\":\"zvd-13-12\",\"mode\":\"7-module-synergy\"}";
+              constexpr std::string_view http_resp =
+                  "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}";
+
               const char tpl[] = "{\"cluster\":\"zvd-13-12\",\"sector\":77,\"petal5\":[2,-1,0,1,-2],\"payload\":\"SYNERGY\"}\n";
               std::vector<uint8_t> raw(PKT_BYTES);
               for (size_t i = 0; i < PKT_BYTES; ++i) {
@@ -74,25 +93,39 @@ jobs:
 
               // Warmup
               for (size_t w = 0; w < 32u; ++w) {
+                  auto in_dec = process_zvd_ingress_fast(http_req, 16u);
+                  if (in_dec.verdict < 0) return 1;
                   ZVD_DatacenterPacket pkt{};
                   (void)zvd_node_ingest_monolith_only(raw.data(), PKT_BYTES, &bicore, &pkt);
                   uint64_t h = zvd_fast_hash64(raw.data(), PKT_BYTES);
                   auto coord = zvd_spherical_route_monolith_active(pkt.monolith, h);
                   sector_acc += coord.sector_id;
                   (void)zvd_nested_encode_macro_cell(raw.data(), PKT_BYTES, "ZVD-13-12-SYNERGY-KEY", ZvdCodecTopologyMode::STELLA_8_VERT, ws);
+                  size_t out_len = 0u;
+                  bool bp = false;
+                  (void)zvd_nested_decode_macro_cell(ws, "ZVD-13-12-SYNERGY-KEY", rec.data(), rec.size(), &out_len, &bp);
+                  if (!verify_zvd_egress(http_req, http_resp)) return 1;
               }
 
               auto t0 = std::chrono::steady_clock::now();
               for (size_t it = 0; it < ITERS; ++it) {
+                  auto in_dec = process_zvd_ingress_fast(http_req, 16u);
+                  if (in_dec.verdict < 0 || in_dec.target_sector >= 120u) return 1;
+
                   ZVD_DatacenterPacket pkt{};
                   if (!zvd_node_ingest_monolith_only(raw.data(), PKT_BYTES, &bicore, &pkt)) return 1;
                   uint64_t h = zvd_fast_hash64(raw.data(), PKT_BYTES);
                   auto coord = zvd_spherical_route_monolith_active(pkt.monolith, h);
+                  if (coord.sector_id >= 120u) return 1;
                   sector_acc += coord.sector_id;
+
                   if (!zvd_nested_encode_macro_cell(raw.data(), PKT_BYTES, "ZVD-13-12-SYNERGY-KEY", ZvdCodecTopologyMode::STELLA_8_VERT, ws)) return 1;
                   size_t out_len = 0u;
                   bool bp = false;
                   if (!zvd_nested_decode_macro_cell(ws, "ZVD-13-12-SYNERGY-KEY", rec.data(), rec.size(), &out_len, &bp) || !bp || out_len != PKT_BYTES) return 1;
+
+                  if (!verify_zvd_egress(http_req, http_resp)) return 1;
+
                   total_raw += PKT_BYTES;
                   total_wire += ws.payload_used;
               }
