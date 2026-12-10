@@ -520,9 +520,9 @@ inline int evaluate_echelon2_tiers(std::string_view payload, uint64_t geom_sig) 
     }
 
     // Polymorphic botnet waves sharing template structure collapse here within 400 packets
-    if (hits > 400u) {
+    if (hits > 500u) {
         return 0; // DEFERRED_TIER_0 / Challenge required
-    } else if (hits > 180u) {
+    } else if (hits > 300u) {
         return 1;
     } else if (hits > 40u) {
         return 2;
