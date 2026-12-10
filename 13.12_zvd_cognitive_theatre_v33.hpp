@@ -149,7 +149,7 @@ inline uint64_t fast_hash64(std::string_view sv) noexcept {
 }
 
 inline uint32_t mod120_u32(uint32_t x) noexcept {
-    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 2863311531ULL) >> 38);
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 2290649225ULL) >> 38);
     uint32_t r = x - (q * 120u);
     if (r >= 120u) {
         r -= 120u;
