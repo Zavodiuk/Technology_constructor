@@ -326,7 +326,7 @@ inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
 }
 #endif
 // =====================================================================
-// 2. 1000-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B)
+// 2. 1024-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B, 16 CACHE LINES)
 // =====================================================================
 
 struct alignas(64) ZvdSupremeMonolith1000B {
@@ -342,6 +342,9 @@ struct alignas(64) ZvdSupremeMonolith1000B {
     uint16_t vertex_tension[60];
     uint8_t  vertex_phase_sync[60];
 
+    uint64_t total_cycles;
+    uint64_t resonance_hits;
+    uint64_t feedback_updates;
     uint8_t  padding[40];
 
     void init_default() noexcept {
@@ -355,6 +358,11 @@ struct alignas(64) ZvdSupremeMonolith1000B {
     void apply_feedback(size_t idx60, int32_t reward_delta_q10) noexcept {
         if (idx60 >= 60u) {
             return;
+        }
+
+        ++feedback_updates;
+        if (reward_delta_q10 > 0) {
+            ++resonance_hits;
         }
 
         const int32_t f_next = static_cast<int32_t>(face_weight[idx60]) + reward_delta_q10;
@@ -379,10 +387,11 @@ struct alignas(64) ZvdSupremeMonolith1000B {
     }
 };
 
-static_assert(sizeof(ZvdSupremeMonolith1000B) == 1000u,
-              "ZvdSupremeMonolith1000B must be exactly 1000 bytes");
+static_assert(sizeof(ZvdSupremeMonolith1000B) == 1024u,
+              "ZvdSupremeMonolith1000B must be exactly 1024 bytes (16 cache lines)");
 static_assert(alignof(ZvdSupremeMonolith1000B) == 64u,
               "ZvdSupremeMonolith1000B must be aligned to 64 bytes");
+
 // =====================================================================
 // 3. FEDERATED LOMONOSOV ATOMIC TREE (81 BRANCHES = 3^4)
 // =====================================================================
