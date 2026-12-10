@@ -1,6 +1,6 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D SOVEREIGN ECOSYSTEM — DDOS AEGIS SHIELD MODULE
- *              (13.11_zvd_ddos_aegis_v30.hpp - V3.4.0-SUPREME-C20)
+ *              (13.12_zvd_ddos_aegis_v33.hpp - V3.4.0-SUPREME-C20)
  *
  *  AUTHOR:     Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
  *  COPYRIGHT:  Copyright (c) 2026 Vladimir Zavodiuk. ALL RIGHTS RESERVED.
@@ -12,8 +12,8 @@
  * =============================================================================
  */
 
-#ifndef ZVD_DDOS_AEGIS_V30_HPP
-#define ZVD_DDOS_AEGIS_V30_HPP
+#ifndef ZVD_DDOS_AEGIS_V33_HPP
+#define ZVD_DDOS_AEGIS_V33_HPP
 
 #include <cmath>
 #include <cstdint>
@@ -184,8 +184,6 @@ namespace ZvdAegisDDoS {
     }
 
 } // namespace ZvdAegisDDoS
-
-
 // =========================================================================
 // 1. PRELIMINARY PARSER & DFA INJECTION FILTER (Zero-Alloc)
 // =========================================================================
