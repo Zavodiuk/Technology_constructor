@@ -64,6 +64,7 @@ jobs:
           #undef main
 
           #include <chrono>
+          #include <cstdio>
           #include <string_view>
 
           int main() {
@@ -73,9 +74,6 @@ jobs:
 
               constexpr size_t PKT_BYTES = 4096u;
               constexpr size_t ITERS = 1000u;
-              constexpr std::string_view http_req =
-                  "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-                  "{\"cluster\":\"zvd-13-12\",\"mode\":\"7-module-synergy\"}";
               constexpr std::string_view http_resp =
                   "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}";
 
@@ -93,7 +91,12 @@ jobs:
 
               // Warmup
               for (size_t w = 0; w < 32u; ++w) {
-                  auto in_dec = process_zvd_ingress_fast(http_req, 16u);
+                  char req_buf[256];
+                  int rlen = std::snprintf(req_buf, sizeof(req_buf),
+                      "POST /v1/synergy/%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"id\":%zu,\"prompt\":\"Execute 7-module geodesic synergy\"}",
+                      w, w);
+                  std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
+                  auto in_dec = process_zvd_ingress_fast(req_view, 16u);
                   if (in_dec.verdict < 0) return 1;
                   ZVD_DatacenterPacket pkt{};
                   (void)zvd_node_ingest_monolith_only(raw.data(), PKT_BYTES, &bicore, &pkt);
@@ -104,12 +107,18 @@ jobs:
                   size_t out_len = 0u;
                   bool bp = false;
                   (void)zvd_nested_decode_macro_cell(ws, "ZVD-13-12-SYNERGY-KEY", rec.data(), rec.size(), &out_len, &bp);
-                  if (!verify_zvd_egress(http_req, http_resp)) return 1;
+                  if (!verify_zvd_egress(req_view, http_resp)) return 1;
               }
 
               auto t0 = std::chrono::steady_clock::now();
               for (size_t it = 0; it < ITERS; ++it) {
-                  auto in_dec = process_zvd_ingress_fast(http_req, 16u);
+                  char req_buf[256];
+                  int rlen = std::snprintf(req_buf, sizeof(req_buf),
+                      "POST /v1/synergy/%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"id\":%zu,\"prompt\":\"Execute 7-module geodesic synergy\"}",
+                      it, it);
+                  std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
+
+                  auto in_dec = process_zvd_ingress_fast(req_view, 16u);
                   if (in_dec.verdict < 0 || in_dec.target_sector >= 120u) return 1;
 
                   ZVD_DatacenterPacket pkt{};
@@ -124,7 +133,7 @@ jobs:
                   bool bp = false;
                   if (!zvd_nested_decode_macro_cell(ws, "ZVD-13-12-SYNERGY-KEY", rec.data(), rec.size(), &out_len, &bp) || !bp || out_len != PKT_BYTES) return 1;
 
-                  if (!verify_zvd_egress(http_req, http_resp)) return 1;
+                  if (!verify_zvd_egress(req_view, http_resp)) return 1;
 
                   total_raw += PKT_BYTES;
                   total_wire += ws.payload_used;
