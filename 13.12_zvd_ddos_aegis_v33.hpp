@@ -134,13 +134,13 @@ namespace ZvdAegisDDoS {
     inline int get_cached_cutoff_pct() noexcept {
         static const int cutoff = []() {
             const char* env_cutoff = std::getenv("ZVD_DDOS_CUTOFF_PCT");
-            if (!env_cutoff || env_cutoff[0] == '\0') return 14;
+            if (!env_cutoff || env_cutoff[0] == '\0') return 22;
             errno = 0;
             char* endptr = nullptr;
             long parsed = std::strtol(env_cutoff, &endptr, 10);
             int val = (errno == 0 && endptr != env_cutoff && *endptr == '\0')
                 ? static_cast<int>(parsed)
-                : 14;
+                : 22;
             if (val < 5) val = 5;
             if (val > 25) val = 25;
             return val;
