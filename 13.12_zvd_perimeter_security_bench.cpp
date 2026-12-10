@@ -9,6 +9,9 @@
 
 #define ZVD_HAS_DATACENTER_CORE 1
 #define ZVD_NO_MAIN 1
+#include <atomic>
+#define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
+inline std::atomic<bool> g_zvd_global_shutdown{false};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
