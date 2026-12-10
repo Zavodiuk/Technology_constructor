@@ -63,6 +63,7 @@ namespace ZvdAegisDDoS {
     static_assert(AEGIS_SHARD_SIZE > 0 && (AEGIS_SHARD_SIZE & (AEGIS_SHARD_SIZE - 1)) == 0,
                   "AEGIS_SHARD_SIZE must be a non-zero power of two");
 
+    constexpr double AEGIS_DEFAULT_ENTROPY_LIMIT = 3.45;
     constexpr double AEGIS_DUAL_ASYMMETRY_LIMIT = 2.2;
     constexpr double AEGIS_RISK_INDEX_LIMIT = -1.8;
     constexpr int AEGIS_ELEVATED_THREAT_CUTOFF_PCT = 6;
