@@ -261,10 +261,15 @@ struct ScenarioRow {
 
         constexpr std::string_view kForgedVip = "ZVD-VIP:0000000000000000deadbeefcafebabe";
 
+                for (std::size_t w = 0u; w < 35u; ++w) {
+            (void)evaluate_perimeter_bus(valid_vip, bicore);
+        }
+
         std::size_t ok_cnt = 0u;
         std::size_t blk_cnt = 0u;
         const uint64_t t0 = now_ns();
         for (std::size_t i = 0u; i < kReqs; ++i) {
+
             const bool is_valid_sample = ((i & 1u) == 0u);
             const std::string_view sample = is_valid_sample ? std::string_view(valid_vip) : kForgedVip;
             const BusEvalResult r = evaluate_perimeter_bus(sample, bicore);
