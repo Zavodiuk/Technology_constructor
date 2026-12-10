@@ -142,7 +142,7 @@ struct ZvdQoSProfile {
 
 namespace zvd_proxy_detail {
 
-inline constexpr uint64_t ZVD_INV120_Q38 = 2863311531ULL;
+inline constexpr uint64_t ZVD_INV120_Q38 =2290649225ULL;
 
 inline uint32_t quantize_mult5_u32(uint32_t val) noexcept {
     const uint32_t q = (val * 205u) >> 10;
