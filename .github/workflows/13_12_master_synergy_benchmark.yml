@@ -93,8 +93,8 @@ jobs:
               for (size_t w = 0; w < 32u; ++w) {
                   char req_buf[256];
                   int rlen = std::snprintf(req_buf, sizeof(req_buf),
-                      "POST /v1/synergy/%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"id\":%zu,\"prompt\":\"Execute 7-module geodesic synergy\"}",
-                      w, w);
+                      "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"prompt\":\"Req-%zu-node-%zu-geodesic-synergy-pipeline\"}",
+                      w, (w * 7u) & 63u);
                   std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
                   auto in_dec = process_zvd_ingress_fast(req_view, 16u);
                   if (in_dec.verdict < 0) return 1;
@@ -114,8 +114,8 @@ jobs:
               for (size_t it = 0; it < ITERS; ++it) {
                   char req_buf[256];
                   int rlen = std::snprintf(req_buf, sizeof(req_buf),
-                      "POST /v1/synergy/%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"id\":%zu,\"prompt\":\"Execute 7-module geodesic synergy\"}",
-                      it, it);
+                      "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"prompt\":\"Req-%zu-node-%zu-geodesic-synergy-pipeline\"}",
+                      it, (it * 7u) & 63u);
                   std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
 
                   auto in_dec = process_zvd_ingress_fast(req_view, 16u);
