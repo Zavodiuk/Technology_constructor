@@ -75,7 +75,7 @@ inline bool zvd_is_shutdown_requested() noexcept {
 
 } // namespace zvd::suite30
 /* ---------------------------------------------------------------------
- * SECTION 1: CORE TRIAD 13.12
+ * SECTION 1: CORE TRIAD 13.12 & PERIMETER SYNERGY STACK
  * --------------------------------------------------------------------- */
 
 #if defined(__has_include)
@@ -105,6 +105,31 @@ inline bool zvd_is_shutdown_requested() noexcept {
 #define ZVD_HAS_NESTED_CODEC_V32 0
 #define ZVD_HAS_NESTED_CODEC_MODULE 0
 #endif
+
+#if __has_include("13.12_zvd_ddos_aegis_v33.hpp")
+#define ZVD_HAS_DDOS_AEGIS 1
+#else
+#define ZVD_HAS_DDOS_AEGIS 0
+#endif
+
+#if __has_include("13.12_zvd_cognitive_theatre_v33.hpp")
+#define ZVD_HAS_COGNITIVE_THEATRE 1
+#else
+#define ZVD_HAS_COGNITIVE_THEATRE 0
+#endif
+
+#if __has_include("13.12_zvd_local_ai_proxy_v33.cpp")
+#ifndef ZVD_PROXY_NO_MAIN
+#define ZVD_PROXY_NO_MAIN 1
+#endif
+#ifndef ZVD_GLOBAL_SHUTDOWN_DEFINED
+#define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
+#endif
+#include "13.12_zvd_local_ai_proxy_v33.cpp"
+#define ZVD_HAS_UNIVERSAL_GATEWAY 1
+#else
+#define ZVD_HAS_UNIVERSAL_GATEWAY 0
+#endif
 #else
 #define ZVD_HAS_DATACENTER_CORE 0
 #define ZVD_HAS_SPHERICAL_ROUTER 0
@@ -112,6 +137,9 @@ inline bool zvd_is_shutdown_requested() noexcept {
 #define ZVD_HAS_NESTED_STORAGE_CODEC 0
 #define ZVD_HAS_NESTED_CODEC_V32 0
 #define ZVD_HAS_NESTED_CODEC_MODULE 0
+#define ZVD_HAS_DDOS_AEGIS 0
+#define ZVD_HAS_COGNITIVE_THEATRE 0
+#define ZVD_HAS_UNIVERSAL_GATEWAY 0
 #endif
 
 #if ZVD_HAS_DATACENTER_CORE
