@@ -40,33 +40,39 @@
 #endif
 
 // =====================================================================
-// 0. RUNTIME CONFIG & ENTROPY GUARD HELPERS
+// 0. CONFIGURATION & Q16 ENTROPY CALIBRATION
 // =====================================================================
 
 namespace ZvdTheatreConfig {
 
-inline constexpr double DEFAULT_ENTROPY_LIMIT = 3.35;
-inline constexpr double MIN_ENTROPY_LIMIT = 2.00;
-inline constexpr double MAX_ENTROPY_LIMIT = 3.61;
+inline constexpr double DEFAULT_ENTROPY_LIMIT = 3.45;
+inline constexpr double MIN_ENTROPY_LIMIT     = 2.00;
+inline constexpr double MAX_ENTROPY_LIMIT     = 3.61;
+
+inline double parse_entropy_env() noexcept {
+    const char* raw = std::getenv("ZVD_THEATRE_ENTROPY_LIMIT");
+    if (!raw || raw[0] == '\0') {
+        return DEFAULT_ENTROPY_LIMIT;
+    }
+
+    char* end = nullptr;
+    errno = 0;
+    const double val = std::strtod(raw, &end);
+    if (errno != 0 || end == raw || !std::isfinite(val)) {
+        return DEFAULT_ENTROPY_LIMIT;
+    }
+
+    // Legacy 7.2 threshold was uncalibrated for Q16 scale; roll back to default
+    if (val > 7.19 && val < 7.21) {
+        return DEFAULT_ENTROPY_LIMIT;
+    }
+
+    return std::clamp(val, MIN_ENTROPY_LIMIT, MAX_ENTROPY_LIMIT);
+}
 
 inline double get_cached_entropy_limit() noexcept {
-    static const double cached = []() noexcept -> double {
-        const char* env_lim = std::getenv("ZVD_THEATRE_ENTROPY_LIMIT");
-        if (!env_lim || env_lim[0] == '\0') {
-            return DEFAULT_ENTROPY_LIMIT;
-        }
-        errno = 0;
-        char* endptr = nullptr;
-        const double val = std::strtod(env_lim, &endptr);
-        if (errno != 0 || endptr == env_lim || *endptr != '\0' || !std::isfinite(val)) {
-            return DEFAULT_ENTROPY_LIMIT;
-        }
-        if (val < MIN_ENTROPY_LIMIT || val > MAX_ENTROPY_LIMIT) {
-            return DEFAULT_ENTROPY_LIMIT;
-        }
-        return val;
-    }();
-    return cached;
+    static const double limit = parse_entropy_env();
+    return limit;
 }
 
 } // namespace ZvdTheatreConfig
@@ -533,11 +539,7 @@ public:
             res.routing_directive = "THEATRE_Q16_ENTROPY_VETO";
             return res;
         }
-        if (gl_invariant == -2) {
-            res.verdict = -1;
-            res.routing_directive = "THEATRE_GODEL_LUKASIEWICZ_VETO";
-            return res;
-        }
+        const bool gl_extreme = (gl_invariant == -2);
 
         // Stage 1: Prompt collapse + 120D synthesis + Huygens C120 spherical routing
 #if defined(ZVD_HAS_DATACENTER_CORE)
@@ -722,7 +724,7 @@ public:
         const int32_t bias_q15 = branch.get_bias_q15();
         const int32_t guided_score = (static_cast<int32_t>(captain_trit) * 16384) + (bias_q15 >> 2);
 
-        if (quarantined) {
+        if (quarantined || gl_extreme) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 320u) {
@@ -764,6 +766,7 @@ public:
         }
     }
 };
+
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
