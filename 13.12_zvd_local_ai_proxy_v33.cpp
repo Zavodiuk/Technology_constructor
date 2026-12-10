@@ -54,6 +54,7 @@ inline std::atomic<bool> g_zvd_global_shutdown{false};
 #define ZVD_HAS_PIPELINE_CONTEXT 1
 struct ZvdPipelineContext {
     std::string_view prompt{};
+    const void* datacenter_pkt_ptr{nullptr};
     int8_t gl_invariant{0};
     double entropy{0.0};
     std::string routing_directive{};
