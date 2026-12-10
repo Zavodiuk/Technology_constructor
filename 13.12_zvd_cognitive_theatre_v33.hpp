@@ -332,33 +332,49 @@ inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
 struct alignas(64) ZvdSupremeMonolith1000B {
     int8_t   face_residual[60];
     int16_t  face_bruns[60];
-    float    face_weight[60];
-    float    face_tension[60];
+    uint16_t face_weight[60];
+    uint16_t face_tension[60];
     uint8_t  face_phase_sync[60];
 
     int8_t   vertex_residual[60];
     int16_t  vertex_bruns[60];
-    float    vertex_weight[60];
-    float    vertex_tension[60];
+    uint16_t vertex_weight[60];
+    uint16_t vertex_tension[60];
     uint8_t  vertex_phase_sync[60];
+
+    uint8_t  padding[40];
 
     void init_default() noexcept {
         std::memset(this, 0, sizeof(*this));
         for (size_t k = 0u; k < 60u; ++k) {
-            face_weight[k]   = 1.0f;
-            vertex_weight[k] = 1.0f;
+            face_weight[k]   = 1024u;
+            vertex_weight[k] = 1024u;
         }
     }
 
-    void apply_feedback(size_t idx60, float reward_delta) noexcept {
-        if (idx60 >= 60u || !std::isfinite(reward_delta)) {
+    void apply_feedback(size_t idx60, int32_t reward_delta_q10) noexcept {
+        if (idx60 >= 60u) {
             return;
         }
-        face_weight[idx60] = std::clamp(face_weight[idx60] + reward_delta, 0.1f, 10.0f);
-        vertex_weight[idx60] = std::clamp(vertex_weight[idx60] - (0.5f * reward_delta), 0.1f, 10.0f);
-        if (reward_delta > 0.0f) {
-            face_tension[idx60] *= 0.9f;
-            vertex_tension[idx60] *= 0.9f;
+
+        const int32_t f_next = static_cast<int32_t>(face_weight[idx60]) + reward_delta_q10;
+        face_weight[idx60] = static_cast<uint16_t>(
+            std::clamp<int32_t>(f_next, 102, 10240)
+        );
+
+        const int32_t v_delta = -(reward_delta_q10 >> 1);
+        const int32_t v_next = static_cast<int32_t>(vertex_weight[idx60]) + v_delta;
+        vertex_weight[idx60] = static_cast<uint16_t>(
+            std::clamp<int32_t>(v_next, 102, 10240)
+        );
+
+        if (reward_delta_q10 > 0) {
+            face_tension[idx60] = static_cast<uint16_t>(
+                (static_cast<uint32_t>(face_tension[idx60]) * 922u) >> 10
+            );
+            vertex_tension[idx60] = static_cast<uint16_t>(
+                (static_cast<uint32_t>(vertex_tension[idx60]) * 922u) >> 10
+            );
         }
     }
 };
