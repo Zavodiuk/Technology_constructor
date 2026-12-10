@@ -969,7 +969,7 @@ inline void handle_shutdown_signal(int) noexcept {
 namespace zvd_selftest_detail {
 
 inline bool is_mult5_u32(uint32_t v) noexcept {
-    const uint32_t q = (v * 205u) >> 10;
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(v) * 3435973837ULL) >> 34);
     return (((q << 2) + q) == v);
 }
 
@@ -1080,12 +1080,12 @@ inline int run_zvd_proxy_selftest() noexcept {
     {
         char noise_body[320];
         uint32_t rng = 0x5A17C3D9u;
-        for (size_t i = 0u; i < sizeof(noise_body); ++i) {
+                for (size_t i = 0u; i < sizeof(noise_body); ++i) {
             rng ^= rng << 13;
             rng ^= rng >> 17;
             rng ^= rng << 5;
-            noise_body[i] = static_cast<char>(33u + (rng & 93u));
-        }
+            noise_body[i] = static_cast<char>(rng & 0xFFu);
+                }
         std::string raw_noise =
             "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"prompt\":\"";
         raw_noise.append(noise_body, sizeof(noise_body));
