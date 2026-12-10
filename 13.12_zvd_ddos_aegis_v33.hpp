@@ -585,10 +585,10 @@ inline int zvd_aegis_evaluate_ctx(ZvdPipelineContext& ctx) noexcept {
         }
         ctx.routing_directive = "AEGIS_POW_CHAL";
         return -1;
-    } else if (tier == 1 && ctx.entropy > 3.10) {
+        } else if (tier == 1 && ctx.entropy > 3.42) {
         ctx.routing_directive = "AEGIS_FLOOD_DROP";
         return -1;
-    }
+}
 
     ctx.routing_directive = "AEGIS_OK";
     return 0;
