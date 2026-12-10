@@ -109,6 +109,7 @@ struct ZvdCartridgeAutoReg {
 
 #if defined(__has_include)
 #if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
+#define ZVD_HAS_DATACENTER_CORE 1
 #include "13.12_zvd_datacenter_node_v28_lite.c"
 #endif
 #if __has_include("13.12_zvd_spherical_router_v32.hpp")
