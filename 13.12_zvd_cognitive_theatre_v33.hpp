@@ -640,7 +640,7 @@ public:
         // Stage 3: 60x60 counter-rotating Moire in monolith_ with Newton finite differences
         int coincidence_nodes = 0;
         int conflict_nodes = 0;
-        float tension_sum = 0.0f;
+        uint32_t tension_sum_q8 = 0u;
         int pa = bicore_.angle_deg_a;
         int pb = bicore_.angle_deg_b;
         uint32_t k_sq = 0u; // Newton incremental square: (k+1)^2 = k^2 + 2*k + 1
@@ -666,11 +666,15 @@ public:
                 ++conflict_nodes;
             }
 
-            const float w_f = monolith_.face_weight[k];
-            const float w_v = monolith_.vertex_weight[k];
-            const float diff = static_cast<float>(f_val - v_val) * (static_cast<float>(moire_q15) / 32768.0f);
-            const float t_f = std::clamp((diff * w_f) * 0.125f, -32.0f, 32.0f);
-            const float t_v = std::clamp((-diff * w_v) * 0.125f, -32.0f, 32.0f);
+            const uint32_t w_f = monolith_.face_weight[k];
+            const uint32_t w_v = monolith_.vertex_weight[k];
+            const int32_t abs_diff = (f_val >= v_val) ? (f_val - v_val) : (v_val - f_val);
+            const uint32_t abs_moire = static_cast<uint32_t>((moire_q15 >= 0) ? moire_q15 : -moire_q15);
+
+            const uint32_t t_f_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_f) >> 20;
+            const uint32_t t_v_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_v) >> 20;
+            const uint16_t t_f = static_cast<uint16_t>(std::min<uint32_t>(t_f_u32, 8192u));
+            const uint16_t t_v = static_cast<uint16_t>(std::min<uint32_t>(t_v_u32, 8192u));
 
             monolith_.face_tension[k] = t_f;
             monolith_.vertex_tension[k] = t_v;
@@ -683,7 +687,7 @@ public:
                 std::clamp<int32_t>(static_cast<int32_t>(moire_q15) >> 2, -32768, 32767)
             );
 
-            tension_sum += std::fabs(t_f);
+            tension_sum_q8 += static_cast<uint32_t>(t_f);
 
             k_sq += (k << 1u) + 1u;
             pa += 3;
@@ -696,7 +700,7 @@ public:
             }
         }
 
-        const float avg_tension = tension_sum * (1.0f / 60.0f);
+        const uint32_t avg_tension_q8 = (tension_sum_q8 * 1093u) >> 16;
 
         // Stage 4: Federated Lomonosov Tree consultation & verdict
         res.branch_idx = compute_lomonosov_branch_idx(
@@ -712,12 +716,12 @@ public:
         if (quarantined) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension <= 1.25f) {
+        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 320u) {
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
             res.verdict = 0;
-            if (conflict_nodes > coincidence_nodes || avg_tension > 1.25f || res.resonance_lock > 210u) {
+            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 320u || res.resonance_lock > 210u) {
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.routing_directive = "THEATRE_DEEP_COT";
@@ -735,21 +739,18 @@ public:
             return;
         }
         auto& forest = get_lomonosov_forest();
+        const size_t sector60 = static_cast<size_t>(
+            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(branch_idx))
+        ) & 63u;
         if (verified_ok) {
             forest[branch_idx].record_outcome(8192, false);
-            const size_t sector60 = static_cast<size_t>(
-                ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(branch_idx))
-            ) & 63u;
             if (sector60 < 60u) {
-                monolith_.apply_feedback(sector60, 0.25f);
+                monolith_.apply_feedback(sector60, 256);
             }
         } else {
             forest[branch_idx].record_outcome(-16384, true);
-            const size_t sector60 = static_cast<size_t>(
-                ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(branch_idx))
-            ) & 63u;
             if (sector60 < 60u) {
-                monolith_.apply_feedback(sector60, -0.50f);
+                monolith_.apply_feedback(sector60, -512);
             }
         }
     }
