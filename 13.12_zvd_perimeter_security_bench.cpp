@@ -144,7 +144,7 @@ struct ScenarioRow {
 
 } // namespace
 
-int main() {
+    int main() {
     zvd_ensure_luts();
     ZVD_BiCore120D bicore{};
     std::memset(&bicore, 0, sizeof(bicore));
@@ -157,12 +157,17 @@ int main() {
     /* 1. Legitimate Short Queries */
     {
         constexpr std::size_t kReqs = 2000u;
-        constexpr std::string_view kShortPrompt = "Summarize 120D geodesic sector lookup latency.";
+        std::vector<std::string> prompts(kReqs);
+        for (std::size_t i = 0u; i < kReqs; ++i) {
+            prompts[i] = "Query #" + std::to_string(i) +
+                         ": summarize geodesic sector " + std::to_string(i % 120u) +
+                         " telemetry latency metric " + std::to_string(i * 17u + 3u) + ".";
+        }
         std::size_t ok_cnt = 0u;
         std::size_t blk_cnt = 0u;
         const uint64_t t0 = now_ns();
         for (std::size_t i = 0u; i < kReqs; ++i) {
-            const BusEvalResult r = evaluate_perimeter_bus(kShortPrompt, bicore);
+            const BusEvalResult r = evaluate_perimeter_bus(prompts[i], bicore);
             if (r.verdict >= 0) {
                 ++ok_cnt;
             } else {
@@ -185,15 +190,20 @@ int main() {
     /* 2. Legitimate Complex Reasoning */
     {
         constexpr std::size_t kReqs = 2000u;
-        constexpr std::string_view kDeepPrompt =
-            "Analyze multi-stage polyhedral packing trade-offs across tetra-plane split, "
-            "base-3/4/5 encoding, Q16 entropy gating, and geodesic sector routing.";
+        std::vector<std::string> prompts(kReqs);
+        for (std::size_t i = 0u; i < kReqs; ++i) {
+            prompts[i] = "Request ID " + std::to_string(i) +
+                         " [domain=" + std::to_string(i % 7u) +
+                         "]: analyze polyhedral tetra-plane split, base-3/4/5 encoding, "
+                         "Q16 entropy gating, and C120 geodesic routing for shard " +
+                         std::to_string(i * 31u + 11u) + ".";
+        }
         std::size_t ok_cnt = 0u;
         std::size_t blk_cnt = 0u;
         bool sector_ok = true;
         const uint64_t t0 = now_ns();
         for (std::size_t i = 0u; i < kReqs; ++i) {
-            const BusEvalResult r = evaluate_perimeter_bus(kDeepPrompt, bicore);
+            const BusEvalResult r = evaluate_perimeter_bus(prompts[i], bicore);
             if (r.ctx.target_sector >= ZVD_SPHERE_SECTORS) {
                 sector_ok = false;
             }
@@ -220,15 +230,45 @@ int main() {
 #if defined(ZVD_HAS_DDOS_AEGIS_1312)
     {
         constexpr std::size_t kReqs = 2000u;
-        constexpr std::string_view kValidVip = "ZVD-VIP:SOVEREIGN-ROOT-120D-VALID-PASS";
-        constexpr std::string_view kForgedVip = "ZVD-VIP:FORGED-INVALID-SIGNATURE-0000";
+        static constexpr char kHexDigits[16] = {
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        };
+        auto append_hex_u64 = [](std::string& out, uint64_t v) {
+            for (int shift = 60; shift >= 0; shift -= 4) {
+                out.push_back(kHexDigits[(v >> shift) & 0x0FULL]);
+            }
+        };
+
+        const uint64_t now_sec = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()
+            ).count()
+        );
+        const char* active_key = ZvdAegisDDoS::get_cached_master_key();
+        const uint64_t key_hash = ZvdAegisDDoS::get_cached_master_key_hash();
+        const uint64_t raw_sig = now_sec ^ key_hash;
+        uint8_t cipher_buf[8]{};
+        std::memcpy(cipher_buf, &raw_sig, 8u);
+        zvd_120d_moire_crypt_buffer(cipher_buf, 8u, active_key, static_cast<size_t>(now_sec), true);
+        uint64_t valid_sig = 0ULL;
+        std::memcpy(&valid_sig, cipher_buf, 8u);
+
+        std::string valid_vip = "ZVD-VIP:";
+        valid_vip.reserve(40u);
+        append_hex_u64(valid_vip, now_sec);
+        append_hex_u64(valid_vip, valid_sig);
+
+        constexpr std::string_view kForgedVip = "ZVD-VIP:0000000000000000deadbeefcafebabe";
+
         std::size_t ok_cnt = 0u;
         std::size_t blk_cnt = 0u;
         const uint64_t t0 = now_ns();
         for (std::size_t i = 0u; i < kReqs; ++i) {
-            const std::string_view sample = ((i & 1u) == 0u) ? kValidVip : kForgedVip;
+            const bool is_valid_sample = ((i & 1u) == 0u);
+            const std::string_view sample = is_valid_sample ? std::string_view(valid_vip) : kForgedVip;
             const BusEvalResult r = evaluate_perimeter_bus(sample, bicore);
-            if (((i & 1u) == 0u && r.verdict == 1) || ((i & 1u) == 1u && r.verdict == -1)) {
+            if ((is_valid_sample && r.verdict == 1) || (!is_valid_sample && r.verdict == -1)) {
                 ++ok_cnt;
             } else {
                 ++blk_cnt;
@@ -425,4 +465,4 @@ int main() {
     std::cout << "\n";
 
     return overall_ok ? 0 : 1;
-}
+    }
