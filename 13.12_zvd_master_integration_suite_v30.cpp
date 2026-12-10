@@ -248,7 +248,7 @@ inline CliOptions zvd_parse_cli(int argc, char **argv) {
 
 } // namespace zvd::suite30
 /* ---------------------------------------------------------------------
- * SECTION 3: ASIL-D SAFETY VETO & 4-LOOP END-TO-END SELF-TEST
+ * SECTION 3: ASIL-D SAFETY VETO & 6-LOOP END-TO-END SELF-TEST
  * --------------------------------------------------------------------- */
 
 namespace zvd::suite30 {
@@ -429,6 +429,142 @@ inline bool zvd_run_4loop_selftest(std::ostream &os) {
     }
 
     os << "[LOOP-4 NESTED] OK: STELLA_8_VERT & EDGE12_TETRA bit-perfect verified\n";
+
+#if ZVD_HAS_UNIVERSAL_GATEWAY
+    /* Loop 5: Perimeter shield, 12-mask arbitration & egress DLP */
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr std::string_view legit_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            "{\"prompt\":\"Route invariant check across 120D spherical sectors\"}";
+        const ZvdIngressDecision d_ok = process_zvd_ingress_fast(legit_req, 16u);
+        if (d_ok.verdict < 0 || d_ok.target_sector >= 120u) {
+            os << "[LOOP-5 PERIMETER] FAIL: legitimate request rejected or sector out of range\n";
+            return false;
+        }
+
+        char flood_body[320];
+        uint32_t rng = 0x9E3779B9u;
+        for (std::size_t i = 0u; i < sizeof(flood_body); ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            flood_body[i] = static_cast<char>(rng & 0xFFu);
+        }
+        std::string flood_req =
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"prompt\":\"";
+        flood_req.append(flood_body, sizeof(flood_body));
+        flood_req.append("\"}");
+
+        const ZvdIngressDecision d_flood = process_zvd_ingress_fast(flood_req, 16u);
+        if (d_flood.verdict >= 0) {
+            os << "[LOOP-5 PERIMETER] FAIL: high-entropy flood was not vetoed\n";
+            return false;
+        }
+
+        constexpr std::string_view clean_resp = "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}";
+        constexpr std::string_view leak_resp =
+            "HTTP/1.1 200 OK\r\n\r\n{\"token\":\"sk-live-secret-99887766554433221100\"}";
+        const bool clean_ok = verify_zvd_egress(legit_req, clean_resp);
+        const bool leak_blocked = !verify_zvd_egress(legit_req, leak_resp);
+        if (!clean_ok || !leak_blocked) {
+            os << "[LOOP-5 PERIMETER] FAIL: egress DLP check failed\n";
+            return false;
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        os << "[LOOP-5 PERIMETER] OK: ingress sector=" << d_ok.target_sector
+           << " | flood=VETOED | egress_dlp=BLOCKED | time_ns=" << elapsed_ns << "\n";
+    }
+
+    /* Loop 6: Full 7-module synergy pipeline end-to-end */
+    {
+        constexpr std::string_view synergy_req =
+            "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+            "{\"prompt\":\"Execute full 7-module 120D geodesic synergy roundtrip\"}";
+
+        std::vector<uint8_t> syn_payload(65536u);
+        for (std::size_t i = 0u; i < syn_payload.size(); ++i) {
+            syn_payload[i] = static_cast<uint8_t>(((i * 31u) + ((i >> 4) * 17u) + 11u) & 0xFFu);
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+
+        const ZvdIngressDecision syn_dec = process_zvd_ingress_fast(synergy_req, 16u);
+        if (syn_dec.verdict < 0 || syn_dec.target_sector >= 120u) {
+            os << "[LOOP-6 SYNERGY] FAIL: ingress stage rejected request\n";
+            return false;
+        }
+
+        ZVD_BiCore120D syn_core{};
+        zvd_bicore_init_from_key(&syn_core, 0, passphrase);
+        ZVD_DatacenterPacket syn_pkt{};
+        std::memset(&syn_pkt, 0, sizeof(syn_pkt));
+        if (!zvd_node_ingest_monolith_only(syn_payload.data(), syn_payload.size(), &syn_core, &syn_pkt)) {
+            os << "[LOOP-6 SYNERGY] FAIL: monolith stage failed\n";
+            return false;
+        }
+
+        const ZvdSphericalCoord syn_coord =
+            zvd_spherical_route_monolith_active(syn_pkt.monolith, zvd_fast_hash64(syn_payload.data(), syn_payload.size()));
+        if (syn_coord.sector_id >= 120u) {
+            os << "[LOOP-6 SYNERGY] FAIL: spherical router sector out of bounds\n";
+            return false;
+        }
+
+        static MacroCellWorkspace ws_syn{};
+        if (!zvd_nested_encode_macro_cell(syn_payload.data(), syn_payload.size(),
+                                          passphrase, ZvdCodecTopologyMode::EDGE12_TETRA, ws_syn)) {
+            os << "[LOOP-6 SYNERGY] FAIL: nested codec encode failed\n";
+            return false;
+        }
+
+        std::vector<uint8_t> syn_nested_out(syn_payload.size(), 0u);
+        std::size_t syn_nested_sz = 0u;
+        bool syn_nested_ok = false;
+        if (!zvd_nested_decode_macro_cell(ws_syn, passphrase,
+                                          syn_nested_out.data(), syn_nested_out.size(),
+                                          &syn_nested_sz, &syn_nested_ok) ||
+            !syn_nested_ok || syn_nested_sz != syn_payload.size() ||
+            std::memcmp(syn_payload.data(), syn_nested_out.data(), syn_payload.size()) != 0) {
+            os << "[LOOP-6 SYNERGY] FAIL: nested codec decode mismatch\n";
+            return false;
+        }
+
+        const std::size_t syn_frames = ((syn_nested_out.size() + 65535u) >> 16);
+        const std::size_t syn_per_frame = sizeof(ZVD_OpticDatacenterHeader) + (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES;
+        const std::size_t syn_cap = sizeof(ZVD_OpticStreamHeader) + (syn_frames * syn_per_frame) + 65536u;
+        std::vector<uint8_t> syn_stream(syn_cap, 0u);
+        std::size_t syn_stream_sz = 0u;
+        ZVD_Monolith334 syn_root{};
+        if (!zvd_optic_stream_pack(src_rack, dst_rack, syn_nested_out.data(), syn_nested_out.size(),
+                                   passphrase, syn_stream.data(), syn_stream.size(),
+                                   &syn_stream_sz, &syn_root)) {
+            os << "[LOOP-6 SYNERGY] FAIL: optic stream pack failed\n";
+            return false;
+        }
+
+        std::vector<uint8_t> syn_final(syn_payload.size(), 0u);
+        std::size_t syn_final_sz = 0u;
+        bool syn_bit_perfect = false;
+        if (!zvd_optic_stream_unpack(syn_stream.data(), syn_stream_sz, src_rack, dst_rack,
+                                     passphrase, syn_final.data(), syn_final.size(),
+                                     &syn_final_sz, &syn_bit_perfect) ||
+            !syn_bit_perfect || syn_final_sz != syn_payload.size() ||
+            std::memcmp(syn_payload.data(), syn_final.data(), syn_payload.size()) != 0) {
+            os << "[LOOP-6 SYNERGY] FAIL: optic stream unpack not BIT-PERFECT\n";
+            return false;
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        os << "[LOOP-6 SYNERGY] OK: 7-module chain BIT-PERFECT"
+           << " | sector=" << syn_coord.sector_id
+           << " | time_ns=" << total_ns << "\n";
+    }
+#endif
+
     return true;
 #endif
 }
