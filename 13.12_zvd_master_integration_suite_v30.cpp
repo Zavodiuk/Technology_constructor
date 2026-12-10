@@ -147,7 +147,7 @@ static_assert(sizeof(ZVD_Monolith334) == 334u, "ZVD_Monolith334 must be exactly 
 static_assert(ZVD_DIM_120 == 120, "ZVD_DIM_120 must equal 120");
 #endif
 /* ---------------------------------------------------------------------
- * SECTION 2: 4-MODULE MANIFEST, HOST DETECTION & CLI PARSER
+ * SECTION 2: 7-MODULE MANIFEST, HOST DETECTION & CLI PARSER
  * --------------------------------------------------------------------- */
 
 namespace zvd::suite30 {
@@ -185,6 +185,9 @@ inline constexpr ModuleManifestEntry ZVD_CORE_MANIFEST[] = {
     { "DATACENTER_CORE_NODE", "13.12_zvd_datacenter_node_v28_lite.c", (ZVD_HAS_DATACENTER_CORE != 0) },
     { "SPHERICAL_ROUTER_120D", "13.12_zvd_spherical_router_v32.hpp", (ZVD_HAS_SPHERICAL_ROUTER != 0) },
     { "NESTED_STORAGE_CODEC", "13.12_zvd_nested_storage_codec_v32.hpp", (ZVD_HAS_NESTED_STORAGE_CODEC != 0) },
+    { "DDOS_AEGIS_SHIELD", "13.12_zvd_ddos_aegis_v33.hpp", (ZVD_HAS_DDOS_AEGIS != 0) },
+    { "COGNITIVE_THEATRE_120D", "13.12_zvd_cognitive_theatre_v33.hpp", (ZVD_HAS_COGNITIVE_THEATRE != 0) },
+    { "UNIVERSAL_EDGE_GATEWAY", "13.12_zvd_local_ai_proxy_v33.cpp", (ZVD_HAS_UNIVERSAL_GATEWAY != 0) },
     { "MASTER_ORCHESTRATOR_V30", "13.12_zvd_master_integration_suite_v30.cpp", true },
 };
 
