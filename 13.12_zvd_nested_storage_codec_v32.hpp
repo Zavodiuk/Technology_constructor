@@ -47,6 +47,9 @@
 #include <cstring>
 #include <new>
 #include <string_view>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -887,6 +890,14 @@ inline void pyth_345_transform_buffer(
     const CubeLevel2Anchor& cube_anchor,
     bool forward
 ) noexcept {
+    static_assert(ZVD_ICOSA_ANCHOR_BYTES == 120u, "ZVD_ICOSA_ANCHOR_BYTES must be 120");
+    static_assert(ZVD_CUBE_ANCHOR_BYTES == 14u, "ZVD_CUBE_ANCHOR_BYTES must be 14");
+    static_assert(
+        ZVD_CODEC_FACT_2 == 2 && ZVD_CODEC_FACT_3 == 6 && ZVD_CODEC_FACT_4 == 24 &&
+        ZVD_CODEC_FACT_5 == 120 && ZVD_CODEC_S5_BASE == 120,
+        "Factorial constants mismatch"
+    );
+
     (void)forward; // Self-inverse involutory XOR stream
     if (!buf || len == 0u || !icosa_120) return;
 
@@ -914,6 +925,7 @@ inline void pyth_345_transform_buffer(
         static_cast<uint64_t>(len) ^
         0xBF58476D1CE4E5B9ULL;
 
+    size_t rev_idx = 119u;
     for (size_t j = 0u; j < 15u; ++j) {
         uint64_t w = 0ULL;
         std::memcpy(&w, icosa_120 + (j * 8u), 8u);
@@ -921,29 +933,45 @@ inline void pyth_345_transform_buffer(
                  w + static_cast<uint64_t>(ZVD_CODEC_FACT_5);
         h_code ^= (h_code >> 29u);
 
-        const uint64_t w_rev = icosa_120[(119u - (j * 8u)) % ZVD_ICOSA_ANCHOR_BYTES];
+        const uint64_t w_rev = icosa_120[rev_idx];
         h_data = (h_data * static_cast<uint64_t>(ZVD_CODEC_S5_BASE)) +
                  (w ^ (w_rev * static_cast<uint64_t>(ZVD_CODEC_FACT_3))) +
                  static_cast<uint64_t>(ZVD_CODEC_FACT_4);
         h_data ^= (h_data >> 23u);
+
+        if (rev_idx < 8u) {
+            rev_idx += 120u;
+        }
+        rev_idx -= 8u;
     }
 
     static constexpr uint32_t kPyth345[3] = {3u, 4u, 5u};
     size_t idx = 0u;
-    size_t step_base = 0u;
     size_t pos_code = 0u;
     size_t pos_data = 0u;
+    size_t ca0_idx = 0u;
+    size_t pyth_idx = 0u;
+    size_t f4_mod = 0u;
+    size_t f2_mod = 0u;
 
-    while (idx + 8u <= len) {
+    auto next_mask64 = [&]() noexcept -> uint64_t {
+        size_t chord_idx = pos_data + 30u;
+        if (chord_idx >= 120u) chord_idx -= 120u;
+
+        size_t ca1_idx = ca0_idx + 1u;
+        if (ca1_idx >= 14u) ca1_idx -= 14u;
+
         const uint8_t c0 = icosa_120[pos_code];
         const uint8_t d0 = icosa_120[pos_data];
-        const uint8_t d_chord = icosa_120[(pos_data + 30u) % ZVD_ICOSA_ANCHOR_BYTES];
-        const uint8_t ca0 = cube_anchor.data[step_base % ZVD_CUBE_ANCHOR_BYTES];
-        const uint8_t ca1 = cube_anchor.data[(step_base + 1u) % ZVD_CUBE_ANCHOR_BYTES];
+        const uint8_t d_chord = icosa_120[chord_idx];
+        const uint8_t ca0 = cube_anchor.data[ca0_idx];
+        const uint8_t ca1 = cube_anchor.data[ca1_idx];
 
-        const uint32_t rot_c = ((kPyth345[step_base % 3u] * static_cast<uint32_t>(ZVD_CODEC_FACT_3)) +
+        const uint32_t rot_c = ((kPyth345[pyth_idx] * static_cast<uint32_t>(ZVD_CODEC_FACT_3)) +
                                 static_cast<uint32_t>(c0 & 0x1Fu)) & 63u;
-        const uint32_t rot_d = ((kPyth345[(step_base + 1u) % 3u] * static_cast<uint32_t>(ZVD_CODEC_FACT_4)) +
+        size_t next_pyth = pyth_idx + 1u;
+        if (next_pyth >= 3u) next_pyth -= 3u;
+        const uint32_t rot_d = ((kPyth345[next_pyth] * static_cast<uint32_t>(ZVD_CODEC_FACT_4)) +
                                 static_cast<uint32_t>((d0 ^ d_chord) & 0x1Fu)) & 63u;
 
         h_code = h_code * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
@@ -962,26 +990,68 @@ inline void pyth_345_transform_buffer(
             (static_cast<uint64_t>(d_chord) << 16u) |
             (static_cast<uint64_t>(ca0) << 24u) |
             (static_cast<uint64_t>(ca1) << 32u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_4) % ZVD_CODEC_S5_BASE)) << 40u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_5) % ZVD_CODEC_S5_BASE)) << 48u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>((step_base * ZVD_CODEC_FACT_2) % ZVD_CODEC_S5_BASE)) << 56u);
+            (static_cast<uint64_t>(static_cast<uint8_t>(f4_mod)) << 40u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(0u)) << 48u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(f2_mod)) << 56u);
 
         const uint64_t mask64 = (h_code ^ ((h_data << 17u) | (h_data >> 47u))) ^ sec_mix;
+
+        pos_code += 23u;
+        if (pos_code >= 120u) pos_code -= 120u;
+
+        pos_data += 37u;
+        if (pos_data >= 120u) pos_data -= 120u;
+
+        ca0_idx += 8u;
+        if (ca0_idx >= 14u) ca0_idx -= 14u;
+
+        pyth_idx += 2u;
+        if (pyth_idx >= 3u) pyth_idx -= 3u;
+
+        f4_mod += 72u;
+        if (f4_mod >= 120u) f4_mod -= 120u;
+
+        f2_mod += 16u;
+        if (f2_mod >= 120u) f2_mod -= 120u;
+
+        return mask64;
+    };
+
+#if defined(__AVX2__)
+    while (idx + 32u <= len) {
+        const uint64_t m0 = next_mask64();
+        const uint64_t m1 = next_mask64();
+        const uint64_t m2 = next_mask64();
+        const uint64_t m3 = next_mask64();
+
+        const __m256i vmask = _mm256_set_epi64x(
+            static_cast<long long>(m3),
+            static_cast<long long>(m2),
+            static_cast<long long>(m1),
+            static_cast<long long>(m0)
+        );
+        const __m256i vdata = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(buf + idx));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(buf + idx), _mm256_xor_si256(vdata, vmask));
+        idx += 32u;
+    }
+#endif
+
+    while (idx + 8u <= len) {
+        const uint64_t mask64 = next_mask64();
         uint64_t data64 = 0ULL;
         std::memcpy(&data64, buf + idx, 8u);
         data64 ^= mask64;
         std::memcpy(buf + idx, &data64, 8u);
-
         idx += 8u;
-        step_base += 8u;
-        pos_code = (pos_code + 23u) % ZVD_ICOSA_ANCHOR_BYTES;
-        pos_data = (pos_data + 37u) % ZVD_ICOSA_ANCHOR_BYTES;
     }
 
     if (idx < len) {
+        size_t chord_idx = pos_data + 30u;
+        if (chord_idx >= 120u) chord_idx -= 120u;
+
         const uint8_t c0 = icosa_120[pos_code];
         const uint8_t d0 = icosa_120[pos_data];
-        const uint8_t d_chord = icosa_120[(pos_data + 30u) % ZVD_ICOSA_ANCHOR_BYTES];
+        const uint8_t d_chord = icosa_120[chord_idx];
 
         h_code = h_code * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) +
                  static_cast<uint64_t>(ZVD_CODEC_FACT_5 + ZVD_CODEC_FACT_3) +
@@ -997,16 +1067,37 @@ inline void pyth_345_transform_buffer(
         alignas(8) uint8_t tail_mask[8]{};
         std::memcpy(tail_mask, &tail_word, 8u);
 
+        size_t c_idx = idx;
+        while (c_idx >= 14u) {
+            c_idx -= 14u;
+        }
+        size_t i_idx = pos_data;
+        size_t f_base = f4_mod + 3u;
+        if (f_base >= 120u) {
+            f_base -= 120u;
+        }
+
         const size_t rem = len - idx;
         for (size_t r = 0u; r < rem; ++r) {
-            const size_t k = idx + r;
-            const uint8_t c_byte = cube_anchor.data[k % ZVD_CUBE_ANCHOR_BYTES];
-            const uint8_t i_byte = icosa_120[(pos_data + r * 37u) % ZVD_ICOSA_ANCHOR_BYTES];
+            const uint8_t c_byte = cube_anchor.data[c_idx];
+            const uint8_t i_byte = icosa_120[i_idx];
             const uint8_t f_mix = static_cast<uint8_t>(
-                ((k * static_cast<size_t>(ZVD_CODEC_FACT_4) + static_cast<size_t>(ZVD_CODEC_FACT_3)) %
-                 static_cast<size_t>(ZVD_CODEC_S5_BASE)) ^ c_byte ^ i_byte
+                static_cast<uint8_t>(f_base) ^ c_byte ^ i_byte
             );
-            buf[k] ^= static_cast<uint8_t>(tail_mask[r] ^ f_mix);
+            buf[idx + r] ^= static_cast<uint8_t>(tail_mask[r] ^ f_mix);
+
+            ++c_idx;
+            if (c_idx >= 14u) {
+                c_idx -= 14u;
+            }
+            i_idx += 37u;
+            if (i_idx >= 120u) {
+                i_idx -= 120u;
+            }
+            f_base += 24u;
+            if (f_base >= 120u) {
+                f_base -= 120u;
+            }
         }
     }
 }
