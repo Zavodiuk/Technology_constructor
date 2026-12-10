@@ -261,8 +261,6 @@ inline bool scan_dfa_injection(std::string_view payload) noexcept {
 
     return false;
 }
-
-
 // =========================================================================
 // 2. ECHELON 0: SOVEREIGN VIP CRYPTO-PASS
 // =========================================================================
@@ -310,8 +308,6 @@ inline bool verify_vip_token(std::string_view payload, ZvdPipelineContext& ctx) 
     ctx.routing_directive = "AEGIS_VIP_PASS";
     return true;
 }
-
-
 // =========================================================================
 // 3. ECHELON 1: 3-POINT HEAD+MID+TAIL SIGNATURE & DUAL-PHASE MOIRÉ Q8
 // =========================================================================
@@ -334,7 +330,7 @@ inline uint64_t compute_geom_sig_345(std::string_view payload) noexcept {
         size_t end = std::min(start + length, size);
         for (size_t i = start; i < end; ++i) {
             uint8_t b = static_cast<uint8_t>(payload[i]);
-            uint8_t idx = static_cast<uint8_t>(b % 125u);
+            uint8_t idx = (b >= 125u) ? static_cast<uint8_t>(b - 125u) : b;
             uint8_t val = embedded_lut_345[idx];
             sum_a += static_cast<uint32_t>((val & 0x0Fu) * ((i & 7u) + 1u));
             sum_b += static_cast<uint32_t>((val >> 4) * ((i & 7u) + 1u));
@@ -401,7 +397,7 @@ inline bool evaluate_echelon1_press(std::string_view payload, uint64_t& out_sig,
     uint32_t density_pct = (matches * 100u) / active_count;
 
     int base_cutoff = ZvdAegisDDoS::get_cached_cutoff_pct();
-    double entropy_limit = (payload.size() < 256u) ? 6.6 : 7.2;
+    double entropy_limit = (payload.size() < 256u) ? 3.20 : 3.38;
 
     if (ctx.entropy > entropy_limit || ctx.gl_invariant < 0) {
         base_cutoff = std::min(base_cutoff, 8);
@@ -422,8 +418,6 @@ inline bool evaluate_echelon1_press(std::string_view payload, uint64_t& out_sig,
     }
     return true;
 }
-
-
 // =========================================================================
 // 4. ECHELON 1.5: DOUBLE SOVEREIGN CHALLENGE (Zero-Alloc PoW Barrier)
 // =========================================================================
@@ -482,7 +476,6 @@ inline bool verify_pow_token(std::string_view payload, uint64_t geom_sig, uint32
     ctx.routing_directive = "AEGIS_POW_PASS";
     return true;
 }
-
 // =========================================================================
 // 5. ECHELON 2: STRUCTURAL SKELETON CLUSTERING (Polymorphic Botnet Defense)
 // =========================================================================
@@ -536,7 +529,6 @@ inline int evaluate_echelon2_tiers(std::string_view payload, uint64_t geom_sig) 
         return 3;
     }
 }
-
 // =========================================================================
 // 6. MAIN PIPELINE ENTRYPOINTS & COMPLIANT DLP VERIFICATION
 // =========================================================================
