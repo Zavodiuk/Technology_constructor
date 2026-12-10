@@ -894,7 +894,7 @@ inline void pyth_345_transform_buffer(
     static_assert(ZVD_CUBE_ANCHOR_BYTES == 14u, "ZVD_CUBE_ANCHOR_BYTES must be 14");
     static_assert(
         ZVD_CODEC_FACT_2 == 2 && ZVD_CODEC_FACT_3 == 6 && ZVD_CODEC_FACT_4 == 24 &&
-        ZVD_CODEC_FACT_5 == 150 && ZVD_CODEC_S5_BASE == 120,
+        ZVD_CODEC_FACT_5 == 120 && ZVD_CODEC_S5_BASE == 150,
         "Factorial constants mismatch"
     );
 
@@ -952,6 +952,7 @@ inline void pyth_345_transform_buffer(
     size_t ca0_idx = 0u;
     size_t pyth_idx = 0u;
     size_t f4_mod = 0u;
+    size_t f5_mod = 0u;
     size_t f2_mod = 0u;
 
     auto next_mask64 = [&]() noexcept -> uint64_t {
@@ -991,7 +992,7 @@ inline void pyth_345_transform_buffer(
             (static_cast<uint64_t>(ca0) << 24u) |
             (static_cast<uint64_t>(ca1) << 32u) |
             (static_cast<uint64_t>(static_cast<uint8_t>(f4_mod)) << 40u) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(0u)) << 48u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(f5_mod)) << 48u) |
             (static_cast<uint64_t>(static_cast<uint8_t>(f2_mod)) << 56u);
 
         const uint64_t mask64 = (h_code ^ ((h_data << 17u) | (h_data >> 47u))) ^ sec_mix;
@@ -1008,11 +1009,14 @@ inline void pyth_345_transform_buffer(
         pyth_idx += 2u;
         if (pyth_idx >= 3u) pyth_idx -= 3u;
 
-        f4_mod += 72u;
-        if (f4_mod >= 120u) f4_mod -= 120u;
+        f4_mod += 42u;
+        if (f4_mod >= 150u) f4_mod -= 150u;
+
+        f5_mod += 60u;
+        if (f5_mod >= 150u) f5_mod -= 150u;
 
         f2_mod += 16u;
-        if (f2_mod >= 120u) f2_mod -= 120u;
+        if (f2_mod >= 150u) f2_mod -= 150u;
 
         return mask64;
     };
@@ -1072,9 +1076,9 @@ inline void pyth_345_transform_buffer(
             c_idx -= 14u;
         }
         size_t i_idx = pos_data;
-        size_t f_base = f4_mod + 3u;
-        if (f_base >= 120u) {
-            f_base -= 120u;
+        size_t f_base = f4_mod + 6u;
+        if (f_base >= 150u) {
+            f_base -= 150u;
         }
 
         const size_t rem = len - idx;
@@ -1095,8 +1099,8 @@ inline void pyth_345_transform_buffer(
                 i_idx -= 120u;
             }
             f_base += 24u;
-            if (f_base >= 120u) {
-                f_base -= 120u;
+            if (f_base >= 150u) {
+                f_base -= 150u;
             }
         }
     }
