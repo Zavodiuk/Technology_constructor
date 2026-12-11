@@ -78,19 +78,16 @@ static constexpr const char *kTemplates[8] = {
     "\"seq\":%zu,\"chain\":7,\"ext\":\"%.*s\",\"note\":\"complete-end-to-end-data-exchange\",\"id\":%zu}"
 };
 
-static constexpr char kLenBucketPad[257] =
-    "steady-cluster-telemetry-stream "
-    "balanced-sector-routing-ledger "
-    "verified-monolith-frame-window "
-    "clean-transport-buffer-segment "
-    "nominal-node-health-checkpoint "
-    "consistent-fabric-queue-sample "
-    "resilient-mesh-forward-counter "
-    "healthy-rack-capacity-snapshot ";
-    inline int zvd_format_synergy_req(char (&buf)[1024], size_t counter) noexcept {
+static constexpr char kLenBucketPad[129] =
+    "steady-node-stream balanced-sector-route "
+    "clean-frame-window nominal-health-check "
+    "active-mesh-sample verified-vault-sync ";
+
+inline int zvd_format_synergy_req(char (&buf)[1024], size_t counter) noexcept {
     const size_t idx = counter & 7u;
     const size_t node = (counter * 13u) & 119u;
-    const int ext_len = static_cast<int>(((counter >> 3) & 31u) * 8u);
+    const int ext_len = static_cast<int>(((counter >> 3) & 15u) * 8u);
+
     switch (idx) {
         case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, counter, ext_len, kLenBucketPad, counter);
         case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], idx, node, counter, ext_len, kLenBucketPad, counter);
