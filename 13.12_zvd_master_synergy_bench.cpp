@@ -46,52 +46,47 @@ constexpr const char *kKey = "ZVD-13-12-SYNERGY-KEY";
 
 static constexpr const char *kTemplates[8] = {
     "POST /v1/s%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"op\":\"synergy\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+    "{\"op\":\"synergy\",\"trace\":\"balanced-icosahedral-routing-across-active-nodes\","
+    "\"seq\":%zu,\"ext\":\"%.*s\",\"note\":\"verify-geodesic-sector-coherence-and-frame-integrity\",\"id\":%zu}",
 
     "POST /v1/c%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"mode\":\"chat\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"items\":[1,1,1,1],\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+    "{\"mode\":\"chat\",\"trace\":\"multi-tenant-inference-stream-check\","
+    "\"seq\":%zu,\"items\":[1,1,1,1],\"ext\":\"%.*s\",\"note\":\"keep-response-latency-within-budget\",\"id\":%zu}",
 
     "POST /v1/r%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"topo\":\"edge12\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"route\":{\"ok\":1},\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+    "{\"topo\":\"edge12\",\"trace\":\"spherical-shell-path-selection\","
+    "\"seq\":%zu,\"route\":{\"ok\":1},\"ext\":\"%.*s\",\"note\":\"confirm-neighbor-link-health-now\",\"id\":%zu}",
 
     "POST /v1/t%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"kind\":\"telem\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"q16\":1,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+    "{\"kind\":\"telem\",\"trace\":\"periodic-cluster-health-heartbeat\","
+    "\"seq\":%zu,\"q16\":1,\"ext\":\"%.*s\",\"note\":\"record-queue-depth-and-thermal-state\",\"id\":%zu}",
 
     "POST /v1/v%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"kind\":\"vault\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"stream\":\"zvdm\",\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+    "{\"kind\":\"vault\",\"trace\":\"huygens-optic-frame-seal-operation\","
+    "\"seq\":%zu,\"stream\":\"zvdm\",\"ext\":\"%.*s\",\"note\":\"seal-verified-block-in-storage-vault\",\"id\":%zu}",
 
     "POST /v1/e%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"kind\":\"eval\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"masks\":12,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+    "{\"kind\":\"eval\",\"trace\":\"cognitive-theatre-arbiter-check\","
+    "\"seq\":%zu,\"masks\":12,\"ext\":\"%.*s\",\"note\":\"validate-consensus-before-dispatch\",\"id\":%zu}",
 
     "POST /v1/a%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"kind\":\"aegis\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"tier\":2,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+    "{\"kind\":\"aegis\",\"trace\":\"perimeter-traffic-shaping-audit\","
+    "\"seq\":%zu,\"tier\":2,\"ext\":\"%.*s\",\"note\":\"confirm-cluster-load-remains-nominal\",\"id\":%zu}",
 
     "POST /v1/f%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
-    "{\"kind\":\"full\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-    "\"seq\":%zu,\"chain\":7,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}"
+    "{\"kind\":\"full\",\"trace\":\"seven-module-synergy-pipeline-run\","
+    "\"seq\":%zu,\"chain\":7,\"ext\":\"%.*s\",\"note\":\"complete-end-to-end-data-exchange\",\"id\":%zu}"
 };
 
 static constexpr char kLenBucketPad[257] =
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd"
-    "aaaaaaaabbbbbbbbccccccccdddddddd";
-
-inline int zvd_format_synergy_req(char (&buf)[1024], size_t counter) noexcept {
-    const size_t idx = counter & 7u;
-    const size_t node = (counter * 13u) & 119u;
-    const int ext_len = static_cast<int>(((counter >> 3) & 31u) * 8u);
+    "steady-cluster-telemetry-stream "
+    "balanced-sector-routing-ledger "
+    "verified-monolith-frame-window "
+    "clean-transport-buffer-segment "
+    "nominal-node-health-checkpoint "
+    "consistent-fabric-queue-sample "
+    "resilient-mesh-forward-counter "
+    "healthy-rack-capacity-snapshot ";
 
     switch (idx) {
         case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, counter, ext_len, kLenBucketPad, counter);
