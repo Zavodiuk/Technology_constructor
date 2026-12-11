@@ -19,8 +19,7 @@
 //     7. Master Orchestrator v30
 //
 // Compile example:
-//   g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. \
-//     13.12_zvd_master_synergy_bench.cpp -o /tmp/zvd_13_12_master/synergy_bench -lm -lpthread
+//   g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. 13.12_zvd_master_synergy_bench.cpp -o /tmp/zvd_13_12_master/synergy_bench -lm -lpthread
 // ============================================================================
 
 #define main zvd_orchestrator_prod_main
