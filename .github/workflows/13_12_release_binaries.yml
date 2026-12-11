@@ -33,15 +33,19 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            13.12_zvd_datacenter_node_v28_lite.c
-            13.12_zvd_spherical_router_v32.hpp
-            13.12_zvd_nested_storage_codec_v32.hpp
-            13.12_zvd_qr_vault_v35.hpp
-            13.12_zvd_qr_cli_bridge_v35.cpp
-          sparse-checkout-cone-mode: false
+      - name: Fetch 13.12 Core & CLI Files
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://githubusercontent.com{{ github.repository }}/${{ github.sha }}"
+          for f in \
+            13.12_zvd_datacenter_node_v28_lite.c \
+            13.12_zvd_spherical_router_v32.hpp \
+            13.12_zvd_nested_storage_codec_v32.hpp \
+            13.12_zvd_qr_vault_v35.hpp \
+            13.12_zvd_qr_cli_bridge_v35.cpp; do
+            curl -fsSL "$BASE/$f" -o "$f"
+          done
       - name: Build & Self-Test Windows x64 EXE
         shell: bash
         run: |
@@ -53,4 +57,5 @@ jobs:
         with:
           name: zvd-120d-v13-12-windows-x64
           path: zvd_qr_cli_windows_x64.exe
+          
           
