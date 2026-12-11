@@ -51,7 +51,7 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 * [`13.12_zvd_ddos_aegis_v33.hpp`](13.12_zvd_ddos_aegis_v33.hpp) — Zero-alloc two-echelon ingress flood shield (`390–634 ns` latency).
 * [`13.12_zvd_cognitive_theatre_v33.hpp`](13.12_zvd_cognitive_theatre_v33.hpp) — 120D cognitive arbiter for prompt-injection and anomaly detection.
 * [`13.12_zvd_local_ai_proxy_v33.cpp`](13.12_zvd_local_ai_proxy_v33.cpp) — Universal edge gateway with ingress filtering and egress DLP.
-* [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
+* [`(13.12_zvd_master_integration_suite_v30.cpp) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
 * [`13.12_zvd_master_synergy_bench.cpp`](13.12_zvd_master_synergy_bench.cpp) — Full 7-module end-to-end latency and throughput audit.
 * [`13.12_zvd_simd_bench.cpp`](13.12_zvd_simd_bench.cpp) — AVX2 SIMD micro-benchmark lab (`11.34x` speedup, `27.83 GOPS/core`).
 * [`13.12_zvd_qr_vault_v35.hpp`](13.12_zvd_qr_vault_v35.hpp) — Long-term cold optical QR vault (`ULTRA_4X4` / `PHOTO_8X8`, 5-ary triangle tiles `7->2B`, `98.4%` Shannon density).
