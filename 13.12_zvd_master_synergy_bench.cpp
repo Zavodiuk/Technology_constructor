@@ -217,8 +217,13 @@ int main() {
         }
     }
 
-    std::vector<std::string> req_pool(ITERS + WARMUP);
-    for (size_t i = 0; i < req_pool.size(); ++i) {
+        constexpr size_t kSliceLen = ITERS + WARMUP;
+    constexpr size_t kPoolOffStage = 0u;
+    constexpr size_t kPoolOffModeB1T = kSliceLen;
+    constexpr size_t kPoolOffModeBOmp = 2u * kSliceLen;
+
+    std::vector<std::string> req_pool(3u * kSliceLen);
+    for (size_t i = 0u; i < req_pool.size(); ++i) {
         char b[1024];
         int n = zvd_format_synergy_req(b, i + 5000u);
         req_pool[i].assign(b, (n > 0) ? static_cast<size_t>(n) : 0u);
