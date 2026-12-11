@@ -1,0 +1,39 @@
+name: 13.12 Optical QR Vault v35 Benchmark & Visual Audit
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_qr_vault_v35.hpp'
+      - '13.12_zvd_qr_vault_bench.cpp'
+      - '.github/workflows/13_12_qr_vault_benchmark.yml'
+  workflow_dispatch:
+
+jobs:
+  audit-and-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile & Run AddressSanitizer + UBSan
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fopenmp \
+            -Wall -Wextra -Werror -pedantic -I. 13.12_zvd_qr_vault_bench.cpp -o zvd_qr_vault_asan -lm -lpthread
+          ./zvd_qr_vault_asan
+
+      - name: Compile & Run Release O3 Benchmark
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O3 -march=native -fopenmp \
+            -Wall -Wextra -Werror -pedantic -I. 13.12_zvd_qr_vault_bench.cpp -o zvd_qr_vault_bench -lm -lpthread
+          ./zvd_qr_vault_bench
+
+      - name: Upload Visual BMP Samples
+        uses: actions/upload-artifact@v4
+        with:
+          name: zvd-qr-vault-v35-samples
+          path: |
+            zvd_jack_house_ultra4x4.bmp
+            zvd_jack_house_photo8x8.bmp
