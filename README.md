@@ -23,16 +23,31 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 | Pentary / Quantized Weights (`{-2..+2}` + ZSTD-3) | 2.62x (100.83 MiB/s) | 3.29x (275.19 MiB/s, 904.53 MiB/s effective) | 1.26x ratio gain / 2.73x raw speed (3.41x effective) | 95.5% of the theoretical Shannon limit 3.445x for 5-symbol alphabets |
 | Node Compute & AVX2 SIMD Primitives | 1.41–3.24 GiB/s scalar / 35.30 GOPS (64C) | 16.05–25.92 GiB/s AVX2 (17.23–27.83 GOPS/core) · ~514–1120 Effective GOPS (64C) | 11.34x AVX2 primitive speedup · 14.56x avg / 31.74x peak node multiplier | ~85–90% of L2/L3 cache bandwidth ceiling; 49.91% 1-bit Moire avalanche |
 
+### 2.1 Verified 7-Module Master Synergy Audit (`13_12_master_synergy_benchmark.yml` — 100% BIT-PERFECT)
 
-## 3. Production Architecture — Core Triad 13.12
+| Stage / Pipeline Mode | 1-Thread Latency | 1-Thread Throughput | OpenMP (4T) Throughput | Compression / Security Gate |
+| :--- | :---: | :---: | :---: | :--- |
+| **DDoS Aegis v33 (Ingress Shield)** | `390.9–633.9 ns` | `0.29–0.47 GB/s` (`1.58–2.56 Mpps`) | — | L1/L2 flood barrier (`VERIFIED`) |
+| **Cognitive Theatre 120D + Egress DLP** | `4.33–5.79 us` | `0.043–0.058 GB/s` | — | Prompt injection & key leak veto (`VERIFIED`) |
+| **Core Node v28 + ZVDM Stream** | `16.81–21.80 us` | `0.188–0.244 GB/s` | — | `334B` Łukasiewicz monolith (`BIT-PERFECT`) |
+| **Spherical Router C120 v32** | `2.12–2.90 us` | `0.35–0.47 M/s` | — | `120`-sector geodesic routing |
+| **Polyhedral Codec (`STELLA_8_VERT` / `EDGE12`)** | — | `0.35–0.52` enc / `1.21–2.51` dec GB/s | — | **22.14x–23.95x (`-95.83%`)** on JSON & Logs |
+| **Mode A: Core Triad (No AI Gate)** | `18.42–25.73 us` | `0.159–0.222 GB/s` | `0.316–0.386 GB/s` | `BIT-PERFECT` roundtrip |
+| **Mode B: Full 7-Module Stack** | `26.34–33.84 us` | `0.121–0.156 GB/s` | `0.314–0.407 GB/s` | `ALL_13_12_MASTER_SYNERGY_GATES_PASSED=1` |
 
-* [`13.12_zvd_datacenter_node_v28_lite.c`](https://github.com) — C17/C++20 datacenter core: zero-alloc Q16 Horner Shannon entropy gate, 334-byte Łukasiewicz monolith packer, degree 3-4-5 polynomial S-box, and OpenMP batch engine.
-* [`13.12_zvd_spherical_router_v32.hpp`](https://github.com) — Fixed-point Q15/Q28 120-sector Fibonacci spherical geodesic router (94.00% LSH neighborhood locality).
-* [`13.12_zvd_nested_storage_codec_v32.hpp`](https://github.com) — 3-level polyhedral `.zvd3` container (14 micro-tetra slots, Tetra-Plane Split, adaptive base-2/3/4/5 LGZ345 encoder, authenticated `pread_slot`).
-* [`13.12_zvd_master_integration_suite_v30.cpp`](https://github.com) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
 
-* [`13.12_zvd_simd_bench.cpp`](13.12_zvd_simd_bench.cpp) — AVX2 SIMD micro-benchmark lab (`11.34x` Pythagorean 3-4-5 stream speedup, `27.83 GOPS/core` Łukasiewicz clamp, 100% BIT-PERFECT).
+## 3. Production Architecture — 7-Module Stack (v13.12)
 
+* [`13.12_zvd_datacenter_node_v28_lite.c`](13.12_zvd_datacenter_node_v28_lite.c) — C17/C++20 core node: Q16 entropy gate, 334B monolith packer, degree 3-4-5 S-box, OpenMP engine.
+* [`13.12_zvd_spherical_router_v32.hpp`](13.12_zvd_spherical_router_v32.hpp) — Fixed-point Q15/Q28 120-sector spherical geodesic router (`94.00%` locality).
+* [`13.12_zvd_nested_storage_codec_v32.hpp`](13.12_zvd_nested_storage_codec_v32.hpp) — Polyhedral `.zvd3` container (`STELLA_8_VERT` / `EDGE12_TETRA`, adaptive base-2..5 LGZ345).
+* [`13.12_zvd_ddos_aegis_v33.hpp`](13.12_zvd_ddos_aegis_v33.hpp) — Zero-alloc two-echelon ingress flood shield (`390–634 ns` latency).
+* [`13.12_zvd_cognitive_theatre_v33.hpp`](13.12_zvd_cognitive_theatre_v33.hpp) — 120D cognitive arbiter for prompt-injection and anomaly detection.
+* [`13.12_zvd_local_ai_proxy_v33.cpp`](13.12_zvd_local_ai_proxy_v33.cpp) — Universal edge gateway with ingress filtering and egress DLP.
+* [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
+* [`13.12_zvd_master_synergy_bench.cpp`](13.12_zvd_master_synergy_bench.cpp) — Full 7-module end-to-end latency and throughput audit.
+* [`13.12_zvd_simd_bench.cpp`](13.12_zvd_simd_bench.cpp) — AVX2 SIMD micro-benchmark lab (`11.34x` speedup, `27.83 GOPS/core`).
+* 
 * 
 ## 4. Quick Build & Verification
 
