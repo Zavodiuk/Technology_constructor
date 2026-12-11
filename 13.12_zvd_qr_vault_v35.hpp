@@ -343,7 +343,7 @@ inline void zvd_qr_derive_nonce_96(
 
 namespace ZvdQrVaultDetail {
 
-constexpr uint8_t zvd_qr_clamp_pent_digit(uint8_t v) noexcept {
+inline uint8_t zvd_qr_clamp_pent_digit(uint8_t v) noexcept {
     const int32_t clamped = static_cast<int32_t>(zvd_lukasiewicz_clamp(static_cast<int32_t>(v) - 2)) + 2;
     return static_cast<uint8_t>(clamped);
 }
