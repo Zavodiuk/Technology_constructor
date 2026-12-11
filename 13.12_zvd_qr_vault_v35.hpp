@@ -1403,11 +1403,9 @@ inline bool zvd_qr_vault_decode(
 
     if (cipher_len != static_cast<size_t>(hdr.serialized_cell_bytes)) return false;
 
+        if (key.normalized_angle() != hdr.icosa_angle_deg) return false;
     ZvdQrVaultDetail::ZvdQrIcosaMoireState moire{};
-    ZvdQrVaultDetail::ZvdQrVaultKey rkey = key;
-    rkey.icosa_angle_deg = hdr.icosa_angle_deg;
-    if (!ZvdQrVaultDetail::zvd_qr_build_moire_state(rkey, hdr.root_monolith, hdr.frame_seq_id, moire)) return false;
-
+    if (!ZvdQrVaultDetail::zvd_qr_build_moire_state(key, hdr.root_monolith, hdr.frame_seq_id, moire)) return false;
     uint8_t key_32[32]{};
     uint8_t tag_copy[16]{};
     ZvdQrVaultDetail::zvd_qr_derive_aead_key_256(moire, key_32);
