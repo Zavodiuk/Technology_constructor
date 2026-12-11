@@ -217,11 +217,10 @@ int main() {
         }
     }
 
-        constexpr size_t kSliceLen = ITERS + WARMUP;
-    constexpr size_t kPoolOffStage = 0u;
+            constexpr size_t kSliceLen = ITERS + WARMUP;
     constexpr size_t kPoolOffModeB1T = kSliceLen;
     constexpr size_t kPoolOffModeBOmp = 2u * kSliceLen;
-
+    
     std::vector<std::string> req_pool(3u * kSliceLen);
     for (size_t i = 0u; i < req_pool.size(); ++i) {
         char b[1024];
