@@ -1,0 +1,47 @@
+name: 13.12 Build Release Binaries (Windows & Linux)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_qr_cli_bridge_v35.cpp'
+      - '13.12_zvd_qr_vault_v35.hpp'
+      - '.github/workflows/13_12_release_binaries.yml'
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Self-Test Linux Binaries
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+            -I. 13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_linux_x64 -lm -lpthread
+          ./zvd_qr_cli_linux_x64 --selftest
+          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+            -I. 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite_linux_x64 -lm -lpthread
+          ./zvd_suite_linux_x64 --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zvd-120d-v13-12-linux-x64
+          path: |
+            zvd_qr_cli_linux_x64
+            zvd_suite_linux_x64
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Self-Test Windows x64 EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic \
+            -I. 13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_windows_x64.exe
+          ./zvd_qr_cli_windows_x64.exe --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zvd-120d-v13-12-windows-x64
+          path: zvd_qr_cli_windows_x64.exe
