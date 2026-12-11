@@ -1122,7 +1122,9 @@ inline bool zvd_qr_vault_encode(
     if (len > ZvdQrVaultDetail::ZVD_QR_MAX_RAW_BYTES) return false;
 
     char master_pass[256]{};
-    const size_t copy_n = (key.password.size() < sizeof(master_pass) - 1u) ? key.password.size() : (sizeof(master_pass) - 1u);
+    const size_t copy_n = (key.password.size() < sizeof(master_pass) - 1u)
+        ? key.password.size()
+        : (sizeof(master_pass) - 1u);
     std::memcpy(master_pass, key.password.data(), copy_n);
     master_pass[copy_n] = '\0';
 
@@ -1139,6 +1141,38 @@ inline bool zvd_qr_vault_encode(
     size_t ser_len = 0u;
     if (!ZvdQrVaultDetail::zvd_qr_serialize_active_workspace(work_ws, ser_buf, ser_cap, ser_len)) return false;
 
+    size_t wire_len = 0u;
+    if (enable_fec3x) {
+        if (ser_len > (SIZE_MAX / 3u)) return false;
+        wire_len = ser_len * 3u;
+        if (ser_len > ser_cap || wire_len > (ser_cap - ser_len)) return false;
+    } else {
+        if (ser_len > ser_cap) return false;
+        wire_len = ser_len;
+    }
+
+    if (wire_len > (SIZE_MAX - kHdrSz)) return false;
+    const size_t stream_bytes = kHdrSz + wire_len;
+    const size_t num_words = (stream_bytes + 1u) / 2u;
+    if (num_words > (SIZE_MAX / 7u)) return false;
+    const size_t total_tiles = num_words * 7u;
+
+    const uint32_t n = ZvdQrVaultDetail::zvd_qr_tile_size_px(tile_mode);
+    const uint32_t cols = ZvdQrVaultDetail::zvd_qr_grid_cols_for_mode(tile_mode);
+    const uint32_t rows = static_cast<uint32_t>(
+        (total_tiles + static_cast<size_t>(cols) - 1u) / static_cast<size_t>(cols)
+    );
+    const size_t mat_w = static_cast<size_t>(cols) * static_cast<size_t>(n);
+    const size_t mat_h = static_cast<size_t>(rows) * static_cast<size_t>(n);
+    const size_t m = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_MARGIN_PX);
+    const size_t c = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_CORNER_PX);
+    const size_t s = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_STRIP_PX);
+
+    const size_t canvas_w = (2u * m) + (2u * c) + mat_w;
+    const size_t canvas_h = (2u * m) + (2u * c) + mat_h + s;
+    const size_t need_img = ZvdQrVaultDetail::zvd_qr_max_image_bytes(canvas_w, canvas_h, fmt);
+    if (need_img == 0u || need_img > out_img_cap) return false;
+
     uint8_t key_32[32]{};
     uint8_t nonce_12[12]{};
     ZvdQrVaultDetail::zvd_qr_derive_aead_key_256(moire, key_32);
@@ -1151,46 +1185,6 @@ inline bool zvd_qr_vault_encode(
     hdr.frame_seq_id = frame_seq_id;
     hdr.raw_payload_bytes = static_cast<uint64_t>(len);
     hdr.serialized_cell_bytes = static_cast<uint64_t>(ser_len);
-    std::memcpy(hdr.nonce_12, nonce_12, sizeof(nonce_12));
-    hdr.root_monolith = work_ws.root_monolith;
-
-    if (!ZvdQrVaultDetail::zvd_qr_aead_transform(key_32, nonce_12, frame_seq_id, hdr, ser_buf, ser_len, true, hdr.tag_16)) {
-        return false;
-    }
-
-    size_t wire_len = 0u;
-    const uint8_t* wire_ptr = ser_buf;
-    if (enable_fec3x) {
-        if (ser_len > ((ser_cap - ser_len) / 3u)) return false;
-        uint8_t* fec_buf = ser_buf + ser_len;
-        if (!ZvdQrVaultDetail::zvd_qr_fec3x_encode(ser_buf, ser_len, fec_buf, ser_cap - ser_len, wire_len)) {
-            return false;
-        }
-        wire_ptr = fec_buf;
-    } else {
-        wire_len = ser_len;
-    }
-
-    if (wire_len > (SIZE_MAX - kHdrSz)) return false;
-    const size_t stream_bytes = kHdrSz + wire_len;
-    const size_t num_words = (stream_bytes + 1u) / 2u;
-    if (num_words > (SIZE_MAX / 7u)) return false;
-    const size_t total_tiles = num_words * 7u;
-
-    const uint32_t n = ZvdQrVaultDetail::zvd_qr_tile_size_px(tile_mode);
-    const uint32_t cols = ZvdQrVaultDetail::zvd_qr_grid_cols_for_mode(tile_mode);
-    const uint32_t rows = static_cast<uint32_t>((total_tiles + static_cast<size_t>(cols) - 1u) / static_cast<size_t>(cols));
-    const size_t mat_w = static_cast<size_t>(cols) * static_cast<size_t>(n);
-    const size_t mat_h = static_cast<size_t>(rows) * static_cast<size_t>(n);
-    const size_t m = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_MARGIN_PX);
-    const size_t c = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_CORNER_PX);
-    const size_t s = static_cast<size_t>(ZvdQrVaultDetail::ZVD_QR_STRIP_PX);
-
-    const size_t canvas_w = (2u * m) + (2u * c) + mat_w;
-    const size_t canvas_h = (2u * m) + (2u * c) + mat_h + s;
-    const size_t need_img = ZvdQrVaultDetail::zvd_qr_max_image_bytes(canvas_w, canvas_h, fmt);
-    if (need_img == 0u || need_img > out_img_cap) return false;
-
     hdr.wire_packet_bytes = static_cast<uint64_t>(wire_len);
     hdr.grid_cols = cols;
     hdr.grid_rows = rows;
@@ -1199,22 +1193,44 @@ inline bool zvd_qr_vault_encode(
     hdr.sector_id = moire.coord.sector_id;
     hdr.shell_id = moire.coord.shell_id;
     hdr.fec3x_enabled = enable_fec3x ? 1u : 0u;
+    std::memcpy(hdr.nonce_12, nonce_12, sizeof(nonce_12));
+    hdr.root_monolith = work_ws.root_monolith;
+
+    if (!ZvdQrVaultDetail::zvd_qr_aead_transform(
+            key_32, nonce_12, frame_seq_id, hdr, ser_buf, ser_len, true, hdr.tag_16)) {
+        return false;
+    }
+
+    const uint8_t* wire_ptr = ser_buf;
+    size_t actual_wire_len = ser_len;
+    if (enable_fec3x) {
+        uint8_t* fec_buf = ser_buf + ser_len;
+        if (!ZvdQrVaultDetail::zvd_qr_fec3x_encode(
+                ser_buf, ser_len, fec_buf, ser_cap - ser_len, actual_wire_len)) {
+            return false;
+        }
+        if (actual_wire_len != wire_len) return false;
+        wire_ptr = fec_buf;
+    }
+
     hdr.header_hash64 = ZvdQrVaultDetail::zvd_qr_compute_header_hash64(hdr);
 
-    const size_t tail_after_wire = (wire_ptr == ser_buf) ? (ser_len) : ((wire_ptr - ser_buf) + wire_len);
+    const size_t tail_after_wire = (wire_ptr == ser_buf)
+        ? ser_len
+        : (static_cast<size_t>(wire_ptr - ser_buf) + actual_wire_len);
     if (tail_after_wire > ser_cap) return false;
     uint8_t* pack_work = ser_buf + tail_after_wire;
     const size_t pack_rem = ser_cap - tail_after_wire;
-    if (kHdrSz > pack_rem || wire_len > (pack_rem - kHdrSz)) return false;
+    if (kHdrSz > pack_rem || actual_wire_len > (pack_rem - kHdrSz)) return false;
     std::memcpy(pack_work, &hdr, kHdrSz);
-    if (wire_len > 0u) std::memcpy(pack_work + kHdrSz, wire_ptr, wire_len);
+    if (actual_wire_len > 0u) std::memcpy(pack_work + kHdrSz, wire_ptr, actual_wire_len);
 
     const size_t tiles_bytes = total_tiles;
     const size_t gray_bytes = canvas_w * canvas_h;
     if (tiles_bytes > (SIZE_MAX - gray_bytes)) return false;
     if ((tiles_bytes + gray_bytes) > pack_rem) return false;
 
-    uint8_t* tiles = pack_work + kHdrSz + wire_len;
+    uint8_t* tiles = pack_work + kHdrSz + actual_wire_len;
     uint8_t* gray = tiles + tiles_bytes;
     ZvdQrVaultDetail::zvd_qr_stream_to_tiles(pack_work, stream_bytes, num_words, tiles);
     std::memset(gray, 255u, gray_bytes);
@@ -1405,7 +1421,9 @@ inline bool zvd_qr_vault_decode(
     if (!ZvdQrVaultDetail::zvd_qr_deserialize_active_workspace(cipher_buf, cipher_len, work_ws)) return false;
 
     char master_pass[256]{};
-    const size_t copy_n = (key.password.size() < sizeof(master_pass) - 1u) ? key.password.size() : (sizeof(master_pass) - 1u);
+    const size_t copy_n = (key.password.size() < sizeof(master_pass) - 1u)
+        ? key.password.size()
+        : (sizeof(master_pass) - 1u);
     std::memcpy(master_pass, key.password.data(), copy_n);
     master_pass[copy_n] = '\0';
 
