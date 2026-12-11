@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BASE="https://githubusercontent.com{{ github.repository }}/${{ github.sha }}"
+          BASE="https://githubusercontent.com{{ github.repository }}/${{ github.sha }}"    
           for f in \
             13.12_zvd_datacenter_node_v28_lite.c \
             13.12_zvd_spherical_router_v32.hpp \
