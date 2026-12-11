@@ -143,7 +143,7 @@ jobs:
           }
 
           inline void zvd_reset_aegis_state() noexcept {
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+          #if ZVD_HAS_UNIVERSAL_GATEWAY
               for (size_t i = 0u; i < 1024u; ++i) {
                   ZvdAegisDDoS::g_cluster_hits[i].store(0u, std::memory_order_relaxed);
               }
@@ -152,7 +152,7 @@ jobs:
                       ZvdAegisDDoS::g_wave_ring[s][e].store(0u, std::memory_order_relaxed);
                   }
               }
-#endif
+          #endif
           }
 
           struct WorkloadMetrics {
@@ -270,7 +270,7 @@ jobs:
 
               // STAGE 1: Standalone DDoS Aegis Shield v33
               double aegis_mpps = 0.0, aegis_gbps = 0.0, aegis_ns = 0.0;
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+             #if ZVD_HAS_UNIVERSAL_GATEWAY
               {
                   zvd_reset_aegis_state();
                   for (size_t w = 0; w < WARMUP; ++w) {
@@ -307,12 +307,12 @@ jobs:
                   aegis_gbps = (sec > 0.0) ? (static_cast<double>(bytes_acc) / (1e9 * sec)) : 0.0;
                   aegis_ns = (sec > 0.0) ? ((sec * 1e9) / static_cast<double>(ITERS)) : 0.0;
               }
-#endif
+            #endif
 
               // STAGE 2: Cognitive Theatre 120D v33 + Egress DLP
               double theatre_mpps = 0.0, theatre_gbps = 0.0, theatre_us = 0.0;
               size_t egress_verified = 0u;
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+              #if ZVD_HAS_UNIVERSAL_GATEWAY
               {
                   zvd_reset_aegis_state();
                   for (size_t w = 0; w < WARMUP; ++w) {
@@ -345,7 +345,7 @@ jobs:
                   theatre_gbps = (sec > 0.0) ? (static_cast<double>(bytes_acc) / (1e9 * sec)) : 0.0;
                   theatre_us = (sec > 0.0) ? ((sec * 1e6) / static_cast<double>(ITERS)) : 0.0;
               }
-#endif
+             #endif
 
               // STAGE 3: Datacenter Core Node v28 (334B Monolith + Huygens ZVDM stream)
               double node_gbps = 0.0, node_us = 0.0;
@@ -536,23 +536,23 @@ jobs:
               int mode_b_err = 0;
 
               {
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+           #if ZVD_HAS_UNIVERSAL_GATEWAY
                   zvd_reset_aegis_state();
-#endif
+           #endif
                   ZVD_BiCore120D bicore{};
                   zvd_bicore_init_from_key(&bicore, 1ULL, kKey);
                   static MacroCellWorkspace ws_b{};
                   std::vector<uint8_t> rec_b(PKT_BYTES + 256u, 0u);
 
                   for (size_t w = 0; w < WARMUP; ++w) {
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+           #if ZVD_HAS_UNIVERSAL_GATEWAY
                       auto d = process_zvd_ingress_fast(req_pool[w], 16u);
                       if (d.verdict < 0) {
                           std::fprintf(stderr, "FAIL modeB 1t warmup w=%zu verdict=%d\n", w, d.verdict);
                           return 1;
                       }
                       sink = sink + static_cast<uint64_t>(d.target_sector);
-#endif
+           #endif
                       ZVD_DatacenterPacket pkt{};
                       std::memset(&pkt, 0, sizeof(pkt));
                       (void)zvd_node_ingest_monolith_only(json_payload.data(), PKT_BYTES, &bicore, &pkt);
@@ -562,22 +562,22 @@ jobs:
                       size_t olen = 0u;
                       bool bp = false;
                       (void)zvd_nested_decode_macro_cell(ws_b, kKey, rec_b.data(), rec_b.size(), &olen, &bp);
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+              #if ZVD_HAS_UNIVERSAL_GATEWAY
                       (void)verify_zvd_egress(req_pool[w], http_resp);
-#endif
+              #endif
                   }
 
                   const auto t0 = std::chrono::steady_clock::now();
                   for (size_t it = 0; it < ITERS; ++it) {
                       const auto &rv = req_pool[WARMUP + it];
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+              #if ZVD_HAS_UNIVERSAL_GATEWAY
                       auto d = process_zvd_ingress_fast(rv, 16u);
                       if (d.verdict < 0 || d.target_sector >= 120u) {
                           std::fprintf(stderr, "FAIL modeB 1t ingress it=%zu verdict=%d sector=%u\n", it, d.verdict, d.target_sector);
                           return 1;
                       }
                       sink = sink + static_cast<uint64_t>(d.target_sector);
-#endif
+              #endif
                       ZVD_DatacenterPacket pkt{};
                       std::memset(&pkt, 0, sizeof(pkt));
                       if (!zvd_node_ingest_monolith_only(json_payload.data(), PKT_BYTES, &bicore, &pkt)) {
@@ -600,9 +600,9 @@ jobs:
                           std::fprintf(stderr, "FAIL modeB 1t decode it=%zu\n", it);
                           return 1;
                       }
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+              #if ZVD_HAS_UNIVERSAL_GATEWAY
                       (void)verify_zvd_egress(rv, http_resp);
-#endif
+              #endif
                       sink = sink + static_cast<uint64_t>(c.sector_id);
                   }
                   const auto t1 = std::chrono::steady_clock::now();
@@ -613,9 +613,9 @@ jobs:
               }
 
               {
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+           #if ZVD_HAS_UNIVERSAL_GATEWAY
                   zvd_reset_aegis_state();
-#endif
+              #endif
                   const auto t0 = std::chrono::steady_clock::now();
                   #pragma omp parallel reduction(+:sink,mode_b_err)
                   {
@@ -627,13 +627,13 @@ jobs:
                       #pragma omp for schedule(static)
                       for (size_t it = 0; it < ITERS; ++it) {
                           const auto &rv = req_pool[WARMUP + it];
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+                #if ZVD_HAS_UNIVERSAL_GATEWAY
                           auto d = process_zvd_ingress_fast(rv, 16u);
                           if (d.verdict < 0) {
                               mode_b_err = mode_b_err + 1;
                           }
                           sink = sink + static_cast<uint64_t>(d.target_sector);
-#endif
+                 #endif
                           ZVD_DatacenterPacket pkt{};
                           std::memset(&pkt, 0, sizeof(pkt));
                           (void)zvd_node_ingest_monolith_only(json_payload.data(), PKT_BYTES, &t_bicore, &pkt);
@@ -643,9 +643,9 @@ jobs:
                           size_t olen = 0u;
                           bool bp = false;
                           (void)zvd_nested_decode_macro_cell(t_ws, kKey, t_rec.data(), t_rec.size(), &olen, &bp);
-#if ZVD_HAS_UNIVERSAL_GATEWAY
+                #if ZVD_HAS_UNIVERSAL_GATEWAY
                           (void)verify_zvd_egress(rv, http_resp);
-#endif
+                #endif
                           sink = sink + static_cast<uint64_t>(c.sector_id) + static_cast<uint64_t>(t_ws.payload_used);
                       }
                   }
