@@ -103,8 +103,10 @@ inline void zvd_reset_aegis_state() noexcept {
 #if ZVD_HAS_UNIVERSAL_GATEWAY
     for (size_t i = 0u; i < 1024u; ++i) {
         ZvdAegisDDoS::g_cluster_hits[i].store(0u, std::memory_order_relaxed);
+        ZvdAegisDDoS::g_cluster_epochs[i].store(0u, std::memory_order_relaxed);
     }
     for (size_t s = 0u; s < 16u; ++s) {
+        ZvdAegisDDoS::g_ring_cursors[s].val.store(0u, std::memory_order_relaxed);
         for (size_t e = 0u; e < 256u; ++e) {
             ZvdAegisDDoS::g_wave_ring[s][e].store(0u, std::memory_order_relaxed);
         }
