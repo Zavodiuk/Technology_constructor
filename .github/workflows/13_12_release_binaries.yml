@@ -35,7 +35,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Fetch All 9 Core 13.12 Files
+      - name: Fetch Core 13.12 QR CLI Files
         shell: bash
         run: |
           set -euo pipefail
@@ -45,30 +45,21 @@ jobs:
             "13.12_zvd_datacenter_node_v28_lite.c"
             "13.12_zvd_spherical_router_v32.hpp"
             "13.12_zvd_nested_storage_codec_v32.hpp"
-            "13.12_zvd_cognitive_theatre_v33.hpp"
-            "13.12_zvd_ddos_aegis_v33.hpp"
-            "13.12_zvd_local_ai_proxy_v33.cpp"
             "13.12_zvd_qr_vault_v35.hpp"
             "13.12_zvd_qr_cli_bridge_v35.cpp"
-            "13.12_zvd_master_integration_suite_v30.cpp"
           )
           for f in "${files[@]}"; do
             curl -fsSL "$BASE/$f" -o "$f"
           done
-      - name: Build & Self-Test Windows x64 EXEs
+      - name: Build & Self-Test Windows x64 CLI EXE
         shell: bash
         run: |
           set -euo pipefail
           g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic -I. \
-            13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_windows_x64.exe -lpthread -lws2_32
+            13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_windows_x64.exe -lpthread
           ./zvd_qr_cli_windows_x64.exe --selftest
-          g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic -I. \
-            13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite_windows_x64.exe -lpthread -lws2_32
-          ./zvd_suite_windows_x64.exe --selftest
       - uses: actions/upload-artifact@v4
         with:
           name: zvd-120d-v13-12-windows-x64
-          path: |
-            zvd_qr_cli_windows_x64.exe
-            zvd_suite_windows_x64.exe
-            
+          path: zvd_qr_cli_windows_x64.exe
+          
