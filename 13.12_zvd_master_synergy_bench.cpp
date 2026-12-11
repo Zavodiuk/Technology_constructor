@@ -84,21 +84,19 @@ static constexpr char kLenBucketPad[129] =
     "active-mesh-sample verified-vault-sync ";
 
 inline int zvd_format_synergy_req(char (&buf)[1024], size_t counter) noexcept {
-    const uint64_t mix = static_cast<uint64_t>(counter) * 11400714819323198485ULL;
-    const size_t idx = static_cast<size_t>(mix >> 61);
-    const size_t node = static_cast<size_t>((mix >> 32) % 120u);
-    const int ext_len = static_cast<int>(((mix >> 24) & 15u) * 8u);
-    
-    switch (idx) {
-        case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 2u: return std::snprintf(buf, sizeof(buf), kTemplates[2], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 3u: return std::snprintf(buf, sizeof(buf), kTemplates[3], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 4u: return std::snprintf(buf, sizeof(buf), kTemplates[4], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 5u: return std::snprintf(buf, sizeof(buf), kTemplates[5], idx, node, counter, ext_len, kLenBucketPad, counter);
-        case 6u: return std::snprintf(buf, sizeof(buf), kTemplates[6], idx, node, counter, ext_len, kLenBucketPad, counter);
-        default: return std::snprintf(buf, sizeof(buf), kTemplates[7], idx, node, counter, ext_len, kLenBucketPad, counter);
-    }
+    const uint64_t h1 = static_cast<uint64_t>(counter) * 11400714819323198485ULL;
+    const uint64_t h2 = (h1 ^ (h1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    const size_t idx = static_cast<size_t>(h1 >> 61);
+    const size_t node = static_cast<size_t>((h2 >> 32) % 120u);
+    const int ext_len = static_cast<int>(((h1 >> 24) & 15u) * 8u);
+    (void)kTemplates;
+    return std::snprintf(
+        buf, sizeof(buf),
+        "POST /v1/t%zu/%08llx HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+        "{\"seq\":%llu,\"node\":%zu,\"ext\":\"%.*s\",\"sig\":\"%016llx\"}",
+        idx, static_cast<unsigned long long>(h1 & 0xFFFFFFFFULL),
+        static_cast<unsigned long long>(h2), node, ext_len, kLenBucketPad,
+        static_cast<unsigned long long>(h1 ^ h2));
 }
 
 inline void zvd_reset_aegis_state() noexcept {
