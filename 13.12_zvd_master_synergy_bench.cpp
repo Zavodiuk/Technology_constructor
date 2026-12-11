@@ -526,7 +526,8 @@ int main() {
         mode_a_omp_gbps = (sec > 0.0) ? (total_gb / sec) : 0.0;
     }
 
-    // END-TO-END MODE B: Full 7-Module Stack WITH AI Cognitive Gate & Egress DLP
+        // END-TO-END MODE B: Full 7-Module Stack WITH AI Cognitive Gate & Egress DLP
+    (void)kPoolOffStage;
     double mode_b_1t_us = 0.0, mode_b_1t_gbps = 0.0, mode_b_omp_gbps = 0.0;
     int mode_b_err = 0;
 
@@ -541,7 +542,7 @@ int main() {
 
         for (size_t w = 0; w < WARMUP; ++w) {
 #if ZVD_HAS_UNIVERSAL_GATEWAY
-            auto d = process_zvd_ingress_fast(req_pool[w], 16u);
+            auto d = process_zvd_ingress_fast(req_pool[kPoolOffModeB1T + w], 16u);
             if (d.verdict < 0) {
                 std::fprintf(stderr, "FAIL modeB 1t warmup w=%zu verdict=%d\n", w, d.verdict);
                 return 1;
@@ -559,13 +560,13 @@ int main() {
             bool bp = false;
             (void)zvd_nested_decode_macro_cell(ws_b, kKey, rec_b.data(), rec_b.size(), &olen, &bp);
 #if ZVD_HAS_UNIVERSAL_GATEWAY
-            (void)verify_zvd_egress(req_pool[w], http_resp);
+            (void)verify_zvd_egress(req_pool[kPoolOffModeB1T + w], http_resp);
 #endif
         }
 
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t it = 0; it < ITERS; ++it) {
-            const auto &rv = req_pool[WARMUP + it];
+            const auto &rv = req_pool[kPoolOffModeB1T + WARMUP + it];
 #if ZVD_HAS_UNIVERSAL_GATEWAY
             auto d = process_zvd_ingress_fast(rv, 16u);
             if (d.verdict < 0 || d.target_sector >= 120u) {
@@ -622,7 +623,7 @@ int main() {
 
 #pragma omp for schedule(static)
             for (size_t it = 0; it < ITERS; ++it) {
-                const auto &rv = req_pool[WARMUP + it];
+                const auto &rv = req_pool[kPoolOffModeBOmp + WARMUP + it];
 #if ZVD_HAS_UNIVERSAL_GATEWAY
                 auto d = process_zvd_ingress_fast(rv, 16u);
                 if (d.verdict < 0) {
@@ -704,3 +705,4 @@ int main() {
 
     return 0;
 }
+
