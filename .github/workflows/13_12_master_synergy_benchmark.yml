@@ -552,12 +552,13 @@ jobs:
                           return 1;
                       }
                       sink = sink + static_cast<uint64_t>(d.target_sector);
-           #endif
+             #endif
                       ZVD_DatacenterPacket pkt{};
                       std::memset(&pkt, 0, sizeof(pkt));
                       (void)zvd_node_ingest_monolith_only(json_payload.data(), PKT_BYTES, &bicore, &pkt);
                       uint64_t h = zvd_fast_hash64(json_payload.data(), PKT_BYTES) + w;
                       auto c = zvd_spherical_route_monolith_active(pkt.monolith, h);
+                      sink = sink + static_cast<uint64_t>(c.sector_id);                      
                       (void)zvd_nested_encode_macro_cell(json_payload.data(), PKT_BYTES, kKey, ZvdCodecTopologyMode::STELLA_8_VERT, ws_b);
                       size_t olen = 0u;
                       bool bp = false;
