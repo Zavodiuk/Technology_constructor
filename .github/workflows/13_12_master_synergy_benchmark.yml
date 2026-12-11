@@ -64,33 +64,72 @@ jobs:
           #undef main
 
           #include <chrono>
+          #include <cstdint>
           #include <cstdio>
           #include <string_view>
 
           namespace {
 
           static constexpr const char *kTemplates[8] = {
-              "POST /v1/synergy HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"prompt\":\"w=%zu-i=%zu-geodesic-sector-check\"}",
-              "POST /v1/chat/completions HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"model\":\"zvd-120d\",\"messages\":[{\"role\":\"user\",\"content\":\"batch-%zu-iter-%zu-spherical-route-audit-stream-node\"}]}",
-              "POST /v1/route HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"trace_id\":%zu,\"seq\":%zu,\"topology\":\"EDGE12_TETRA\",\"note\":\"monolith-334-codec-pass-pipeline-check\"}",
-              "POST /v1/telemetry HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"node\":%zu,\"tick\":%zu,\"metrics\":{\"q16_entropy_ok\":1,\"stage\":\"synergy-loop-check-active\"}}",
-              "POST /v1/vault/seal HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"op\":\"seal\",\"job\":%zu,\"frame\":%zu,\"stream\":\"ZVDM\",\"summary\":\"huygens-optic-stream-verification-pass-run\"}",
-              "POST /v1/theatre/eval HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"ctx\":%zu,\"step\":%zu,\"masks\":12,\"arbiter\":\"lomonosov\",\"payload\":\"cognitive-theatre-consistency-check-ok\"}",
-              "POST /v1/aegis/probe HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"probe\":%zu,\"sample\":%zu,\"echelon\":2,\"status\":\"nominal-traffic-distribution-across-clusters\"}",
-              "POST /v1/synergy/full HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n{\"run\":%zu,\"idx\":%zu,\"chain\":7,\"tags\":[\"c120\",\"zvd3\",\"zvdm\"],\"msg\":\"end-to-end-synergy-benchmark-payload-check\"}"
+              "POST /v1/s%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"prompt\":\"synergy-sector-check-cluster-node-route-codec-stream-verify\","
+              "\"mid_tag\":\"M%llu-S%zu-geodesic-invariant-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/c%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"model\":\"zvd-120d\",\"messages\":[{\"role\":\"user\","
+              "\"content\":\"spherical-route-audit-stream-node-check\"}],"
+              "\"mid_tag\":\"M%llu-S%zu-geodesic-route-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/r%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"topology\":\"EDGE12_TETRA\",\"note\":\"monolith-334-codec-pass-check\","
+              "\"mid_tag\":\"M%llu-S%zu-polyhedral-cell-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/t%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"stage\":\"synergy-loop-active\",\"metrics\":{\"q16_entropy_ok\":1},"
+              "\"mid_tag\":\"M%llu-S%zu-telemetry-node-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/v%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"op\":\"seal\",\"stream\":\"ZVDM\",\"summary\":\"huygens-optic-stream-check\","
+              "\"mid_tag\":\"M%llu-S%zu-optic-frame-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/e%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"masks\":12,\"arbiter\":\"lomonosov\",\"payload\":\"theatre-consistency-check\","
+              "\"mid_tag\":\"M%llu-S%zu-arbiter-mask-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/a%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"echelon\":2,\"status\":\"nominal-traffic-distribution-check\","
+              "\"mid_tag\":\"M%llu-S%zu-aegis-shard-check\","
+              "\"tail\":\"T%llu\"}",
+
+              "POST /v1/f%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
+              "{\"chain\":7,\"tags\":[\"c120\",\"zvd3\",\"zvdm\"],\"msg\":\"synergy-pipeline-check\","
+              "\"mid_tag\":\"M%llu-S%zu-full-chain-check\","
+              "\"tail\":\"T%llu\"}"
           };
 
           inline int zvd_format_synergy_req(char (&buf)[512], size_t slot, size_t counter) noexcept {
               const size_t idx = slot & 7u;
+              const size_t node = (counter * 13u) & 119u;
+              const unsigned long long mid_val =
+                  static_cast<unsigned long long>((static_cast<uint64_t>(counter) * 2654435761ULL) & 0xFFFFFFFFULL);
+              const unsigned long long tail_val =
+                  static_cast<unsigned long long>((counter ^ (slot * 131u)) & 0xFFFFFu);
+
               switch (idx) {
-                  case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], slot, counter);
-                  case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], slot, counter);
-                  case 2u: return std::snprintf(buf, sizeof(buf), kTemplates[2], slot, counter);
-                  case 3u: return std::snprintf(buf, sizeof(buf), kTemplates[3], slot, counter);
-                  case 4u: return std::snprintf(buf, sizeof(buf), kTemplates[4], slot, counter);
-                  case 5u: return std::snprintf(buf, sizeof(buf), kTemplates[5], slot, counter);
-                  case 6u: return std::snprintf(buf, sizeof(buf), kTemplates[6], slot, counter);
-                  default: return std::snprintf(buf, sizeof(buf), kTemplates[7], slot, counter);
+                  case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, mid_val, slot, tail_val);
+                  case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], idx, node, mid_val, slot, tail_val);
+                  case 2u: return std::snprintf(buf, sizeof(buf), kTemplates[2], idx, node, mid_val, slot, tail_val);
+                  case 3u: return std::snprintf(buf, sizeof(buf), kTemplates[3], idx, node, mid_val, slot, tail_val);
+                  case 4u: return std::snprintf(buf, sizeof(buf), kTemplates[4], idx, node, mid_val, slot, tail_val);
+                  case 5u: return std::snprintf(buf, sizeof(buf), kTemplates[5], idx, node, mid_val, slot, tail_val);
+                  case 6u: return std::snprintf(buf, sizeof(buf), kTemplates[6], idx, node, mid_val, slot, tail_val);
+                  default: return std::snprintf(buf, sizeof(buf), kTemplates[7], idx, node, mid_val, slot, tail_val);
               }
           }
 
@@ -212,3 +251,4 @@ jobs:
             /tmp/zvd_13_12_master/synergy_bench.cpp \
             -o /tmp/zvd_13_12_master/synergy_bench -lm -lpthread
           /tmp/zvd_13_12_master/synergy_bench
+          
