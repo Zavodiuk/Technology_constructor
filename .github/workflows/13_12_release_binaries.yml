@@ -1,13 +1,15 @@
 name: 13.12 Build Release Binaries (Windows & Linux)
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ main ]
+    branches:
+      - main
     paths:
       - '13.12_zvd_qr_cli_bridge_v35.cpp'
       - '13.12_zvd_qr_vault_v35.hpp'
+      - '13.12_zvd_master_integration_suite_v30.cpp'
       - '.github/workflows/13_12_release_binaries.yml'
-  workflow_dispatch:
 
 jobs:
   build-linux:
@@ -17,11 +19,11 @@ jobs:
       - name: Build & Self-Test Linux Binaries
         run: |
           set -euo pipefail
-          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
-            -I. 13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_linux_x64 -lm -lpthread
+          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic -I. \
+            13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_linux_x64 -lm -lpthread
           ./zvd_qr_cli_linux_x64 --selftest
-          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
-            -I. 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite_linux_x64 -lm -lpthread
+          g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic -I. \
+            13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite_linux_x64 -lm -lpthread
           ./zvd_suite_linux_x64 --selftest
       - uses: actions/upload-artifact@v4
         with:
@@ -33,29 +35,40 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Fetch 13.12 Core & CLI Files
+      - name: Fetch All 9 Core 13.12 Files
         shell: bash
         run: |
           set -euo pipefail
-          BASE="https://githubusercontent.com"     
-          for f in \
-            13.12_zvd_datacenter_node_v28_lite.c \
-            13.12_zvd_spherical_router_v32.hpp \
-            13.12_zvd_nested_storage_codec_v32.hpp \
-            13.12_zvd_qr_vault_v35.hpp \
-            13.12_zvd_qr_cli_bridge_v35.cpp; do
+          HOST="raw.""githubusercontent.com"
+          BASE="https://$HOST/Zavodiuk/Technology_constructor/main"
+          files=(
+            "13.12_zvd_datacenter_node_v28_lite.c"
+            "13.12_zvd_spherical_router_v32.hpp"
+            "13.12_zvd_nested_storage_codec_v32.hpp"
+            "13.12_zvd_cognitive_theatre_v33.hpp"
+            "13.12_zvd_ddos_aegis_v33.hpp"
+            "13.12_zvd_local_ai_proxy_v33.cpp"
+            "13.12_zvd_qr_vault_v35.hpp"
+            "13.12_zvd_qr_cli_bridge_v35.cpp"
+            "13.12_zvd_master_integration_suite_v30.cpp"
+          )
+          for f in "${files[@]}"; do
             curl -fsSL "$BASE/$f" -o "$f"
           done
-      - name: Build & Self-Test Windows x64 EXE
+      - name: Build & Self-Test Windows x64 EXEs
         shell: bash
         run: |
           set -euo pipefail
-          g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic \
-            -I. 13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_windows_x64.exe -lpthread
+          g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic -I. \
+            13.12_zvd_qr_cli_bridge_v35.cpp -o zvd_qr_cli_windows_x64.exe -lpthread -lws2_32
           ./zvd_qr_cli_windows_x64.exe --selftest
+          g++ -std=c++20 -O3 -fopenmp -static -Wall -Wextra -Werror -pedantic -I. \
+            13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite_windows_x64.exe -lpthread -lws2_32
+          ./zvd_suite_windows_x64.exe --selftest
       - uses: actions/upload-artifact@v4
         with:
           name: zvd-120d-v13-12-windows-x64
-          path: zvd_qr_cli_windows_x64.exe
-          
-          
+          path: |
+            zvd_qr_cli_windows_x64.exe
+            zvd_suite_windows_x64.exe
+            
