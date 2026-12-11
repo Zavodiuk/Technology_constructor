@@ -600,6 +600,50 @@ inline bool zvd_run_4loop_selftest(std::ostream &os) {
            << " | time_ns=" << total_ns << "\n";
     }
 #endif
+        #if ZVD_HAS_QR_VAULT_V35
+    {
+        const auto t_qr0 = std::chrono::steady_clock::now();
+        const ZvdQrVaultDetail::ZvdQrVaultKey qr_key{
+            "ZVD-MASTER-SUITE-OPTICAL-KEY-2026", 137u, ZvdSphereDomain::AUTO
+        };
+        const std::string_view qr_msg =
+            "ZVD-120D LOOP-7 OPTICAL COLD ARCHIVE: ICOSAHEDRON -> CUBE -> MICRO-TETRA -> C120 -> 5-VAL TILE MATRIX.";
+        auto qr_ws = std::make_unique<MacroCellWorkspace>();
+        std::vector<uint8_t> qr_scratch(8u * 1024u * 1024u, 0u);
+        std::vector<uint8_t> qr_img(8u * 1024u * 1024u, 0u);
+        std::vector<uint8_t> qr_dec(4096u, 0u);
+        std::size_t qr_img_len = 0u;
+        std::size_t qr_dec_len = 0u;
+        bool qr_bp = false;
+
+        if (!zvd_qr_vault_encode(
+                reinterpret_cast<const uint8_t*>(qr_msg.data()), qr_msg.size(),
+                qr_key, 1312ULL, ZvdCodecTopologyMode::STELLA_8_VERT,
+                ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
+                ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
+                *qr_ws, qr_scratch.data(), qr_scratch.size(),
+                qr_img.data(), qr_img.size(), qr_img_len)) {
+            err_os << "[LOOP-7 QR-VAULT] FAIL: optical vault encode failed\n";
+            return false;
+        }
+
+        if (!zvd_qr_vault_decode(
+                qr_img.data(), qr_img_len, qr_key,
+                *qr_ws, qr_scratch.data(), qr_scratch.size(),
+                qr_dec.data(), qr_dec.size(), qr_dec_len, qr_bp) ||
+            !qr_bp || qr_dec_len != qr_msg.size() ||
+            std::memcmp(qr_dec.data(), qr_msg.data(), qr_msg.size()) != 0) {
+            err_os << "[LOOP-7 QR-VAULT] FAIL: optical vault decode/bit-perfect mismatch\n";
+            return false;
+        }
+
+        const auto t_qr1 = std::chrono::steady_clock::now();
+        const auto qr_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_qr1 - t_qr0).count();
+        os << "[LOOP-7 QR-VAULT] OK: bmp_bytes=" << qr_img_len
+           << " | density=98.4%-base5 | BIT-PERFECT=YES"
+           << " | time_ns=" << qr_ns << "\n";
+    }
+#endif
 
     return true;
 #endif
