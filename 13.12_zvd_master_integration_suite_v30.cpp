@@ -130,6 +130,11 @@ inline bool zvd_is_shutdown_requested() noexcept {
 #else
 #define ZVD_HAS_UNIVERSAL_GATEWAY 0
 #endif
+#if __has_include("13.12_zvd_qr_vault_v35.hpp")
+#include "13.12_zvd_qr_vault_v35.hpp"
+#else
+#define ZVD_HAS_QR_VAULT_V35 0
+#endif
 #else
 #define ZVD_HAS_DATACENTER_CORE 0
 #define ZVD_HAS_SPHERICAL_ROUTER 0
