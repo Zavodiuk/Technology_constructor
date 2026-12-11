@@ -36,7 +36,14 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 | **Mode B: Full 7-Module Stack** | `26.34–33.84 us` | `0.121–0.156 GB/s` | `0.314–0.407 GB/s` | `ALL_13_12_MASTER_SYNERGY_GATES_PASSED=1` |
 
 
-## 3. Production Architecture — 7-Module Stack (v13.12)
+### 2.2 Verified Cold Optical QR Vault v35 (`13_12_qr_vault_benchmark.yml` — 100% BIT-PERFECT)
+
+| Optical Storage Tier / Mode | Industry Baseline (2D Binary QR) | ZVD-120D Optical QR Vault v35 | Speed & Density Gain | Silicon & Shannon Limit Context |
+| :--- | :---: | :---: | :---: | :--- |
+| **`ULTRA_4X4` High-Density Vault** (`FEC3X=OFF`, `BMP_24`) | `1.00 bit/cell` (`~50–150 MB/s`, no `.zvd3` pre-pack) | **`4.28 GB/s`** enc / **`3.33 GB/s`** dec (`120.6 us` / `154.9 us`), **`3.54x`** `.zvd3` text pack | **2.29x** symbol density × **3.54x** compression = **~8.1x** physical capacity | **`2.2857 bits/tile` (`98.4%` of base-5 Shannon limit `2.3219`)**; ~60% RAM bandwidth |
+| **`PHOTO_8X8` Resilient Vault** (`FEC3X=ON` 3x Majority, `BMP_24`) | `1.00 bit/cell` (vulnerable to glare/warping) | **`6.30 GB/s`** enc / **`3.74 GB/s`** dec (`494.1 us` / `833.3 us`), Moire `32x32` corners | **3x** bitwise majority error correction + **2.29x** 5-ary triangle geometry | **`SECURITY_VETO_VERIFIED=1`** (1° icosahedron angle veto + 256-bit AEAD) |
+
+## 3. Production Architecture — 8-Module Stack (v13.12)
 
 * [`13.12_zvd_datacenter_node_v28_lite.c`](13.12_zvd_datacenter_node_v28_lite.c) — C17/C++20 core node: Q16 entropy gate, 334B monolith packer, degree 3-4-5 S-box, OpenMP engine.
 * [`13.12_zvd_spherical_router_v32.hpp`](13.12_zvd_spherical_router_v32.hpp) — Fixed-point Q15/Q28 120-sector spherical geodesic router (`94.00%` locality).
@@ -47,6 +54,10 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 * [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified CLI orchestrator (`--selftest`, `--seal`, `--unseal`).
 * [`13.12_zvd_master_synergy_bench.cpp`](13.12_zvd_master_synergy_bench.cpp) — Full 7-module end-to-end latency and throughput audit.
 * [`13.12_zvd_simd_bench.cpp`](13.12_zvd_simd_bench.cpp) — AVX2 SIMD micro-benchmark lab (`11.34x` speedup, `27.83 GOPS/core`).
+* [`13.12_zvd_qr_vault_v35.hpp`](13.12_zvd_qr_vault_v35.hpp) — Long-term cold optical QR vault (`ULTRA_4X4` / `PHOTO_8X8`, 5-ary triangle tiles `7->2B`, `98.4%` Shannon density).
+* [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified 8-module CLI & `LOOP-1..LOOP-7` orchestrator (`--selftest`, `--seal`, `--unseal`).
+* [`13.12_zvd_qr_vault_bench.cpp`](13.12_zvd_qr_vault_bench.cpp) — Visual ASCII/BMP optical vault audit & throughput benchmark (`4.28–6.30 GB/s`).
+* 
 * 
 * 
 ## 4. Quick Build & Verification
