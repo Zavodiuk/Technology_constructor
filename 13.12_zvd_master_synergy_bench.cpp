@@ -527,7 +527,6 @@ int main() {
     }
 
         // END-TO-END MODE B: Full 7-Module Stack WITH AI Cognitive Gate & Egress DLP
-    (void)kPoolOffStage;
     double mode_b_1t_us = 0.0, mode_b_1t_gbps = 0.0, mode_b_omp_gbps = 0.0;
     int mode_b_err = 0;
 
