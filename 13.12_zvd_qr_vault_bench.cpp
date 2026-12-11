@@ -178,9 +178,11 @@ inline bool zvd_bench_vault_mode(
     size_t& out_img_len
 ) noexcept {
     out_img_len = 0u;
-    const ZvdQrVaultDetail::ZvdQrVaultKey key{
-        "ZVD-SOVEREIGN-OPTICAL-VAULT-2026", 137u, ZvdSphereDomain::AUTO
-    };
+    ZvdQrVaultDetail::ZvdQrVaultKey key{};
+    key.password = "ZVD-SOVEREIGN-OPTICAL-VAULT-2026";
+    key.icosa_angle_deg = 137u;
+    key.domain = ZvdSphereDomain::AUTO;
+
     const auto* raw_ptr = reinterpret_cast<const uint8_t*>(kJackHouseText.data());
     const size_t raw_len = kJackHouseText.size();
 
@@ -308,12 +310,16 @@ int main() {
 
     size_t bad_len = 0u;
     bool bad_bp = false;
-    const ZvdQrVaultDetail::ZvdQrVaultKey wrong_angle_key{
-        "ZVD-SOVEREIGN-OPTICAL-VAULT-2026", 138u, ZvdSphereDomain::AUTO
-    };
-    const ZvdQrVaultDetail::ZvdQrVaultKey wrong_pass_key{
-        "WRONG-PASSWORD-OPTICAL-VAULT-000", 137u, ZvdSphereDomain::AUTO
-    };
+
+    ZvdQrVaultDetail::ZvdQrVaultKey wrong_angle_key{};
+    wrong_angle_key.password = "ZVD-SOVEREIGN-OPTICAL-VAULT-2026";
+    wrong_angle_key.icosa_angle_deg = 138u;
+    wrong_angle_key.domain = ZvdSphereDomain::AUTO;
+
+    ZvdQrVaultDetail::ZvdQrVaultKey wrong_pass_key{};
+    wrong_pass_key.password = "WRONG-PASSWORD-OPTICAL-VAULT-000";
+    wrong_pass_key.icosa_angle_deg = 137u;
+    wrong_pass_key.domain = ZvdSphereDomain::AUTO;
 
     const bool veto_angle = !zvd_qr_vault_decode(
         img_ultra.get(), ultra_len, wrong_angle_key, *ws, scratch.get(), kScratchCap,
@@ -336,3 +342,4 @@ int main() {
 }
 
 // === END OF BENCH PART 2 ===
+
