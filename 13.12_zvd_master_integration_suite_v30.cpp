@@ -623,7 +623,7 @@ inline bool zvd_run_4loop_selftest(std::ostream &os) {
                 ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
                 *qr_ws, qr_scratch.data(), qr_scratch.size(),
                 qr_img.data(), qr_img.size(), qr_img_len)) {
-            err_os << "[LOOP-7 QR-VAULT] FAIL: optical vault encode failed\n";
+                os << "[LOOP-7 QR-VAULT] FAIL: optical vault encode failed\n";
             return false;
         }
 
@@ -633,7 +633,7 @@ inline bool zvd_run_4loop_selftest(std::ostream &os) {
                 qr_dec.data(), qr_dec.size(), qr_dec_len, qr_bp) ||
             !qr_bp || qr_dec_len != qr_msg.size() ||
             std::memcmp(qr_dec.data(), qr_msg.data(), qr_msg.size()) != 0) {
-            err_os << "[LOOP-7 QR-VAULT] FAIL: optical vault decode/bit-perfect mismatch\n";
+            os << "[LOOP-7 QR-VAULT] FAIL: optical vault decode/bit-perfect mismatch\n";
             return false;
         }
 
