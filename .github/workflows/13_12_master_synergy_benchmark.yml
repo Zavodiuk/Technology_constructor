@@ -64,6 +64,7 @@ jobs:
           #undef main
 
           #include <chrono>
+          #include <cstddef>
           #include <cstdio>
           #include <string_view>
 
@@ -72,50 +73,61 @@ jobs:
           static constexpr const char *kTemplates[8] = {
               "POST /v1/s%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"op\":\"synergy\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+              "\"seq\":%zu,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
 
               "POST /v1/c%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"mode\":\"chat\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"items\":[1,1,1,1],\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+              "\"seq\":%zu,\"items\":[1,1,1,1],\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
 
               "POST /v1/r%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"topo\":\"edge12\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"route\":{\"ok\":1},\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+              "\"seq\":%zu,\"route\":{\"ok\":1},\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
 
               "POST /v1/t%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"kind\":\"telem\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"q16\":1,\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+              "\"seq\":%zu,\"q16\":1,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
 
               "POST /v1/v%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"kind\":\"vault\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"stream\":\"zvdm\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
+              "\"seq\":%zu,\"stream\":\"zvdm\",\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb\",\"id\":%zu}",
 
               "POST /v1/e%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"kind\":\"eval\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"masks\":12,\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+              "\"seq\":%zu,\"masks\":12,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
 
               "POST /v1/a%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"kind\":\"aegis\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"tier\":2,\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
+              "\"seq\":%zu,\"tier\":2,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}",
 
               "POST /v1/f%zu/n%zu HTTP/1.1\r\nHost: dc.zvd.local\r\n\r\n"
               "{\"kind\":\"full\",\"pad\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\","
-              "\"seq\":%zu,\"chain\":7,\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}"
+              "\"seq\":%zu,\"chain\":7,\"ext\":\"%.*s\",\"block\":\"aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd\",\"id\":%zu}"
           };
 
-          inline int zvd_format_synergy_req(char (&buf)[512], size_t slot, size_t counter) noexcept {
-              const size_t idx = slot & 7u;
+          static constexpr char kLenBucketPad[241] =
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbbccccccccdddddddd"
+              "aaaaaaaabbbbbbbb";
+
+          inline int zvd_format_synergy_req(char (&buf)[1024], size_t counter) noexcept {
+              const size_t idx = counter & 7u;
               const size_t node = (counter * 13u) & 119u;
+              const int ext_len = static_cast<int>(((counter >> 3) & 15u) * 16u);
 
               switch (idx) {
-                  case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, counter, counter);
-                  case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], idx, node, counter, counter);
-                  case 2u: return std::snprintf(buf, sizeof(buf), kTemplates[2], idx, node, counter, counter);
-                  case 3u: return std::snprintf(buf, sizeof(buf), kTemplates[3], idx, node, counter, counter);
-                  case 4u: return std::snprintf(buf, sizeof(buf), kTemplates[4], idx, node, counter, counter);
-                  case 5u: return std::snprintf(buf, sizeof(buf), kTemplates[5], idx, node, counter, counter);
-                  case 6u: return std::snprintf(buf, sizeof(buf), kTemplates[6], idx, node, counter, counter);
-                  default: return std::snprintf(buf, sizeof(buf), kTemplates[7], idx, node, counter, counter);
+                  case 0u: return std::snprintf(buf, sizeof(buf), kTemplates[0], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 1u: return std::snprintf(buf, sizeof(buf), kTemplates[1], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 2u: return std::snprintf(buf, sizeof(buf), kTemplates[2], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 3u: return std::snprintf(buf, sizeof(buf), kTemplates[3], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 4u: return std::snprintf(buf, sizeof(buf), kTemplates[4], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 5u: return std::snprintf(buf, sizeof(buf), kTemplates[5], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  case 6u: return std::snprintf(buf, sizeof(buf), kTemplates[6], idx, node, counter, ext_len, kLenBucketPad, counter);
+                  default: return std::snprintf(buf, sizeof(buf), kTemplates[7], idx, node, counter, ext_len, kLenBucketPad, counter);
               }
           }
 
@@ -146,13 +158,13 @@ jobs:
 
               // Warmup
               for (size_t w = 0; w < 32u; ++w) {
-                  char req_buf[512];
-                  int rlen = zvd_format_synergy_req(req_buf, w, w);
+                  char req_buf[1024];
+                  int rlen = zvd_format_synergy_req(req_buf, w);
                   std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
                   auto in_dec = process_zvd_ingress_fast(req_view, 16u);
                   if (in_dec.verdict < 0) {
-                      std::fprintf(stderr, "FAIL warmup ingress w=%zu verdict=%d sector=%u\n",
-                                   w, in_dec.verdict, in_dec.target_sector);
+                      std::fprintf(stderr, "FAIL warmup ingress w=%zu len=%d verdict=%d sector=%u\n",
+                                   w, rlen, in_dec.verdict, in_dec.target_sector);
                       return 1;
                   }
                   ZVD_DatacenterPacket pkt{};
@@ -169,14 +181,14 @@ jobs:
 
               auto t0 = std::chrono::steady_clock::now();
               for (size_t it = 0; it < ITERS; ++it) {
-                  char req_buf[512];
-                  int rlen = zvd_format_synergy_req(req_buf, it, it);
+                  char req_buf[1024];
+                  int rlen = zvd_format_synergy_req(req_buf, it);
                   std::string_view req_view(req_buf, (rlen > 0) ? static_cast<size_t>(rlen) : 0u);
 
                   auto in_dec = process_zvd_ingress_fast(req_view, 16u);
                   if (in_dec.verdict < 0 || in_dec.target_sector >= 120u) {
-                      std::fprintf(stderr, "FAIL ingress it=%zu verdict=%d sector=%u\n",
-                                   it, in_dec.verdict, in_dec.target_sector);
+                      std::fprintf(stderr, "FAIL ingress it=%zu len=%d verdict=%d sector=%u\n",
+                                   it, rlen, in_dec.verdict, in_dec.target_sector);
                       return 1;
                   }
 
