@@ -331,7 +331,7 @@ inline uint64_t compute_geom_sig_345(std::string_view payload) noexcept {
         size_t end = std::min(start + length, size);
         for (size_t i = start; i < end; ++i) {
             uint8_t b = static_cast<uint8_t>(payload[i]);
-            uint8_t idx = (b >= 125u) ? static_cast<uint8_t>(b - 125u) : b;
+            uint8_t idx = static_cast<uint8_t>(b % 125u);
             uint8_t val = embedded_lut_345[idx];
             sum_a += static_cast<uint32_t>((val & 0x0Fu) * ((i & 7u) + 1u));
             sum_b += static_cast<uint32_t>((val >> 4) * ((i & 7u) + 1u));
