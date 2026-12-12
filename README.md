@@ -7,6 +7,21 @@ Root-Architect: Vladimir Zavodiuk (Varna, Bulgaria, EU) · Standard: C++20 / C17
 
 [![System120 Synergy Benchmark](../../actions/workflows/13_12_system120_benchmark.yml/badge.svg)](../../actions/workflows/13_12_system120_benchmark.yml)
 
+[![Run Full ZVD-120D v13.12 Suite](https://shields.io)](https://github.com)
+
+### ▶ One-Command Launch (Run the Entire `13.12` Stack Locally)
+
+Copy and paste a single line into your terminal to download the entire `13.12` repository, compile (`-O3 -march=native -fopenmp`), and run all core engines on your own CPU (8-Module Suite + Post-Quantum Optical Vault + 7-Layer Synergy + AVX2 SIMD):
+
+**Linux / macOS (Bash):**
+```bash
+git clone --depth 1 https://github.com zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite && ./zvd_suite --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench && ./qr_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench && ./syn_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench && ./simd_bench
+```
+
+**Windows (MSYS2 / MinGW64 / Git Bash):**
+```bash
+git clone --depth 1 https://github.com zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite.exe && ./zvd_suite.exe --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench.exe && ./qr_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench.exe && ./syn_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench.exe && ./simd_bench.exe
+```
 
 **[Live Benchmark Runs & Logs (`13_12_system120_benchmark.yml`)](../../actions/workflows/13_12_system120_benchmark.yml)** · **[Benchmark Source (`13.12_zvd_system120_benchmark.cpp`)](13.12_zvd_system120_benchmark.cpp)**
 
