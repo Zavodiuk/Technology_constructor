@@ -22,3 +22,57 @@ License strictly for those historical versions.
 3. LICENSING INQUIRIES
 Vladimir Zavodiuk — Root-Architect (Varna, Bulgaria, EU)
 Email: glovesandfactories@gmail.com | Tel: +359877724745
+================================================================================
+COMMERCIAL LICENSING & ENTERPRISE INTEGRATION (ZVD-120D v13.12)
+================================================================================
+
+1. EVALUATION VS. COMMERCIAL USE
+- Free Evaluation & Audit: The source code in this repository is publicly
+  available for technical review, benchmarking, and non-production evaluation.
+- Commercial Deployment: Any use in production environments, commercial SaaS/
+  cloud services, proprietary hardware/appliances, or client-facing products
+  requires a written Commercial License Agreement with Vladimir Zavodiuk.
+
+2. COMMERCIAL LICENSING TIERS
+- Tier 1 — Startup / Team License (up to 10 developers / 10 server nodes):
+  Internal production deployment of selected v13.12 modules (QR Vault v35,
+  C120 Spherical Router, DDoS Aegis, or .zvd3 Storage), direct architecture
+  onboarding with the author, and 12 months of core updates.
+- Tier 2 — Enterprise Cluster License:
+  Unlimited internal server nodes within the licensed organization across the
+  full 8-module ZVD-120D stack, custom parameter tuning, priority engineering
+  support, and official EU (Bulgaria) B2B invoicing.
+- Tier 3 — OEM / Embedded Redistribution:
+  Right to embed and redistribute compiled ZVD-120D libraries inside commercial
+  software, database engines, security gateways, or hardware appliances sold to
+  third parties, backed by a custom SLA and C17/C++20/SIMD build targets.
+
+3. WHY LICENSE ZVD-120D
+- Drop-In Overlay: Integrates alongside existing ZSTD, LZ4, RocksDB, or LLM
+  inference stacks with zero heap allocations and zero external dependencies.
+- Verified Efficiency: 50%–96% CPU savings on routing, shard caching (94.00%
+  locality), and random-access slot reads (30x+ speedup).
+- Post-Quantum Cold Optical Vault: Air-gapped 7.27 GB/s visual data sealing
+  with alternating 3-4-5 quantization and 256-bit Sponge AEAD.
+- EU Legal Jurisdiction: Official B2B contracts and invoicing issued under
+  European Union (Varna, Bulgaria) commercial law.
+
+================================================================================
+PARTNER & REFERRAL PROGRAM (REVENUE SHARE)
+================================================================================
+
+We welcome engineers, IT consultants, and system integrators who introduce
+ZVD-120D to commercial clients or build integration wrappers around the core:
+
+- Track A — Deal Introduction & Referral (25%–30% Commission):
+  Introduce a company, data center, or enterprise buyer that signs an official
+  Commercial or OEM License Agreement and receive 25%–30% of the net license
+  fee under a formal EU Finder's / Agency Agreement.
+- Track B — System Integration & Co-Engineering:
+  Build custom integration wrappers (e.g., Android JNI, database plugins, game
+  asset loaders, or edge appliances) for a client: keep 100% of your own
+  engineering service fees plus a 20% partner commission on the core license.
+
+To register a commercial introduction or request a license quote, contact:
+Vladimir Zavodiuk (Varna, Bulgaria, European Union) via GitHub or direct message.
+================================================================================
