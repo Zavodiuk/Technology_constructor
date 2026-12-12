@@ -7,11 +7,10 @@ Root-Architect: Vladimir Zavodiuk (Varna, Bulgaria, EU) · Standard: C++20 / C17
 
 [![System120 Synergy Benchmark](../../actions/workflows/13_12_system120_benchmark.yml/badge.svg)](../../actions/workflows/13_12_system120_benchmark.yml)
 
-[![Run Full ZVD-120D v13.12 Suite](https://shields.io)](https://github.com)
-
-### ▶ One-Command Launch (Run the Entire `13.12` Stack Locally)
+### One-Command Launch (Run the Entire `13.12` Stack Locally)
 
 Copy and paste a single line into your terminal to download the entire `13.12` repository, compile (`-O3 -march=native -fopenmp`), and run all core engines on your own CPU (8-Module Suite + Post-Quantum Optical Vault + 7-Layer Synergy + AVX2 SIMD):
+
 
 **Linux / macOS (Bash):**
 ```bash
