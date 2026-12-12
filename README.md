@@ -14,7 +14,7 @@ Copy and paste a single line into your terminal to download the entire `13.12` r
 
 **Linux / macOS (Bash):**
 ```bash
-git clone --depth 1 https://github.com zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite && ./zvd_suite --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench && ./qr_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench && ./syn_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench && ./simd_bench
+git clone --depth 1 https://github.com/Zavodiuk/Technology_constructor.git zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite && ./zvd_suite --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench && ./qr_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench && ./syn_bench && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench && ./simd_bench
 ```
 
 **Windows (MSYS2 / MinGW64 / Git Bash):**
