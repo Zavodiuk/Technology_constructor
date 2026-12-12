@@ -655,7 +655,7 @@ inline bool zvd_qr_render_bottom_strip_32(
 } // namespace ZvdQrVaultDetail
 
 // === END OF SECTION 2 ===
-// === BEGIN OF SECTION 3 ===
+// === BEGIN OF SECTION 3.1 ===
 
 namespace ZvdQrVaultDetail {
 
@@ -665,7 +665,7 @@ constexpr uint32_t ZVD_QR_CELL_META_MAGIC = 0x4C43565Au; // "ZVCL"
 struct ZvdQrVaultFrameHeader {
     uint32_t magic;
     uint16_t version;
-    uint16_t icosa_angle_deg;
+    uint16_t reserved_angle_pad;
     uint64_t frame_seq_id;
     uint64_t raw_payload_bytes;
     uint64_t serialized_cell_bytes;
@@ -674,10 +674,8 @@ struct ZvdQrVaultFrameHeader {
     uint32_t grid_rows;
     uint8_t tile_mode;
     uint8_t topology_mode;
-    uint8_t sector_id;
-    uint8_t shell_id;
     uint8_t fec3x_enabled;
-    uint8_t reserved[3];
+    uint8_t reserved[5];
     uint8_t nonce_12[12];
     uint8_t tag_16[16];
     ZVD_Monolith334 root_monolith;
@@ -826,6 +824,13 @@ inline bool zvd_qr_deserialize_active_workspace(
     return (pos == len);
 }
 
+} // namespace ZvdQrVaultDetail
+
+// === END OF SECTION 3.1 ===
+// === BEGIN OF SECTION 3.2 ===
+
+namespace ZvdQrVaultDetail {
+
 inline void zvd_qr_format_derived_pass(
     const uint8_t key_32[32],
     const uint8_t nonce_12[12],
@@ -852,32 +857,31 @@ inline void zvd_qr_compute_aead_tag_16(
     size_t cipher_len,
     uint8_t out_tag_16[16]
 ) noexcept {
+    if (!out_tag_16) return;
+
     ZvdQrVaultFrameHeader clean_hdr = hdr_template;
     std::memset(clean_hdr.tag_16, 0, sizeof(clean_hdr.tag_16));
     clean_hdr.header_hash64 = 0ULL;
 
-    const uint64_t k_h0 = zvd_fast_hash64(key_32, 32u);
-    const uint64_t n_h0 = zvd_fast_hash64(nonce_12, 12u);
-    const uint64_t hdr_h0 = zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&clean_hdr), sizeof(clean_hdr));
-    const uint64_t pay_h0 = (cipher_buf && cipher_len > 0u) ? zvd_fast_hash64(cipher_buf, cipher_len) : 0ULL;
+    static constexpr char kTagDomain[] = "ZVD-QRV35-PQ-TAG128";
+    ZvdQrSponge256 ctx{};
+    zvd_qr_sponge_absorb(ctx, kTagDomain, sizeof(kTagDomain) - 1u);
+    if (key_32) {
+        zvd_qr_sponge_absorb(ctx, key_32, 32u);
+    }
+    if (nonce_12) {
+        zvd_qr_sponge_absorb(ctx, nonce_12, 12u);
+    }
+    zvd_qr_sponge_absorb(ctx, &clean_hdr, sizeof(clean_hdr));
 
-    struct TagInput {
-        uint64_t k_h;
-        uint64_t n_h;
-        uint64_t hdr_h;
-        uint64_t pay_h;
-        uint64_t pay_len;
-        uint8_t lane;
-    };
+    const uint64_t pay_len64 = static_cast<uint64_t>(cipher_len);
+    zvd_qr_sponge_absorb(ctx, &pay_len64, sizeof(pay_len64));
 
-    TagInput in0{k_h0, n_h0, hdr_h0, pay_h0, static_cast<uint64_t>(cipher_len), 0u};
-    TagInput in1{k_h0 ^ 0xA5A5A5A5A5A5A5A5ULL, n_h0 ^ hdr_h0, hdr_h0 ^ pay_h0, pay_h0 ^ k_h0,
-                 static_cast<uint64_t>(cipher_len), 1u};
+    if (cipher_buf && cipher_len > 0u) {
+        zvd_qr_sponge_absorb(ctx, cipher_buf, cipher_len);
+    }
 
-    const uint64_t t_lo = zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&in0), sizeof(in0));
-    const uint64_t t_hi = zvd_fast_hash64(reinterpret_cast<const uint8_t*>(&in1), sizeof(in1));
-    std::memcpy(out_tag_16, &t_lo, sizeof(t_lo));
-    std::memcpy(out_tag_16 + 8u, &t_hi, sizeof(t_hi));
+    zvd_qr_sponge_final(ctx, out_tag_16, 16u);
 }
 
 inline bool zvd_qr_aead_transform(
@@ -966,7 +970,7 @@ inline bool zvd_qr_fec3x_decode_majority(
 
 } // namespace ZvdQrVaultDetail
 
-// === END OF SECTION 3 ===
+// === END OF SECTION 3.2 ===
 // === BEGIN OF SECTION 4.1 ===
 
 namespace ZvdQrVaultDetail {
