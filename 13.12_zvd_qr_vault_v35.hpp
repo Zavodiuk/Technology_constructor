@@ -1098,7 +1098,7 @@ inline void zvd_qr_tiles_to_stream(
 } // namespace ZvdQrVaultDetail
 
 // === END OF SECTION 4.1 ===
-// === BEGIN OF SECTION 4.2 ===
+// === BEGIN OF SECTION 4.2.1 ===
 
 inline bool zvd_qr_vault_encode(
     const uint8_t* data,
@@ -1181,7 +1181,6 @@ inline bool zvd_qr_vault_encode(
     ZvdQrVaultDetail::ZvdQrVaultFrameHeader hdr{};
     hdr.magic = ZvdQrVaultDetail::ZVD_QR_VAULT_MAGIC;
     hdr.version = static_cast<uint16_t>(ZvdQrVaultDetail::ZVD_QR_VAULT_VERSION);
-    hdr.icosa_angle_deg = moire.angle_deg;
     hdr.frame_seq_id = frame_seq_id;
     hdr.raw_payload_bytes = static_cast<uint64_t>(len);
     hdr.serialized_cell_bytes = static_cast<uint64_t>(ser_len);
@@ -1190,8 +1189,6 @@ inline bool zvd_qr_vault_encode(
     hdr.grid_rows = rows;
     hdr.tile_mode = static_cast<uint8_t>(tile_mode);
     hdr.topology_mode = static_cast<uint8_t>(topo_mode);
-    hdr.sector_id = moire.coord.sector_id;
-    hdr.shell_id = moire.coord.shell_id;
     hdr.fec3x_enabled = enable_fec3x ? 1u : 0u;
     std::memcpy(hdr.nonce_12, nonce_12, sizeof(nonce_12));
     hdr.root_monolith = work_ws.root_monolith;
@@ -1259,6 +1256,9 @@ inline bool zvd_qr_vault_encode(
 
     return ZvdQrVaultDetail::zvd_qr_encode_image_buffer(gray, canvas_w, canvas_h, fmt, out_img_buf, out_img_cap, out_img_len);
 }
+
+// === END OF SECTION 4.2.1 ===
+// === BEGIN OF SECTION 4.2.2 ===
 
 inline bool zvd_qr_vault_decode(
     const uint8_t* img_buf,
@@ -1403,7 +1403,6 @@ inline bool zvd_qr_vault_decode(
 
     if (cipher_len != static_cast<size_t>(hdr.serialized_cell_bytes)) return false;
 
-        if (key.normalized_angle() != hdr.icosa_angle_deg) return false;
     ZvdQrVaultDetail::ZvdQrIcosaMoireState moire{};
     if (!ZvdQrVaultDetail::zvd_qr_build_moire_state(key, hdr.root_monolith, hdr.frame_seq_id, moire)) return false;
     uint8_t key_32[32]{};
@@ -1493,4 +1492,4 @@ ZVD_REGISTER_CARTRIDGE_CTX(
 );
 #endif
 
-// === END OF SECTION 4.2 ===
+// === END OF SECTION 4.2.2 ===
