@@ -1,6 +1,7 @@
 # ZVD-120D Sovereign AI Datacenter Overlay & Geometric Storage Engine (v13.12)
 
-Topological Co-Processor Overlay for Existing AI Clusters, Network Gateways & Compressed Storage (ZSTD / LZ4)
+Topological Co-Processor Overlay for Existing AI Clusters, Network Gateways & Compressed Storage (ZSTD / LZ4) · Post-Quantum Cold Optical QR Vault
+
 
 Root-Architect: Vladimir Zavodiuk (Varna, Bulgaria, EU) · Standard: C++20 / C17 · Zero-Heap Hot Path · alignas(64) Cache-Line Aligned · OpenMP
 
@@ -40,8 +41,10 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 
 | Optical Storage Tier / Mode | Industry Baseline (2D Binary QR) | ZVD-120D Optical QR Vault v35 | Speed & Density Gain | Silicon & Shannon Limit Context |
 | :--- | :---: | :---: | :---: | :--- |
-| **`ULTRA_4X4` High-Density Vault** (`FEC3X=OFF`, `BMP_24`) | `1.00 bit/cell` (`~50–150 MB/s`, no `.zvd3` pre-pack) | **`4.28 GB/s`** enc / **`3.33 GB/s`** dec (`120.6 us` / `154.9 us`), **`3.54x`** `.zvd3` text pack | **2.29x** symbol density × **3.54x** compression = **~8.1x** physical capacity | **`2.2857 bits/tile` (`98.4%` of base-5 Shannon limit `2.3219`)**; ~60% RAM bandwidth |
-| **`PHOTO_8X8` Resilient Vault** (`FEC3X=ON` 3x Majority, `BMP_24`) | `1.00 bit/cell` (vulnerable to glare/warping) | **`6.30 GB/s`** enc / **`3.74 GB/s`** dec (`494.1 us` / `833.3 us`), Moire `32x32` corners | **3x** bitwise majority error correction + **2.29x** 5-ary triangle geometry | **`SECURITY_VETO_VERIFIED=1`** (1° icosahedron angle veto + 256-bit AEAD) |
+
+| **ULTRA_4X4 High-Density Vault** (`FEC3X=OFF`, `BMP_24`) | `1.00 bit/cell` (`~50–150 MB/s`, no `.zvd3` pre-pack) | **`4.28 GB/s`** enc / **`3.33 GB/s`** dec (`120.6 us` / `154.9 us`), **`3.54x`** `.zvd3` text pack | **`2.29x`** symbol density × **`3.54x`** compression = **`~8.1x`** physical capacity | **`2.2857 bits/tile` (`98.4%` of base-5 Shannon limit `2.3219`)**; ~60% RAM bandwidth |
+
+| **PHOTO_8X8 Resilient Vault** (`FEC3X=ON` 3x Majority, `BMP_24`) | `1.00 bit/cell` (vulnerable to glare/warping) | **`7.27 GB/s`** enc / **`4.15 GB/s`** dec (`428.7 us` / `750.8 us`), Moire `32x32` corners | **`3x`** bitwise majority error correction + **`2.29x`** 5-ary triangle geometry | **`SECURITY_VETO_VERIFIED=1`** (Post-Quantum alternating `3-4-5` lattice + `ZvdQrSponge256` AEAD, 1° angle veto) |
 
 ## 3. Production Architecture — 8-Module Stack (v13.12)
 
