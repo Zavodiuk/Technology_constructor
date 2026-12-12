@@ -59,8 +59,10 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 * [`13.12_zvd_qr_vault_v35.hpp`](13.12_zvd_qr_vault_v35.hpp) — Long-term cold optical QR vault (`ULTRA_4X4` / `PHOTO_8X8`, 5-ary triangle tiles `7->2B`, `98.4%` Shannon density).
 * [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified 8-module CLI & `LOOP-1..LOOP-7` orchestrator (`--selftest`, `--seal`, `--unseal`).
 * [`13.12_zvd_qr_vault_bench.cpp`](13.12_zvd_qr_vault_bench.cpp) — Visual ASCII/BMP optical vault audit & throughput benchmark (`4.28–6.30 GB/s`).
-* 
-* 
+* [`13.12_zvd_qr_vault_v35.hpp`](13.12_zvd_qr_vault_v35.hpp) — Post-Quantum cold optical QR vault (`ULTRA_4X4` / `PHOTO_8X8`, alternating `3-4-5` lattice + `ZvdQrSponge256` AEAD, `98.4%` Shannon density).
+* [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified 8-module CLI & `LOOP-1..LOOP-7` orchestrator (`--selftest`, `--seal`, `--unseal`).
+* [`13.12_zvd_qr_vault_bench.cpp`](13.12_zvd_qr_vault_bench.cpp) — Visual ASCII/BMP optical vault audit & throughput benchmark (`4.28–7.27 GB/s`).
+* [`13.12_zvd_qr_cli_bridge_v35.cpp`](13.12_zvd_qr_cli_bridge_v35.cpp) — Standalone cross-platform CLI tool (`--selftest`, `--qr-seal`, `--qr-unseal`).
 * 
 ## 4. Quick Build & Verification
 
