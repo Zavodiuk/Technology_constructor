@@ -19,7 +19,7 @@ git clone --depth 1 https://github.com/Zavodiuk/Technology_constructor.git zvd12
 
 **Windows (MSYS2 / MinGW64 / Git Bash):**
 ```bash
-git clone --depth 1 https://github.com zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite.exe && ./zvd_suite.exe --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench.exe && ./qr_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench.exe && ./syn_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench.exe && ./simd_bench.exe
+git clone --depth 1 https://github.com/Zavodiuk/Technology_constructor.git zvd120 && cd zvd120 && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_integration_suite_v30.cpp -o zvd_suite.exe && ./zvd_suite.exe --selftest && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_qr_vault_bench.cpp -o qr_bench.exe && ./qr_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_master_synergy_bench.cpp -o syn_bench.exe && ./syn_bench.exe && g++ -std=c++20 -O3 -march=native -fopenmp 13.12_zvd_simd_bench.cpp -o simd_bench.exe && ./simd_bench.exe
 ```
 
 **[Live Benchmark Runs & Logs (`13_12_system120_benchmark.yml`)](../../actions/workflows/13_12_system120_benchmark.yml)** · **[Benchmark Source (`13.12_zvd_system120_benchmark.cpp`)](13.12_zvd_system120_benchmark.cpp)**
