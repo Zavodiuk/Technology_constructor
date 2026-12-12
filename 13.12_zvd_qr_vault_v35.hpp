@@ -138,14 +138,90 @@ constexpr size_t ZVD_QR_MAX_RAW_BYTES = 65536u;
 } // namespace ZvdQrVaultDetail
 
 // === END OF SECTION 0 ===
-// === BEGIN OF SECTION 1 ===
+// === BEGIN OF SECTION 1.1 ===
 
 namespace ZvdQrVaultDetail {
+
+struct ZvdQrSponge256 {
+    uint64_t s[4]{
+        0x243F6A8885A308D3ULL,
+        0x13198A2E03707344ULL,
+        0xA4093822299F31D0ULL,
+        0x082EFA98EC4E6C89ULL
+    };
+    size_t pos{0u};
+};
+
+inline uint64_t zvd_qr_rotl64(uint64_t x, unsigned r) noexcept {
+    r &= 63u;
+    return (r == 0u) ? x : ((x << r) | (x >> (64u - r)));
+}
+
+inline void zvd_qr_sponge_permute(uint64_t s[4]) noexcept {
+    if (!s) return;
+    static constexpr uint64_t kMulA = 0x9E3779B97F4A7C15ULL;
+    static constexpr uint64_t kMulB = 0xBF58476D1CE4E5B9ULL;
+    for (unsigned round = 0u; round < 16u; ++round) {
+        const uint64_t rc = (static_cast<uint64_t>(round) + 1u) * kMulB;
+        s[0] = zvd_qr_rotl64(s[0] + s[3] + rc, 17u) ^ (s[1] * kMulA);
+        s[1] = zvd_qr_rotl64(s[1] + s[0], 29u) ^ (s[2] >> 11u);
+        s[2] = zvd_qr_rotl64(s[2] + s[1] + (rc ^ s[3]), 41u) ^ (s[3] * kMulB);
+        s[3] = zvd_qr_rotl64(s[3] + s[2], 13u) ^ (s[0] >> 7u);
+        const uint64_t tmp = s[0];
+        s[0] = s[2];
+        s[2] = tmp;
+    }
+}
+
+inline void zvd_qr_sponge_absorb(ZvdQrSponge256& ctx, const void* data, size_t len) noexcept {
+    if (!data || len == 0u) return;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0u; i < len; ++i) {
+        const size_t word_idx = ctx.pos >> 3u;
+        const unsigned shift = static_cast<unsigned>((ctx.pos & 7u) * 8u);
+        ctx.s[word_idx] ^= (static_cast<uint64_t>(bytes[i]) << shift);
+        ++ctx.pos;
+        if (ctx.pos == 24u) {
+            zvd_qr_sponge_permute(ctx.s);
+            ctx.pos = 0u;
+        }
+    }
+}
+
+inline void zvd_qr_sponge_final(ZvdQrSponge256& ctx, uint8_t* out, size_t out_len) noexcept {
+    const size_t word_idx = ctx.pos >> 3u;
+    const unsigned shift = static_cast<unsigned>((ctx.pos & 7u) * 8u);
+    ctx.s[word_idx] ^= (0x80ULL << shift);
+    ctx.s[3] ^= 0xA5A5A5A500000000ULL ^ static_cast<uint64_t>(ctx.pos);
+    zvd_qr_sponge_permute(ctx.s);
+    ctx.pos = 0u;
+
+    if (!out || out_len == 0u) return;
+    size_t produced = 0u;
+    while (produced < out_len) {
+        for (size_t w = 0u; w < 4u && produced < out_len; ++w) {
+            for (unsigned b = 0u; b < 8u && produced < out_len; ++b) {
+                out[produced++] = static_cast<uint8_t>((ctx.s[w] >> (b * 8u)) & 0xFFu);
+            }
+        }
+        if (produced < out_len) {
+            zvd_qr_sponge_permute(ctx.s);
+        }
+    }
+}
+
+inline void zvd_qr_hash256_once(const void* data, size_t len, uint8_t out_32[32]) noexcept {
+    if (!out_32) return;
+    ZvdQrSponge256 ctx{};
+    zvd_qr_sponge_absorb(ctx, data, len);
+    zvd_qr_sponge_final(ctx, out_32, 32u);
+}
 
 struct ZvdQrVaultKey {
     std::string_view password{};
     uint16_t icosa_angle_deg{0u};
     ZvdSphereDomain domain{ZvdSphereDomain::AUTO};
+    uint64_t quant_schedule_seed{0ULL};
 
     constexpr uint16_t normalized_angle() const noexcept {
         return static_cast<uint16_t>(icosa_angle_deg % 360u);
@@ -163,6 +239,8 @@ struct ZvdQrIcosaMoireState {
     uint16_t angle_deg{0u};
     uint64_t password_hash64{0u};
     uint64_t frame_seq_id{0u};
+    std::array<uint8_t, 32u> master_chain_hash{};
+    uint64_t effective_schedule_seed{0ULL};
 };
 
 inline void zvd_qr_pack_pentary_60(const int8_t nodes_60[60], uint8_t out_20[20]) noexcept {
@@ -180,6 +258,67 @@ inline void zvd_qr_pack_pentary_60(const int8_t nodes_60[60], uint8_t out_20[20]
     }
 }
 
+} // namespace ZvdQrVaultDetail
+
+// === END OF SECTION 1.1 ===
+// === BEGIN OF SECTION 1.2 ===
+
+namespace ZvdQrVaultDetail {
+
+inline int8_t zvd_qr_alternating_quantize_345(
+    int32_t combined_q15,
+    size_t node_idx,
+    uint16_t deg,
+    uint64_t schedule_seed,
+    uint8_t phase_byte
+) noexcept {
+    static constexpr int8_t kSym3[5][3] = {
+        {-2, 0, 2}, {-1, 0, 1}, {-2, 1, 2}, {-2, -1, 2}, {-1, 1, 2}
+    };
+    static constexpr int8_t kSym4[5][4] = {
+        {-2, -1, 1, 2}, {-2, 0, 1, 2}, {-2, -1, 0, 2}, {-2, -1, 0, 1}, {-1, 0, 1, 2}
+    };
+    static constexpr int8_t kSym5[5][5] = {
+        {-2, -1, 0, 1, 2}, {2, -1, 0, 1, -2}, {-1, 2, 0, -2, 1}, {1, -2, 0, 2, -1}, {0, -2, -1, 1, 2}
+    };
+    static constexpr int32_t kCut3[4][2] = {
+        {-10923, 0}, {-21846, -10923}, {0, 10922}, {-21846, 10922}
+    };
+    static constexpr int32_t kCut4[4][3] = {
+        {-24576, -8192, 16383}, {-16384, 0, 16383}, {-24576, 0, 8191}, {-16384, 8191, 24575}
+    };
+    static constexpr int32_t kCut5[4][4] = {
+        {-24576, -12288, 8191, 20479}, {-20480, -4096, 12287, 24575},
+        {-24576, -16384, 4095, 16383}, {-20480, -8192, 4095, 20479}
+    };
+
+    const uint64_t mix = static_cast<uint64_t>(node_idx) * 1315423911ULL +
+                          static_cast<uint64_t>(deg) * 2654435761ULL +
+                          schedule_seed + static_cast<uint64_t>(phase_byte);
+    const uint32_t arity = static_cast<uint32_t>(mix % 3ULL);
+    const uint32_t prof = static_cast<uint32_t>((mix >> 8u) & 3u);
+    const uint32_t perm = static_cast<uint32_t>((mix >> 16u) % 5ULL);
+
+    if (arity == 0u) {
+        const size_t z = (combined_q15 < kCut3[prof][0])
+            ? 0u
+            : ((combined_q15 < kCut3[prof][1]) ? 1u : 2u);
+        return zvd_lukasiewicz_clamp(kSym3[perm][z]);
+    }
+    if (arity == 1u) {
+        const int32_t* c = kCut4[prof];
+        const size_t z = (combined_q15 < c[0])
+            ? 0u
+            : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : 3u));
+        return zvd_lukasiewicz_clamp(kSym4[perm][z]);
+    }
+    const int32_t* c = kCut5[prof];
+    const size_t z = (combined_q15 < c[0])
+        ? 0u
+        : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : ((combined_q15 < c[3]) ? 3u : 4u)));
+    return zvd_lukasiewicz_clamp(kSym5[perm][z]);
+}
+
 inline bool zvd_qr_build_moire_state(
     const ZvdQrVaultKey& key,
     const ZVD_Monolith334& monolith,
@@ -190,16 +329,37 @@ inline bool zvd_qr_build_moire_state(
     zvd_ensure_luts();
 
     const uint16_t deg = key.normalized_angle();
-    const uint64_t pwd_hash = zvd_fast_hash64(
+    const uint64_t base_pwd_hash = zvd_fast_hash64(
         reinterpret_cast<const uint8_t*>(key.password.data()),
         key.password.size()
     );
-    const uint64_t phase_mix = zvd_fast_hash64(
-                                  reinterpret_cast<const uint8_t*>(&pwd_hash),
-                                  sizeof(pwd_hash)
-                              ) ^
-                              (frame_seq_id * 0x9E3779B97F4A7C15ULL) ^
-                              (static_cast<uint64_t>(deg) * 0xBF58476D1CE4E5B9ULL);
+
+    uint64_t sched_seed = key.quant_schedule_seed;
+    if (sched_seed == 0ULL && key.password.size() == 16u) {
+        sched_seed = base_pwd_hash ^ (static_cast<uint64_t>(deg) * 0xBF58476D1CE4E5B9ULL);
+    }
+    if (key.password.size() > 16u) {
+        const std::string_view tail = key.password.substr(16u);
+        const uint64_t tail_hash = zvd_fast_hash64(
+            reinterpret_cast<const uint8_t*>(tail.data()),
+            tail.size()
+        );
+        sched_seed ^= tail_hash * 0x9E3779B97F4A7C15ULL;
+    }
+
+    static constexpr char kChainDomain[] = "ZVD-QRV35-PQ-CHAIN";
+    ZvdQrSponge256 chain_ctx{};
+    zvd_qr_sponge_absorb(chain_ctx, kChainDomain, sizeof(kChainDomain) - 1u);
+    zvd_qr_sponge_absorb(chain_ctx, key.password.data(), key.password.size());
+    zvd_qr_sponge_absorb(chain_ctx, &deg, sizeof(deg));
+    zvd_qr_sponge_absorb(chain_ctx, &sched_seed, sizeof(sched_seed));
+    zvd_qr_sponge_absorb(chain_ctx, &frame_seq_id, sizeof(frame_seq_id));
+
+    std::array<uint8_t, 32u> chain_digest{};
+    zvd_qr_sponge_final(chain_ctx, chain_digest.data(), chain_digest.size());
+
+    uint64_t pwd_hash64 = 0ULL;
+    std::memcpy(&pwd_hash64, chain_digest.data(), sizeof(pwd_hash64));
 
     const uint32_t shift_a = static_cast<uint32_t>((static_cast<uint32_t>(deg) * 120u) / 360u) % 120u;
     const uint32_t shift_b = static_cast<uint32_t>(((360u - static_cast<uint32_t>(deg)) * 120u) / 360u) % 120u;
@@ -211,17 +371,11 @@ inline bool zvd_qr_build_moire_state(
 
         const int32_t wave_a = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_a]);
         const int32_t wave_b = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_b]);
-        const int32_t diff_q15 = wave_a - wave_b;
+        const uint8_t phase_byte = chain_digest[k & 31u];
+        const int32_t key_pert = (static_cast<int32_t>(phase_byte) - 128) * 128;
+        const int32_t combined_q15 = (wave_a - wave_b) + key_pert;
 
-        const uint8_t byte_mix = static_cast<uint8_t>((phase_mix >> ((k & 7u) * 8u)) & 0xFFu);
-        const int32_t key_pert = (static_cast<int32_t>(byte_mix) - 128) * 128;
-        const int32_t combined_q15 = diff_q15 + key_pert;
-
-        const int32_t scaled_pent = (combined_q15 >= 0)
-            ? ((combined_q15 + 8192) / 16384)
-            : -(((-combined_q15) + 8192) / 16384);
-
-        nodes_60[k] = zvd_lukasiewicz_clamp(scaled_pent);
+        nodes_60[k] = zvd_qr_alternating_quantize_345(combined_q15, k, deg, sched_seed, phase_byte);
     }
 
     out_state.packed_pentary_20.fill(0u);
@@ -231,9 +385,22 @@ inline bool zvd_qr_build_moire_state(
     out_state.neighbors_3.fill(0u);
     ZvdSphericalDetail::zvd_c120_neighbors(out_state.coord.sector_id, out_state.neighbors_3.data());
     out_state.angle_deg = deg;
-    out_state.password_hash64 = pwd_hash;
+    out_state.password_hash64 = pwd_hash64;
     out_state.frame_seq_id = frame_seq_id;
+    out_state.master_chain_hash = chain_digest;
+    out_state.effective_schedule_seed = sched_seed;
     return true;
+}
+
+inline void zvd_qr_absorb_state_fields(ZvdQrSponge256& ctx, const ZvdQrIcosaMoireState& state) noexcept {
+    zvd_qr_sponge_absorb(ctx, state.master_chain_hash.data(), state.master_chain_hash.size());
+    zvd_qr_sponge_absorb(ctx, &state.angle_deg, sizeof(state.angle_deg));
+    zvd_qr_sponge_absorb(ctx, &state.effective_schedule_seed, sizeof(state.effective_schedule_seed));
+    zvd_qr_sponge_absorb(ctx, &state.frame_seq_id, sizeof(state.frame_seq_id));
+    zvd_qr_sponge_absorb(ctx, &state.coord.sector_id, sizeof(state.coord.sector_id));
+    zvd_qr_sponge_absorb(ctx, &state.coord.shell_id, sizeof(state.coord.shell_id));
+    zvd_qr_sponge_absorb(ctx, state.neighbors_3.data(), state.neighbors_3.size());
+    zvd_qr_sponge_absorb(ctx, state.packed_pentary_20.data(), state.packed_pentary_20.size());
 }
 
 inline void zvd_qr_derive_aead_key_256(
@@ -241,56 +408,11 @@ inline void zvd_qr_derive_aead_key_256(
     uint8_t out_key_32[32]
 ) noexcept {
     if (!out_key_32) return;
-    static constexpr const char* kKeyDomains[4] = {
-        "ZVD-QRV35-K0",
-        "ZVD-QRV35-K1",
-        "ZVD-QRV35-K2",
-        "ZVD-QRV35-K3"
-    };
-
-    struct KeySeed {
-        uint64_t pwd_hash;
-        uint64_t frame_seq;
-        uint16_t angle_deg;
-        uint8_t sector_id;
-        uint8_t shell_id;
-        uint8_t nb0;
-        uint8_t nb1;
-        uint8_t nb2;
-        uint8_t domain_idx;
-        uint8_t pentary[20];
-    };
-
-    for (size_t blk = 0u; blk < 4u; ++blk) {
-        KeySeed seed{};
-        seed.pwd_hash = state.password_hash64;
-        seed.frame_seq = state.frame_seq_id;
-        seed.angle_deg = state.angle_deg;
-        seed.sector_id = state.coord.sector_id;
-        seed.shell_id = state.coord.shell_id;
-        seed.nb0 = state.neighbors_3[0];
-        seed.nb1 = state.neighbors_3[1];
-        seed.nb2 = state.neighbors_3[2];
-        seed.domain_idx = static_cast<uint8_t>(blk);
-        std::memcpy(seed.pentary, state.packed_pentary_20.data(), sizeof(seed.pentary));
-
-        const uint64_t d_hash = zvd_fast_hash64(
-            reinterpret_cast<const uint8_t*>(kKeyDomains[blk]),
-            std::strlen(kKeyDomains[blk])
-        );
-        const uint64_t s_hash = zvd_fast_hash64(
-            reinterpret_cast<const uint8_t*>(&seed),
-            sizeof(seed)
-        );
-        const uint64_t h0 = d_hash ^ s_hash;
-        const uint64_t h1 = zvd_fast_hash64(
-                                reinterpret_cast<const uint8_t*>(&h0),
-                                sizeof(h0)
-                            ) ^
-                            (s_hash * 0x9E3779B97F4A7C15ULL);
-
-        std::memcpy(out_key_32 + (blk * 8u), &h1, sizeof(h1));
-    }
+    static constexpr char kKeyDomain[] = "ZVD-QRV35-PQ-KEY256";
+    ZvdQrSponge256 ctx{};
+    zvd_qr_sponge_absorb(ctx, kKeyDomain, sizeof(kKeyDomain) - 1u);
+    zvd_qr_absorb_state_fields(ctx, state);
+    zvd_qr_sponge_final(ctx, out_key_32, 32u);
 }
 
 inline void zvd_qr_derive_nonce_96(
@@ -298,47 +420,16 @@ inline void zvd_qr_derive_nonce_96(
     uint8_t out_nonce_12[12]
 ) noexcept {
     if (!out_nonce_12) return;
-    static constexpr const char kNonceDomain[] = "ZVD-QRV35-NONCE";
-
-    struct NonceSeed {
-        uint64_t pwd_hash;
-        uint64_t frame_seq;
-        uint16_t angle_deg;
-        uint8_t sector_id;
-        uint8_t shell_id;
-        uint8_t pentary_head[4];
-    };
-
-    NonceSeed seed{};
-    seed.pwd_hash = state.password_hash64;
-    seed.frame_seq = state.frame_seq_id;
-    seed.angle_deg = state.angle_deg;
-    seed.sector_id = state.coord.sector_id;
-    seed.shell_id = state.coord.shell_id;
-    std::memcpy(seed.pentary_head, state.packed_pentary_20.data(), sizeof(seed.pentary_head));
-
-    const uint64_t d_hash = zvd_fast_hash64(
-        reinterpret_cast<const uint8_t*>(kNonceDomain),
-        sizeof(kNonceDomain) - 1u
-    );
-    const uint64_t s_hash = zvd_fast_hash64(
-        reinterpret_cast<const uint8_t*>(&seed),
-        sizeof(seed)
-    );
-    const uint64_t lo64 = d_hash ^ s_hash;
-    const uint64_t hi64 = zvd_fast_hash64(
-        reinterpret_cast<const uint8_t*>(&lo64),
-        sizeof(lo64)
-    );
-    const uint32_t hi32 = static_cast<uint32_t>(hi64 & 0xFFFFFFFFu);
-
-    std::memcpy(out_nonce_12, &lo64, sizeof(lo64));
-    std::memcpy(out_nonce_12 + 8u, &hi32, sizeof(hi32));
+    static constexpr char kNonceDomain[] = "ZVD-QRV35-PQ-NONCE96";
+    ZvdQrSponge256 ctx{};
+    zvd_qr_sponge_absorb(ctx, kNonceDomain, sizeof(kNonceDomain) - 1u);
+    zvd_qr_absorb_state_fields(ctx, state);
+    zvd_qr_sponge_final(ctx, out_nonce_12, 12u);
 }
 
 } // namespace ZvdQrVaultDetail
 
-// === END OF SECTION 1 ===
+// === END OF SECTION 1.2 ===
 // === BEGIN OF SECTION 2 ===
 
 namespace ZvdQrVaultDetail {
