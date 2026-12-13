@@ -419,7 +419,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
         zvd_nested_decode_macro_cell(*ws_1t, key,
                                      dec_buf.data(), dec_buf.size(), &dec_sz, &bit_ok) &&
         bit_ok && dec_sz == sample_sz) {
-        packed_sz = std::max<std::size_t>(1u, ws_1t->compressed_size);
+        packed_sz = std::max<std::size_t>(1u, ws_1t->packed_bytes);
     }
 
     constexpr std::size_t kIters = 16u;
@@ -869,7 +869,7 @@ inline int zvd_short_bench_main() {
 
 } // namespace zvd::bench_short
 
-#ifndef ZVD_NO_MAIN
+#ifndef ZVD_BENCH_NO_MAIN
 int main() {
     return zvd::bench_short::zvd_short_bench_main();
 }
