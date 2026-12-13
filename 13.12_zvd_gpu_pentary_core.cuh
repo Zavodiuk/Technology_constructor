@@ -284,7 +284,7 @@ ZVD_HDI std::uint8_t zvd_gpu_lgz_harmonic_gate_q8(std::uint32_t row_idx,
 
 namespace zvd::gpu_pentary {
 
-inline constexpr std::size_t zvd_gpu_calc_coalesced_stride(std::uint32_t rows) noexcept {
+ZVD_HD inline constexpr std::size_t zvd_gpu_calc_coalesced_stride(std::uint32_t rows) noexcept {
     return (static_cast<std::size_t>(rows) + 127u) & ~static_cast<std::size_t>(127u);
 }
 
