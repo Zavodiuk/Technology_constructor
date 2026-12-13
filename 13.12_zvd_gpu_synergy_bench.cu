@@ -16,87 +16,113 @@
  * ============================================================================= */
 
 /* ---------------------------------------------------------------------
- * SECTION 0: 13.12 CORE CONTRACT, MAIN GUARD & PORTABILITY
+ * SECTION 0: HEADERS, CORE INCLUSION, SIGNAL GUARD & GPU DETECTOR
  * --------------------------------------------------------------------- */
 
-#if !defined(ZVD_NO_MAIN)
-#define ZVD_NO_MAIN 1
-#define ZVD_GPU_TEMP_NO_MAIN 1
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#if defined(__has_include)
+#if __has_include("13.12_zvd_gpu_pentary_core.cuh")
+#include "13.12_zvd_gpu_pentary_core.cuh"
+#endif
 #endif
 
-#if !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
-#define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
+#if !defined(ZVD_HAS_GPU_PENTARY_CORE)
+#error "13.12_zvd_gpu_pentary_core.cuh is required by 13.12_zvd_gpu_synergy_bench.cu"
 #endif
 
-#if !defined(ZVD_GLOBAL_SHUTDOWN_DEFINED)
-#define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
-extern "C" {
-inline std::atomic<bool> g_zvd_global_shutdown{false};
+#if defined(__CUDACC__)
+#define ZVD_CUDA_CHECK(call)                                                         \
+    do {                                                                             \
+        const cudaError_t zvd_err_code = (call);                                     \
+        if (zvd_err_code != cudaSuccess) {                                           \
+            std::cerr << "[CUDA_ERR] " << #call << " failed at "                     \
+                      << __FILE__ << ":" << __LINE__ << " -> "                       \
+                      << cudaGetErrorString(zvd_err_code) << "\n";                   \
+            return false;                                                            \
+        }                                                                            \
+    } while (0)
+#else
+#define ZVD_CUDA_CHECK(call)                                                         \
+    do {                                                                             \
+        (void)(call);                                                                \
+    } while (0)
+#endif
+
+namespace zvd::gpu_bench {
+
+inline void zvd_gpu_signal_handler(int /*signum*/) noexcept {
+    g_zvd_global_shutdown.store(true, std::memory_order_release);
 }
-#endif
 
-#if !defined(__CUDACC__)
-#if defined(__has_include)
-#if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
-#define ZVD_HAS_DATACENTER_CORE 1
-#include "13.12_zvd_datacenter_node_v28_lite.c"
-#else
-#define ZVD_HAS_DATACENTER_CORE 0
-#endif
-#else
-#define ZVD_HAS_DATACENTER_CORE 0
-#endif
-#else
-#if !defined(ZVD_HAS_DATACENTER_CORE)
-#define ZVD_HAS_DATACENTER_CORE 0
-#endif
-#if !defined(ZVD_DIM_120)
-#define ZVD_DIM_120 120
-#endif
-#if !defined(ZVD_MONOLITH334_DEFINED)
-#define ZVD_MONOLITH334_DEFINED 1
-#pragma pack(push, 1)
-struct ZVD_Monolith334 {
-    std::uint8_t half_a[167];
-    std::uint8_t half_b[167];
-};
-#pragma pack(pop)
-#endif
-#endif
+inline bool zvd_gpu_is_shutdown_requested() noexcept {
+    return g_zvd_global_shutdown.load(std::memory_order_acquire);
+}
 
-#if defined(__has_include)
-#if __has_include("13.12_zvd_spherical_router_v32.hpp")
-#define ZVD_HAS_SPHERICAL_ROUTER 1
-#define ZVD_HAS_SPHERICAL_ROUTER_V32 1
-#include "13.12_zvd_spherical_router_v32.hpp"
-#else
-#define ZVD_HAS_SPHERICAL_ROUTER 0
-#define ZVD_HAS_SPHERICAL_ROUTER_V32 0
-#endif
-#else
-#define ZVD_HAS_SPHERICAL_ROUTER 0
-#define ZVD_HAS_SPHERICAL_ROUTER_V32 0
-#endif
-
-#if defined(ZVD_GPU_TEMP_NO_MAIN)
-#undef ZVD_NO_MAIN
-#undef ZVD_GPU_TEMP_NO_MAIN
-#endif
-
-static_assert(sizeof(ZVD_Monolith334) == 334u, "ZVD_Monolith334 must be exactly 334 bytes");
-static_assert(ZVD_DIM_120 == 120, "ZVD_DIM_120 must equal 120");
-
-namespace zvd::gpu_pentary {
-
-struct ZvdGpuPentaryLayerDesc {
-    std::uint32_t rows{0u};
-    std::uint32_t cols{0u};
-    std::size_t packed_row_bytes{0u};
-    std::uint32_t sector_id{0u};
-    std::uint32_t shell_id{0u};
+struct GpuDeviceInfo {
+    std::string device_name{"CPU Fallback / No CUDA Device"};
+    int sm_count{0};
+    std::size_t global_mem_mb{0u};
+    int mem_bus_width_bits{0};
+    double peak_mem_bandwidth_gbs{0.0};
+    bool valid{false};
 };
 
-} // namespace zvd::gpu_pentary
+inline GpuDeviceInfo zvd_detect_gpu_device() {
+    GpuDeviceInfo info{};
+#if defined(__CUDACC__)
+    int dev_count = 0;
+    const cudaError_t cnt_err = cudaGetDeviceCount(&dev_count);
+    if (cnt_err != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return info;
+    }
+
+    int active_dev = 0;
+    if (cudaGetDevice(&active_dev) != cudaSuccess) {
+        active_dev = 0;
+    }
+
+    cudaDeviceProp prop{};
+    std::memset(&prop, 0, sizeof(prop));
+    if (cudaGetDeviceProperties(&prop, active_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return info;
+    }
+
+    info.device_name = prop.name;
+    info.sm_count = prop.multiProcessorCount;
+    info.global_mem_mb = static_cast<std::size_t>(prop.totalGlobalMem) / (1024u * 1024u);
+    info.mem_bus_width_bits = prop.memoryBusWidth;
+
+#if defined(cudaDevAttrMemoryClockRate)
+    int mem_clock_khz = 0;
+    if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, active_dev) == cudaSuccess &&
+        mem_clock_khz > 0 && prop.memoryBusWidth > 0) {
+        const double bus_bytes = static_cast<double>(prop.memoryBusWidth) / 8.0;
+        info.peak_mem_bandwidth_gbs = (2.0 * bus_bytes * static_cast<double>(mem_clock_khz)) / 1e6;
+    }
+#endif
+
+    info.valid = true;
+#endif
+    return info;
+}
+
+} // namespace zvd::gpu_bench
 
 // === END OF SECTION 0 ===
 /* ---------------------------------------------------------------------
