@@ -623,6 +623,86 @@ inline uint64_t zvd_fnv1a_scan(const uint8_t *data, std::size_t len) noexcept {
     return h;
 }
 
+inline uint32_t zvd_read_u32_le(const uint8_t *p, std::size_t off) noexcept {
+    return static_cast<uint32_t>(p[off]) |
+           (static_cast<uint32_t>(p[off + 1u]) << 8) |
+           (static_cast<uint32_t>(p[off + 2u]) << 16) |
+           (static_cast<uint32_t>(p[off + 3u]) << 24);
+}
+
+inline void zvd_render_bmp24_cuneiform(const uint8_t *img_bytes,
+                                       std::size_t img_len,
+                                       std::ostream &os,
+                                       std::size_t max_rows = 18u,
+                                       std::size_t max_cols = 36u) {
+    constexpr std::size_t kHeaderSize = 54u;
+    if (img_bytes == nullptr || img_len < kHeaderSize ||
+        img_bytes[0] != static_cast<uint8_t>('B') ||
+        img_bytes[1] != static_cast<uint8_t>('M')) {
+        os << "  [cuneiform preview unavailable: invalid or short BMP buffer]\n";
+        return;
+    }
+
+    const uint32_t raw_w = zvd_read_u32_le(img_bytes, 18u);
+    const int32_t raw_h_signed = static_cast<int32_t>(zvd_read_u32_le(img_bytes, 22u));
+    const uint32_t abs_h = (raw_h_signed < 0)
+        ? static_cast<uint32_t>(-(static_cast<int64_t>(raw_h_signed)))
+        : static_cast<uint32_t>(raw_h_signed);
+    const bool top_down = (raw_h_signed < 0);
+
+    if (raw_w == 0u || abs_h == 0u) {
+        os << "  [cuneiform preview unavailable: zero BMP dimensions]\n";
+        return;
+    }
+
+    const std::size_t w = static_cast<std::size_t>(raw_w);
+    const std::size_t h = static_cast<std::size_t>(abs_h);
+    const std::size_t stride = ((w * 3u + 3u) & ~std::size_t{3u});
+    const std::size_t pixel_off = zvd_read_u32_le(img_bytes, 10u);
+    const std::size_t data_start = (pixel_off >= kHeaderSize && pixel_off < img_len) ? pixel_off : kHeaderSize;
+
+    if (data_start + (h * stride) > img_len) {
+        os << "  [cuneiform preview unavailable: truncated pixel array]\n";
+        return;
+    }
+
+    static constexpr const char *kGlyphs[5] = {
+        "◤ ",
+        "◥ ",
+        "◢ ",
+        "◣ ",
+        "█ "
+    };
+
+    const std::size_t rows_out = std::min<std::size_t>(max_rows, h);
+    const std::size_t cols_out = std::min<std::size_t>(max_cols, w);
+
+    for (std::size_t r = 0u; r < rows_out; ++r) {
+        const std::size_t src_y = (rows_out > 1u)
+            ? ((r * (h - 1u)) / (rows_out - 1u))
+            : 0u;
+        const std::size_t bmp_row = top_down ? src_y : ((h - 1u) - src_y);
+        const uint8_t *row_ptr = img_bytes + data_start + (bmp_row * stride);
+
+        os << "  ";
+        for (std::size_t c = 0u; c < cols_out; ++c) {
+            const std::size_t src_x = (cols_out > 1u)
+                ? ((c * (w - 1u)) / (cols_out - 1u))
+                : 0u;
+            const std::size_t px_off = src_x * 3u;
+            const uint8_t b = row_ptr[px_off];
+            const uint8_t g = row_ptr[px_off + 1u];
+            const uint8_t r_ch = row_ptr[px_off + 2u];
+            const uint32_t luma = (static_cast<uint32_t>(r_ch) * 30u +
+                                   static_cast<uint32_t>(g) * 59u +
+                                   static_cast<uint32_t>(b) * 11u) / 100u;
+            const std::size_t glyph_idx = static_cast<std::size_t>((luma * 5u) / 256u);
+            os << kGlyphs[glyph_idx < 5u ? glyph_idx : 4u];
+        }
+        os << "\n";
+    }
+}
+
 } // namespace detail
 
 inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, volatile uint64_t &sink) {
@@ -733,7 +813,7 @@ inline bool render_live_cuneiform_vault(std::ostream &os) {
     }
 
     os << "\n=== LIVE DIGITAL CUNEIFORM MATRIX (137 deg, ULTRA_4X4) ===\n";
-    zvd_qr_vault_render_ascii_preview(img.data(), img_len, os, 18u);
+    detail::zvd_render_bmp24_cuneiform(img.data(), img_len, os, 18u, 36u);
 
     if (!zvd_qr_vault_decode(
             img.data(), img_len, key_ok,
