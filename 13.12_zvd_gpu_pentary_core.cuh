@@ -279,7 +279,7 @@ ZVD_HDI std::uint8_t zvd_gpu_lgz_harmonic_gate_q8(std::uint32_t row_idx,
 
 // === END OF SECTION 2 ===
 /* ---------------------------------------------------------------------
- * SECTION 3: CUDA DEVICE KERNELS & CPU BIT-PERFECT REFERENCE FOR LGZ GEMV
+ * SECTION 3: COALESCED SHARED-MEMORY CUDA KERNELS & CPU BIT-PERFECT REF
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_pentary {
@@ -290,18 +290,43 @@ __global__ void zvd_gpu_baseline_int8_gemv_kernel(const std::int8_t * __restrict
                                                     std::int32_t * __restrict__ y_out,
                                                     std::uint32_t rows,
                                                     std::uint32_t cols) {
-    const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) {
-        return;
+    __shared__ std::int8_t s_x[1024];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t row = blockIdx.x * blockDim.x + tid;
+    const bool row_valid = (row < rows);
+    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
+
+    std::int32_t acc = 0;
+    for (std::uint32_t col_base = 0u; col_base < cols; col_base += 1024u) {
+        const std::uint32_t tile_cols = ((cols - col_base) < 1024u) ? (cols - col_base) : 1024u;
+        for (std::uint32_t i = tid; i < tile_cols; i += blockDim.x) {
+            s_x[i] = x_vec[static_cast<std::size_t>(col_base) + static_cast<std::size_t>(i)];
+        }
+        __syncthreads();
+
+        if (row_valid) {
+            std::uint32_t c = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+            const std::uint32_t vec4_limit = tile_cols & ~3u;
+            for (; c < vec4_limit; c += 4u) {
+                const int w4 = *reinterpret_cast<const int *>(weights_dense + row_off +
+                                                              static_cast<std::size_t>(col_base + c));
+                const int x4 = *reinterpret_cast<const int *>(s_x + c);
+                acc = __dp4a(w4, x4, acc);
+            }
+#endif
+            for (; c < tile_cols; ++c) {
+                acc += static_cast<std::int32_t>(weights_dense[row_off + static_cast<std::size_t>(col_base + c)]) *
+                       static_cast<std::int32_t>(s_x[c]);
+            }
+        }
+        __syncthreads();
     }
 
-    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
-    std::int32_t acc = 0;
-    for (std::uint32_t col = 0u; col < cols; ++col) {
-        acc += static_cast<std::int32_t>(weights_dense[row_off + static_cast<std::size_t>(col)]) *
-               static_cast<std::int32_t>(x_vec[col]);
+    if (row_valid) {
+        y_out[row] = acc;
     }
-    y_out[row] = acc;
 }
 
 __global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict__ weights_packed,
@@ -310,35 +335,63 @@ __global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict
                                                    std::int32_t * __restrict__ y_out,
                                                    std::uint32_t rows,
                                                    std::uint32_t cols,
-                                                   std::size_t packed_row_bytes,
+                                                   std::size_t packed_stride,
                                                    std::uint8_t token_sector,
                                                    std::uint8_t resonance_lock) {
-    const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) {
-        return;
-    }
+    constexpr std::uint32_t kTileBlocks = 256u;
+    constexpr std::uint32_t kTileElems = kTileBlocks * 3u; /* 768 activations */
+    __shared__ std::int8_t s_x[kTileElems];
 
-    const std::uint8_t blk_sector = (row_sectors != nullptr) ? row_sectors[row] : 0u;
-    if (!zvd_gpu_sector_is_active(token_sector, blk_sector, resonance_lock)) {
-        y_out[row] = 0;
-        return;
-    }
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t row = blockIdx.x * blockDim.x + tid;
+    const bool row_valid = (row < rows);
 
-    const std::size_t row_off = static_cast<std::size_t>(row) * packed_row_bytes;
+    const std::uint8_t blk_sector = (row_valid && row_sectors != nullptr) ? row_sectors[row] : 0u;
+    const bool active = row_valid && zvd_gpu_sector_is_active(token_sector, blk_sector, resonance_lock);
+
+    const std::size_t num_blocks = (static_cast<std::size_t>(cols) + 2u) / 3u;
     std::int32_t acc = 0;
-    std::uint32_t col = 0u;
 
-    for (std::size_t b = 0u; b < packed_row_bytes && col < cols; ++b) {
-        const std::uint8_t code = weights_packed[row_off + b];
-        std::int8_t w[3]{0, 0, 0};
-        zvd_lgz_unpack_3_pentaytes(code, w);
+    for (std::size_t b_base = 0u; b_base < num_blocks; b_base += static_cast<std::size_t>(kTileBlocks)) {
+        const std::size_t rem_blocks = num_blocks - b_base;
+        const std::size_t tile_blocks = (rem_blocks < static_cast<std::size_t>(kTileBlocks))
+                                            ? rem_blocks
+                                            : static_cast<std::size_t>(kTileBlocks);
+        const std::size_t x_base = b_base * 3u;
+        const std::size_t rem_x = (static_cast<std::size_t>(cols) > x_base)
+                                      ? (static_cast<std::size_t>(cols) - x_base)
+                                      : 0u;
+        const std::size_t tile_x = (rem_x < static_cast<std::size_t>(kTileElems))
+                                       ? rem_x
+                                       : static_cast<std::size_t>(kTileElems);
 
-        for (std::uint32_t k = 0u; k < 3u && col < cols; ++k, ++col) {
-            acc = zvd_lgz_pentary_mac(acc, w[k], x_vec[col]);
+        for (std::size_t i = static_cast<std::size_t>(tid); i < tile_x; i += static_cast<std::size_t>(blockDim.x)) {
+            s_x[i] = x_vec[x_base + i];
         }
+        __syncthreads();
+
+        if (active) {
+            for (std::size_t b = 0u; b < tile_blocks; ++b) {
+                const std::size_t block_idx = b_base + b;
+                const std::uint8_t code = weights_packed[block_idx * packed_stride + static_cast<std::size_t>(row)];
+                std::int8_t w[3]{0, 0, 0};
+                zvd_lgz_unpack_3_pentaytes(code, w);
+
+                const std::size_t sx_off = b * 3u;
+                for (std::uint32_t k = 0u; k < 3u; ++k) {
+                    const std::size_t sx_idx = sx_off + static_cast<std::size_t>(k);
+                    if (sx_idx < tile_x) {
+                        acc = zvd_lgz_pentary_mac(acc, w[k], s_x[sx_idx]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
     }
 
-    y_out[row] = acc;
+    if (row_valid) {
+        y_out[row] = active ? acc : 0;
+    }
 }
 #endif
 
@@ -348,12 +401,15 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
                                         std::int32_t *y_out,
                                         std::uint32_t rows,
                                         std::uint32_t cols,
-                                        std::size_t packed_row_bytes,
+                                        std::size_t packed_stride,
                                         std::uint8_t token_sector,
                                         std::uint8_t resonance_lock) noexcept {
     if (weights_packed == nullptr || x_vec == nullptr || y_out == nullptr) {
         return;
     }
+
+    const std::size_t num_blocks = (static_cast<std::size_t>(cols) + 2u) / 3u;
+    const std::size_t f_cols = static_cast<std::size_t>(cols);
 
     for (std::uint32_t row = 0u; row < rows; ++row) {
         const std::uint8_t blk_sector = (row_sectors != nullptr) ? row_sectors[row] : 0u;
@@ -362,16 +418,14 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
             continue;
         }
 
-        const std::size_t row_off = static_cast<std::size_t>(row) * packed_row_bytes;
         std::int32_t acc = 0;
-        std::uint32_t col = 0u;
-
-        for (std::size_t b = 0u; b < packed_row_bytes && col < cols; ++b) {
-            const std::uint8_t code = weights_packed[row_off + b];
+        std::size_t col = 0u;
+        for (std::size_t b = 0u; b < num_blocks && col < f_cols; ++b) {
+            const std::uint8_t code = weights_packed[b * packed_stride + static_cast<std::size_t>(row)];
             std::int8_t w[3]{0, 0, 0};
             zvd_lgz_unpack_3_pentaytes(code, w);
 
-            for (std::uint32_t k = 0u; k < 3u && col < cols; ++k, ++col) {
+            for (std::uint32_t k = 0u; k < 3u && col < f_cols; ++k, ++col) {
                 acc = zvd_lgz_pentary_mac(acc, w[k], x_vec[col]);
             }
         }
@@ -384,13 +438,17 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
 
 // === END OF SECTION 3 ===
 /* ---------------------------------------------------------------------
- * SECTION 4: HOST PACKER & ZERO-ALLOC CUDA KERNEL LAUNCH WRAPPERS
+ * SECTION 4: COALESCED HOST PACKER & ZERO-ALLOC CUDA KERNEL LAUNCHERS
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_pentary {
 
+inline constexpr std::size_t zvd_gpu_calc_coalesced_stride(std::uint32_t rows) noexcept {
+    return (static_cast<std::size_t>(rows) + 127u) & ~static_cast<std::size_t>(127u);
+}
+
 inline constexpr std::size_t zvd_gpu_calc_packed_row_bytes(std::uint32_t cols) noexcept {
-    return (static_cast<std::size_t>(cols) + 2u) / 3u;
+    return ((static_cast<std::size_t>(cols) + 2u) / 3u) + 128u;
 }
 
 inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
@@ -406,36 +464,34 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
         return false;
     }
 
-    const std::size_t row_bytes = zvd_gpu_calc_packed_row_bytes(cols);
     const std::size_t f_rows = static_cast<std::size_t>(rows);
-    if (row_bytes > 0u && f_rows > (out_packed_cap / row_bytes)) {
+    const std::size_t f_cols = static_cast<std::size_t>(cols);
+    const std::size_t num_blocks = (f_cols + 2u) / 3u;
+    const std::size_t stride = zvd_gpu_calc_coalesced_stride(rows);
+
+    if (stride > 0u && num_blocks > (out_packed_cap / stride)) {
         return false;
     }
-
-    const std::size_t total_bytes = f_rows * row_bytes;
+    const std::size_t total_bytes = num_blocks * stride;
     if (total_bytes > out_packed_cap) {
         return false;
     }
 
-    const std::size_t f_cols = static_cast<std::size_t>(cols);
+    std::memset(out_packed, 0, total_bytes);
+
     for (std::size_t r = 0u; r < f_rows; ++r) {
         const std::int8_t *in_row = dense_weights + (r * f_cols);
-        std::uint8_t *dst_row = out_packed + (r * row_bytes);
-
-        std::size_t col = 0u;
-        for (std::size_t b = 0u; b < row_bytes; ++b) {
+        for (std::size_t b = 0u; b < num_blocks; ++b) {
+            const std::size_t col = b * 3u;
             const std::int8_t w0 = (col < f_cols) ? in_row[col] : 0;
-            ++col;
-            const std::int8_t w1 = (col < f_cols) ? in_row[col] : 0;
-            ++col;
-            const std::int8_t w2 = (col < f_cols) ? in_row[col] : 0;
-            ++col;
-            dst_row[b] = zvd_lgz_pack_3_pentaytes(w0, w1, w2);
+            const std::int8_t w1 = ((col + 1u) < f_cols) ? in_row[col + 1u] : 0;
+            const std::int8_t w2 = ((col + 2u) < f_cols) ? in_row[col + 2u] : 0;
+            out_packed[b * stride + r] = zvd_lgz_pack_3_pentaytes(w0, w1, w2);
         }
     }
 
     if (out_packed_row_bytes != nullptr) {
-        *out_packed_row_bytes = row_bytes;
+        *out_packed_row_bytes = stride;
     }
     return true;
 }
@@ -468,16 +524,16 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *d_weights_packed,
                                           std::int32_t *d_y_out,
                                           std::uint32_t rows,
                                           std::uint32_t cols,
-                                          std::size_t packed_row_bytes,
+                                          std::size_t packed_stride,
                                           std::uint8_t token_sector,
                                           std::uint8_t resonance_lock,
                                           cudaStream_t stream = nullptr) noexcept {
     if (g_zvd_global_shutdown.load(std::memory_order_acquire)) {
         return false;
     }
-    const std::size_t min_row_bytes = zvd_gpu_calc_packed_row_bytes(cols);
+    const std::size_t min_stride = zvd_gpu_calc_coalesced_stride(rows);
     if (d_weights_packed == nullptr || d_x_vec == nullptr || d_y_out == nullptr ||
-        rows == 0u || cols == 0u || packed_row_bytes < min_row_bytes) {
+        rows == 0u || cols == 0u || packed_stride < min_stride) {
         return false;
     }
 
@@ -485,7 +541,7 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *d_weights_packed,
     const std::uint32_t grid_blocks = (rows + kBlockThreads - 1u) / kBlockThreads;
     zvd_gpu_pentary_gemv_c120_kernel<<<grid_blocks, kBlockThreads, 0u, stream>>>(
         d_weights_packed, d_row_sectors, d_x_vec, d_y_out,
-        rows, cols, packed_row_bytes, token_sector, resonance_lock);
+        rows, cols, packed_stride, token_sector, resonance_lock);
     return (cudaGetLastError() == cudaSuccess);
 }
 #else
@@ -515,3 +571,4 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *,
 } // namespace zvd::gpu_pentary
 
 // === END OF SECTION 4 / END OF FILE ===
+
