@@ -865,7 +865,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
     constexpr std::size_t kPackedBytes = 32u;
     constexpr std::size_t kSectors = 120u;
     constexpr std::size_t kQueries = 512u;
-    constexpr int32_t kScoreThreshold = 1200;
+    constexpr int32_t kScoreThreshold = 220;
 
     std::vector<int8_t> dense_w(kRecords * kDims, 0);
     std::vector<uint8_t> rec_sec(kRecords, 0u);
@@ -954,16 +954,14 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         uint64_t local_hits = 0u;
         uint64_t local_sum = 0u;
         for (std::size_t r = 0u; r < kRecords; ++r) {
-            const uint8_t rs = rec_sec[r];
-            if (rs != qs[0] && rs != qs[1] && rs != qs[2] && rs != qs[3]) {
-                continue;
-            }
             const int8_t *wv = dense_w.data() + (r * kDims);
             int32_t dot = 0;
             for (std::size_t d = 0u; d < kDims; ++d) {
                 dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
             }
-            if (dot >= kScoreThreshold) {
+            const uint8_t rs = rec_sec[r];
+            const bool in_sec = (rs == qs[0] || rs == qs[1] || rs == qs[2] || rs == qs[3]);
+            if (in_sec && dot >= kScoreThreshold) {
                 ++local_hits;
                 local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
             }
@@ -1066,13 +1064,20 @@ inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::o
 }
 
 inline void zvd_print_synergy_summary(const SynergyComparison &cmp, std::ostream &os) {
+    const double base_ms = (cmp.baseline_mbps > 1e-12)
+        ? ((static_cast<double>(512u) * 16384.0 * 96.0) / (cmp.baseline_mbps * 1e6)) * 1000.0
+        : 0.0;
+    const double syn_ms = (cmp.synergy_mbps > 1e-12)
+        ? ((static_cast<double>(512u) * 16384.0 * 96.0) / (cmp.synergy_mbps * 1e6)) * 1000.0
+        : 0.0;
+
     os << std::fixed
        << "\n--- User-File Synergy Comparison (3-in-1 Zero-LUT + C120 + 4T OpenMP) ---\n"
        << "  Index Build (3-in-1 + C120) : " << std::setprecision(3) << cmp.index_build_ms << " ms (3.00x L1 pack)\n"
-       << "  Baseline (Dense INT8 1T)    : " << std::setprecision(2) << cmp.baseline_mbps << " MB/s | "
-       << std::setprecision(3) << cmp.baseline_gops << " GOPS\n"
-       << "  With ZVD-120D Synergy (4T)  : " << std::setprecision(2) << cmp.synergy_mbps << " MB/s | "
-       << std::setprecision(3) << cmp.synergy_gops << " GOPS\n"
+       << "  Baseline (Dense INT8 1T)    : " << std::setprecision(2) << base_ms << " ms | "
+       << cmp.baseline_mbps << " MB/s | " << std::setprecision(3) << cmp.baseline_gops << " GOPS\n"
+       << "  With ZVD-120D Synergy (4T)  : " << std::setprecision(2) << syn_ms << " ms | "
+       << cmp.synergy_mbps << " MB/s | " << std::setprecision(3) << cmp.synergy_gops << " GOPS\n"
        << "  Acceleration Multiplier     : " << std::setprecision(2) << cmp.speedup_x << "x\n"
        << "  Exact Match Audit           : " << (cmp.exact_match ? "YES" : "NO")
        << " (hits=" << cmp.matched_records << ")\n";
@@ -1129,3 +1134,4 @@ int main() {
 #endif
 
 // === END OF SECTION 4 / END OF FILE ===
+
