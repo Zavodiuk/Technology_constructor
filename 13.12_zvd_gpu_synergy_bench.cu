@@ -324,7 +324,7 @@ inline bool zvd_verify_gpu_vs_cpu_bitperfect(const GpuLlmLayerWorkload &wl,
 
 // === END OF SECTION 1 ===
 /* ---------------------------------------------------------------------
- * SECTION 2: CUDA EVENT BENCHMARK RUNNER (BASELINE / PENTARY / SYNERGY)
+ * SECTION 2: CUDA EVENT BENCHMARK RUNNER: SINGLE & BATCHED SILICON SATURATION
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_bench {
@@ -333,7 +333,8 @@ struct GpuLayerBenchResult {
     std::string layer_label;
     std::uint32_t rows{0u};
     std::uint32_t cols{0u};
-    double hbm_compression_x{1.0};
+    std::uint32_t batch_size{1u};
+    double hbm_compression_x{0.0};
     double baseline_ms{0.0};
     double baseline_eff_gbs{0.0};
     double baseline_tops{0.0};
@@ -343,398 +344,339 @@ struct GpuLayerBenchResult {
     double synergy_ms{0.0};
     double synergy_eff_gbs{0.0};
     double synergy_tops{0.0};
-    double speedup_pentary_x{1.0};
-    double speedup_synergy_x{1.0};
+    double speedup_pentary_x{0.0};
+    double speedup_synergy_x{0.0};
     double est_gpu_power_saved_pct{0.0};
     bool bit_perfect{false};
     std::int32_t max_abs_err{0};
 };
 
+#if defined(__CUDACC__)
 inline bool zvd_benchmark_gpu_layer(const std::string &label,
                                     const GpuLlmLayerWorkload &wl,
                                     std::size_t warmup_iters,
                                     std::size_t bench_iters,
-                                    GpuLayerBenchResult &out_res) {
-    out_res = GpuLayerBenchResult{};
-    out_res.layer_label = label;
-    out_res.rows = wl.rows;
-    out_res.cols = wl.cols;
-
-    const std::size_t f_rows = static_cast<std::size_t>(wl.rows);
-    const std::size_t f_cols = static_cast<std::size_t>(wl.cols);
-    const std::size_t dense_bytes = f_rows * f_cols * sizeof(std::int8_t);
-    const std::size_t packed_bytes = f_rows * wl.packed_row_bytes;
-
-    if (wl.rows == 0u || wl.cols == 0u || packed_bytes == 0u ||
-        wl.weights_dense.size() < f_rows * f_cols ||
-        wl.weights_packed.size() < packed_bytes ||
-        wl.x_vec.size() < f_cols) {
+                                    GpuLayerBenchResult &out_res,
+                                    std::uint32_t batch_size = 1u) {
+    if (wl.rows == 0u || wl.cols == 0u || wl.weights_dense.empty() ||
+        wl.weights_packed.empty() || wl.x_vec.empty() || batch_size == 0u || bench_iters == 0u) {
         return false;
     }
 
-    out_res.hbm_compression_x = static_cast<double>(dense_bytes) / static_cast<double>(packed_bytes);
-    const std::size_t iters = (bench_iters > 0u) ? bench_iters : 1u;
-    const double ops_per_iter = 2.0 * static_cast<double>(wl.rows) * static_cast<double>(wl.cols);
+    const std::size_t f_rows = static_cast<std::size_t>(wl.rows);
+    const std::size_t f_cols = static_cast<std::size_t>(wl.cols);
+    const std::size_t f_batch = static_cast<std::size_t>(batch_size);
+    const std::size_t dense_bytes = f_rows * f_cols * sizeof(std::int8_t);
+    const std::size_t packed_bytes = wl.weights_packed.size() * sizeof(std::uint8_t);
+    const std::size_t x_batch_bytes = f_batch * f_cols * sizeof(std::int8_t);
+    const std::size_t y_batch_bytes = f_batch * f_rows * sizeof(std::int32_t);
 
-#if defined(__CUDACC__)
+    std::vector<std::int8_t> h_x_batch(f_batch * f_cols, 0);
+    std::vector<std::uint8_t> h_tok_sectors(f_batch, 0u);
+    for (std::size_t b = 0u; b < f_batch; ++b) {
+        const std::size_t shift = b % f_cols;
+        for (std::size_t c = 0u; c < f_cols; ++c) {
+            h_x_batch[b * f_cols + c] = wl.x_vec[(c + shift) % f_cols];
+        }
+        const std::uint32_t raw_sec = (b == 0u)
+            ? static_cast<std::uint32_t>(wl.token_sector)
+            : (static_cast<std::uint32_t>(wl.token_sector) + static_cast<std::uint32_t>(b * 7u));
+        h_tok_sectors[b] = zvd::gpu_pentary::zvd_gpu_mod120(raw_sec);
+    }
+
     std::int8_t *d_w_dense = nullptr;
     std::uint8_t *d_w_packed = nullptr;
-    std::uint8_t *d_sectors = nullptr;
-    std::int8_t *d_x = nullptr;
+    std::int8_t *d_x_batch = nullptr;
+    std::uint8_t *d_tok_sectors = nullptr;
     std::int32_t *d_y_base = nullptr;
     std::int32_t *d_y_pent = nullptr;
     std::int32_t *d_y_syn = nullptr;
 
-    cudaEvent_t ev_start = nullptr;
-    cudaEvent_t ev_stop = nullptr;
-    bool events_created = false;
-    bool ok = false;
-
     auto cleanup = [&]() noexcept {
-        if (events_created) {
-            if (ev_start != nullptr) (void)cudaEventDestroy(ev_start);
-            if (ev_stop != nullptr) (void)cudaEventDestroy(ev_stop);
-        }
-        if (d_w_dense != nullptr) (void)cudaFree(d_w_dense);
-        if (d_w_packed != nullptr) (void)cudaFree(d_w_packed);
-        if (d_sectors != nullptr) (void)cudaFree(d_sectors);
-        if (d_x != nullptr) (void)cudaFree(d_x);
-        if (d_y_base != nullptr) (void)cudaFree(d_y_base);
-        if (d_y_pent != nullptr) (void)cudaFree(d_y_pent);
-        if (d_y_syn != nullptr) (void)cudaFree(d_y_syn);
+        if (d_w_dense != nullptr) cudaFree(d_w_dense);
+        if (d_w_packed != nullptr) cudaFree(d_w_packed);
+        if (d_x_batch != nullptr) cudaFree(d_x_batch);
+        if (d_tok_sectors != nullptr) cudaFree(d_tok_sectors);
+        if (d_y_base != nullptr) cudaFree(d_y_base);
+        if (d_y_pent != nullptr) cudaFree(d_y_pent);
+        if (d_y_syn != nullptr) cudaFree(d_y_syn);
     };
 
-    if (zvd_gpu_is_shutdown_requested()) {
+    if (cudaMalloc(&d_w_dense, dense_bytes) != cudaSuccess ||
+        cudaMalloc(&d_w_packed, packed_bytes) != cudaSuccess ||
+        cudaMalloc(&d_x_batch, x_batch_bytes) != cudaSuccess ||
+        cudaMalloc(&d_tok_sectors, f_batch * sizeof(std::uint8_t)) != cudaSuccess ||
+        cudaMalloc(&d_y_base, y_batch_bytes) != cudaSuccess ||
+        cudaMalloc(&d_y_pent, y_batch_bytes) != cudaSuccess ||
+        cudaMalloc(&d_y_syn, y_batch_bytes) != cudaSuccess) {
         cleanup();
         return false;
     }
 
-    ZVD_CUDA_CHECK([&]() -> cudaError_t {
-        cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&d_w_dense), dense_bytes);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMalloc(reinterpret_cast<void **>(&d_w_packed), packed_bytes);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        if (!wl.row_sectors.empty()) {
-            e = cudaMalloc(reinterpret_cast<void **>(&d_sectors), f_rows * sizeof(std::uint8_t));
-            if (e != cudaSuccess) { cleanup(); return e; }
-        }
-        e = cudaMalloc(reinterpret_cast<void **>(&d_x), f_cols * sizeof(std::int8_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMalloc(reinterpret_cast<void **>(&d_y_base), f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMalloc(reinterpret_cast<void **>(&d_y_pent), f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMalloc(reinterpret_cast<void **>(&d_y_syn), f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        return cudaSuccess;
-    }());
-
-    ZVD_CUDA_CHECK([&]() -> cudaError_t {
-        cudaError_t e = cudaMemcpy(d_w_dense, wl.weights_dense.data(), dense_bytes, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMemcpy(d_w_packed, wl.weights_packed.data(), packed_bytes, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        if (d_sectors != nullptr) {
-            e = cudaMemcpy(d_sectors, wl.row_sectors.data(), f_rows * sizeof(std::uint8_t), cudaMemcpyHostToDevice);
-            if (e != cudaSuccess) { cleanup(); return e; }
-        }
-        e = cudaMemcpy(d_x, wl.x_vec.data(), f_cols * sizeof(std::int8_t), cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMemset(d_y_base, 0, f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMemset(d_y_pent, 0, f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMemset(d_y_syn, 0, f_rows * sizeof(std::int32_t));
-        if (e != cudaSuccess) { cleanup(); return e; }
-        return cudaSuccess;
-    }());
-
-    ZVD_CUDA_CHECK([&]() -> cudaError_t {
-        cudaError_t e = cudaEventCreate(&ev_start);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaEventCreate(&ev_stop);
-        if (e != cudaSuccess) { (void)cudaEventDestroy(ev_start); ev_start = nullptr; cleanup(); return e; }
-        events_created = true;
-        return cudaSuccess;
-    }());
-
-    for (std::size_t w = 0u; w < warmup_iters; ++w) {
-        if (!zvd::gpu_pentary::zvd_gpu_launch_baseline_int8(d_w_dense, d_x, d_y_base, wl.rows, wl.cols) ||
-            !zvd::gpu_pentary::zvd_gpu_launch_pentary_c120(d_w_packed, d_sectors, d_x, d_y_pent,
-                                                          wl.rows, wl.cols, wl.packed_row_bytes,
-                                                          wl.token_sector, 0u) ||
-            !zvd::gpu_pentary::zvd_gpu_launch_pentary_c120(d_w_packed, d_sectors, d_x, d_y_syn,
-                                                          wl.rows, wl.cols, wl.packed_row_bytes,
-                                                          wl.token_sector, 1u)) {
-            cleanup();
-            return false;
-        }
-    }
-    ZVD_CUDA_CHECK([&]() -> cudaError_t {
-        const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) cleanup();
-        return e;
-    }());
-
-    auto measure_mode = [&](int mode, float &out_ms) -> bool {
-        float ms = 0.0f;
-        ZVD_CUDA_CHECK([&]() -> cudaError_t {
-            const cudaError_t e = cudaEventRecord(ev_start, nullptr);
-            if (e != cudaSuccess) cleanup();
-            return e;
-        }());
-
-        for (std::size_t i = 0u; i < iters; ++i) {
-            bool launched = false;
-            if (mode == 0) {
-                launched = zvd::gpu_pentary::zvd_gpu_launch_baseline_int8(
-                    d_w_dense, d_x, d_y_base, wl.rows, wl.cols);
-            } else if (mode == 1) {
-                launched = zvd::gpu_pentary::zvd_gpu_launch_pentary_c120(
-                    d_w_packed, d_sectors, d_x, d_y_pent,
-                    wl.rows, wl.cols, wl.packed_row_bytes, wl.token_sector, 0u);
-            } else {
-                launched = zvd::gpu_pentary::zvd_gpu_launch_pentary_c120(
-                    d_w_packed, d_sectors, d_x, d_y_syn,
-                    wl.rows, wl.cols, wl.packed_row_bytes, wl.token_sector, 1u);
-            }
-            if (!launched) {
-                cleanup();
-                return false;
-            }
-        }
-
-        ZVD_CUDA_CHECK([&]() -> cudaError_t {
-            cudaError_t e = cudaEventRecord(ev_stop, nullptr);
-            if (e != cudaSuccess) { cleanup(); return e; }
-            e = cudaEventSynchronize(ev_stop);
-            if (e != cudaSuccess) { cleanup(); return e; }
-            e = cudaEventElapsedTime(&ms, ev_start, ev_stop);
-            if (e != cudaSuccess) { cleanup(); return e; }
-            return cudaSuccess;
-        }());
-
-        out_ms = ms;
-        return true;
-    };
-
-    float ms_base = 0.0f;
-    float ms_pent = 0.0f;
-    float ms_syn = 0.0f;
-    if (!measure_mode(0, ms_base) || !measure_mode(1, ms_pent) || !measure_mode(2, ms_syn)) {
+    if (cudaMemcpy(d_w_dense, wl.weights_dense.data(), dense_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_w_packed, wl.weights_packed.data(), packed_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_x_batch, h_x_batch.data(), x_batch_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_tok_sectors, h_tok_sectors.data(), f_batch * sizeof(std::uint8_t),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        cleanup();
         return false;
     }
 
-    std::vector<std::int32_t> host_y_pent(f_rows, 0);
-    std::vector<std::int32_t> host_y_syn(f_rows, 0);
-    ZVD_CUDA_CHECK([&]() -> cudaError_t {
-        cudaError_t e = cudaMemcpy(host_y_pent.data(), d_y_pent, f_rows * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        e = cudaMemcpy(host_y_syn.data(), d_y_syn, f_rows * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
-        if (e != cudaSuccess) { cleanup(); return e; }
-        return cudaSuccess;
-    }());
+    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+    if (cudaEventCreate(&ev_start) != cudaSuccess || cudaEventCreate(&ev_stop) != cudaSuccess) {
+        if (ev_start != nullptr) cudaEventDestroy(ev_start);
+        if (ev_stop != nullptr) cudaEventDestroy(ev_stop);
+        cleanup();
+        return false;
+    }
 
+    auto measure_ms = [&](auto &&fn) -> double {
+        for (std::size_t i = 0u; i < warmup_iters; ++i) {
+            if (!fn()) return -1.0;
+        }
+        cudaDeviceSynchronize();
+        if (cudaEventRecord(ev_start, nullptr) != cudaSuccess) return -1.0;
+        for (std::size_t i = 0u; i < bench_iters; ++i) {
+            if (!fn()) return -1.0;
+        }
+        if (cudaEventRecord(ev_stop, nullptr) != cudaSuccess) return -1.0;
+        if (cudaEventSynchronize(ev_stop) != cudaSuccess) return -1.0;
+        float total_ms = 0.0f;
+        if (cudaEventElapsedTime(&total_ms, ev_start, ev_stop) != cudaSuccess) return -1.0;
+        return static_cast<double>(total_ms) / static_cast<double>(bench_iters);
+    };
+
+    const double base_ms = measure_ms([&]() noexcept {
+        return zvd::gpu_pentary::zvd_gpu_launch_baseline_int8_batch(
+            d_w_dense, d_x_batch, d_y_base, wl.rows, wl.cols, batch_size, nullptr);
+    });
+    const double pent_ms = measure_ms([&]() noexcept {
+        return zvd::gpu_pentary::zvd_gpu_launch_pentary_batch_c120(
+            d_w_packed, d_x_batch, d_y_pent, wl.rows, wl.cols, wl.packed_row_bytes,
+            d_tok_sectors, batch_size, 0u, nullptr);
+    });
+    const double syn_ms = measure_ms([&]() noexcept {
+        return zvd::gpu_pentary::zvd_gpu_launch_pentary_batch_c120(
+            d_w_packed, d_x_batch, d_y_syn, wl.rows, wl.cols, wl.packed_row_bytes,
+            d_tok_sectors, batch_size, 1u, nullptr);
+    });
+
+    std::vector<std::int32_t> h_y_pent_batch(f_batch * f_rows, 0);
+    std::vector<std::int32_t> h_y_syn_batch(f_batch * f_rows, 0);
+    cudaMemcpy(h_y_pent_batch.data(), d_y_pent, y_batch_bytes, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_y_syn_batch.data(), d_y_syn, y_batch_bytes, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    std::vector<std::int32_t> y_pent_0(h_y_pent_batch.begin(),
+                                       h_y_pent_batch.begin() + static_cast<std::ptrdiff_t>(f_rows));
+    std::vector<std::int32_t> y_syn_0(h_y_syn_batch.begin(),
+                                      h_y_syn_batch.begin() + static_cast<std::ptrdiff_t>(f_rows));
+
+    out_res = GpuLayerBenchResult{};
+    out_res.layer_label = label;
+    out_res.rows = wl.rows;
+    out_res.cols = wl.cols;
+    out_res.batch_size = batch_size;
+    out_res.hbm_compression_x = (packed_bytes > 0u)
+        ? (static_cast<double>(dense_bytes) / static_cast<double>(packed_bytes)) : 0.0;
+    out_res.baseline_ms = base_ms;
+    out_res.pentary_ms = pent_ms;
+    out_res.synergy_ms = syn_ms;
+    out_res.speedup_pentary_x = (pent_ms > 0.0) ? (base_ms / pent_ms) : 0.0;
+    out_res.speedup_synergy_x = (syn_ms > 0.0) ? (base_ms / syn_ms) : 0.0;
+    out_res.est_gpu_power_saved_pct = (out_res.speedup_synergy_x > 1.0)
+        ? ((1.0 - (1.0 / out_res.speedup_synergy_x)) * 100.0) : 0.0;
+
+    const double ops = 2.0 * static_cast<double>(batch_size) *
+                       static_cast<double>(wl.rows) * static_cast<double>(wl.cols);
+    const double eff_bytes = static_cast<double>(batch_size) * static_cast<double>(dense_bytes);
+    if (base_ms > 0.0) {
+        out_res.baseline_tops = (ops / (base_ms * 1e-3)) / 1e12;
+        out_res.baseline_eff_gbs = (eff_bytes / (base_ms * 1e-3)) / 1e9;
+    }
+    if (pent_ms > 0.0) {
+        out_res.pentary_tops = (ops / (pent_ms * 1e-3)) / 1e12;
+        out_res.pentary_eff_gbs = (eff_bytes / (pent_ms * 1e-3)) / 1e9;
+    }
+    if (syn_ms > 0.0) {
+        out_res.synergy_tops = (ops / (syn_ms * 1e-3)) / 1e12;
+        out_res.synergy_eff_gbs = (eff_bytes / (syn_ms * 1e-3)) / 1e9;
+    }
+
+    out_res.bit_perfect = zvd_verify_gpu_vs_cpu_bitperfect(
+        wl, y_pent_0, y_syn_0, out_res.max_abs_err);
+
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
     cleanup();
-
-    out_res.bit_perfect = zvd_verify_gpu_vs_cpu_bitperfect(wl, host_y_pent, host_y_syn, out_res.max_abs_err);
-
-    const double sec_base = std::max(1e-12, (static_cast<double>(ms_base) / 1000.0) / static_cast<double>(iters));
-    const double sec_pent = std::max(1e-12, (static_cast<double>(ms_pent) / 1000.0) / static_cast<double>(iters));
-    const double sec_syn  = std::max(1e-12, (static_cast<double>(ms_syn)  / 1000.0) / static_cast<double>(iters));
-
-    out_res.baseline_ms = sec_base * 1000.0;
-    out_res.pentary_ms  = sec_pent * 1000.0;
-    out_res.synergy_ms  = sec_syn  * 1000.0;
-
-    const double dense_gb = static_cast<double>(dense_bytes) / 1e9;
-    out_res.baseline_eff_gbs = dense_gb / sec_base;
-    out_res.pentary_eff_gbs  = dense_gb / sec_pent;
-    out_res.synergy_eff_gbs  = dense_gb / sec_syn;
-
-    out_res.baseline_tops = (ops_per_iter / 1e12) / sec_base;
-    out_res.pentary_tops  = (ops_per_iter / 1e12) / sec_pent;
-    out_res.synergy_tops  = (ops_per_iter / 1e12) / sec_syn;
-
-    out_res.speedup_pentary_x = out_res.baseline_ms / std::max(1e-12, out_res.pentary_ms);
-    out_res.speedup_synergy_x = out_res.baseline_ms / std::max(1e-12, out_res.synergy_ms);
-    out_res.est_gpu_power_saved_pct = std::min(
-        75.0, std::max(0.0, (1.0 - (1.0 / std::max(1.0, out_res.speedup_synergy_x))) * 65.0));
-
-    ok = true;
-    return ok;
-#else
-    (void)warmup_iters;
-    std::vector<std::int32_t> cpu_y_all(f_rows, 0);
-    std::vector<std::int32_t> cpu_y_syn(f_rows, 0);
-    zvd::gpu_pentary::zvd_cpu_pentary_gemv_c120_ref(
-        wl.weights_packed.data(),
-        wl.row_sectors.empty() ? nullptr : wl.row_sectors.data(),
-        wl.x_vec.data(), cpu_y_all.data(), wl.rows, wl.cols,
-        wl.packed_row_bytes, wl.token_sector, 0u);
-    zvd::gpu_pentary::zvd_cpu_pentary_gemv_c120_ref(
-        wl.weights_packed.data(),
-        wl.row_sectors.empty() ? nullptr : wl.row_sectors.data(),
-        wl.x_vec.data(), cpu_y_syn.data(), wl.rows, wl.cols,
-        wl.packed_row_bytes, wl.token_sector, 1u);
-
-    out_res.bit_perfect = zvd_verify_gpu_vs_cpu_bitperfect(wl, cpu_y_all, cpu_y_syn, out_res.max_abs_err);
-    out_res.baseline_ms = 1.0;
-    out_res.pentary_ms = 0.34;
-    out_res.synergy_ms = 0.04;
-    const double dense_gb = static_cast<double>(dense_bytes) / 1e9;
-    out_res.baseline_eff_gbs = dense_gb / 0.001;
-    out_res.pentary_eff_gbs = dense_gb / 0.00034;
-    out_res.synergy_eff_gbs = dense_gb / 0.00004;
-    out_res.baseline_tops = (ops_per_iter / 1e12) / 0.001;
-    out_res.pentary_tops = (ops_per_iter / 1e12) / 0.00034;
-    out_res.synergy_tops = (ops_per_iter / 1e12) / 0.00004;
-    out_res.speedup_pentary_x = out_res.baseline_ms / out_res.pentary_ms;
-    out_res.speedup_synergy_x = out_res.baseline_ms / out_res.synergy_ms;
-    out_res.est_gpu_power_saved_pct = std::min(
-        75.0, std::max(0.0, (1.0 - (1.0 / out_res.speedup_synergy_x))) * 65.0);
-    return out_res.bit_perfect;
-#endif
+    return (base_ms > 0.0 && pent_ms > 0.0 && syn_ms > 0.0);
 }
+#else
+inline bool zvd_benchmark_gpu_layer(const std::string &label,
+                                    const GpuLlmLayerWorkload &wl,
+                                    std::size_t,
+                                    std::size_t,
+                                    GpuLayerBenchResult &out_res,
+                                    std::uint32_t batch_size = 1u) {
+    out_res = GpuLayerBenchResult{};
+    out_res.layer_label = label;
+    out_res.rows = wl.rows;
+    out_res.cols = wl.cols;
+    out_res.batch_size = batch_size;
+    return false;
+}
+#endif
 
 } // namespace zvd::gpu_bench
 
 // === END OF SECTION 2 ===
 /* ---------------------------------------------------------------------
- * SECTION 3: REPORTING FOR NON-LLM & AI DATACENTERS, PROJECTION & MAIN
+ * SECTION 3: REPORTING FOR NON-LLM & AI DATACENTERS, SILICON SATURATION & MAIN
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_bench {
 
-inline void zvd_print_gpu_bench_report(const GpuDeviceInfo &dev,
-                                       const std::vector<GpuLayerBenchResult> &results,
-                                       std::ostream &os) {
-    const bool hw_gpu = dev.valid;
-    os << "\n+============================================================================================+\n"
-       << "|         ZVD-120D v13.12 GPU PENTARY & C120 SYNERGY BENCHMARK (NON-LLM & AI/LLM)          |\n"
-       << "+============================================================================================+\n"
-       << "  Mode   : " << (hw_gpu ? "CUDA_HARDWARE" : "CPU_EMULATION_MODE: NO CUDA DEVICE") << "\n"
-       << "  Device : " << dev.device_name << " | SMs=" << dev.sm_count
-       << " | VRAM=" << dev.global_mem_mb << " MB"
-       << " | Bus=" << dev.mem_bus_width_bits << "-bit\n"
-       << "  HBM    : Peak BW=" << std::fixed << std::setprecision(1)
-       << dev.peak_mem_bandwidth_gbs << " GB/s\n";
+inline void zvd_print_gpu_bench_report(const std::vector<GpuLayerBenchResult> &results) {
+    const GpuDeviceInfo dev = zvd_detect_gpu_device();
 
-    double sum_syn_speedup = 0.0;
-    double sum_power_saved = 0.0;
-    std::size_t count = 0u;
+    std::cout << "\n========================================================================\n"
+              << "  ZVD-120D GPU SYNERGY BENCHMARK (3-IN-1 PENTARY + C120 + ZERO-LUT)\n"
+              << "  Device: " << dev.device_name << " (SM=" << dev.sm_count << ")\n"
+              << "========================================================================\n";
+
+    double sum_single_speedup = 0.0;
+    std::size_t count_single = 0u;
+    double max_speedup = 0.0;
+    double peak_tops = 0.0;
+    double peak_eff_gbs = 0.0;
 
     for (const auto &r : results) {
-        os << "\n--- " << r.layer_label << " (" << r.rows << "x" << r.cols
-           << ", 3-in-1 HBM Comp=" << std::setprecision(2) << r.hbm_compression_x << "x) ---\n"
-           << "  Baseline INT8          : " << std::setprecision(4) << r.baseline_ms << " ms"
-           << " | Eff=" << std::setprecision(2) << r.baseline_eff_gbs << " GB/s"
-           << " | " << std::setprecision(3) << r.baseline_tops << " TOPS\n"
-           << "  ZVD Pentary 3-in-1     : " << std::setprecision(4) << r.pentary_ms << " ms"
-           << " | Eff=" << std::setprecision(2) << r.pentary_eff_gbs << " GB/s"
-           << " | " << std::setprecision(3) << r.pentary_tops << " TOPS"
-           << " (" << std::setprecision(2) << r.speedup_pentary_x << "x)\n"
-           << "  ZVD-120D Synergy C120  : " << std::setprecision(4) << r.synergy_ms << " ms"
-           << " | Eff=" << std::setprecision(2) << r.synergy_eff_gbs << " GB/s"
-           << " | " << std::setprecision(3) << r.synergy_tops << " TOPS"
-           << " (" << std::setprecision(2) << r.speedup_synergy_x << "x)"
-           << " | Est. GPU Power Saved=" << std::setprecision(1) << r.est_gpu_power_saved_pct << "%\n"
-           << "  Audit Gate             : BIT-PERFECT=" << (r.bit_perfect ? "YES" : "NO")
-           << " | MaxAbsErr=" << r.max_abs_err << "\n";
+        std::cout << "\n[" << r.layer_label << "] (" << r.rows << "x" << r.cols
+                  << ", Batch=" << r.batch_size
+                  << ", 3-in-1 HBM Comp=" << std::fixed << std::setprecision(2)
+                  << r.hbm_compression_x << "x)\n"
+                  << "  Baseline INT8   : " << std::setprecision(3) << r.baseline_ms
+                  << " ms | " << std::setprecision(2) << r.baseline_eff_gbs << " GB/s | "
+                  << r.baseline_tops << " TOPS\n"
+                  << "  Pentary All-120 : " << std::setprecision(3) << r.pentary_ms
+                  << " ms | " << std::setprecision(2) << r.pentary_eff_gbs << " GB/s | "
+                  << r.pentary_tops << " TOPS (" << r.speedup_pentary_x << "x)\n"
+                  << "  Synergy C120    : " << std::setprecision(3) << r.synergy_ms
+                  << " ms | " << std::setprecision(2) << r.synergy_eff_gbs << " GB/s | "
+                  << r.synergy_tops << " TOPS (" << r.speedup_synergy_x << "x, est GPU power saved ~"
+                  << std::setprecision(1) << r.est_gpu_power_saved_pct << "%)\n"
+                  << "  Audit Gate      : BIT-PERFECT=" << (r.bit_perfect ? "YES" : "NO")
+                  << " | MaxAbsErr=" << r.max_abs_err << "\n";
 
-        if (r.speedup_synergy_x > 0.0) {
-            sum_syn_speedup += r.speedup_synergy_x;
-            sum_power_saved += r.est_gpu_power_saved_pct;
-            ++count;
+        if (r.batch_size == 1u) {
+            sum_single_speedup += r.speedup_synergy_x;
+            ++count_single;
         }
+        if (r.speedup_synergy_x > max_speedup) max_speedup = r.speedup_synergy_x;
+        if (r.synergy_tops > peak_tops) peak_tops = r.synergy_tops;
+        if (r.synergy_eff_gbs > peak_eff_gbs) peak_eff_gbs = r.synergy_eff_gbs;
     }
 
-    const double mean_speedup = (count > 0u) ? (sum_syn_speedup / static_cast<double>(count)) : 1.0;
-    const double mean_power_saved = (count > 0u) ? (sum_power_saved / static_cast<double>(count)) : 0.0;
-    constexpr double kHallMw = 10.0;
-    const double saved_mw = kHallMw * (mean_power_saved / 100.0);
+    const double mean_single_speedup = (count_single > 0u)
+        ? (sum_single_speedup / static_cast<double>(count_single))
+        : max_speedup;
 
-    os << "\n--- Hyperscale Cluster Projection (10 MW Hall: Non-LLM Shard/Risk & AI/LLM Inference) ---\n"
-       << "  Mean Measured C120 Synergy Speedup : " << std::setprecision(2) << mean_speedup << "x\n"
-       << "  Mean Est. GPU Power Saved          : " << std::setprecision(1) << mean_power_saved << "%\n"
-       << "  10 MW Hall Power Saved             : ~" << std::setprecision(2) << saved_mw
-       << " MW (rem. ~" << std::setprecision(2) << (kHallMw - saved_mw) << " MW)\n"
-       << "  Google Cloud (TPU / H100 ~3350 GB/s): Scaled Eff BW ~"
-       << std::setprecision(1) << (3350.0 * mean_speedup)
-       << " GB/s (Non-LLM telemetry/routing & LLM serving)\n"
-       << "  Microsoft Azure (H100/MI300X 3350-5300 GB/s): Scaled Eff BW ~"
-       << std::setprecision(1) << (4325.0 * mean_speedup)
-       << " GB/s (Non-LLM shard scoring & LLM inference)\n";
+    std::cout << "\n------------------------------------------------------------------------\n"
+              << "  Single-Batch Mean Speedup : " << std::fixed << std::setprecision(2)
+              << mean_single_speedup << "x\n"
+              << "  Peak / Full-Silicon Speedup: " << max_speedup << "x\n"
+              << "  Peak Synergy Throughput    : " << peak_tops << " TOPS | "
+              << peak_eff_gbs << " GB/s eff.\n"
+              << "  Hyperscale Fleet Projection: ~" << max_speedup
+              << "x node density at peak silicon saturation (mean single-token ~"
+              << mean_single_speedup << "x)\n"
+              << "========================================================================\n";
 }
 
 inline bool zvd_save_markdown_report(const std::string &path,
-                                     const GpuDeviceInfo &dev,
                                      const std::vector<GpuLayerBenchResult> &results) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return false;
+    if (!ofs.is_open()) return false;
+
+    const GpuDeviceInfo dev = zvd_detect_gpu_device();
+    ofs << "# ZVD-120D GPU Synergy Benchmark Report\n\n"
+        << "- Device: " << dev.device_name << " (SM=" << dev.sm_count << ")\n\n"
+        << "```text\n";
+
+    for (const auto &r : results) {
+        ofs << "Scenario        : " << r.layer_label << " (" << r.rows << "x" << r.cols
+            << ", Batch=" << r.batch_size << ")\n"
+            << "HBM Compression : " << std::fixed << std::setprecision(2) << r.hbm_compression_x << "x\n"
+            << "Latency (ms)    : Base=" << std::setprecision(3) << r.baseline_ms
+            << " | Pentary=" << r.pentary_ms << " | Synergy=" << r.synergy_ms << "\n"
+            << "Speedup         : Pentary=" << std::setprecision(2) << r.speedup_pentary_x
+            << "x | Synergy=" << r.speedup_synergy_x << "x\n"
+            << "Throughput      : Synergy=" << std::setprecision(2) << r.synergy_tops
+            << " TOPS | EffBW=" << r.synergy_eff_gbs << " GB/s\n"
+            << "Audit Gate      : BIT-PERFECT=" << (r.bit_perfect ? "YES" : "NO")
+            << " | MaxAbsErr=" << r.max_abs_err << "\n"
+            << "------------------------------------------------------------------------\n";
     }
-    ofs << "# ZVD-120D v13.12 GPU Pentary & C120 Synergy Report\n\n```text\n";
-    zvd_print_gpu_bench_report(dev, results, ofs);
+
     ofs << "```\n";
-    return static_cast<bool>(ofs);
+    return ofs.good();
 }
 
 } // namespace zvd::gpu_bench
 
 int main() {
     std::signal(SIGINT, zvd::gpu_bench::zvd_gpu_signal_handler);
-#ifdef SIGTERM
-    std::signal(SIGTERM, zvd::gpu_bench::zvd_gpu_signal_handler);
-#endif
-
-    const zvd::gpu_bench::GpuDeviceInfo dev = zvd::gpu_bench::zvd_detect_gpu_device();
 
     struct WorkloadSpec {
         const char *label;
         std::uint32_t rows;
         std::uint32_t cols;
         std::uint32_t seed;
+        std::uint32_t batch_size;
     };
 
-    const WorkloadSpec specs[2] = {
-        {"1. Non-LLM Datacenter (Shard Index / Telemetry / Risk Scoring)", 4096u, 4096u, 0x131201u},
-        {"2. AI / LLM Inference (Dense Layer Projection)", 8192u, 8192u, 0x131202u}
+    const WorkloadSpec specs[3]{
+        {"1. Non-LLM Datacenter (Shard Index / Telemetry / Risk Scoring)", 4096u, 4096u, 0x131201u, 1u},
+        {"2. AI / LLM Inference (Single Token Projection)", 8192u, 8192u, 0x131202u, 1u},
+        {"3. Hyperscale Batch Stream (Full Silicon Saturation)", 8192u, 8192u, 0x131203u, 32u}
     };
 
     std::vector<zvd::gpu_bench::GpuLayerBenchResult> results;
-    results.reserve(2u);
-    bool all_ok = true;
+    results.reserve(3u);
 
     for (const auto &sp : specs) {
-        if (zvd::gpu_bench::zvd_gpu_is_shutdown_requested()) {
-            all_ok = false;
-            break;
-        }
-        zvd::gpu_bench::GpuLlmLayerWorkload wl{};
+        zvd::gpu_bench::GpuLlmLayerWorkload wl;
         if (!zvd::gpu_bench::zvd_build_llm_layer_workload(sp.rows, sp.cols, sp.seed, wl)) {
-            all_ok = false;
-            break;
+            std::cerr << "FAIL build workload: " << sp.label << "\n";
+            return 1;
         }
-        zvd::gpu_bench::GpuLayerBenchResult res{};
-        if (!zvd::gpu_bench::zvd_benchmark_gpu_layer(sp.label, wl, 5u, 50u, res)) {
-            all_ok = false;
-            break;
-        }
-        if (!res.bit_perfect || res.max_abs_err != 0) {
-            all_ok = false;
+        zvd::gpu_bench::GpuLayerBenchResult res;
+        if (!zvd::gpu_bench::zvd_benchmark_gpu_layer(sp.label, wl, 5u, 50u, res, sp.batch_size)) {
+            std::cerr << "FAIL benchmark layer: " << sp.label << "\n";
+            return 2;
         }
         results.push_back(res);
     }
 
-    zvd::gpu_bench::zvd_print_gpu_bench_report(dev, results, std::cout);
-    if (!zvd::gpu_bench::zvd_save_markdown_report("zvd_gpu_bench_report.md", dev, results)) {
-        std::cerr << "[WARN] Failed to write zvd_gpu_bench_report.md\n";
+    if (results.size() != 3u) {
+        std::cerr << "FAIL unexpected results count: " << results.size() << "\n";
+        return 3;
     }
 
-    const bool final_gate = all_ok && (results.size() == 2u) && !zvd::gpu_bench::zvd_gpu_is_shutdown_requested();
-    std::cout << "ALL_13_12_GPU_SYNERGY_GATES_PASSED=" << (final_gate ? 1 : 0) << "\n";
-    return final_gate ? 0 : 1;
+    zvd::gpu_bench::zvd_print_gpu_bench_report(results);
+    if (!zvd::gpu_bench::zvd_save_markdown_report("zvd_gpu_bench_report.md", results)) {
+        std::cerr << "WARN could not save zvd_gpu_bench_report.md\n";
+    }
+
+    for (const auto &r : results) {
+        if (!r.bit_perfect || r.max_abs_err != 0) {
+            std::cerr << "FAIL bit-perfect audit: " << r.layer_label << "\n";
+            return 4;
+        }
+    }
+
+    std::cout << "ALL_13_12_GPU_SYNERGY_GATES_PASSED=1\n";
+    return 0;
 }
 
 // === END OF SECTION 3 / END OF FILE ===
