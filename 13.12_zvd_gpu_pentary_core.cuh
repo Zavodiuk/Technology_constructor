@@ -491,7 +491,8 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
     }
 
     if (out_packed_row_bytes != nullptr) {
-        *out_packed_row_bytes = stride;
+        const std::size_t logical_row_bytes = (total_bytes + f_rows - 1u) / f_rows;
+        *out_packed_row_bytes = logical_row_bytes;
     }
     return true;
 }
@@ -524,24 +525,24 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *d_weights_packed,
                                           std::int32_t *d_y_out,
                                           std::uint32_t rows,
                                           std::uint32_t cols,
-                                          std::size_t packed_stride,
+                                          std::size_t packed_row_bytes,
                                           std::uint8_t token_sector,
                                           std::uint8_t resonance_lock,
                                           cudaStream_t stream = nullptr) noexcept {
     if (g_zvd_global_shutdown.load(std::memory_order_acquire)) {
         return false;
     }
-    const std::size_t min_stride = zvd_gpu_calc_coalesced_stride(rows);
     if (d_weights_packed == nullptr || d_x_vec == nullptr || d_y_out == nullptr ||
-        rows == 0u || cols == 0u || packed_stride < min_stride) {
+        rows == 0u || cols == 0u || packed_row_bytes == 0u) {
         return false;
     }
 
+    const std::size_t stride = zvd_gpu_calc_coalesced_stride(rows);
     constexpr std::uint32_t kBlockThreads = 256u;
     const std::uint32_t grid_blocks = (rows + kBlockThreads - 1u) / kBlockThreads;
     zvd_gpu_pentary_gemv_c120_kernel<<<grid_blocks, kBlockThreads, 0u, stream>>>(
         d_weights_packed, d_row_sectors, d_x_vec, d_y_out,
-        rows, cols, packed_stride, token_sector, resonance_lock);
+        rows, cols, stride, token_sector, resonance_lock);
     return (cudaGetLastError() == cudaSuccess);
 }
 #else
@@ -571,4 +572,3 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *,
 } // namespace zvd::gpu_pentary
 
 // === END OF SECTION 4 / END OF FILE ===
-
