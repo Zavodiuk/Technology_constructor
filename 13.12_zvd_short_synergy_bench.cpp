@@ -448,25 +448,49 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
 
     auto run_4t = [&]() -> double {
         uint64_t acc = 0u;
-        const auto t0 = std::chrono::steady_clock::now();
+        double sec_4t = 1e-12;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(4) reduction(^:acc) schedule(static)
+#pragma omp parallel num_threads(4) reduction(^:acc)
 #endif
-        for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kIters); ++idx) {
+        {
             auto local_ws = std::make_unique<MacroCellWorkspace>();
             std::vector<uint8_t> local_dec(sample_sz, 0u);
-            std::size_t out_sz = 0u;
-            bool bp = false;
-            if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
-                                             key, ZvdCodecTopologyMode::EDGE12_TETRA, *local_ws) &&
-                zvd_nested_decode_macro_cell(*local_ws, key,
-                                             local_dec.data(), local_dec.size(), &out_sz, &bp)) {
-                acc ^= static_cast<uint64_t>(out_sz) + local_dec[0];
+
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif
+            {
+                /* Timing starts after per-thread workspace & buffer allocation */
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t local_acc = 0u;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kIters); ++idx) {
+                (void)idx;
+                std::size_t out_sz = 0u;
+                bool bp = false;
+                if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
+                                                 key, ZvdCodecTopologyMode::EDGE12_TETRA, *local_ws) &&
+                    zvd_nested_decode_macro_cell(*local_ws, key,
+                                                 local_dec.data(), local_dec.size(), &out_sz, &bp)) {
+                    local_acc ^= static_cast<uint64_t>(out_sz) + local_dec[0];
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_acc;
+#ifdef _OPENMP
+#pragma omp single
+#endif
+            {
+                sec_4t = detail::zvd_elapsed_sec(t0, t1);
             }
         }
-        const auto t1 = std::chrono::steady_clock::now();
         sink = sink ^ acc;
-        return detail::zvd_elapsed_sec(t0, t1);
+        return sec_4t;
     };
 
     const double sec_1t = run_1t();
@@ -549,35 +573,54 @@ inline StageMetric bench_stage4_optical_qr_vault(const RealisticBuffers &bufs, v
 
     auto run_4t = [&]() -> double {
         uint64_t acc = 0u;
-        const auto t0 = std::chrono::steady_clock::now();
+        double sec_4t = 1e-12;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(4) reduction(^:acc) schedule(static)
+#pragma omp parallel num_threads(4) reduction(^:acc)
 #endif
-        for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kIters); ++idx) {
-            const std::size_t it = static_cast<std::size_t>(idx);
+        {
             auto local_ws = std::make_unique<MacroCellWorkspace>();
             std::vector<uint8_t> local_scratch(8u * 1024u * 1024u, 0u);
             std::vector<uint8_t> local_img(8u * 1024u * 1024u, 0u);
             std::vector<uint8_t> local_dec(msg_len + 256u, 0u);
-            std::size_t e_len = 0u;
-            std::size_t d_len = 0u;
-            bool d_bp = false;
-            if (zvd_qr_vault_encode(bufs.text_buf.data(), msg_len,
-                                      qr_key, 1312ULL + it, ZvdCodecTopologyMode::STELLA_8_VERT,
-                                      ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
-                                      ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
-                                      *local_ws, local_scratch.data(), local_scratch.size(),
-                                      local_img.data(), local_img.size(), e_len)) {
-                if (zvd_qr_vault_decode(local_img.data(), e_len, qr_key,
-                                        *local_ws, local_scratch.data(), local_scratch.size(),
-                                        local_dec.data(), local_dec.size(), d_len, d_bp)) {
-                    acc ^= static_cast<uint64_t>(e_len) + static_cast<uint64_t>(d_len);
+
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t local_acc = 0u;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kIters); ++idx) {
+                const std::size_t it = static_cast<std::size_t>(idx);
+                std::size_t e_len = 0u;
+                std::size_t d_len = 0u;
+                bool d_bp = false;
+                if (zvd_qr_vault_encode(bufs.text_buf.data(), msg_len,
+                                          qr_key, 1312ULL + it, ZvdCodecTopologyMode::STELLA_8_VERT,
+                                          ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
+                                          ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
+                                          *local_ws, local_scratch.data(), local_scratch.size(),
+                                          local_img.data(), local_img.size(), e_len)) {
+                    if (zvd_qr_vault_decode(local_img.data(), e_len, qr_key,
+                                            *local_ws, local_scratch.data(), local_scratch.size(),
+                                            local_dec.data(), local_dec.size(), d_len, d_bp)) {
+                        local_acc ^= static_cast<uint64_t>(e_len) + static_cast<uint64_t>(d_len);
+                    }
                 }
             }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_acc;
+#ifdef _OPENMP
+#pragma omp single
+#endif
+            {
+                sec_4t = detail::zvd_elapsed_sec(t0, t1);
+            }
         }
-        const auto t1 = std::chrono::steady_clock::now();
         sink = sink ^ acc;
-        return detail::zvd_elapsed_sec(t0, t1);
+        return sec_4t;
     };
 
     const double sec_1t = run_1t();
