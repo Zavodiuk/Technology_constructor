@@ -283,6 +283,7 @@ ZVD_HDI std::uint8_t zvd_gpu_lgz_harmonic_gate_q8(std::uint32_t row_idx,
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_pentary {
+inline constexpr std::size_t zvd_gpu_calc_coalesced_stride(std::uint32_t rows) noexcept;
 
 ZVD_HDI int zvd_lgz_pack4_i8(std::int8_t a,
                              std::int8_t b,
