@@ -354,6 +354,7 @@ __global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict
                                                    std::size_t packed_stride,
                                                    std::uint8_t token_sector,
                                                    std::uint8_t resonance_lock) {
+    (void)packed_stride;
     constexpr std::size_t kTileVec4 = 64u;
     constexpr std::size_t kTileElems = kTileVec4 * 12u; /* 768 activations */
     __shared__ std::int8_t s_x[kTileElems];
@@ -373,7 +374,7 @@ __global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict
 
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
-    const std::size_t stride_u32 = packed_stride >> 2u;
+    const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
     const auto *w32 = reinterpret_cast<const std::uint32_t *>(weights_packed);
     std::int32_t acc = 0;
 
@@ -464,8 +465,7 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
         return;
     }
 
-    const std::size_t stride = zvd_gpu_calc_coalesced_stride(rows);
-    const std::size_t stride_u32 = stride >> 2u;
+    const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
     const auto *w32 = reinterpret_cast<const std::uint32_t *>(weights_packed);
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
@@ -516,7 +516,7 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
 namespace zvd::gpu_pentary {
 
 inline constexpr std::size_t zvd_gpu_calc_packed_row_bytes(std::uint32_t cols) noexcept {
-    return ((static_cast<std::size_t>(cols) + 2u) / 3u) + 128u;
+    return (((static_cast<std::size_t>(cols) + 11u) / 12u) * 4u) + 512u;
 }
 
 inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
@@ -535,8 +535,8 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
     const std::size_t f_rows = static_cast<std::size_t>(rows);
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
-    const std::size_t stride_bytes = zvd_gpu_calc_coalesced_stride(rows);
-    const std::size_t stride_u32 = stride_bytes >> 2u;
+    const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
+    const std::size_t stride_bytes = stride_u32 * sizeof(std::uint32_t);
 
     if (stride_bytes > 0u && num_vec4 > (out_packed_cap / stride_bytes)) {
         return false;
@@ -661,4 +661,3 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *,
 } // namespace zvd::gpu_pentary
 
 // === END OF SECTION 4 / END OF FILE ===
-
