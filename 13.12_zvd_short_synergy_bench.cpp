@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -269,7 +270,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             std::memset(&pkt, 0, sizeof(pkt));
             const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &base_core, &pkt)) {
-                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + pkt.monolith.raw[0];
+                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + reinterpret_cast<const uint8_t *>(&pkt.monolith)[0];
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -290,7 +291,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             std::memset(&pkt, 0, sizeof(pkt));
             const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &local_core, &pkt)) {
-                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + pkt.monolith.raw[c % sizeof(pkt.monolith.raw)];
+                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + ];
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
