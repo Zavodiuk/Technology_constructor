@@ -16,7 +16,7 @@
 /* ---------------------------------------------------------------------
  * SECTION 0: AUTHOR HEADER, C++20 HEADERS, SHUTDOWN STATE & PORTABILITY
  * --------------------------------------------------------------------- */
-
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
