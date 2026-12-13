@@ -817,7 +817,7 @@ inline bool zvd_run_qr_seal_file(const CliOptions &opts, std::ostream &os, std::
     }
 
     const ZvdQrVaultDetail::ZvdQrVaultKey qr_key{
-        opts.passphrase, opts.angle_deg, ZvdSphereDomain::AUTO
+                opts.passphrase, static_cast<uint16_t>(opts.angle_deg), ZvdSphereDomain::AUTO
     };
     if (!qr_key.is_valid()) {
         err_os << "[QR-SEAL] FAIL: Invalid passphrase or angle\n";
@@ -887,7 +887,7 @@ inline bool zvd_run_qr_unseal_file(const CliOptions &opts, std::ostream &os, std
     }
 
     const ZvdQrVaultDetail::ZvdQrVaultKey qr_key{
-        opts.passphrase, opts.angle_deg, ZvdSphereDomain::AUTO
+                opts.passphrase, static_cast<uint16_t>(opts.angle_deg), ZvdSphereDomain::AUTO
     };
     if (!qr_key.is_valid()) {
         err_os << "[QR-UNSEAL] FAIL: Invalid passphrase or angle\n";
