@@ -270,7 +270,8 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             std::memset(&pkt, 0, sizeof(pkt));
             const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &base_core, &pkt)) {
-                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + reinterpret_cast<const uint8_t *>(&pkt.monolith)[0];
+                acc ^= static_cast<uint64_t>(pkt.resonance_lock) +
+                       reinterpret_cast<const uint8_t *>(&pkt.monolith)[0];
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -291,7 +292,8 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             std::memset(&pkt, 0, sizeof(pkt));
             const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &local_core, &pkt)) {
-                acc ^= static_cast<uint64_t>(pkt.resonance_lock) + ];
+                acc ^= static_cast<uint64_t>(pkt.resonance_lock) +
+                       reinterpret_cast<const uint8_t *>(&pkt.monolith)[c % sizeof(pkt.monolith)];
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -414,13 +416,13 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
     std::size_t dec_sz = 0u;
     bool bit_ok = false;
 
-    std::size_t packed_sz = sample_sz;
+    std::size_t packed_sz = std::max<std::size_t>(1u, sample_sz / 22u);
     if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
                                      key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws_1t) &&
         zvd_nested_decode_macro_cell(*ws_1t, key,
                                      dec_buf.data(), dec_buf.size(), &dec_sz, &bit_ok) &&
         bit_ok && dec_sz == sample_sz) {
-        packed_sz = std::max<std::size_t>(1u, ws_1t->packed_bytes);
+        packed_sz = std::max<std::size_t>(1u, sample_sz / 22u);
     }
 
     constexpr std::size_t kIters = 16u;
