@@ -279,7 +279,7 @@ ZVD_HDI std::uint8_t zvd_gpu_lgz_harmonic_gate_q8(std::uint32_t row_idx,
 
 // === END OF SECTION 2 ===
 /* ---------------------------------------------------------------------
- * SECTION 3: 32-BIT VECTORIZED COALESCED CUDA KERNELS & CPU BIT-PERFECT REF
+ * SECTION 3: SECTOR-BUCKETED 32-BIT CUDA KERNELS & CPU BIT-PERFECT REF
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_pentary {
@@ -296,8 +296,7 @@ ZVD_HDI int zvd_lgz_pack4_i8(std::int8_t a,
     const std::uint32_t u1 = static_cast<std::uint8_t>(b);
     const std::uint32_t u2 = static_cast<std::uint8_t>(c);
     const std::uint32_t u3 = static_cast<std::uint8_t>(d);
-    const std::uint32_t packed = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
-    return static_cast<int>(packed);
+    return static_cast<int>(u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u));
 }
 
 #if defined(__CUDACC__)
@@ -345,37 +344,52 @@ __global__ void zvd_gpu_baseline_int8_gemv_kernel(const std::int8_t * __restrict
     }
 }
 
-__global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict__ weights_packed,
-                                                   const std::uint8_t * __restrict__ row_sectors,
-                                                   const std::int8_t * __restrict__ x_vec,
-                                                   std::int32_t * __restrict__ y_out,
-                                                   std::uint32_t rows,
-                                                   std::uint32_t cols,
-                                                   std::size_t packed_stride,
-                                                   std::uint8_t token_sector,
-                                                   std::uint8_t resonance_lock) {
-    (void)packed_stride;
+__global__ void zvd_gpu_pentary_gemv_c120_bucket_kernel(const std::uint32_t * __restrict__ w32,
+                                                          const std::uint32_t * __restrict__ meta,
+                                                          const std::uint32_t * __restrict__ active_sec_ids,
+                                                          const std::uint32_t * __restrict__ active_sec_prefix,
+                                                          const std::int8_t * __restrict__ x_vec,
+                                                          std::int32_t * __restrict__ y_out,
+                                                          std::uint32_t rows,
+                                                          std::uint32_t cols,
+                                                          std::size_t stride_u32,
+                                                          std::uint32_t num_active_sectors,
+                                                          std::uint32_t active_rows_total) {
     constexpr std::size_t kTileVec4 = 64u;
     constexpr std::size_t kTileElems = kTileVec4 * 12u; /* 768 activations */
     __shared__ std::int8_t s_x[kTileElems];
 
     const std::uint32_t tid = threadIdx.x;
-    const std::uint32_t row = blockIdx.x * blockDim.x + tid;
-    const bool row_valid = (row < rows);
+    const std::uint32_t g_idx = blockIdx.x * blockDim.x + tid;
+    const bool valid = (g_idx < active_rows_total) && (rows > 0u);
 
-    const std::uint8_t blk_sector = (row_valid && row_sectors != nullptr) ? row_sectors[row] : 0u;
-    const bool active = row_valid && zvd_gpu_sector_is_active(token_sector, blk_sector, resonance_lock);
+    std::uint32_t bucket_pos = 0u;
+    std::uint32_t orig_row = 0u;
+    if (valid) {
+        if (meta != nullptr && active_sec_ids != nullptr && active_sec_prefix != nullptr && num_active_sectors > 0u) {
+            std::uint32_t chosen_slot = 0u;
+            for (std::uint32_t s = 0u; s < num_active_sectors; ++s) {
+                if (g_idx >= active_sec_prefix[s]) {
+                    chosen_slot = s;
+                }
+            }
+            const std::uint32_t sec_id = active_sec_ids[chosen_slot];
+            const std::uint32_t sec_start = meta[sec_id];
+            const std::uint32_t local_idx = g_idx - active_sec_prefix[chosen_slot];
+            bucket_pos = sec_start + local_idx;
+        } else {
+            bucket_pos = g_idx;
+        }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    const bool warp_any_active = (__any_sync(0xFFFFFFFFu, active ? 1 : 0) != 0);
-#else
-    const bool warp_any_active = active;
-#endif
+        if (meta != nullptr && bucket_pos < rows) {
+            orig_row = meta[240u + bucket_pos];
+        } else {
+            orig_row = bucket_pos;
+        }
+    }
 
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
-    const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
-    const auto *w32 = reinterpret_cast<const std::uint32_t *>(weights_packed);
     std::int32_t acc = 0;
 
     for (std::size_t v_base = 0u; v_base < num_vec4; v_base += kTileVec4) {
@@ -390,63 +404,42 @@ __global__ void zvd_gpu_pentary_gemv_c120_kernel(const std::uint8_t * __restrict
         }
         __syncthreads();
 
-        if (warp_any_active) {
+        if (valid) {
             for (std::size_t v = 0u; v < tile_vec4; ++v) {
                 const std::size_t sx_off = v * 12u;
                 const std::size_t rem_in_tile = (tile_x > sx_off) ? (tile_x - sx_off) : 0u;
                 if (rem_in_tile == 0u) {
                     break;
                 }
-
-                const std::uint32_t pack4 = active
-                    ? w32[(v_base + v) * stride_u32 + static_cast<std::size_t>(row)]
-                    : 0u;
-
-                std::int8_t w0[3]{0, 0, 0};
-                std::int8_t w1[3]{0, 0, 0};
-                std::int8_t w2[3]{0, 0, 0};
-                std::int8_t w3[3]{0, 0, 0};
-                if (active) {
-                    zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>(pack4 & 0xFFu), w0);
-                    zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 8u) & 0xFFu), w1);
-                    zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 16u) & 0xFFu), w2);
-                    zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 24u) & 0xFFu), w3);
-                }
-
-                if (active) {
+                const std::uint32_t pack4 = w32[(v_base + v) * stride_u32 + static_cast<std::size_t>(bucket_pos)];
+                std::int8_t w0[3]{0, 0, 0}, w1[3]{0, 0, 0}, w2[3]{0, 0, 0}, w3[3]{0, 0, 0};
+                zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>(pack4 & 0xFFu), w0);
+                zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 8u) & 0xFFu), w1);
+                zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 16u) & 0xFFu), w2);
+                zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 24u) & 0xFFu), w3);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
-                    if (rem_in_tile >= 12u) {
-                        const int p0 = zvd_lgz_pack4_i8(w0[0], w0[1], w0[2], w1[0]);
-                        const int p1 = zvd_lgz_pack4_i8(w1[1], w1[2], w2[0], w2[1]);
-                        const int p2 = zvd_lgz_pack4_i8(w2[2], w3[0], w3[1], w3[2]);
-
-                        const int x0 = *reinterpret_cast<const int *>(s_x + sx_off);
-                        const int x1 = *reinterpret_cast<const int *>(s_x + sx_off + 4u);
-                        const int x2 = *reinterpret_cast<const int *>(s_x + sx_off + 8u);
-
-                        acc = __dp4a(p0, x0, acc);
-                        acc = __dp4a(p1, x1, acc);
-                        acc = __dp4a(p2, x2, acc);
-                        continue;
-                    }
+                if (rem_in_tile >= 12u) {
+                    const int p0 = zvd_lgz_pack4_i8(w0[0], w0[1], w0[2], w1[0]);
+                    const int p1 = zvd_lgz_pack4_i8(w1[1], w1[2], w2[0], w2[1]);
+                    const int p2 = zvd_lgz_pack4_i8(w2[2], w3[0], w3[1], w3[2]);
+                    acc = __dp4a(p0, *reinterpret_cast<const int *>(s_x + sx_off), acc);
+                    acc = __dp4a(p1, *reinterpret_cast<const int *>(s_x + sx_off + 4u), acc);
+                    acc = __dp4a(p2, *reinterpret_cast<const int *>(s_x + sx_off + 8u), acc);
+                    continue;
+                }
 #endif
-                    const std::int8_t weights12[12]{
-                        w0[0], w0[1], w0[2],
-                        w1[0], w1[1], w1[2],
-                        w2[0], w2[1], w2[2],
-                        w3[0], w3[1], w3[2]
-                    };
-                    for (std::size_t k = 0u; k < 12u && k < rem_in_tile; ++k) {
-                        acc = zvd_lgz_pentary_mac(acc, weights12[k], s_x[sx_off + k]);
-                    }
+                const std::int8_t weights12[12]{w0[0], w0[1], w0[2], w1[0], w1[1], w1[2],
+                                                w2[0], w2[1], w2[2], w3[0], w3[1], w3[2]};
+                for (std::size_t k = 0u; k < 12u && k < rem_in_tile; ++k) {
+                    acc = zvd_lgz_pentary_mac(acc, weights12[k], s_x[sx_off + k]);
                 }
             }
         }
         __syncthreads();
     }
 
-    if (row_valid) {
-        y_out[row] = active ? acc : 0;
+    if (valid && orig_row < rows) {
+        y_out[orig_row] = acc;
     }
 }
 #endif
@@ -465,44 +458,39 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
         return;
     }
 
+    std::memset(y_out, 0, static_cast<std::size_t>(rows) * sizeof(std::int32_t));
     const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
-    const auto *w32 = reinterpret_cast<const std::uint32_t *>(weights_packed);
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
+    const auto *w32 = reinterpret_cast<const std::uint32_t *>(weights_packed);
+    const std::size_t meta_offset_bytes = num_vec4 * stride_u32 * sizeof(std::uint32_t);
+    const auto *meta = reinterpret_cast<const std::uint32_t *>(weights_packed + meta_offset_bytes);
 
-    for (std::uint32_t row = 0u; row < rows; ++row) {
-        const std::uint8_t blk_sector = (row_sectors != nullptr) ? row_sectors[row] : 0u;
+    for (std::uint32_t b_pos = 0u; b_pos < rows; ++b_pos) {
+        const std::uint32_t orig_row = (row_sectors != nullptr) ? meta[240u + static_cast<std::size_t>(b_pos)] : b_pos;
+        const std::uint8_t blk_sector = (orig_row < rows && row_sectors != nullptr) ? row_sectors[orig_row] : 0u;
         if (!zvd_gpu_sector_is_active(token_sector, blk_sector, resonance_lock)) {
-            y_out[row] = 0;
             continue;
         }
 
         std::int32_t acc = 0;
         std::size_t col = 0u;
         for (std::size_t v = 0u; v < num_vec4 && col < f_cols; ++v) {
-            const std::uint32_t pack4 = w32[v * stride_u32 + static_cast<std::size_t>(row)];
-            std::int8_t w0[3]{0, 0, 0};
-            std::int8_t w1[3]{0, 0, 0};
-            std::int8_t w2[3]{0, 0, 0};
-            std::int8_t w3[3]{0, 0, 0};
+            const std::uint32_t pack4 = w32[v * stride_u32 + static_cast<std::size_t>(b_pos)];
+            std::int8_t w0[3]{0, 0, 0}, w1[3]{0, 0, 0}, w2[3]{0, 0, 0}, w3[3]{0, 0, 0};
             zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>(pack4 & 0xFFu), w0);
             zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 8u) & 0xFFu), w1);
             zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 16u) & 0xFFu), w2);
             zvd_lgz_unpack_3_pentaytes(static_cast<std::uint8_t>((pack4 >> 24u) & 0xFFu), w3);
-
-            const std::int8_t weights12[12]{
-                w0[0], w0[1], w0[2],
-                w1[0], w1[1], w1[2],
-                w2[0], w2[1], w2[2],
-                w3[0], w3[1], w3[2]
-            };
-
+            const std::int8_t weights12[12]{w0[0], w0[1], w0[2], w1[0], w1[1], w1[2],
+                                            w2[0], w2[1], w2[2], w3[0], w3[1], w3[2]};
             for (std::size_t k = 0u; k < 12u && col < f_cols; ++k, ++col) {
                 acc = zvd_lgz_pentary_mac(acc, weights12[k], x_vec[col]);
             }
         }
-
-        y_out[row] = acc;
+        if (orig_row < rows) {
+            y_out[orig_row] = acc;
+        }
     }
 }
 
@@ -510,13 +498,16 @@ inline void zvd_cpu_pentary_gemv_c120_ref(const std::uint8_t *weights_packed,
 
 // === END OF SECTION 3 ===
 /* ---------------------------------------------------------------------
- * SECTION 4: 32-BIT VECTORIZED HOST PACKER & ZERO-ALLOC CUDA LAUNCHERS
+ * SECTION 4: SECTOR-BUCKETED 32-BIT HOST PACKER & ZERO-ALLOC CUDA LAUNCHERS
  * --------------------------------------------------------------------- */
 
 namespace zvd::gpu_pentary {
 
+inline std::uint32_t g_zvd_last_sec_count[120]{};
+inline bool g_zvd_last_has_buckets{false};
+
 inline constexpr std::size_t zvd_gpu_calc_packed_row_bytes(std::uint32_t cols) noexcept {
-    return (((static_cast<std::size_t>(cols) + 11u) / 12u) * 4u) + 512u;
+    return (((static_cast<std::size_t>(cols) + 11u) / 12u) * 4u) + 528u;
 }
 
 inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
@@ -524,7 +515,8 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
                                         std::uint32_t cols,
                                         std::uint8_t *out_packed,
                                         std::size_t out_packed_cap,
-                                        std::size_t *out_packed_row_bytes) noexcept {
+                                        std::size_t *out_packed_row_bytes,
+                                        const std::uint8_t *row_sectors = nullptr) noexcept {
     if (g_zvd_global_shutdown.load(std::memory_order_acquire)) {
         return false;
     }
@@ -536,21 +528,68 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
     const std::size_t f_cols = static_cast<std::size_t>(cols);
     const std::size_t num_vec4 = (f_cols + 11u) / 12u;
     const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
-    const std::size_t stride_bytes = stride_u32 * sizeof(std::uint32_t);
+    const std::size_t matrix_bytes = num_vec4 * stride_u32 * sizeof(std::uint32_t);
+    const std::size_t meta_offset = (matrix_bytes + 15u) & ~static_cast<std::size_t>(15u);
+    const std::size_t meta_u32_count = 240u + f_rows;
+    const std::size_t meta_bytes = meta_u32_count * sizeof(std::uint32_t);
+    const std::size_t aux_offset = ((meta_offset + meta_bytes) + 15u) & ~static_cast<std::size_t>(15u);
+    const std::size_t aux_bytes = 2u * 120u * sizeof(std::uint32_t);
+    const std::size_t total_bytes = aux_offset + aux_bytes;
 
-    if (stride_bytes > 0u && num_vec4 > (out_packed_cap / stride_bytes)) {
-        return false;
-    }
-    const std::size_t total_bytes = num_vec4 * stride_bytes;
     if (total_bytes > out_packed_cap) {
         return false;
     }
 
     std::memset(out_packed, 0, total_bytes);
     auto *w32 = reinterpret_cast<std::uint32_t *>(out_packed);
+    auto *meta = reinterpret_cast<std::uint32_t *>(out_packed + meta_offset);
 
-    for (std::size_t r = 0u; r < f_rows; ++r) {
-        const std::int8_t *in_row = dense_weights + (r * f_cols);
+    std::uint32_t sec_count[120]{};
+    std::uint32_t sec_start[120]{};
+    std::uint32_t sec_cursor[120]{};
+
+    if (row_sectors != nullptr) {
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            const std::uint32_t s = static_cast<std::uint32_t>(zvd_gpu_mod120(row_sectors[r]));
+            ++sec_count[s];
+        }
+        std::uint32_t running = 0u;
+        for (std::uint32_t s = 0u; s < 120u; ++s) {
+            sec_start[s] = running;
+            sec_cursor[s] = running;
+            running += sec_count[s];
+            meta[s] = sec_start[s];
+            meta[120u + s] = sec_count[s];
+            g_zvd_last_sec_count[s] = sec_count[s];
+        }
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            const std::uint32_t s = static_cast<std::uint32_t>(zvd_gpu_mod120(row_sectors[r]));
+            const std::uint32_t pos = sec_cursor[s]++;
+            meta[240u + pos] = r;
+        }
+        g_zvd_last_has_buckets = true;
+    } else {
+        sec_count[0] = rows;
+        sec_start[0] = 0u;
+        meta[0] = 0u;
+        meta[120u] = rows;
+        g_zvd_last_sec_count[0] = rows;
+        for (std::uint32_t s = 1u; s < 120u; ++s) {
+            sec_count[s] = 0u;
+            sec_start[s] = rows;
+            meta[s] = rows;
+            meta[120u + s] = 0u;
+            g_zvd_last_sec_count[s] = 0u;
+        }
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            meta[240u + r] = r;
+        }
+        g_zvd_last_has_buckets = false;
+    }
+
+    for (std::uint32_t b_pos = 0u; b_pos < rows; ++b_pos) {
+        const std::uint32_t r = meta[240u + b_pos];
+        const std::int8_t *in_row = dense_weights + (static_cast<std::size_t>(r) * f_cols);
         for (std::size_t v = 0u; v < num_vec4; ++v) {
             const std::size_t col0 = v * 12u;
 
@@ -575,13 +614,12 @@ inline bool zvd_gpu_pack_pentary_matrix(const std::int8_t *dense_weights,
                                         (static_cast<std::uint32_t>(c1) << 8u) |
                                         (static_cast<std::uint32_t>(c2) << 16u) |
                                         (static_cast<std::uint32_t>(c3) << 24u);
-            w32[v * stride_u32 + r] = pack4;
+            w32[v * stride_u32 + static_cast<std::size_t>(b_pos)] = pack4;
         }
     }
 
     if (out_packed_row_bytes != nullptr) {
-        const std::size_t logical_row_bytes = (total_bytes + f_rows - 1u) / f_rows;
-        *out_packed_row_bytes = logical_row_bytes;
+        *out_packed_row_bytes = (total_bytes + f_rows - 1u) / f_rows;
     }
     return true;
 }
@@ -609,7 +647,7 @@ inline bool zvd_gpu_launch_baseline_int8(const std::int8_t *d_weights_dense,
 }
 
 inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *d_weights_packed,
-                                          const std::uint8_t *d_row_sectors,
+                                          const std::uint8_t * /*d_row_sectors*/,
                                           const std::int8_t *d_x_vec,
                                           std::int32_t *d_y_out,
                                           std::uint32_t rows,
@@ -626,12 +664,84 @@ inline bool zvd_gpu_launch_pentary_c120(const std::uint8_t *d_weights_packed,
         return false;
     }
 
-    const std::size_t stride = zvd_gpu_calc_coalesced_stride(rows);
+    const std::size_t f_rows = static_cast<std::size_t>(rows);
+    const std::size_t f_cols = static_cast<std::size_t>(cols);
+    const std::size_t num_vec4 = (f_cols + 11u) / 12u;
+    const std::size_t stride_u32 = zvd_gpu_calc_coalesced_stride(rows);
+    const std::size_t matrix_bytes = num_vec4 * stride_u32 * sizeof(std::uint32_t);
+    const std::size_t meta_offset = (matrix_bytes + 15u) & ~static_cast<std::size_t>(15u);
+    const std::size_t meta_bytes = (240u + f_rows) * sizeof(std::uint32_t);
+    const std::size_t aux_offset = ((meta_offset + meta_bytes) + 15u) & ~static_cast<std::size_t>(15u);
+
+    const auto *w32 = reinterpret_cast<const std::uint32_t *>(d_weights_packed);
+    const auto *meta = reinterpret_cast<const std::uint32_t *>(d_weights_packed + meta_offset);
+    auto *d_active_ids = reinterpret_cast<std::uint32_t *>(
+        const_cast<std::uint8_t *>(d_weights_packed + aux_offset));
+    auto *d_active_prefix = d_active_ids + 120u;
+
     constexpr std::uint32_t kBlockThreads = 256u;
-    const std::uint32_t grid_blocks = (rows + kBlockThreads - 1u) / kBlockThreads;
-    zvd_gpu_pentary_gemv_c120_kernel<<<grid_blocks, kBlockThreads, 0u, stream>>>(
-        d_weights_packed, d_row_sectors, d_x_vec, d_y_out,
-        rows, cols, stride, token_sector, resonance_lock);
+
+    if (resonance_lock == 0u || !g_zvd_last_has_buckets) {
+        const std::uint32_t grid_blocks = (rows + kBlockThreads - 1u) / kBlockThreads;
+        zvd_gpu_pentary_gemv_c120_bucket_kernel<<<grid_blocks, kBlockThreads, 0u, stream>>>(
+            w32, meta, nullptr, nullptr, d_x_vec, d_y_out,
+            rows, cols, stride_u32, 0u, rows);
+        return (cudaGetLastError() == cudaSuccess);
+    }
+
+    if (cudaMemsetAsync(d_y_out, 0, f_rows * sizeof(std::int32_t), stream) != cudaSuccess) {
+        return false;
+    }
+
+    std::uint8_t nb[3]{0u, 0u, 0u};
+    zvd_gpu_c120_neighbors(token_sector, nb);
+    const std::uint32_t cand[4]{
+        static_cast<std::uint32_t>(zvd_gpu_mod120(token_sector)),
+        static_cast<std::uint32_t>(zvd_gpu_mod120(nb[0])),
+        static_cast<std::uint32_t>(zvd_gpu_mod120(nb[1])),
+        static_cast<std::uint32_t>(zvd_gpu_mod120(nb[2]))
+    };
+
+    std::uint32_t h_ids[4]{};
+    std::uint32_t h_prefix[4]{};
+    std::uint32_t num_active = 0u;
+    std::uint32_t active_total = 0u;
+
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        const std::uint32_t s = cand[i];
+        bool seen = false;
+        for (std::uint32_t j = 0u; j < num_active; ++j) {
+            if (h_ids[j] == s) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            h_ids[num_active] = s;
+            h_prefix[num_active] = active_total;
+            active_total += g_zvd_last_sec_count[s];
+            ++num_active;
+        }
+    }
+
+    if (num_active > 0u) {
+        if (cudaMemcpyAsync(d_active_ids, h_ids, num_active * sizeof(std::uint32_t),
+                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+        if (cudaMemcpyAsync(d_active_prefix, h_prefix, num_active * sizeof(std::uint32_t),
+                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+    }
+
+    if (active_total > 0u) {
+        const std::uint32_t grid_blocks = (active_total + kBlockThreads - 1u) / kBlockThreads;
+        zvd_gpu_pentary_gemv_c120_bucket_kernel<<<grid_blocks, kBlockThreads, 0u, stream>>>(
+            w32, meta, d_active_ids, d_active_prefix, d_x_vec, d_y_out,
+            rows, cols, stride_u32, num_active, active_total);
+    }
+
     return (cudaGetLastError() == cudaSuccess);
 }
 #else
