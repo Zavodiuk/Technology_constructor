@@ -243,13 +243,14 @@ inline bool zvd_build_llm_layer_workload(std::uint32_t rows,
     }
 
     std::size_t actual_row_bytes = 0u;
-    if (!zvd::gpu_pentary::zvd_gpu_pack_pentary_matrix(
+        if (!zvd::gpu_pentary::zvd_gpu_pack_pentary_matrix(
             out_wl.weights_dense.data(),
             rows,
             cols,
             out_wl.weights_packed.data(),
             out_wl.weights_packed.size(),
-            &actual_row_bytes)) {
+            &actual_row_bytes,
+            out_wl.row_sectors.data())) {
         return false;
     }
 
