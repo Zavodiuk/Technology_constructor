@@ -672,17 +672,6 @@ inline StageMetric bench_stage4_optical_qr_vault(const RealisticBuffers &bufs, v
 
 namespace zvd::bench_short {
 
-struct SynergyComparison {
-    double baseline_mbps{0.0};
-    double baseline_gops{0.0};
-    double synergy_mbps{0.0};
-    double synergy_gops{0.0};
-    double index_build_ms{0.0};
-    double speedup_x{1.0};
-    std::uint64_t matched_records{0u};
-    bool exact_match{false};
-};
-
 namespace detail {
 
 inline uint32_t zvd_read_u32_le(const uint8_t *p, std::size_t off) noexcept {
