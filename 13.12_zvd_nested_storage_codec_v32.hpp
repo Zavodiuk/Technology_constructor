@@ -2412,16 +2412,13 @@ inline bool zvd_nested_encode_macro_cell(
     const size_t per_micro_cap = ZVD_MICRO_SLOTS_COUNT * out_cell.slot_bytes;
     if (per_micro_cap == 0u) return false;
 
-    // Exact ceiling division without hardware '/' for per_micro_cap in [14..4096]
     const size_t num_m = len + per_micro_cap - 1u;
     size_t total_micros_needed = 0u;
     if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * ZVD_STELLA8_SLOT_BYTES) {
-        // 14 * 256 = 3584 -> shift by 11 (2048) with Barrett correction
-        const size_t q = (num_m * 18725u) >> 25u;
+        const size_t q = ((num_m >> 10u) * 9363u) >> 16u;
         total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
-    } else if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * 128u) {
-        // 14 * 128 = 1792
-        const size_t q = (num_m * 37449u) >> 26u;
+    } else if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * ZVD_EDGE12_SLOT_BYTES) {
+        const size_t q = ((num_m >> 7u) * 1873u) >> 16u;
         total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
     } else {
         size_t acc_m = 0u;
@@ -2435,7 +2432,9 @@ inline bool zvd_nested_encode_macro_cell(
         return false;
     }
 
-    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE; // 12 (or 6 for stella8)
+    const size_t micros_per_cube = (mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? ZVD_STELLA8_MICROS_PER_CUBE
+        : ZVD_EDGE12_MICROS_PER_CUBE;
     const size_t num_c = total_micros_needed + micros_per_cube - 1u;
     size_t active_cubes = 0u;
     if (micros_per_cube == 12u) {
@@ -2774,7 +2773,9 @@ inline bool zvd_nested_decode_macro_cell(
 
     const size_t active_cubes = cell.active_cube_count;
     const size_t active_micros = cell.active_micro_count;
-    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE;
+    const size_t micros_per_cube = (cell.mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? ZVD_STELLA8_MICROS_PER_CUBE
+        : ZVD_EDGE12_MICROS_PER_CUBE;
 
     alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset;
     alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes;
