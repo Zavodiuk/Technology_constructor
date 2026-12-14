@@ -2064,7 +2064,7 @@ inline bool pack_single_micro_tetra(
 }
 
 // === END OF SECTION 6.2.1 ===
-namespace ZvdNestedCodecDetail {
+} namespace ZvdNestedCodecDetail {
 // =====================================================================
 // SECTION 6.2.2: BALL B^3 + LGZ 3-4-5 MICRO UNPACK (ZERO-HEAP)
 // =====================================================================
