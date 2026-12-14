@@ -1527,35 +1527,6 @@ inline void build_cube_anchor_14(
     std::memcpy(out_cube.data, bytes16, ZVD_CUBE_ANCHOR_BYTES);
 }
 
-inline uint32_t compute_coupled_micro_tag32(
-    uint16_t geo_id,
-    uint16_t vertex_base5_code,
-    uint16_t slot_mask,
-    uint16_t raw_micro_bytes,
-    uint32_t stored_len_and_flags,
-    const CubeLevel2Anchor& cube_anchor,
-    const uint8_t* wire_data,
-    size_t wire_len
-) noexcept {
-    uint64_t h =
-        (static_cast<uint64_t>(geo_id) << 0u) |
-        (static_cast<uint64_t>(vertex_base5_code) << 16u) |
-        (static_cast<uint64_t>(slot_mask) << 32u) |
-        (static_cast<uint64_t>(raw_micro_bytes) << 48u);
-    h = horner_step_s5(h, static_cast<uint64_t>(stored_len_and_flags));
-
-    uint64_t c_word = 0ULL;
-    std::memcpy(&c_word, cube_anchor.data, (ZVD_CUBE_ANCHOR_BYTES < 8u) ? ZVD_CUBE_ANCHOR_BYTES : 8u);
-    h = horner_step_s5(h, c_word);
-
-    if (wire_data && wire_len > 0u) {
-        const uint64_t body_h = zvd_fast_hash64(wire_data, wire_len);
-        h = horner_step_s5(h, body_h);
-    }
-
-    return static_cast<uint32_t>(h ^ (h >> 32u));
-}
-
 inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) noexcept {
     MacroCellDiskHeader copy = hdr;
     copy.header_hash64 = 0ULL;
