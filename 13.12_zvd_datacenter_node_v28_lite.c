@@ -1383,8 +1383,10 @@ static void zvd_build_wave64_schedule(
     for (int i = 0; i < ZVD_DIM_120; i += 8) {
         uint64_t sv = 0ULL;
         memcpy(&sv, synth + i, 8U);
-        acc_e = (acc_e * 1315423911ULL) ^ zvd_rotl64(sv + (uint64_t)i * 3ULL + 150ULL, (unsigned int)((i * 7) & 63));
-        acc_o = (acc_o * 2654435761ULL) ^ zvd_rotl64(sv + (uint64_t)i * 5ULL + 120ULL, (unsigned int)((i * 11) & 63));
+        uint64_t m_e = (3ULL * acc_e) + (4ULL * sv) + (5ULL * (acc_e ^ sv)) + 150ULL;
+        uint64_t m_o = (3ULL * acc_o) + (4ULL * sv) + (5ULL * (acc_o ^ sv)) + 150ULL;
+        acc_e = (acc_e * 1315423911ULL) ^ zvd_rotl64(m_e, (unsigned int)(((i * 7) + 6) & 63));
+        acc_o = (acc_o * 2654435761ULL) ^ zvd_rotl64(m_o, (unsigned int)(((i * 11) + 24) & 63));
         mix_l += acc_e ^ zvd_rotr64(acc_o, 13U);
         mix_r ^= acc_o + zvd_rotl64(acc_e, 29U);
     }
@@ -1412,11 +1414,12 @@ static inline void zvd_wave64_encrypt_row(
 ) {
     uint64_t al = *acc_l + sched->wave_step_l;
     uint64_t ar = *acc_r ^ sched->wave_step_r;
+    uint64_t lgz = (3ULL * al) + (4ULL * ar) + (5ULL * (al ^ ar)) + 150ULL;
 
-    uint64_t l = zvd_rotl64(*l_io ^ al, 17U) * sched->k_even;
-    uint64_t r = zvd_rotl64(*r_io ^ ar, 31U) * sched->k_odd;
+    uint64_t l = zvd_rotl64((*l_io ^ al) + lgz, 17U) * sched->k_even;
+    uint64_t r = zvd_rotl64((*r_io ^ ar) + (lgz ^ al), 31U) * sched->k_odd;
 
-    l ^= zvd_rotl64(r, 23U);
+    l ^= zvd_rotl64(r, 24U);
     r ^= zvd_rotl64(l, 41U);
 
     *l_io = l;
@@ -1434,6 +1437,7 @@ static inline void zvd_wave64_decrypt_row(
 ) {
     uint64_t al = *acc_l + sched->wave_step_l;
     uint64_t ar = *acc_r ^ sched->wave_step_r;
+    uint64_t lgz = (3ULL * al) + (4ULL * ar) + (5ULL * (al ^ ar)) + 150ULL;
 
     uint64_t l = *l_io;
     uint64_t r = *r_io;
@@ -1442,10 +1446,10 @@ static inline void zvd_wave64_decrypt_row(
     *acc_r = ar + zvd_rotr64(r, 11U);
 
     r ^= zvd_rotl64(l, 41U);
-    l ^= zvd_rotl64(r, 23U);
+    l ^= zvd_rotl64(r, 24U);
 
-    *l_io = zvd_rotr64(l * sched->inv_k_even, 17U) ^ al;
-    *r_io = zvd_rotr64(r * sched->inv_k_odd, 31U) ^ ar;
+    *l_io = (zvd_rotr64(l * sched->inv_k_even, 17U) - lgz) ^ al;
+    *r_io = (zvd_rotr64(r * sched->inv_k_odd, 31U) - (lgz ^ al)) ^ ar;
 }
 
 static void zvd_wave64_tail_crypt_decrypt(
@@ -1485,8 +1489,6 @@ static inline void zvd_wave64_crypt_span_fast(
 ) {
     uint64_t acc_l = sched->acc_l_init ^ span_seed;
     uint64_t acc_r = sched->acc_r_init ^ zvd_rotl64(span_seed, 23U);
-    uint64_t fb_l = sched->acc_r_init ^ span_seed;
-    uint64_t fb_r = sched->acc_l_init ^ zvd_rotl64(span_seed, 23U);
 
     size_t full_rows = len >> 4;
     size_t body_aligned = full_rows << 4;
@@ -1521,27 +1523,7 @@ static inline void zvd_wave64_crypt_span_fast(
         if (rem > 0U) {
             zvd_wave64_tail_crypt_decrypt(buf + body_aligned, rem, acc_l, acc_r, true);
         }
-
-        for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
-            uint8_t *row_p = buf + ((idx_rev - 1U) << 4);
-            uint64_t wl = zvd_load_u64_le(row_p) ^ fb_l;
-            uint64_t wr = zvd_load_u64_le(row_p + 8U) ^ fb_r;
-            zvd_store_u64_le(row_p, wl);
-            zvd_store_u64_le(row_p + 8U, wr);
-            fb_l = zvd_rotl64(fb_l + wl, 13U) ^ sched->k_even;
-            fb_r = zvd_rotr64(fb_r ^ wr, 19U) + sched->k_odd;
-        }
     } else {
-        for (size_t idx_rev = full_rows; idx_rev > 0U; idx_rev--) {
-            uint8_t *row_p = buf + ((idx_rev - 1U) << 4);
-            uint64_t wl_enc = zvd_load_u64_le(row_p);
-            uint64_t wr_enc = zvd_load_u64_le(row_p + 8U);
-            zvd_store_u64_le(row_p, wl_enc ^ fb_l);
-            zvd_store_u64_le(row_p + 8U, wr_enc ^ fb_r);
-            fb_l = zvd_rotl64(fb_l + wl_enc, 13U) ^ sched->k_even;
-            fb_r = zvd_rotr64(fb_r ^ wr_enc, 19U) + sched->k_odd;
-        }
-
         size_t r = 0U;
         for (; r + 1U < full_rows; r += 2U) {
             uint8_t *p0 = buf + (r << 4);
