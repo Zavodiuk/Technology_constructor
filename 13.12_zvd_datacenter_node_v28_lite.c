@@ -942,6 +942,7 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         start = end;
     }
 }
+
 static inline int32_t zvd_sem_base_q10(int32_t x_q12, int32_t wave_q15, int32_t triad_step) {
     int32_t x = x_q12 >> 2;
     int32_t w = wave_q15 >> 5;
@@ -967,15 +968,13 @@ float zvd_enterprise_synthesis_120d(
     if (!collapsed_120 || !core || !out_vec_120) return 0.0f;
     zvd_ensure_luts();
 
-    int ang_a = core->angle_deg_a % 360;
-    if (ang_a < 0) ang_a += 360;
-    int ang_b = core->angle_deg_b % 360;
-    if (ang_b < 0) ang_b += 360;
+    int ang_a = (int)zvd_mod360_u32(core->angle_deg_a);
+    int ang_b = (int)zvd_mod360_u32(core->angle_deg_b);
 
-    int32_t sin_a_q12 = (int32_t)(ZVD_SIN_360[ang_a] * 4096.0f);
-    int32_t cos_a_q12 = (int32_t)(ZVD_COS_360[ang_a] * 4096.0f);
-    int32_t sin_b_q12 = (int32_t)(ZVD_SIN_360[ang_b] * 4096.0f);
-    int32_t cos_b_q12 = (int32_t)(ZVD_COS_360[ang_b] * 4096.0f);
+    int32_t sin_a_q12 = zvd_sin_q12(ang_a);
+    int32_t cos_a_q12 = zvd_cos_q12(ang_a);
+    int32_t sin_b_q12 = zvd_sin_q12(ang_b);
+    int32_t cos_b_q12 = zvd_cos_q12(ang_b);
 
     int shift_a = (ang_a * 171) >> 12;
     int shift_b = (ang_b * 171) >> 10;
@@ -992,7 +991,7 @@ float zvd_enterprise_synthesis_120d(
 
         int32_t ma = (int32_t)core->matrix_a[m_idx];
         int32_t mb = (int32_t)core->matrix_b[m_idx];
-        int32_t wave_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[i];
+        int32_t wave_q15 = (int32_t)zvd_icosa_wave_q15(i);
 
         float xf = collapsed_120[i];
         if (xf > 1.0f) xf = 1.0f;
@@ -1025,7 +1024,7 @@ float zvd_enterprise_synthesis_120d(
         *out_resonance_lock = (uint8_t)lock_scaled;
     }
 
-    double norm_energy = ldexp((double)energy_q12, -24) / (double)ZVD_FACT_5;
+    double norm_energy = ((double)energy_q12 * (1.0 / 16777216.0)) * (1.0 / 120.0);
     return (float)norm_energy;
 }
 
@@ -1071,7 +1070,10 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
                     int32_t ellip_q8 = (x3 + y4 + z5) << 3;
 
                     /* Branchless 4-face unroll stepped by 4! = 24 under AVX2 SIMD */
-                    int idx0 = cell % ZVD_DIM_120;
+                    uint32_t ucell = (uint32_t)cell;
+                    uint32_t q120 = (ucell * 2185U) >> 18;
+                    int idx0 = (int)(ucell - (q120 * 120U));
+                    if (idx0 >= ZVD_DIM_120) idx0 -= ZVD_DIM_120;
                     int idx1 = idx0 + ZVD_FACT_4;
                     if (idx1 >= ZVD_DIM_120) idx1 -= ZVD_DIM_120;
                     int idx2 = idx1 + ZVD_FACT_4;
@@ -1080,19 +1082,19 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
                     if (idx3 >= ZVD_DIM_120) idx3 -= ZVD_DIM_120;
 
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx0], (int32_t)ZVD_ICOSA_WAVE_Q15[idx0],
+                        (int32_t)vec_120[idx0], (int32_t)zvd_icosa_wave_q15(idx0),
                         hyper_q8, ellip_q8, &out_cube->face_data[cell + 0], &out_cube->vertex_data[cell + 0]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx1], (int32_t)ZVD_ICOSA_WAVE_Q15[idx1],
+                        (int32_t)vec_120[idx1], (int32_t)zvd_icosa_wave_q15(idx1),
                         hyper_q8, ellip_q8, &out_cube->face_data[cell + 1], &out_cube->vertex_data[cell + 1]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx2], (int32_t)ZVD_ICOSA_WAVE_Q15[idx2],
+                        (int32_t)vec_120[idx2], (int32_t)zvd_icosa_wave_q15(idx2),
                         hyper_q8, ellip_q8, &out_cube->face_data[cell + 2], &out_cube->vertex_data[cell + 2]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx3], (int32_t)ZVD_ICOSA_WAVE_Q15[idx3],
+                        (int32_t)vec_120[idx3], (int32_t)zvd_icosa_wave_q15(idx3),
                         hyper_q8, ellip_q8, &out_cube->face_data[cell + 3], &out_cube->vertex_data[cell + 3]
                     );
                     cell += 4;
@@ -1112,17 +1114,17 @@ void zvd_bicore_init(ZVD_BiCore120D * restrict core, int tid, int step_deg) {
 
     int s = (step_deg == 0) ? 1 : step_deg;
     int phase = tid & 0xFF;
-    core->angle_deg_a = (phase * 37) % 360;
-    if (core->angle_deg_a < 0) core->angle_deg_a += 360;
-    core->angle_deg_b = (-phase * 55) % 360;
-    if (core->angle_deg_b < 0) core->angle_deg_b += 360;
+    core->angle_deg_a = (int)zvd_mod360_u32(phase * 37);
+    core->angle_deg_b = (int)zvd_mod360_u32(-phase * 55);
     core->step_deg = s;
 
     for (int r = 0; r < ZVD_CUBE; r++) {
         for (int c = 0; c < ZVD_CUBE; c++) {
             int idx = r * ZVD_CUBE + c;
-            int lut_row = (r + c + phase) % 3;
-            int lut_col = ((r * 3) + (c * 4) + (phase & 3)) % 4;
+            uint32_t r_sum = (uint32_t)(r + c + phase);
+            uint32_t q3 = (r_sum * 21846U) >> 16;
+            int lut_row = (int)(r_sum - ((q3 << 1) + q3));
+            int lut_col = ((r * 3) + (c * 4) + (phase & 3)) & 3;
             int val_a = (int)ZVD_LUT_345[lut_row][lut_col];
             int val_b = zvd_pythagorean_directive_lock(-val_a);
             core->matrix_a[idx] = zvd_lukasiewicz_clamp(val_a);
@@ -1135,14 +1137,12 @@ void zvd_bicore_update_rotation(ZVD_BiCore120D * restrict core, double entropy) 
     if (!core) return;
     int ent_step = (int)(entropy * 4.0);
     if (ent_step < 1) ent_step = 1;
-    int delta = (core->step_deg + ent_step) % 360;
+    int delta = (int)zvd_mod360_u32(core->step_deg + ent_step);
 
-    core->angle_deg_a = (core->angle_deg_a + delta) % 360;
-    if (core->angle_deg_a < 0) core->angle_deg_a += 360;
+    core->angle_deg_a = (int)zvd_mod360_u32(core->angle_deg_a + delta);
 
-    int rev_delta = (delta * 3) / 2;
-    core->angle_deg_b = (core->angle_deg_b - rev_delta) % 360;
-    if (core->angle_deg_b < 0) core->angle_deg_b += 360;
+    int rev_delta = (delta * 3) >> 1;
+    core->angle_deg_b = (int)zvd_mod360_u32(core->angle_deg_b - rev_delta);
 }
 
 float zvd_verify_dual_symmetry(const ZVD_TetraCube120D * restrict cube) {
@@ -1182,10 +1182,17 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
         sum_sq += (int64_t)v * (int64_t)v;
     }
 
-    double mean = (double)sum / (double)ZVD_DIM_120;
-    double var = ((double)sum_sq / (double)ZVD_DIM_120) - (mean * mean);
+    double mean = (double)sum * (1.0 / 120.0);
+    double var = ((double)sum_sq * (1.0 / 120.0)) - (mean * mean);
     if (var < 0.0) var = 0.0;
-    double std_dev = sqrt(var);
+    double std_dev = 0.0;
+    if (var > 0.0) {
+        double g = (var > 1.0) ? (var * 0.5) : 1.0;
+        for (int it = 0; it < 6; ++it) {
+            g = 0.5 * (g + (var / g));
+        }
+        std_dev = g;
+    }
     double span = (double)(max_v - min_v);
     double risk = (std_dev * 0.6) + (span * 0.1);
 
