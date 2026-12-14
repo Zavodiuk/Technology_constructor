@@ -1050,12 +1050,8 @@ inline bool zvd_spherical_search_by_vector(
 
     uint64_t mask_lo = 0ULL;
     uint64_t mask_hi = 0ULL;
-
-    bool found = false;
-    bool exact_root_matched = false;
-    double best_score = -1.0;
-    char cand_path[512]{};
-    MacroCellDiskHeader cand_hdr{};
+    uint8_t unique_petal[5]{};
+    size_t unique_count = 0u;
 
     for (uint8_t p = 0u; p < 5u; ++p) {
         const uint8_t sec = petal[p];
@@ -1065,62 +1061,89 @@ inline bool zvd_spherical_search_by_vector(
         uint64_t& word = (sec < 64u) ? mask_lo : mask_hi;
         if ((word & bit) != 0ULL) continue;
         word |= bit;
+        unique_petal[unique_count++] = sec;
+    }
 
-        char sec_dir[512]{};
-        const int sn = std::snprintf(
-            sec_dir, sizeof(sec_dir), "%s/S%03u", vault_dir, static_cast<unsigned>(sec)
-        );
-        if (sn <= 0 || sn >= static_cast<int>(sizeof(sec_dir))) continue;
+    uint8_t shell_order[ZVD_SPHERE_SHELLS]{};
+    const uint8_t base_shl = static_cast<uint8_t>(base.shell_id & 0x0Fu);
+    shell_order[0] = base_shl;
+    shell_order[1] = static_cast<uint8_t>((base_shl + 1u) & 0x0Fu);
+    shell_order[2] = static_cast<uint8_t>((base_shl + 15u) & 0x0Fu);
+    size_t shl_pos = 3u;
+    for (uint8_t r = 0u; r < ZVD_SPHERE_SHELLS; ++r) {
+        if (r == shell_order[0] || r == shell_order[1] || r == shell_order[2]) continue;
+        shell_order[shl_pos++] = r;
+    }
 
+    bool found = false;
+    bool exact_root_matched = false;
+    double best_score = -1.0;
+    char cand_path[512]{};
+    MacroCellDiskHeader cand_hdr{};
+
+    auto scan_shell_range = [&](size_t r_begin, size_t r_end, bool allow_early_exit) noexcept {
+        for (size_t r_idx = r_begin; r_idx < r_end; ++r_idx) {
+            const uint8_t r = shell_order[r_idx];
+            for (size_t u_idx = 0u; u_idx < unique_count; ++u_idx) {
+                const uint8_t sec = unique_petal[u_idx];
+
+                char shard_dir[512]{};
+                const ZvdSphericalCoord probe_coord{
+                    sec,
+                    r,
+                    static_cast<uint8_t>(target_domain),
+                    base.weakest_bit,
+                    base.resonance_lock,
+                    base.gl_invariant,
+                    {0u, 0u}
+                };
+                if (!zvd_spherical_shard_dir(vault_dir, probe_coord, shard_dir)) {
+                    continue;
+                }
 #ifndef _WIN32
-        if (::access(sec_dir, F_OK) != 0) continue;
+                if (::access(shard_dir, F_OK) != 0) continue;
 #endif
 
-        for (uint8_t r = 0u; r < ZVD_SPHERE_SHELLS; ++r) {
-            char shard_dir[512]{};
-            const ZvdSphericalCoord probe_coord{
-                sec,
-                r,
-                static_cast<uint8_t>(target_domain),
-                base.weakest_bit,
-                base.resonance_lock,
-                base.gl_invariant,
-                {0u, 0u}
-            };
-            if (!zvd_spherical_shard_dir(vault_dir, probe_coord, shard_dir)) {
-                continue;
-            }
-            double sc = -1.0;
-            if (zvd_storage_search_by_vector(
-                    shard_dir, query_monolith, query_gl_inv, cand_path, &sc, &cand_hdr)) {
-                const bool hash_ok =
-                    (expected_root_hash64 == 0ULL) || (cand_hdr.root_hash64 == expected_root_hash64);
-                if (expected_root_hash64 != 0ULL && sc >= 0.9999) {
-                    if (hash_ok) {
+                double sc = -1.0;
+                if (zvd_storage_search_by_vector(
+                        shard_dir, query_monolith, query_gl_inv, cand_path, &sc, &cand_hdr)) {
+                    const bool hash_ok =
+                        (expected_root_hash64 == 0ULL) || (cand_hdr.root_hash64 == expected_root_hash64);
+                    if (expected_root_hash64 != 0ULL && sc >= 0.9999) {
+                        if (hash_ok) {
+                            found = true;
+                            exact_root_matched = true;
+                            best_score = sc;
+                            std::snprintf(out_best_path, 512, "%s", cand_path);
+                            if (out_best_header) *out_best_header = cand_hdr;
+                            return;
+                        }
+                        continue;
+                    }
+                    if (!found || sc > best_score) {
                         found = true;
-                        exact_root_matched = true;
                         best_score = sc;
                         std::snprintf(out_best_path, 512, "%s", cand_path);
                         if (out_best_header) *out_best_header = cand_hdr;
-                        break;
                     }
-                    continue;
-                }
-                if (!found || sc > best_score) {
-                    found = true;
-                    best_score = sc;
-                    std::snprintf(out_best_path, 512, "%s", cand_path);
-                    if (out_best_header) *out_best_header = cand_hdr;
                 }
             }
-        }
 
-        if (exact_root_matched) {
-            break;
+            if (exact_root_matched) {
+                return;
+            }
+            if (allow_early_exit && expected_root_hash64 == 0ULL && high_lock && found && best_score >= 0.92) {
+                return;
+            }
         }
-        if (expected_root_hash64 == 0ULL && high_lock && found && p <= 1u && best_score >= 0.92) {
-            break;
-        }
+    };
+
+    // Fast path: target shell and immediate neighbors (r, r+1, r-1 mod 16)
+    scan_shell_range(0u, 3u, true);
+
+    // Fallback path: remaining shells if no exact match or high-lock >= 0.92 match was found
+    if (!exact_root_matched && !(expected_root_hash64 == 0ULL && high_lock && found && best_score >= 0.92)) {
+        scan_shell_range(3u, static_cast<size_t>(ZVD_SPHERE_SHELLS), false);
     }
 
     if (found) {
