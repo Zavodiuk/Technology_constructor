@@ -1032,8 +1032,8 @@ float zvd_enterprise_synthesis_120d(
     const __m512i v_c150 = _mm512_set1_epi32(150);
     const __m512i v_hit_thresh = _mm512_set1_epi32(2048);
     const __m512i v_q_bias = _mm512_set1_epi32(1024);
-    const __m512i v_lo8 = _mm512_set1_epi8(-2);
-    const __m512i v_hi8 = _mm512_set1_epi8(2);
+    const __m128i v_lo128 = _mm_set1_epi8(-2);
+    const __m128i v_hi128 = _mm_set1_epi8(2);
 
     for (; i + 16 <= ZVD_DIM_120; i += 16) {
         __m512 xf = _mm512_loadu_ps(collapsed_120 + i);
@@ -1062,14 +1062,14 @@ float zvd_enterprise_synthesis_120d(
         );
         const __m512i poly = _mm512_srai_epi32(_mm512_mullo_epi32(x, d2), 10);
 
-        const __m512i triad_v = _mm512_load_si256((const __m512i *)(const void *)(triad_arr + i));
+        const __m512i triad_v = _mm512_load_si512((const __m512i *)(const void *)(triad_arr + i));
         const __m512i bridge = _mm512_mullo_epi32(w, _mm512_add_epi32(v_c150, triad_v));
         const __m512i sem_q10 = _mm512_add_epi32(_mm512_srai_epi32(poly, 4), _mm512_srai_epi32(bridge, 4));
         const __m512i sem_sh2 = _mm512_srai_epi32(sem_q10, 2);
 
-        const __m512i ma_v = _mm512_load_si256((const __m512i *)(const void *)(ma_arr + i));
-        const __m512i mb_v = _mm512_load_si256((const __m512i *)(const void *)(mb_arr + i));
-        const __m512i pdiff_v = _mm512_load_si256((const __m512i *)(const void *)(phase_diff_arr + i));
+        const __m512i ma_v = _mm512_load_si512((const __m512i *)(const void *)(ma_arr + i));
+        const __m512i mb_v = _mm512_load_si512((const __m512i *)(const void *)(mb_arr + i));
+        const __m512i pdiff_v = _mm512_load_si512((const __m512i *)(const void *)(phase_diff_arr + i));
 
         const __m512i rot_a_q12 = _mm512_add_epi32(
             _mm512_srai_epi32(
@@ -1114,9 +1114,9 @@ float zvd_enterprise_synthesis_120d(
             v_q_bias
         );
         const __m512i q_val = _mm512_srai_epi32(biased, 11);
-        __m128i packed8 = _mm512_cvtsepi32_epi8(q_val);
-        packed8 = _mm_min_epi8(_mm_max_epi8(packed8, _mm256_castsi256_si128(v_lo8)), _mm256_castsi256_si128(v_hi8));
-        _mm_storel_epi64((__m128i *)(void *)(out_vec_120 + i), packed8);
+        __m128i packed16 = _mm512_cvtsepi32_epi8(q_val);
+        packed16 = _mm_min_epi8(_mm_max_epi8(packed16, v_lo128), v_hi128);
+        _mm_storeu_si128((__m128i *)(void *)(out_vec_120 + i), packed16);
     }
 #elif defined(__AVX2__)
     const __m256 v_neg_one = _mm256_set1_ps(-1.0f);
