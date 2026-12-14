@@ -723,6 +723,11 @@ inline bool zvd_qr_render_corner_marker_32(
     }
 
     zvd_ensure_luts();
+    int16_t wave120[120]{};
+    for (int h = 0; h < 120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     const uint32_t cid = static_cast<uint32_t>(corner_id);
     const uint8_t nb_idx = (cid == 3u) ? 0u : static_cast<uint8_t>(cid);
     const uint32_t nb = static_cast<uint32_t>(state.neighbors_3[nb_idx]);
@@ -748,8 +753,8 @@ inline bool zvd_qr_render_corner_marker_32(
             const uint32_t p_idx = zvd_qr_mod20_u32(dx + dy + cid);
             const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ia))) +
-                                    static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ib))) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(wave120[ia]) +
+                                    static_cast<int32_t>(wave120[ib]) + p_term;
             row[dx] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
@@ -769,6 +774,11 @@ inline bool zvd_qr_render_bottom_strip_32(
     if (origin_y > canvas_h || (canvas_h - origin_y) < static_cast<size_t>(kStripH)) return false;
 
     zvd_ensure_luts();
+    int16_t wave120[120]{};
+    for (int h = 0; h < 120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     const uint32_t sec = static_cast<uint32_t>(state.coord.sector_id);
     const uint32_t shl = static_cast<uint32_t>(state.coord.shell_id);
     const uint32_t ang = static_cast<uint32_t>(state.angle_deg);
@@ -783,8 +793,8 @@ inline bool zvd_qr_render_bottom_strip_32(
             const uint32_t p_idx = zvd_qr_mod20_u32(ux + dy);
             const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ia))) +
-                                    static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ib))) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(wave120[ia]) +
+                                    static_cast<int32_t>(wave120[ib]) + p_term;
             row[x] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
