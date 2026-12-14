@@ -229,7 +229,7 @@ inline const char* zvd_codec_mode_name(ZvdCodecTopologyMode mode) noexcept {
 
 // === END OF SECTION 2 ===
 // =====================================================================
-// SECTION 3: PACKED DISK HEADER, LEVEL-2 CUBE, 20-BYTE DIR & WORKSPACE
+// SECTION 3.1: PACKED DISK STRUCTURES (.ZVD3) & BALL B^3 GEOMETRY
 // =====================================================================
 
 inline constexpr uint16_t ZVD_MICRO_FULL_SLOT_MASK = 0x3FFFu; // bits 0..13 cover all 14 slots
@@ -294,6 +294,52 @@ __attribute__((packed))
 #pragma pack(pop)
 #endif
 
+namespace ZvdNestedCodecDetail {
+
+struct BallCubeCoord {
+    uint8_t hemisphere;
+    uint8_t radial_shell;
+    uint8_t local_cube;
+    uint8_t zone_idx;
+};
+
+constexpr BallCubeCoord ball_coord_from_cube(size_t cube_idx) noexcept {
+    const size_t z = ((cube_idx >> 2u) * 21846u) >> 16u;
+    const uint8_t h = (z >= 3u) ? 1u : 0u;
+    const uint8_t r_shell = static_cast<uint8_t>(
+        z - ((static_cast<size_t>(h) << 1u) + static_cast<size_t>(h))
+    );
+    const uint8_t c_loc = static_cast<uint8_t>(
+        cube_idx - ((z << 3u) + (z << 2u))
+    );
+    return BallCubeCoord{
+        h,
+        r_shell,
+        c_loc,
+        static_cast<uint8_t>(z)
+    };
+}
+
+constexpr size_t ball_cubes_from_micros(size_t micro_count) noexcept {
+    return (micro_count == 0u)
+        ? 0u
+        : ((((micro_count + 11u) >> 2u) * 21846u) >> 16u);
+}
+
+constexpr uint8_t ball_active_shells_from_cubes(size_t cube_count) noexcept {
+    if (cube_count == 0u) return 0u;
+    if (cube_count <= 24u) return 1u;
+    if (cube_count <= 48u) return 2u;
+    return 3u;
+}
+
+} // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 3.1 ===
+// =====================================================================
+// SECTION 3.2: MACRO-CELL WORKSPACE, TARGETED RESET & DECLARATIONS
+// =====================================================================
+
 struct alignas(64) MacroCellWorkspace {
     ZvdCodecTopologyMode mode{ZvdCodecTopologyMode::STELLA_8_VERT};
     size_t l1_tetras{0};
@@ -302,6 +348,8 @@ struct alignas(64) MacroCellWorkspace {
     size_t slot_bytes{0};
     size_t active_cube_count{0};
     size_t active_micro_count{0};
+    uint8_t ball_active_shells{0};
+    bool metadata_primed{false};
     size_t raw_payload_bytes{0};
     size_t payload_used{0};
     uint64_t root_hash64{0};
@@ -316,6 +364,30 @@ struct alignas(64) MacroCellWorkspace {
     alignas(64) std::array<uint8_t, ZVD_MAX_MACRO_CELL_BYTES + 262144u> payload_arena{};
 
     inline void reset_metadata() noexcept {
+        if (!metadata_primed) {
+            cubes.fill(CubeLevel2Anchor{});
+            directory.fill(MicroTetraDirectoryEntry{});
+            metadata_primed = true;
+        } else {
+            const size_t safe_micros = (active_micro_count > ZVD_EDGE12_L3_MICROS)
+                ? ZVD_EDGE12_L3_MICROS
+                : active_micro_count;
+            const size_t micros_cubes = ZvdNestedCodecDetail::ball_cubes_from_micros(safe_micros);
+            const size_t raw_cubes = (active_cube_count > micros_cubes)
+                ? active_cube_count
+                : micros_cubes;
+            const size_t safe_cubes = (raw_cubes > ZVD_EDGE12_L2_CUBES)
+                ? ZVD_EDGE12_L2_CUBES
+                : raw_cubes;
+
+            for (size_t c = 0u; c < safe_cubes; ++c) {
+                cubes[c] = CubeLevel2Anchor{};
+            }
+            for (size_t m = 0u; m < safe_micros; ++m) {
+                directory[m] = MicroTetraDirectoryEntry{};
+            }
+        }
+
         mode = ZvdCodecTopologyMode::STELLA_8_VERT;
         l1_tetras = 0;
         l2_cubes = 0;
@@ -323,6 +395,7 @@ struct alignas(64) MacroCellWorkspace {
         slot_bytes = 0;
         active_cube_count = 0;
         active_micro_count = 0;
+        ball_active_shells = 0;
         raw_payload_bytes = 0;
         payload_used = 0;
         root_hash64 = 0;
@@ -332,8 +405,6 @@ struct alignas(64) MacroCellWorkspace {
         router_petal5.fill(0);
         std::memset(&root_monolith, 0, sizeof(root_monolith));
         icosa_anchor_120.fill(0);
-        cubes.fill(CubeLevel2Anchor{});
-        directory.fill(MicroTetraDirectoryEntry{});
     }
 };
 
@@ -341,6 +412,7 @@ static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be 14 byte
 static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be 20 bytes");
 static_assert(sizeof(MacroCellDiskHeader) == 550u, "MacroCellDiskHeader must be 550 bytes");
 static_assert(alignof(MacroCellWorkspace) == 64u, "MacroCellWorkspace must be 64-byte aligned");
+
 inline bool zvd_nested_encode_macro_cell(
     const uint8_t* data,
     size_t len,
@@ -391,7 +463,7 @@ struct ZvdSphericalCoord {
 static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must be 8 bytes");
 #endif
 
-// === END OF SECTION 3 ===
+// === END OF SECTION 3.2 ===
 // =====================================================================
 // SECTION 4.1.1: GEOMETRY DIMS & BASE-5 VERTEX CODEC
 // =====================================================================
