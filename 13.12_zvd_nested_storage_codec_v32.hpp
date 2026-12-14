@@ -2064,14 +2064,11 @@ inline bool pack_single_micro_tetra(
     return true;
 }
 
-} // namespace ZvdNestedCodecDetail
-
 // === END OF SECTION 6.2.1 ===
-
+}
 // =====================================================================
 // SECTION 6.2.2: BALL B^3 + LGZ 3-4-5 MICRO UNPACK (ZERO-HEAP)
 // =====================================================================
-namespace ZvdNestedCodecDetail {
 
 inline bool unpack_single_micro_tetra(
     const char* master_key,
