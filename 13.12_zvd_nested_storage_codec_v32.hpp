@@ -1838,8 +1838,9 @@ inline uint32_t compute_coupled_micro_tag32(
         (static_cast<uint64_t>(slot_mask) * 7046029254386353131ULL) ^
         (static_cast<uint64_t>(raw_micro_bytes) << 32) ^
         static_cast<uint64_t>(stored_len_and_flags) ^
-        (static_cast<uint64_t>(cube_anchor.cube_id) * 2870177450012600261ULL) ^
-        (static_cast<uint64_t>(cube_anchor.subcube_mask) << 16);
+        (static_cast<uint64_t>(cube_anchor.cube_index) * 2870177450012600261ULL) ^
+        (static_cast<uint64_t>(cube_anchor.active_micro_mask) << 16) ^
+        (static_cast<uint64_t>(cube_anchor.edge_or_face_id) << 8);
 
     if (payload && payload_len > 0u) {
         const size_t words = payload_len >> 3u;
