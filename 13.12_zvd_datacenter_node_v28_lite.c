@@ -1277,10 +1277,10 @@ static void zvd_moire_build_synth_120(
     (void)passphrase;
     uint64_t st = p_hash ^ (((uint64_t)block_index + 1ULL) * 0x9E3779B97F4A7C15ULL);
     for (int g = 0; g < 15; g++) {
-        st ^= st >> 30;
+        uint64_t g_seed = ((uint64_t)(uint32_t)g + 1ULL) * 0x9E3779B97F4A7C15ULL;
+        st = (3ULL * st) + (4ULL * g_seed) + (5ULL * (st ^ g_seed)) + 150ULL;
+        st ^= st >> 29;
         st *= 0xBF58476D1CE4E5B9ULL;
-        st ^= st >> 27;
-        st *= 0x94D049BB133111EBULL;
         st ^= st >> 31;
         uint64_t w = st;
         int base = g << 3;
@@ -1293,23 +1293,35 @@ static void zvd_moire_build_synth_120(
 
 void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const char *passphrase) {
     if (!core || !passphrase) return;
-    int mid = ZVD_CUBE / 2;
+    uint64_t p_hash = zvd_fast_hash64((const uint8_t *)passphrase, strlen(passphrase));
+    const int mid = ZVD_CUBE >> 1;
     for (int x = 0; x < ZVD_CUBE; x++) {
         for (int y = 0; y < ZVD_CUBE; y++) {
             int idx = x * ZVD_CUBE + y;
             if (x == mid && y == mid) {
-                core->matrix_a[idx] = 0; core->matrix_b[idx] = 0;
-            } else if ((x + y) % 2 == 0) {
-                core->matrix_a[idx] = 1; core->matrix_b[idx] = -1;
+                core->matrix_a[idx] = 0;
+                core->matrix_b[idx] = 0;
             } else {
-                core->matrix_a[idx] = -1; core->matrix_b[idx] = 1;
+                uint64_t m_mix = (3ULL * p_hash) + (4ULL * (uint64_t)idx) + (5ULL * (p_hash ^ (uint64_t)idx)) + 150ULL;
+                uint32_t u5 = (uint32_t)((m_mix ^ (m_mix >> 17)) & 0xFFU);
+                int val_a = (int)((u5 * 5U) >> 8) - 2;
+                if (((x + y) & 1) != 0) val_a = -val_a;
+                int8_t ca = zvd_lukasiewicz_clamp(val_a);
+                core->matrix_a[idx] = ca;
+                core->matrix_b[idx] = zvd_lukasiewicz_clamp(-((int)ca));
             }
         }
     }
-    uint64_t p_hash = zvd_fast_hash64((const uint8_t*)passphrase, strlen(passphrase));
-    core->angle_deg_a = (int)((p_hash + (uint64_t)(tid * 37)) % 360);
-    core->angle_deg_b = (int)(((p_hash >> 8) + (uint64_t)(tid * 53)) % 360);
-    core->step_deg = (int)(3 + (p_hash % 17));
+    uint32_t ang_a_raw = (uint32_t)((p_hash & 0xFFFFULL) + (uint64_t)((uint32_t)tid * 37U));
+    uint32_t ang_b_raw = (uint32_t)(((p_hash >> 16) & 0xFFFFULL) + (uint64_t)((uint32_t)tid * 53U));
+    core->angle_deg_a = (int)zvd_mod360_u32((int)ang_a_raw);
+    core->angle_deg_b = (int)zvd_mod360_u32((int)ang_b_raw);
+
+    uint32_t r17 = (uint32_t)((p_hash >> 32) & 0xFFFFU);
+    uint32_t q17 = (r17 * 3855U) >> 16;
+    uint32_t rem17 = r17 - (q17 * 17U);
+    if (rem17 >= 17U) rem17 -= 17U;
+    core->step_deg = (int)(3U + rem17);
 }
 
 /* === END OF SUBSECTION 3A1 === */
