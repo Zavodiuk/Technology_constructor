@@ -435,42 +435,158 @@ constexpr uint8_t zvd_shell_from_345_metric(int64_t sx, int64_t sy, int64_t sz) 
 
 } // namespace ZvdSphericalDetail
 // =====================================================================
-// SECTION 3: ZERO-LUT V3 ROUTING, FAST 120D PATH & SUB-CELL PROJECTION
+// SECTION 3.1: EGYPT 3-4-5 NORM, KIRCHHOFF-HUYGENS LOCK & GL INVARIANT
+// =====================================================================
+namespace ZvdSphericalDetail {
+
+constexpr uint64_t zvd_hypot2d_egypt345_u64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t hi = (a >= b) ? a : b;
+    const uint64_t lo = (a <  b) ? a : b;
+    const uint64_t m1 = hi + (lo >> 1);
+    const uint64_t m2 = ((hi * 7ULL) + (lo * 5ULL)) >> 3;
+    return (m1 >= m2) ? m1 : m2;
+}
+
+constexpr uint64_t zvd_norm3d_egypt345_u64(int64_t sx, int64_t sy, int64_t sz) noexcept {
+    const uint64_t ux = static_cast<uint64_t>(sx < 0LL ? -sx : sx);
+    const uint64_t uy = static_cast<uint64_t>(sy < 0LL ? -sy : sy);
+    const uint64_t uz = static_cast<uint64_t>(sz < 0LL ? -sz : sz);
+    const uint64_t h_xy = zvd_hypot2d_egypt345_u64(ux, uy);
+    return zvd_hypot2d_egypt345_u64(h_xy, uz);
+}
+
+constexpr uint8_t zvd_kirchhoff_huygens_lock_u8(
+    int64_t acc_fx, int64_t acc_fy, int64_t acc_fz,
+    int64_t acc_vx, int64_t acc_vy, int64_t acc_vz
+) noexcept {
+    const uint64_t afx = static_cast<uint64_t>(acc_fx < 0LL ? -acc_fx : acc_fx);
+    const uint64_t afy = static_cast<uint64_t>(acc_fy < 0LL ? -acc_fy : acc_fy);
+    const uint64_t afz = static_cast<uint64_t>(acc_fz < 0LL ? -acc_fz : acc_fz);
+    const uint64_t avx = static_cast<uint64_t>(acc_vx < 0LL ? -acc_vx : acc_vx);
+    const uint64_t avy = static_cast<uint64_t>(acc_vy < 0LL ? -acc_vy : acc_vy);
+    const uint64_t avz = static_cast<uint64_t>(acc_vz < 0LL ? -acc_vz : acc_vz);
+
+    const uint64_t f_mag = (3ULL * afx) + (4ULL * afy) + (5ULL * afz);
+    const uint64_t v_mag = (3ULL * avx) + (4ULL * avy) + (5ULL * avz);
+
+    const uint64_t same_axes =
+        static_cast<uint64_t>(((acc_fx ^ acc_vx) >= 0LL) ? 1u : 0u) +
+        static_cast<uint64_t>(((acc_fy ^ acc_vy) >= 0LL) ? 1u : 0u) +
+        static_cast<uint64_t>(((acc_fz ^ acc_vz) >= 0LL) ? 1u : 0u);
+
+    const uint64_t max_mag = (f_mag >= v_mag) ? f_mag : v_mag;
+    const uint64_t min_mag = (f_mag <  v_mag) ? f_mag : v_mag;
+    if (max_mag == 0ULL || same_axes == 0ULL) {
+        return 0u;
+    }
+
+    uint64_t raw_lock = (min_mag * (same_axes * 85ULL)) / max_mag;
+
+    // Kirchhoff 1st-law nodal balance + Huygens constructive phase capture (+18%)
+    const int64_t nodal_sum = (acc_fx + acc_vx) + (acc_fy + acc_vy) + (acc_fz + acc_vz);
+    const uint64_t imbalance = static_cast<uint64_t>(nodal_sum < 0LL ? -nodal_sum : nodal_sum);
+    const uint64_t total_amp = afx + afy + afz + avx + avy + avz + 1ULL;
+
+    if (same_axes >= 2ULL && (imbalance * 2ULL) <= total_amp) {
+        raw_lock += (raw_lock * 46ULL) >> 8;
+    }
+
+    return static_cast<uint8_t>(raw_lock > 255ULL ? 255ULL : raw_lock);
+}
+
+constexpr int8_t zvd_route_gl_invariant_i8(
+    int64_t face_energy,
+    int64_t vertex_energy,
+    int64_t sum_x,
+    int64_t sum_y,
+    int64_t sum_z
+) noexcept {
+    const int64_t energy_diff = face_energy - vertex_energy;
+    const int64_t signed_flux = sum_x + sum_y + sum_z;
+
+    int32_t q = 0;
+    if (energy_diff > 512LL) {
+        q += 1;
+    } else if (energy_diff < -512LL) {
+        q -= 1;
+    }
+
+    if (signed_flux > 4096LL) {
+        q += 1;
+    } else if (signed_flux < -4096LL) {
+        q -= 1;
+    }
+
+    if (q > 2) q = 2;
+    if (q < -2) q = -2;
+    return static_cast<int8_t>(q);
+}
+
+} // namespace ZvdSphericalDetail
+// =====================================================================
+// SECTION 3.2: MONOLITH V3 ROUTER (LGZ 3-4-5 64-BIT CASCADE) & WRAPPERS
 // =====================================================================
 inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     const ZVD_Monolith334& mono,
     uint64_t root_hash64,
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO
 ) noexcept {
+    (void)root_hash64;
+
+    const uint8_t* __restrict__ f_ptr = mono.face_packed;
+    const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
+
     int64_t acc_fx = 0LL, acc_fy = 0LL, acc_fz = 0LL;
     int64_t acc_vx = 0LL, acc_vy = 0LL, acc_vz = 0LL;
     int64_t face_energy = 0LL;
     int64_t vertex_energy = 0LL;
 
-    const uint8_t* __restrict__ f_ptr = mono.face_packed;
-    const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
+    int32_t blk_sign = 1;
+    for (size_t w = 0u; w < 20u; ++w) {
+        uint64_t fw = 0ULL;
+        uint64_t vw = 0ULL;
+        std::memcpy(&fw, f_ptr + (w << 3), sizeof(fw));
+        std::memcpy(&vw, v_ptr + (w << 3), sizeof(vw));
 
-    int64_t f_sum_x = 0LL, f_sum_y = 0LL, f_sum_z = 0LL;
-    int64_t v_sum_x = 0LL, v_sum_y = 0LL, v_sum_z = 0LL;
-    int64_t pos_sq = 0LL;
-    int32_t p3 = 0, p5 = 0, p10 = 0, blk_sign = 1;
+        const uint64_t mix = (3ULL * fw) + (4ULL * vw) + (5ULL * (fw ^ vw)) + 150ULL;
+        const uint64_t r6  = (mix << 6) | (mix >> 58);
+        const uint64_t r24 = ((fw ^ mix) << 24) | ((fw ^ mix) >> 40);
+        const uint64_t r56 = ((vw ^ mix) << 56) | ((vw ^ mix) >> 8);
 
-    for (size_t b = 0; b < static_cast<size_t>(ZVD_SPHERE_TRIAD_BYTES); ++b) {
-        const int64_t dq = (static_cast<int64_t>(b) << 1) + 1LL;
+        const int64_t s_mul = static_cast<int64_t>(blk_sign);
+        const int64_t fx_lane = static_cast<int64_t>(static_cast<int16_t>(r6 & 0xFFFFULL));
+        const int64_t fy_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 16) & 0xFFFFULL));
+        const int64_t fz_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 32) & 0xFFFFULL));
 
+        const int64_t vx_lane = static_cast<int64_t>(static_cast<int16_t>(r24 & 0xFFFFULL));
+        const int64_t vy_lane = static_cast<int64_t>(static_cast<int16_t>((r24 >> 16) & 0xFFFFULL));
+        const int64_t vz_lane = static_cast<int64_t>(static_cast<int16_t>(r56 & 0xFFFFULL));
+
+        acc_fx += (fx_lane * s_mul) >> 4;
+        acc_fy += (fy_lane * s_mul) >> 4;
+        acc_fz += (fz_lane * s_mul) >> 4;
+
+        acc_vx += (vx_lane * s_mul) >> 4;
+        acc_vy += (vy_lane * s_mul) >> 4;
+        acc_vz += (vz_lane * s_mul) >> 4;
+
+        const uint64_t f_hi = ((r6 >> 48) ^ (r24 >> 48)) & 0xFFULL;
+        const uint64_t v_hi = ((r24 >> 32) ^ (r56 >> 48)) & 0xFFULL;
+        face_energy   += static_cast<int64_t>(f_hi) + 3LL;
+        vertex_energy += static_cast<int64_t>(v_hi) + 3LL;
+
+        if (((w + 1u) % 5u) == 0u) {
+            blk_sign = -blk_sign;
+        }
+    }
+
+    // Tail bytes [160..166] (7 bytes)
+    for (size_t b = 160u; b < static_cast<size_t>(ZVD_SPHERE_TRIAD_BYTES); ++b) {
         uint8_t fcode = f_ptr[b];
         if (fcode >= 125u) fcode = static_cast<uint8_t>(fcode - 125u);
 
         uint8_t vcode = v_ptr[b];
         if (vcode >= 125u) vcode = static_cast<uint8_t>(vcode - 125u);
-
-        if (fcode == 62u && vcode == 62u) {
-            pos_sq += dq;
-            if (++p3 == 3) p3 = 0;
-            if (++p5 == 5) p5 = 0;
-            if (++p10 == 10) { p10 = 0; blk_sign = -blk_sign; }
-            continue;
-        }
 
         int8_t f_tri[3]{0, 0, 0};
         int8_t v_tri[3]{0, 0, 0};
@@ -493,69 +609,24 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         const int64_t vy4 = vb << 2;
         const int64_t vz5 = (vc << 2) + vc;
 
-        const int64_t afx3 = fx3 < 0LL ? -fx3 : fx3;
-        const int64_t afy4 = fy4 < 0LL ? -fy4 : fy4;
-        const int64_t afz5 = fz5 < 0LL ? -fz5 : fz5;
+        const int64_t s_mul = static_cast<int64_t>(blk_sign);
+        acc_fx += fx3 * s_mul;
+        acc_fy += fy4 * s_mul;
+        acc_fz += fz5 * s_mul;
 
-        const int64_t avx3 = vx3 < 0LL ? -vx3 : vx3;
-        const int64_t avy4 = vy4 < 0LL ? -vy4 : vy4;
-        const int64_t avz5 = vz5 < 0LL ? -vz5 : vz5;
+        acc_vx += vx3 * s_mul;
+        acc_vy += vy4 * s_mul;
+        acc_vz += vz5 * s_mul;
 
-        face_energy   += afx3 + afy4 + afz5;
-        vertex_energy += avx3 + avy4 + avz5;
-
-        const ZvdSphericalDetail::PosHarmonicQ8 hk =
-            ZvdSphericalDetail::zvd_eval_pos_harmonic_q8(b, pos_sq, p3, p5, p10, blk_sign);
-
-        f_sum_x += fx3 * static_cast<int64_t>(hk.gx);
-        f_sum_y += fy4 * static_cast<int64_t>(hk.gy);
-        f_sum_z += fz5 * static_cast<int64_t>(hk.gz);
-
-        v_sum_x += vx3 * static_cast<int64_t>(hk.gx);
-        v_sum_y += vy4 * static_cast<int64_t>(hk.gy);
-        v_sum_z += vz5 * static_cast<int64_t>(hk.gz);
-
-        pos_sq += dq;
-        if (++p3 == 3) p3 = 0;
-        if (++p5 == 5) p5 = 0;
-        if (++p10 == 10) { p10 = 0; blk_sign = -blk_sign; }
+        face_energy +=
+            (fx3 < 0LL ? -fx3 : fx3) +
+            (fy4 < 0LL ? -fy4 : fy4) +
+            (fz5 < 0LL ? -fz5 : fz5);
+        vertex_energy +=
+            (vx3 < 0LL ? -vx3 : vx3) +
+            (vy4 < 0LL ? -vy4 : vy4) +
+            (vz5 < 0LL ? -vz5 : vz5);
     }
-
-    acc_fx = f_sum_x >> 8;
-    acc_fy = f_sum_y >> 8;
-    acc_fz = f_sum_z >> 8;
-
-    acc_vx = v_sum_x >> 8;
-    acc_vy = v_sum_y >> 8;
-    acc_vz = v_sum_z >> 8;
-
-    const uint8_t f_tail = static_cast<uint8_t>(mono.face_packed[166u] % 25u);
-    const uint8_t v_tail = static_cast<uint8_t>(mono.vertex_packed[166u] % 25u);
-    int8_t f_tri_tail[3]{0, 0, 0};
-    int8_t v_tri_tail[3]{0, 0, 0};
-    ::zvd_unpack_base5_triplet(f_tail, f_tri_tail);
-    ::zvd_unpack_base5_triplet(v_tail, v_tri_tail);
-
-    const int64_t ft0 = static_cast<int64_t>(f_tri_tail[0]);
-    const int64_t ft1 = static_cast<int64_t>(f_tri_tail[1]);
-    const int64_t vt0 = static_cast<int64_t>(v_tri_tail[0]);
-    const int64_t vt1 = static_cast<int64_t>(v_tri_tail[1]);
-
-    const int64_t aft0 = ft0 < 0LL ? -ft0 : ft0;
-    const int64_t aft1 = ft1 < 0LL ? -ft1 : ft1;
-    const int64_t avt0 = vt0 < 0LL ? -vt0 : vt0;
-    const int64_t avt1 = vt1 < 0LL ? -vt1 : vt1;
-
-    face_energy   += (aft0 << 2) + aft0 + (aft1 << 2);
-    vertex_energy += (avt0 << 2) + avt0 + (avt1 << 2);
-
-    acc_fx += (ft0 << 3) + (ft0 << 2) - ((ft1 << 4) - ft1);
-    acc_fy += ((ft0 << 4) - ft0) + (ft1 << 4);
-    acc_fz += (ft0 << 4) - ((ft1 << 3) + (ft1 << 2));
-
-    acc_vx += (vt0 << 3) + (vt0 << 2) + ((vt1 << 4) - vt1);
-    acc_vy += ((vt0 << 4) - vt0) - (vt1 << 4);
-    acc_vz += (vt0 << 4) + ((vt1 << 3) + (vt1 << 2));
 
     const int64_t sum_plus_x  = acc_fx + acc_vx;
     const int64_t sum_plus_y  = acc_fy + acc_vy;
@@ -573,7 +644,6 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     const int64_t sum_y = (resolved == ZvdSphereDomain::CODE) ? sum_minus_y : sum_plus_y;
     const int64_t sum_z = (resolved == ZvdSphereDomain::CODE) ? sum_minus_z : sum_plus_z;
 
-    // Integer-only Q15 normalization with overflow guard before squaring into uint64_t
     int64_t sx = sum_x;
     int64_t sy = sum_y;
     int64_t sz = sum_z;
@@ -591,11 +661,7 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         sz >>= 1;
     }
 
-    const uint64_t ux = static_cast<uint64_t>(sx < 0LL ? -sx : sx);
-    const uint64_t uy = static_cast<uint64_t>(sy < 0LL ? -sy : sy);
-    const uint64_t uz = static_cast<uint64_t>(sz < 0LL ? -sz : sz);
-    const uint64_t norm2 = (ux * ux) + (uy * uy) + (uz * uz);
-    const uint64_t norm = ZvdSphericalDetail::zvd_isqrt_u64(norm2);
+    const uint64_t norm = ZvdSphericalDetail::zvd_norm3d_egypt345_u64(sx, sy, sz);
 
     int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
     if (norm > 0ULL) {
@@ -614,30 +680,14 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
 
     const uint8_t sector = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, resolved);
     const uint64_t mix_shell = ZvdSphericalDetail::zvd_shell_from_345_metric(sum_x, sum_y, sum_z);
-    const uint8_t shell = static_cast<uint8_t>((mix_shell ^ ((root_hash64 ^ (root_hash64 >> 32)) & 0x0FULL)) & 0x0FULL);
+    const uint8_t shell = static_cast<uint8_t>(mix_shell & 0x0FULL);
 
-    const uint64_t afx = static_cast<uint64_t>(acc_fx < 0LL ? -acc_fx : acc_fx);
-    const uint64_t afy = static_cast<uint64_t>(acc_fy < 0LL ? -acc_fy : acc_fy);
-    const uint64_t afz = static_cast<uint64_t>(acc_fz < 0LL ? -acc_fz : acc_fz);
-    const uint64_t avx = static_cast<uint64_t>(acc_vx < 0LL ? -acc_vx : acc_vx);
-    const uint64_t avy = static_cast<uint64_t>(acc_vy < 0LL ? -acc_vy : acc_vy);
-    const uint64_t avz = static_cast<uint64_t>(acc_vz < 0LL ? -acc_vz : acc_vz);
-
-    const uint64_t f_mag = (3ULL * afx) + (4ULL * afy) + (5ULL * afz);
-    const uint64_t v_mag = (3ULL * avx) + (4ULL * avy) + (5ULL * avz);
-
-    const uint64_t same_axes =
-        static_cast<uint64_t>(((acc_fx ^ acc_vx) >= 0LL) ? 1u : 0u) +
-        static_cast<uint64_t>(((acc_fy ^ acc_vy) >= 0LL) ? 1u : 0u) +
-        static_cast<uint64_t>(((acc_fz ^ acc_vz) >= 0LL) ? 1u : 0u);
-
-    uint8_t lock_val = 0u;
-    const uint64_t max_mag = (f_mag >= v_mag) ? f_mag : v_mag;
-    const uint64_t min_mag = (f_mag <  v_mag) ? f_mag : v_mag;
-    if (max_mag > 0ULL && same_axes > 0ULL) {
-        const uint64_t raw_lock = (min_mag * (same_axes * 85ULL)) / max_mag;
-        lock_val = static_cast<uint8_t>(raw_lock > 255ULL ? 255ULL : raw_lock);
-    }
+    const uint8_t lock_val = ZvdSphericalDetail::zvd_kirchhoff_huygens_lock_u8(
+        acc_fx, acc_fy, acc_fz, acc_vx, acc_vy, acc_vz
+    );
+    const int8_t gl_inv = ZvdSphericalDetail::zvd_route_gl_invariant_i8(
+        face_energy, vertex_energy, sum_x, sum_y, sum_z
+    );
 
     return ZvdSphericalCoord{
         sector,
@@ -645,7 +695,7 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         static_cast<uint8_t>(resolved == ZvdSphereDomain::DATA ? 2u : 1u),
         weakest,
         lock_val,
-        0,
+        gl_inv,
         {0u, 0u}
     };
 }
@@ -670,7 +720,9 @@ inline ZvdSphericalCoord zvd_spherical_route_packet(
     c.gl_invariant = pkt.gl_invariant;
     return c;
 }
-
+// =====================================================================
+// SECTION 3.3: FAST 120D PATH, SUB-CELL PROJECTION & SHARD DIRECTORY
+// =====================================================================
 inline ZvdSphericalCoord zvd_spherical_route_120d_fast(
     const int8_t vec_120[120],
     uint64_t root_hash64,
@@ -678,6 +730,8 @@ inline ZvdSphericalCoord zvd_spherical_route_120d_fast(
     int8_t gl_inv = 0,
     ZvdSphereDomain domain = ZvdSphereDomain::AUTO
 ) noexcept {
+    (void)root_hash64;
+
     if (!vec_120) {
         return ZvdSphericalCoord{0u, 0u, 1u, 0u, 0u, gl_inv, {0u, 0u}};
     }
@@ -747,7 +801,7 @@ inline ZvdSphericalCoord zvd_spherical_route_120d_fast(
     int64_t sy = (resolved == ZvdSphereDomain::CODE) ? (sy_raw - dy_raw) : (sy_raw + dy_raw);
     int64_t sz = (resolved == ZvdSphereDomain::CODE) ? (sz_raw - dz_raw) : (sz_raw + dz_raw);
 
-    constexpr uint64_t kSafeAbsMax = 1500000000ULL;
+    constexpr int64_t kSafeAbsMax = 1500000000LL;
     while (true) {
         const uint64_t ax = static_cast<uint64_t>(sx < 0LL ? -sx : sx);
         const uint64_t ay = static_cast<uint64_t>(sy < 0LL ? -sy : sy);
@@ -755,17 +809,13 @@ inline ZvdSphericalCoord zvd_spherical_route_120d_fast(
         uint64_t max_a = ax;
         if (ay > max_a) max_a = ay;
         if (az > max_a) max_a = az;
-        if (max_a <= kSafeAbsMax) break;
+        if (max_a <= static_cast<uint64_t>(kSafeAbsMax)) break;
         sx >>= 1;
         sy >>= 1;
         sz >>= 1;
     }
 
-    const uint64_t ux = static_cast<uint64_t>(sx < 0LL ? -sx : sx);
-    const uint64_t uy = static_cast<uint64_t>(sy < 0LL ? -sy : sy);
-    const uint64_t uz = static_cast<uint64_t>(sz < 0LL ? -sz : sz);
-    const uint64_t norm2 = (ux * ux) + (uy * uy) + (uz * uz);
-    const uint64_t norm = ZvdSphericalDetail::zvd_isqrt_u64(norm2);
+    const uint64_t norm = ZvdSphericalDetail::zvd_norm3d_egypt345_u64(sx, sy, sz);
 
     int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
     if (norm > 0ULL) {
@@ -784,28 +834,11 @@ inline ZvdSphericalCoord zvd_spherical_route_120d_fast(
 
     const uint8_t sector = ZvdSphericalDetail::nearest_hemisphere_node(qx, qy, qz, resolved);
     const uint64_t mix_shell = ZvdSphericalDetail::zvd_shell_from_345_metric(sx, sy, sz);
-    const uint8_t shell = static_cast<uint8_t>((mix_shell ^ ((root_hash64 ^ (root_hash64 >> 32)) & 0x0FULL)) & 0x0FULL);
+    const uint8_t shell = static_cast<uint8_t>(mix_shell & 0x0FULL);
 
-    const uint64_t c_mag = (3ULL * static_cast<uint64_t>(sx_raw < 0LL ? -sx_raw : sx_raw)) +
-                           (4ULL * static_cast<uint64_t>(sy_raw < 0LL ? -sy_raw : sy_raw)) +
-                           (5ULL * static_cast<uint64_t>(sz_raw < 0LL ? -sz_raw : sz_raw));
-    const uint64_t d_mag = (3ULL * static_cast<uint64_t>(dx_raw < 0LL ? -dx_raw : dx_raw)) +
-                           (4ULL * static_cast<uint64_t>(dy_raw < 0LL ? -dy_raw : dy_raw)) +
-                           (5ULL * static_cast<uint64_t>(dz_raw < 0LL ? -dz_raw : dz_raw));
-
-    const uint64_t same_axes =
-        static_cast<uint64_t>(((sx_raw ^ dx_raw) >= 0LL) ? 1u : 0u) +
-        static_cast<uint64_t>(((sy_raw ^ dy_raw) >= 0LL) ? 1u : 0u) +
-        static_cast<uint64_t>(((sz_raw ^ dz_raw) >= 0LL) ? 1u : 0u);
-
-    uint8_t geo_lock = 0u;
-    const uint64_t max_mag = (c_mag >= d_mag) ? c_mag : d_mag;
-    const uint64_t min_mag = (c_mag <  d_mag) ? c_mag : d_mag;
-    if (max_mag > 0ULL && same_axes > 0ULL) {
-        const uint64_t raw_lock = (min_mag * (same_axes * 85ULL)) / max_mag;
-        geo_lock = static_cast<uint8_t>(raw_lock > 255ULL ? 255ULL : raw_lock);
-    }
-
+    const uint8_t geo_lock = ZvdSphericalDetail::zvd_kirchhoff_huygens_lock_u8(
+        sx_raw, sy_raw, sz_raw, dx_raw, dy_raw, dz_raw
+    );
     const uint32_t fused_lock = ((static_cast<uint32_t>(geo_lock) * 3u) +
                                    (static_cast<uint32_t>(core_lock) * 5u) + 4u) >> 3;
     const uint8_t lock_val = static_cast<uint8_t>(fused_lock > 255u ? 255u : fused_lock);
