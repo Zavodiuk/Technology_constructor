@@ -406,9 +406,8 @@ static inline int16_t zvd_icosa_wave_q15(int h) {
 }
 
 /* === END OF SUBSECTION 1 === */
-
 /* =====================================================================
- * SUBSECTION 2A: HASHING, Q16 FORMULAIC ENTROPY & STACK LZ4 CODEC
+ * SUBSECTION 2A: HASHING, 4-BANK Q16 ENTROPY & COMPACT STACK LZ4 CODEC
  * ===================================================================== */
 
 uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len) {
@@ -437,18 +436,15 @@ uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len) {
     return h;
 }
 
-/* Formulaic Q16 fixed-point Shannon entropy using degree-3 minimax approximation
- * for x * log2(1 / x) on [0, 1] evaluated via Horner's rule with zero heap allocation. */
 static inline int64_t zvd_q16_x_log2_inv_x(uint32_t p_q16) {
     if (p_q16 == 0U || p_q16 >= 65536U) {
         return 0LL;
     }
-    const int64_t c1_q16 = 236851LL;  /* ~3.6143 */
-    const int64_t c2_q16 = -298189LL; /* ~-4.5500 */
-    const int64_t c3_q16 = 61338LL;   /* ~0.9357 */
+    const int64_t c1_q16 = 236851LL;
+    const int64_t c2_q16 = -298189LL;
+    const int64_t c3_q16 = 61338LL;
 
     int64_t t = (int64_t)p_q16;
-    /* Degree-3 polynomial via Horner's rule: t * (c1 + t * (c2 + t * c3)) */
     int64_t h2 = c2_q16 + ((c3_q16 * t) >> 16);
     int64_t h1 = c1_q16 + ((h2 * t) >> 16);
     int64_t val_q16 = (h1 * t) >> 16;
@@ -458,92 +454,53 @@ static inline int64_t zvd_q16_x_log2_inv_x(uint32_t p_q16) {
 double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
     if (!data || len == 0U) return 0.0;
 
+    alignas(64) uint32_t c0[256] = {0};
+    alignas(64) uint32_t c1[256] = {0};
+    alignas(64) uint32_t c2[256] = {0};
+    alignas(64) uint32_t c3[256] = {0};
+
+    size_t i = 0U;
+    size_t word_end = len & ~(size_t)7U;
+
+    for (; i < word_end; i += 8U) {
+        uint64_t w = 0ULL;
+        memcpy(&w, data + i, 8U);
+        c0[(w >> 0)  & 0xFFU]++;
+        c1[(w >> 8)  & 0xFFU]++;
+        c2[(w >> 16) & 0xFFU]++;
+        c3[(w >> 24) & 0xFFU]++;
+        c0[(w >> 32) & 0xFFU]++;
+        c1[(w >> 40) & 0xFFU]++;
+        c2[(w >> 48) & 0xFFU]++;
+        c3[(w >> 56) & 0xFFU]++;
+    }
+
+    for (; i < len; i++) {
+        c0[data[i]]++;
+    }
+
     int64_t sum_q16 = 0LL;
+    const uint64_t ulen = (uint64_t)len;
 
-    if (len <= 65536U) {
-        uint32_t counts32[256] = {0};
-
-        size_t i = 0U;
-        size_t word_end = len & ~(size_t)7U;
-
-        for (; i < word_end; i += 8U) {
-            uint64_t w = 0ULL;
-            memcpy(&w, data + i, 8U);
-            counts32[(w >> 0) & 0xFFU]++;
-            counts32[(w >> 8) & 0xFFU]++;
-            counts32[(w >> 16) & 0xFFU]++;
-            counts32[(w >> 24) & 0xFFU]++;
-            counts32[(w >> 32) & 0xFFU]++;
-            counts32[(w >> 40) & 0xFFU]++;
-            counts32[(w >> 48) & 0xFFU]++;
-            counts32[(w >> 56) & 0xFFU]++;
-        }
-
-        for (; i < len; i++) {
-            counts32[data[i]]++;
-        }
-
+    if (len == 65536U) {
         for (int b = 0; b < 256; b++) {
-            if (counts32[b] == (uint32_t)len) {
+            uint32_t c = c0[b] + c1[b] + c2[b] + c3[b];
+            if (c == 65536U) {
                 return 0.0;
             }
-        }
-
-        if (len == 65536U) {
-            for (int b = 0; b < 256; b++) {
-                uint32_t c = counts32[b];
-                if (c != 0U) {
-                    sum_q16 += zvd_q16_x_log2_inv_x(c);
-                }
-            }
-        } else {
-            uint64_t inv_len_q48 = (1ULL << 48) / (uint64_t)len;
-            for (int b = 0; b < 256; b++) {
-                uint32_t c = counts32[b];
-                if (c != 0U) {
-                    uint64_t scaled = ((uint64_t)c * inv_len_q48) >> 32;
-                    uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
-                    sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
-                }
+            if (c != 0U) {
+                sum_q16 += zvd_q16_x_log2_inv_x(c);
             }
         }
     } else {
-        uint64_t counts0[256] = {0};
-        uint64_t counts1[256] = {0};
-        uint64_t counts2[256] = {0};
-        uint64_t counts3[256] = {0};
-
-        size_t i = 0U;
-        size_t word_end = len & ~(size_t)7U;
-
-        for (; i < word_end; i += 8U) {
-            uint64_t w = 0ULL;
-            memcpy(&w, data + i, 8U);
-            counts0[(w >> 0) & 0xFFU]++;
-            counts1[(w >> 8) & 0xFFU]++;
-            counts2[(w >> 16) & 0xFFU]++;
-            counts3[(w >> 24) & 0xFFU]++;
-            counts0[(w >> 32) & 0xFFU]++;
-            counts1[(w >> 40) & 0xFFU]++;
-            counts2[(w >> 48) & 0xFFU]++;
-            counts3[(w >> 56) & 0xFFU]++;
-        }
-
-        uint64_t counts[256] = {0};
+        uint64_t inv_len_q48 = (ulen <= (1ULL << 47)) ? ((1ULL << 48) / ulen) : 0ULL;
         for (int b = 0; b < 256; b++) {
-            counts[b] = counts0[b] + counts1[b] + counts2[b] + counts3[b];
-        }
-        for (; i < len; i++) {
-            counts[data[i]]++;
-        }
-
-        bool use_mul_scale = ((uint64_t)len <= (1ULL << 47));
-        uint64_t inv_len_q48 = use_mul_scale ? ((1ULL << 48) / (uint64_t)len) : 0ULL;
-
-        for (int b = 0; b < 256; b++) {
-            uint64_t c = counts[b];
+            uint64_t c = (uint64_t)c0[b] + (uint64_t)c1[b] + (uint64_t)c2[b] + (uint64_t)c3[b];
+            if (c == ulen) {
+                return 0.0;
+            }
             if (c > 0ULL) {
-                uint64_t scaled = use_mul_scale ? ((c * inv_len_q48) >> 32) : ((c << 16) / (uint64_t)len);
+                uint64_t scaled = (inv_len_q48 != 0ULL) ? ((c * inv_len_q48) >> 32) : ((c << 16) / ulen);
                 uint32_t p_q16 = (scaled > 65535ULL) ? 65535U : (uint32_t)scaled;
                 sum_q16 += zvd_q16_x_log2_inv_x(p_q16);
             }
@@ -554,6 +511,234 @@ double zvd_shannon_entropy(const uint8_t * restrict data, size_t len) {
     if (entropy < 0.0) entropy = 0.0;
     if (entropy > 8.0) entropy = 8.0;
     return entropy;
+}
+
+static inline uint32_t zvd_lz4_read32(const uint8_t *p) {
+    uint32_t v = 0U;
+    memcpy(&v, p, sizeof(uint32_t));
+    return v;
+}
+
+static inline void zvd_lz4_copy_match_safe(uint8_t *dst, size_t offset, size_t match_len) {
+    const uint8_t *src = dst - offset;
+    for (size_t k = 0U; k < match_len; k++) {
+        dst[k] = src[k];
+    }
+}
+
+static inline bool zvd_lz4_emit_token(
+    uint8_t **op_ptr,
+    const uint8_t *dst_end,
+    const uint8_t *anchor,
+    size_t lit_len,
+    size_t match_len,
+    uint16_t offset,
+    bool has_match
+) {
+    uint8_t *op = *op_ptr;
+    size_t ml_code = (has_match && match_len >= (size_t)ZVD_LZ4_MIN_MATCH)
+        ? (match_len - (size_t)ZVD_LZ4_MIN_MATCH)
+        : 0U;
+
+    size_t extra_bytes = 1U + lit_len + (has_match ? 2U : 0U);
+    if (lit_len >= 15U) {
+        extra_bytes += ((lit_len - 15U) / 255U) + 1U;
+    }
+    if (has_match && ml_code >= 15U) {
+        extra_bytes += ((ml_code - 15U) / 255U) + 1U;
+    }
+    if ((size_t)(dst_end - op) < extra_bytes) {
+        return false;
+    }
+
+    uint8_t lit_tok = (lit_len < 15U) ? (uint8_t)lit_len : 15U;
+    uint8_t ml_tok  = (ml_code < 15U) ? (uint8_t)ml_code : 15U;
+    *op++ = (uint8_t)((lit_tok << 4) | ml_tok);
+
+    if (lit_len >= 15U) {
+        size_t rem = lit_len - 15U;
+        while (rem >= 255U) {
+            *op++ = 255U;
+            rem -= 255U;
+        }
+        *op++ = (uint8_t)rem;
+    }
+
+    if (lit_len > 0U) {
+        memcpy(op, anchor, lit_len);
+        op += lit_len;
+    }
+
+    if (has_match) {
+        *op++ = (uint8_t)(offset & 0xFFU);
+        *op++ = (uint8_t)((offset >> 8) & 0xFFU);
+
+        if (ml_code >= 15U) {
+            size_t rem = ml_code - 15U;
+            while (rem >= 255U) {
+                *op++ = 255U;
+                rem -= 255U;
+            }
+            *op++ = (uint8_t)rem;
+        }
+    }
+
+    *op_ptr = op;
+    return true;
+}
+
+static inline size_t zvd_lz4_compress_block_stack(
+    const uint8_t * restrict src,
+    size_t src_len,
+    uint8_t * restrict dst,
+    size_t dst_cap
+) {
+    if (!src || !dst || src_len == 0U || dst_cap == 0U) {
+        return 0U;
+    }
+    if (src_len > 65536U) {
+        return 0U;
+    }
+
+    const bool use_small_hash = (src_len <= (size_t)ZVD_LZ4_SMALL_THRESHOLD);
+    const size_t active_slots = use_small_hash
+        ? (size_t)ZVD_LZ4_SMALL_HASH_SLOTS
+        : (size_t)ZVD_LZ4_HASH_SLOTS;
+    const unsigned hash_shift = use_small_hash ? 22U : 20U;
+    const uint32_t hash_mask = (uint32_t)(active_slots - 1U);
+
+    alignas(64) uint16_t hash_table[ZVD_LZ4_HASH_SLOTS];
+    memset(hash_table, 0, active_slots * sizeof(uint16_t));
+
+    uint8_t *op = dst;
+    const uint8_t * const dst_end = dst + dst_cap;
+    const uint8_t * const src_end = src + src_len;
+    const uint8_t * const mflimit = (src_len > 12U) ? (src_end - 12U) : src;
+
+    size_t ip = 0U;
+    size_t anchor = 0U;
+
+    if (src_len >= 13U) {
+        while ((src + ip) < mflimit) {
+            uint32_t seq = zvd_lz4_read32(src + ip);
+            uint32_t h = ((seq * 2654435761U) >> hash_shift) & hash_mask;
+            uint16_t ref16 = hash_table[h];
+            hash_table[h] = (uint16_t)(((ip + 1U) & 0xFFFFU));
+
+            if (ref16 != 0U) {
+                size_t ref_pos = (size_t)(ref16 - 1U);
+                if (ref_pos < ip && (ip - ref_pos) <= (size_t)ZVD_LZ4_MAX_DISTANCE) {
+                    if (zvd_lz4_read32(src + ref_pos) == seq) {
+                        size_t lit_len = ip - anchor;
+                        size_t match_len = (size_t)ZVD_LZ4_MIN_MATCH;
+                        const size_t max_ml = (size_t)(src_end - (src + ip)) - 5U;
+                        while (match_len < max_ml && src[ip + match_len] == src[ref_pos + match_len]) {
+                            match_len++;
+                        }
+                        if (!zvd_lz4_emit_token(&op, dst_end, src + anchor, lit_len, match_len, (uint16_t)(ip - ref_pos), true)) {
+                            return 0U;
+                        }
+                        ip += match_len;
+                        anchor = ip;
+                        if ((src + ip) < mflimit) {
+                            uint32_t ph = ((zvd_lz4_read32(src + ip - 2U) * 2654435761U) >> hash_shift) & hash_mask;
+                            hash_table[ph] = (uint16_t)(((ip - 1U) & 0xFFFFU));
+                        }
+                        continue;
+                    }
+                }
+            }
+            ip++;
+        }
+    }
+
+    size_t last_lit = src_len - anchor;
+    if (!zvd_lz4_emit_token(&op, dst_end, src + anchor, last_lit, 0U, 0U, false)) {
+        return 0U;
+    }
+
+    size_t out_len = (size_t)(op - dst);
+    if (out_len >= src_len) {
+        return 0U;
+    }
+    return out_len;
+}
+
+static inline bool zvd_lz4_decompress_block_safe(
+    const uint8_t * restrict src,
+    size_t src_len,
+    uint8_t * restrict dst,
+    size_t dst_cap,
+    size_t * restrict out_len
+) {
+    if (out_len) *out_len = 0U;
+    if (!src || !dst || src_len == 0U || dst_cap == 0U) {
+        return false;
+    }
+
+    const uint8_t *ip = src;
+    const uint8_t * const src_end = src + src_len;
+    uint8_t *op = dst;
+    uint8_t * const dst_end = dst + dst_cap;
+
+    while (ip < src_end) {
+        uint8_t token = *ip++;
+        size_t lit_len = (size_t)(token >> 4);
+        if (lit_len == 15U) {
+            uint8_t ext;
+            do {
+                if (ip >= src_end) return false;
+                ext = *ip++;
+                if (lit_len > (size_t)(src_end - ip) + 255U) return false;
+                lit_len += (size_t)ext;
+            } while (ext == 255U);
+        }
+
+        if (lit_len > (size_t)(src_end - ip) || lit_len > (size_t)(dst_end - op)) {
+            return false;
+        }
+        if (lit_len > 0U) {
+            memcpy(op, ip, lit_len);
+            ip += lit_len;
+            op += lit_len;
+        }
+
+        if (ip == src_end) {
+            break;
+        }
+
+        if ((size_t)(src_end - ip) < 2U) {
+            return false;
+        }
+        uint16_t offset = (uint16_t)((uint16_t)ip[0] | ((uint16_t)ip[1] << 8));
+        ip += 2U;
+        if (offset == 0U || (size_t)offset > (size_t)(op - dst)) {
+            return false;
+        }
+
+        size_t match_len = (size_t)(token & 0x0FU) + (size_t)ZVD_LZ4_MIN_MATCH;
+        if ((token & 0x0FU) == 15U) {
+            uint8_t ext;
+            do {
+                if (ip >= src_end) return false;
+                ext = *ip++;
+                if (match_len > (size_t)(dst_end - op) + 255U) return false;
+                match_len += (size_t)ext;
+            } while (ext == 255U);
+        }
+
+        if (match_len > (size_t)(dst_end - op)) {
+            return false;
+        }
+
+        zvd_lz4_copy_match_safe(op, (size_t)offset, match_len);
+        op += match_len;
+    }
+
+    if (out_len) {
+        *out_len = (size_t)(op - dst);
+    }
+    return true;
 }
 
 /* === END OF SUBSECTION 2A === */
