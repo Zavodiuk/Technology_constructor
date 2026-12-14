@@ -192,10 +192,10 @@ inline void zvd_c120_neighbors(uint8_t sector_id, uint8_t out_nb[3]) noexcept {
     const uint8_t base = (sec >= M) ? M : 0U;
     const uint8_t local = static_cast<uint8_t>(sec - base);
 
-    // Steps 23 and 37 are coprime with 60 (gcd(23, 60) = 1), plus +30 involution chord
-    out_nb[0] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 23U) % M));
-    out_nb[1] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 37U) % M));
-    out_nb[2] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 30U) % M));
+    // Fibonacci / coprime steps on 60-node hemisphere: +13, +23, +37
+    out_nb[0] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 13U) % M));
+    out_nb[1] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 23U) % M));
+    out_nb[2] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 37U) % M));
 }
 
 constexpr void zvd_golden_step_q28(int64_t& out_c_q28, int64_t& out_s_q28) noexcept {
@@ -213,57 +213,37 @@ inline uint8_t nearest_hemisphere_node(
 ) noexcept {
     constexpr int M = static_cast<int>(ZVD_SPHERE_HEMISPHERE_SECTORS);
     constexpr int64_t SCALE = static_cast<int64_t>(ZVD_SPHERE_HEMISPHERE_SECTORS) * 2LL;
-    constexpr int64_t SCALE2 = SCALE * SCALE;
-    const uint8_t base = (domain == ZvdSphereDomain::DATA) ? static_cast<uint8_t>(M) : 0U;
+    constexpr int kWindow = 10;
+
     const bool is_data = (domain == ZvdSphereDomain::DATA);
+    const uint8_t base = is_data ? static_cast<uint8_t>(M) : 0U;
+    const int64_t qz = is_data ? -pz : pz;
 
     const int64_t px14 = px >> 1;
     const int64_t py14 = py >> 1;
     const int64_t pz14 = pz >> 1;
 
-    int64_t c_q28 = 0LL;
-    int64_t s_q28 = 0LL;
-    zvd_golden_step_q28(c_q28, s_q28);
+    const int64_t z_scaled = (qz * SCALE) / 32767LL;
+    int i_center = static_cast<int>((SCALE - z_scaled - 1LL) >> 1);
+    if (i_center < 0) i_center = 0;
+    if (i_center >= M) i_center = M - 1;
 
-    int64_t u = (1LL << 28);
-    int64_t v = 0LL;
-    int64_t r_est = 15LL;
+    const int i_start = (i_center - kWindow > 0) ? (i_center - kWindow) : 0;
+    const int i_end = (i_center + kWindow < (M - 1)) ? (i_center + kWindow) : (M - 1);
 
-    int best_i = 0;
+    int best_i = i_start;
     int64_t best_dot = (-9223372036854775807LL - 1);
 
-    for (int i = 0; i < M; ++i) {
-        const int64_t z_raw = SCALE - (2LL * static_cast<int64_t>(i) + 1LL);
-        const int64_t r2 = SCALE2 - (z_raw * z_raw);
-
-        if (i > 0 && r_est > 0LL) {
-            r_est = (r_est + (r2 / r_est)) >> 1;
-            if (r_est * r_est > r2) {
-                --r_est;
-            }
-        }
-
-        const int64_t r_q15 = (r_est * 32767LL) / SCALE;
-        int64_t nx = (r_q15 * (u >> 13)) >> 15;
-        int64_t ny = (r_q15 * (v >> 13)) >> 15;
-        int64_t nz = (z_raw * 32767LL) / SCALE;
-
-        if (is_data) {
-            nx = -nx;
-            ny = -ny;
-            nz = -nz;
-        }
-
-        const int64_t dot = px14 * nx + py14 * ny + pz14 * nz;
+    for (int i = i_start; i <= i_end; ++i) {
+        const uint8_t sec_id = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
+        const SphereNodeQ15 node = zvd_c120_node_q15(sec_id);
+        const int64_t dot = (px14 * static_cast<int64_t>(node.x)) +
+                            (py14 * static_cast<int64_t>(node.y)) +
+                            (pz14 * static_cast<int64_t>(node.z));
         if (dot > best_dot) {
             best_dot = dot;
             best_i = i;
         }
-
-        const int64_t u_next = (u * c_q28 - v * s_q28) >> 28;
-        const int64_t v_next = (u * s_q28 + v * c_q28) >> 28;
-        u = u_next;
-        v = v_next;
     }
 
     return static_cast<uint8_t>(base + static_cast<uint8_t>(best_i));
