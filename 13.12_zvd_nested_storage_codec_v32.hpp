@@ -1565,46 +1565,28 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
 }
 
 inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 4u) return;
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
 
     const size_t full_quads = len >> 2u;
     const size_t rem = len & 3u;
     const size_t quad_bytes = full_quads << 2u;
 
-    uint8_t p0[4096];
-    uint8_t p1[4096];
-    uint8_t p2[4096];
-    uint8_t p3[4096];
+    alignas(64) uint8_t tmp[kMaxSplitBytes];
+    uint8_t* p0 = tmp;
+    uint8_t* p1 = p0 + full_quads;
+    uint8_t* p2 = p1 + full_quads;
+    uint8_t* p3 = p2 + full_quads;
 
-    size_t q_out = 0u;
     for (size_t q = 0u; q < full_quads; ++q) {
         const size_t base = q << 2u;
-        const size_t dst_idx = q_out++;
-        if (dst_idx < 4096u) {
-            p0[dst_idx] = buf[base + 0u];
-            p1[dst_idx] = buf[base + 1u];
-            p2[dst_idx] = buf[base + 2u];
-            p3[dst_idx] = buf[base + 3u];
-        }
+        p0[q] = buf[base + 0u];
+        p1[q] = buf[base + 1u];
+        p2[q] = buf[base + 2u];
+        p3[q] = buf[base + 3u];
     }
 
-    if (full_quads <= 4096u) {
-        size_t pos = 0u;
-        std::memcpy(buf + pos, p0, full_quads); pos += full_quads;
-        std::memcpy(buf + pos, p1, full_quads); pos += full_quads;
-        std::memcpy(buf + pos, p2, full_quads); pos += full_quads;
-        std::memcpy(buf + pos, p3, full_quads);
-    } else {
-        uint8_t tmp[16384];
-        const size_t cap = (quad_bytes <= sizeof(tmp)) ? quad_bytes : sizeof(tmp);
-        size_t out = 0u;
-        for (size_t lane = 0u; lane < 4u; ++lane) {
-            for (size_t q = 0u; q < full_quads && out < cap; ++q) {
-                tmp[out++] = buf[(q << 2u) + lane];
-            }
-        }
-        std::memcpy(buf, tmp, out);
-    }
+    std::memcpy(buf, tmp, quad_bytes);
 
     for (size_t r = 0u; r < rem; ++r) {
         buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
@@ -1612,36 +1594,28 @@ inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
 }
 
 inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 4u) return;
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
 
     const size_t full_quads = len >> 2u;
     const size_t rem = len & 3u;
     const size_t quad_bytes = full_quads << 2u;
 
-    if (full_quads <= 4096u) {
-        uint8_t rebuilt[16384];
-        const uint8_t* s0 = buf;
-        const uint8_t* s1 = s0 + full_quads;
-        const uint8_t* s2 = s1 + full_quads;
-        const uint8_t* s3 = s2 + full_quads;
-        for (size_t q = 0u; q < full_quads; ++q) {
-            const size_t base = q << 2u;
-            rebuilt[base + 0u] = s0[q];
-            rebuilt[base + 1u] = s1[q];
-            rebuilt[base + 2u] = s2[q];
-            rebuilt[base + 3u] = s3[q];
-        }
-        std::memcpy(buf, rebuilt, quad_bytes);
-    } else {
-        uint8_t rebuilt[16384];
-        const size_t cap = (quad_bytes <= sizeof(rebuilt)) ? quad_bytes : sizeof(rebuilt);
-        for (size_t i = 0u; i < cap; ++i) {
-            const size_t lane = i % full_quads;
-            const size_t plane = i / full_quads;
-            rebuilt[(lane << 2u) + plane] = buf[i];
-        }
-        std::memcpy(buf, rebuilt, cap);
+    alignas(64) uint8_t rebuilt[kMaxSplitBytes];
+    const uint8_t* s0 = buf;
+    const uint8_t* s1 = s0 + full_quads;
+    const uint8_t* s2 = s1 + full_quads;
+    const uint8_t* s3 = s2 + full_quads;
+
+    for (size_t q = 0u; q < full_quads; ++q) {
+        const size_t base = q << 2u;
+        rebuilt[base + 0u] = s0[q];
+        rebuilt[base + 1u] = s1[q];
+        rebuilt[base + 2u] = s2[q];
+        rebuilt[base + 3u] = s3[q];
     }
+
+    std::memcpy(buf, rebuilt, quad_bytes);
 
     for (size_t r = 0u; r < rem; ++r) {
         buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
