@@ -1373,77 +1373,49 @@ inline void wave64_huygens_lehmer_crypt_buffer(
     if (forward) {
         for (size_t i = 0u; i < blocks; ++i) {
             uint64_t w_in = 0ULL;
-            std::memcpy(&w_in, buf + (i * 8u), sizeof(w_in));
+            std::memcpy(&w_in, buf + (i << 3u), sizeof(w_in));
 
-            const uint64_t lgz1 = (3ULL * wave1) + (4ULL * k1) + (5ULL * (wave1 ^ k1)) + 150ULL;
-            const uint32_t rot1 = static_cast<uint32_t>((lgz1 + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
-            const uint64_t w_out = rotl64_s5((w_in + wave1) ^ lgz1, rot1) ^ k1;
+            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_out = rotl64_s5((w_in + wave1) ^ lgz, rot) ^ wave2;
 
-            std::memcpy(buf + (i * 8u), &w_out, sizeof(w_out));
-            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz1, deg);
-        }
-
-        for (size_t i = blocks; i > 0u; --i) {
-            const size_t idx = i - 1u;
-            uint64_t w_in = 0ULL;
-            std::memcpy(&w_in, buf + (idx * 8u), sizeof(w_in));
-
-            const uint64_t lgz2 = (3ULL * wave2) + (4ULL * k0) + (5ULL * (wave2 ^ k0)) + 150ULL;
-            const uint32_t rot2 = static_cast<uint32_t>((lgz2 + (wave2 & 31ULL) + ((idx & 3u) * 6u)) & 63ULL);
-            const uint64_t w_out = rotl64_s5((w_in + wave2) ^ lgz2, rot2) ^ k0;
-
-            std::memcpy(buf + (idx * 8u), &w_out, sizeof(w_out));
-            wave2 = horner_zavodyuk_step(wave2, w_in ^ lgz2, deg);
-        }
-
-        if (tail > 0u) {
-            const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
-            const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
-            const size_t base = blocks * 8u;
-            for (size_t r = 0u; r < tail; ++r) {
-                buf[base + r] = static_cast<uint8_t>(
-                    buf[base + r] + static_cast<uint8_t>((tail_key >> (r * 8u)) & 0xFFu)
-                );
-            }
+            std::memcpy(buf + (i << 3u), &w_out, sizeof(w_out));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
+            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
         }
     } else {
-        for (size_t i = blocks; i > 0u; --i) {
-            const size_t idx = i - 1u;
-            uint64_t w_out = 0ULL;
-            std::memcpy(&w_out, buf + (idx * 8u), sizeof(w_out));
-
-            const uint64_t lgz2 = (3ULL * wave2) + (4ULL * k0) + (5ULL * (wave2 ^ k0)) + 150ULL;
-            const uint32_t rot2 = static_cast<uint32_t>((lgz2 + (wave2 & 31ULL) + ((idx & 3u) * 6u)) & 63ULL);
-            const uint64_t w_in = (rotr64_s5(w_out ^ k0, rot2) ^ lgz2) - wave2;
-
-            std::memcpy(buf + (idx * 8u), &w_in, sizeof(w_in));
-            wave2 = horner_zavodyuk_step(wave2, w_in ^ lgz2, deg);
-        }
-
         for (size_t i = 0u; i < blocks; ++i) {
             uint64_t w_out = 0ULL;
-            std::memcpy(&w_out, buf + (i * 8u), sizeof(w_out));
+            std::memcpy(&w_out, buf + (i << 3u), sizeof(w_out));
 
-            const uint64_t lgz1 = (3ULL * wave1) + (4ULL * k1) + (5ULL * (wave1 ^ k1)) + 150ULL;
-            const uint32_t rot1 = static_cast<uint32_t>((lgz1 + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
-            const uint64_t w_in = (rotr64_s5(w_out ^ k1, rot1) ^ lgz1) - wave1;
+            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_in = (rotr64_s5(w_out ^ wave2, rot) ^ lgz) - wave1;
 
-            std::memcpy(buf + (i * 8u), &w_in, sizeof(w_in));
-            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz1, deg);
+            std::memcpy(buf + (i << 3u), &w_in, sizeof(w_in));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
+            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
         }
+    }
 
-        if (tail > 0u) {
-            const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
-            const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
-            const size_t base = blocks * 8u;
-            for (size_t r = 0u; r < tail; ++r) {
-                buf[base + r] = static_cast<uint8_t>(
-                    buf[base + r] - static_cast<uint8_t>((tail_key >> (r * 8u)) & 0xFFu)
-                );
-            }
+    if (tail > 0u) {
+        const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+        const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
+        const size_t base = blocks << 3u;
+        for (size_t r = 0u; r < tail; ++r) {
+            const uint8_t k_byte = static_cast<uint8_t>((tail_key >> (r << 3u)) & 0xFFu);
+            buf[base + r] = forward
+                ? static_cast<uint8_t>(buf[base + r] + k_byte)
+                : static_cast<uint8_t>(buf[base + r] - k_byte);
         }
     }
 }
+
+// === END OF SECTION 5.1 ===
+
+// =====================================================================
+// SECTION 5.2: SLOT KEYS, ICOSA/CUBE ANCHORS & INTEGRITY HASH
+// =====================================================================
 
 inline void build_coupled_slot_key(
     const char* master_key,
@@ -1612,7 +1584,7 @@ inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) no
 
 } // namespace ZvdNestedCodecDetail
 
-// === END OF SECTION 5 ===
+// === END OF SECTION 5.2 ===
 // =====================================================================
 // SECTION 6.1: MICRO-TETRA ANALYTICS, PLANE SPLIT & LGZ 3-4-5 TAG
 // =====================================================================
