@@ -380,12 +380,19 @@ struct alignas(64) MacroCellWorkspace {
                 ? ZVD_EDGE12_L2_CUBES
                 : raw_cubes;
 
-            for (size_t c = 0u; c < safe_cubes; ++c) {
-                cubes[c] = CubeLevel2Anchor{};
+            const size_t clear_cubes = (safe_cubes <= cubes.size()) ? safe_cubes : cubes.size();
+            for (size_t i = 0u; i < clear_cubes; ++i) {
+                cubes[i] = CubeLevel2Anchor{};
             }
-            for (size_t m = 0u; m < safe_micros; ++m) {
-                directory[m] = MicroTetraDirectoryEntry{};
+            const size_t clear_micros = (safe_micros <= directory.size()) ? safe_micros : directory.size();
+            for (size_t i = 0u; i < clear_micros; ++i) {
+                directory[i] = MicroTetraDirectoryEntry{};
             }
+        }
+
+        const size_t clear_arena = (payload_used <= payload_arena.size()) ? payload_used : payload_arena.size();
+        if (clear_arena > 0u) {
+            std::memset(payload_arena.data(), 0, clear_arena);
         }
 
         mode = ZvdCodecTopologyMode::STELLA_8_VERT;
