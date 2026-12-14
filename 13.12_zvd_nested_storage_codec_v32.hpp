@@ -1620,10 +1620,18 @@ inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) no
 
 // === END OF SECTION 5 ===
 // =====================================================================
-// SECTION 6: HOT-PATH MICRO-TETRA 14-SLOT PACK & UNPACK (SINGLE-PASS / ZERO-HEAP)
+// SECTION 6.1: MICRO-TETRA ANALYTICS, PLANE SPLIT & LGZ 3-4-5 TAG
 // =====================================================================
-
 namespace ZvdNestedCodecDetail {
+
+struct MicroTetraAnalysis {
+    uint8_t min_val;
+    uint8_t max_val;
+    size_t  zero_count;
+    bool    try_lgz;
+    bool    try_lz4;
+    bool    egypt_resonance;
+};
 
 inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     const uint32_t hi = (a >= b) ? a : b;
@@ -1631,8 +1639,6 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     if (hi == 0u) return 0u;
     if (lo == 0u) return hi;
 
-    // 3-4-5 / integer Euclidean-safe norm estimate without division or float:
-    // max(hi + (lo >> 1), (hi * 7 + lo * 5) / 8)
     const uint64_t h64 = static_cast<uint64_t>(hi);
     const uint64_t l64 = static_cast<uint64_t>(lo);
     const uint64_t approx_a = h64 + (l64 >> 1u);
@@ -1641,21 +1647,120 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     return static_cast<uint32_t>(res);
 }
 
-inline void analyze_micro_tetra_single_pass(
-    const uint8_t* data,
-    size_t len,
-    bool& out_try_lgz,
-    bool& out_try_lz4,
-    bool& out_egypt_resonance
-) noexcept {
-    out_try_lgz = false;
-    out_try_lz4 = false;
-    out_egypt_resonance = false;
-    if (!data || len == 0u) return;
+inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
+    if (!buf || len < 4u) return;
 
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    uint8_t p0[4096];
+    uint8_t p1[4096];
+    uint8_t p2[4096];
+    uint8_t p3[4096];
+
+    size_t q_out = 0u;
+    for (size_t q = 0u; q < full_quads; ++q) {
+        const size_t base = q << 2u;
+        const size_t dst_idx = q_out++;
+        if (dst_idx < 4096u) {
+            p0[dst_idx] = buf[base + 0u];
+            p1[dst_idx] = buf[base + 1u];
+            p2[dst_idx] = buf[base + 2u];
+            p3[dst_idx] = buf[base + 3u];
+        }
+    }
+
+    if (full_quads <= 4096u) {
+        size_t pos = 0u;
+        std::memcpy(buf + pos, p0, full_quads); pos += full_quads;
+        std::memcpy(buf + pos, p1, full_quads); pos += full_quads;
+        std::memcpy(buf + pos, p2, full_quads); pos += full_quads;
+        std::memcpy(buf + pos, p3, full_quads);
+    } else {
+        uint8_t tmp[16384];
+        const size_t cap = (quad_bytes <= sizeof(tmp)) ? quad_bytes : sizeof(tmp);
+        size_t out = 0u;
+        for (size_t lane = 0u; lane < 4u; ++lane) {
+            for (size_t q = 0u; q < full_quads && out < cap; ++q) {
+                tmp[out++] = buf[(q << 2u) + lane];
+            }
+        }
+        std::memcpy(buf, tmp, out);
+    }
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
+}
+
+inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
+    if (!buf || len < 4u) return;
+
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    if (full_quads <= 4096u) {
+        uint8_t rebuilt[16384];
+        const uint8_t* s0 = buf;
+        const uint8_t* s1 = s0 + full_quads;
+        const uint8_t* s2 = s1 + full_quads;
+        const uint8_t* s3 = s2 + full_quads;
+        for (size_t q = 0u; q < full_quads; ++q) {
+            const size_t base = q << 2u;
+            rebuilt[base + 0u] = s0[q];
+            rebuilt[base + 1u] = s1[q];
+            rebuilt[base + 2u] = s2[q];
+            rebuilt[base + 3u] = s3[q];
+        }
+        std::memcpy(buf, rebuilt, quad_bytes);
+    } else {
+        uint8_t rebuilt[16384];
+        const size_t cap = (quad_bytes <= sizeof(rebuilt)) ? quad_bytes : sizeof(rebuilt);
+        for (size_t i = 0u; i < cap; ++i) {
+            const size_t lane = i % full_quads;
+            const size_t plane = i / full_quads;
+            rebuilt[(lane << 2u) + plane] = buf[i];
+        }
+        std::memcpy(buf, rebuilt, cap);
+    }
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
+}
+
+inline MicroTetraAnalysis analyze_micro_tetra(const uint8_t* data, size_t len) noexcept {
+    MicroTetraAnalysis res{255u, 0u, 0u, false, false, false};
+    if (!data || len == 0u) {
+        res.min_val = 0u;
+        return res;
+    }
+
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    size_t zeros = 0u;
     uint32_t freq[256]{};
     uint32_t evens_energy = 0u;
     uint32_t odds_energy = 0u;
+
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t v = data[i];
+        mn = (v < mn) ? v : mn;
+        mx = (v > mx) ? v : mx;
+        zeros += (v == 0u) ? 1u : 0u;
+        ++freq[v];
+        if ((i & 1u) == 0u) {
+            evens_energy += static_cast<uint32_t>(v);
+        } else {
+            odds_energy += static_cast<uint32_t>(v);
+        }
+    }
+
+    res.min_val = mn;
+    res.max_val = mx;
+    res.zero_count = zeros;
 
     bool ok_base2 = true;
     bool ok_base5 = true;
@@ -1663,15 +1768,8 @@ inline void analyze_micro_tetra_single_pass(
     bool seen_v1 = false;
     uint8_t v0 = 0u;
     uint8_t v1 = 0u;
-
     for (size_t i = 0u; i < len; ++i) {
         const uint8_t u = data[i];
-        ++freq[u];
-        if ((i & 1u) == 0u) {
-            evens_energy += static_cast<uint32_t>(u);
-        } else {
-            odds_energy += static_cast<uint32_t>(u);
-        }
         if (ok_base2) {
             if (!seen_v0) {
                 v0 = u;
@@ -1691,37 +1789,88 @@ inline void analyze_micro_tetra_single_pass(
                 ok_base5 = false;
             }
         }
+        if (!ok_base2 && !ok_base5) break;
     }
 
-    out_try_lgz = (ok_base2 || ok_base5);
+    res.try_lgz = (ok_base2 || ok_base5);
     const uint32_t hyp = egypt_345_hypot_u32(evens_energy, odds_energy);
     const uint32_t max_eo = (evens_energy >= odds_energy) ? evens_energy : odds_energy;
-    out_egypt_resonance = (max_eo > 0u) && (hyp > max_eo + (max_eo >> 3u));
+    res.egypt_resonance = (max_eo > 0u) && (hyp > max_eo + (max_eo >> 3u));
 
-    if (len < 32u) return;
-
-    uint64_t entropy_sum_q16 = 0ULL;
-    for (size_t b = 0u; b < 256u; ++b) {
-        const uint32_t c = freq[b];
-        if (c == 0u) continue;
-        uint32_t shift = 0u;
-        uint32_t scaled_c = c;
-        while ((scaled_c << 1u) <= len) {
-            scaled_c <<= 1u;
-            ++shift;
+    if (len >= 32u) {
+        uint64_t entropy_sum_q16 = 0ULL;
+        for (size_t b = 0u; b < 256u; ++b) {
+            const uint32_t c = freq[b];
+            if (c == 0u) continue;
+            uint32_t shift = 0u;
+            uint32_t scaled_c = c;
+            while ((scaled_c << 1u) <= len) {
+                scaled_c <<= 1u;
+                ++shift;
+            }
+            const uint64_t rem = static_cast<uint64_t>(len - scaled_c);
+            const uint64_t f_u64 = (rem << 16u) / static_cast<uint64_t>(scaled_c);
+            const uint64_t frac_log2_q16 = f_u64 + ((f_u64 * (65536ULL - f_u64)) >> 17u);
+            const uint64_t log2_ratio_q16 = (static_cast<uint64_t>(shift) << 16u) + frac_log2_q16;
+            entropy_sum_q16 += static_cast<uint64_t>(c) * log2_ratio_q16;
         }
-        const uint64_t rem = static_cast<uint64_t>(len - scaled_c);
-        const uint64_t f_u64 = (rem << 16u) / static_cast<uint64_t>(scaled_c);
-        const uint64_t frac_log2_q16 = f_u64 + ((f_u64 * (65536ULL - f_u64)) >> 17u);
-        const uint64_t log2_ratio_q16 = (static_cast<uint64_t>(shift) << 16u) + frac_log2_q16;
-        entropy_sum_q16 += static_cast<uint64_t>(c) * log2_ratio_q16;
+        const uint64_t entropy_q16 = entropy_sum_q16 / static_cast<uint64_t>(len);
+        static constexpr uint64_t kMaxCompressibleEntropyQ16 = 488243ULL; // 7.45 * 65536
+        res.try_lz4 = (entropy_q16 <= kMaxCompressibleEntropyQ16);
     }
 
-    const uint64_t entropy_q16 = entropy_sum_q16 / static_cast<uint64_t>(len);
-    static constexpr uint64_t kMaxCompressibleEntropyQ16 = 488243ULL; // 7.45 * 65536
-    out_try_lz4 = (entropy_q16 <= kMaxCompressibleEntropyQ16);
+    return res;
 }
 
+inline uint32_t compute_coupled_micro_tag32(
+    uint16_t geo_id,
+    uint16_t vertex_base5_code,
+    uint16_t slot_mask,
+    uint16_t raw_micro_bytes,
+    uint32_t stored_len_and_flags,
+    const CubeLevel2Anchor& cube_anchor,
+    const uint8_t* payload,
+    size_t payload_len
+) noexcept {
+    uint64_t acc =
+        (static_cast<uint64_t>(geo_id) * 11400714819323198485ULL) ^
+        (static_cast<uint64_t>(vertex_base5_code) * 14029467366897019727ULL) ^
+        (static_cast<uint64_t>(slot_mask) * 7046029254386353131ULL) ^
+        (static_cast<uint64_t>(raw_micro_bytes) << 32) ^
+        static_cast<uint64_t>(stored_len_and_flags) ^
+        (static_cast<uint64_t>(cube_anchor.cube_id) * 2870177450012600261ULL) ^
+        (static_cast<uint64_t>(cube_anchor.subcube_mask) << 16);
+
+    if (payload && payload_len > 0u) {
+        const size_t words = payload_len >> 3u;
+        for (size_t i = 0u; i < words; ++i) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, payload + (i << 3u), sizeof(w));
+            const uint64_t mix = (3ULL * acc) + (4ULL * w) + (5ULL * (acc ^ w)) + 150ULL;
+            const uint64_t r6  = (mix << 6) | (mix >> 58);
+            const uint64_t r24 = ((w ^ mix) << 24) | ((w ^ mix) >> 40);
+            const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+            acc = r6 ^ r24 ^ r56;
+        }
+
+        const size_t tail_start = words << 3u;
+        const size_t rem = payload_len & 7u;
+        for (size_t i = 0u; i < rem; ++i) {
+            const uint64_t b = static_cast<uint64_t>(payload[tail_start + i]);
+            const uint64_t mix = (3ULL * acc) + (4ULL * b) + (5ULL * (acc ^ b)) + 150ULL;
+            const uint64_t r6  = (mix << 6) | (mix >> 58);
+            const uint64_t r24 = ((b ^ mix) << 24) | ((b ^ mix) >> 40);
+            const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+            acc = r6 ^ r24 ^ r56;
+        }
+    }
+
+    const uint64_t folded = acc ^ (acc >> 32);
+    return static_cast<uint32_t>(folded & 0xFFFFFFFFULL);
+}
+// =====================================================================
+// SECTION 6.2: SINGLE MICRO-TETRA PACK & UNPACK (ZERO-HEAP)
+// =====================================================================
 inline bool pack_single_micro_tetra(
     const char* master_key,
     ZvdCodecTopologyMode mode,
@@ -1799,17 +1948,13 @@ inline bool pack_single_micro_tetra(
         flags |= ZVD3_SLOT_FLAG_PLANE_SPLIT;
     }
 
-    bool try_lgz = false;
-    bool try_lz4 = false;
-    bool egypt_res = false;
-    analyze_micro_tetra_single_pass(cur_ptr, cur_len, try_lgz, try_lz4, egypt_res);
-
-    if (egypt_res) {
+    const MicroTetraAnalysis analysis = analyze_micro_tetra(cur_ptr, cur_len);
+    if (analysis.egypt_resonance) {
         flags |= ZVD3_SLOT_FLAG_EGYPT345;
     }
 
     size_t lgz_len = 0u;
-    if (try_lgz &&
+    if (analysis.try_lgz &&
         lgz345_encode_adaptive(cur_ptr, cur_len, next_ptr, kWorkCap, lgz_len) &&
         lgz_len > 0u && lgz_len < cur_len) {
         uint8_t* tmp_p = cur_ptr;
@@ -1819,7 +1964,7 @@ inline bool pack_single_micro_tetra(
         flags |= ZVD3_SLOT_FLAG_LGZ345;
     }
 
-    if (cur_len >= 16u && try_lz4) {
+    if (cur_len >= 16u && analysis.try_lz4) {
         const size_t csz = zvd_lz4_compress_block_stack(cur_ptr, cur_len, next_ptr, kWorkCap);
         if (csz > 0u && csz < cur_len) {
             uint8_t* tmp_p = cur_ptr;
@@ -1871,7 +2016,8 @@ inline bool pack_single_micro_tetra(
         true
     );
 
-    const uint32_t stored_len_flags = (static_cast<uint32_t>(cur_len) & ZVD3_SLOT_SIZE_MASK) | (flags & ZVD3_SLOT_FLAGS_MASK);
+    const uint32_t stored_len_flags =
+        (static_cast<uint32_t>(cur_len) & ZVD3_SLOT_SIZE_MASK) | (flags & ZVD3_SLOT_FLAGS_MASK);
     const uint16_t raw_micro_u16 = static_cast<uint16_t>(raw_total);
     const uint32_t tag32 = compute_coupled_micro_tag32(
         geo_id,
@@ -2064,8 +2210,6 @@ inline bool unpack_single_micro_tetra(
 }
 
 } // namespace ZvdNestedCodecDetail
-
-// === END OF SECTION 6 ==
 // =====================================================================
 // SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
 // =====================================================================
