@@ -2457,7 +2457,7 @@ inline bool zvd_nested_encode_macro_cell(
 
     out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
 
-    static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
+        static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
     static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
     static constexpr size_t kOverflowCubes = 40u;
     const size_t direct_arena_cubes = out_cell.payload_arena.size() / kCubeScratchStride;
