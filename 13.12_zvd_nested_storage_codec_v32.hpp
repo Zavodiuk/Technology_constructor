@@ -2404,7 +2404,7 @@ inline bool zvd_nested_encode_macro_cell(
     }
 #endif
 
-    const size_t max_micro_capacity = out_cell.l3_micros * ZVD_MICRO_SLOTS_COUNT * out_cell.slot_bytes;
+    const size_t max_micro_capacity = (out_cell.l3_micros * ZVD_MICRO_SLOTS_COUNT) * out_cell.slot_bytes;
     if (len > max_micro_capacity) {
         return false;
     }
@@ -2455,18 +2455,20 @@ inline bool zvd_nested_encode_macro_cell(
         return false;
     }
 
-    out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
+    const size_t active_slot_bytes = (mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? static_cast<size_t>(ZVD_STELLA8_SLOT_BYTES)
+        : static_cast<size_t>(ZVD_EDGE12_SLOT_BYTES);
+    const size_t kPerMicroMaxWire =
+        static_cast<size_t>(ZVD_MICRO_LEN_TABLE_BYTES) +
+        (static_cast<size_t>(ZVD_MICRO_SLOTS_COUNT) * active_slot_bytes) +
+        256u;
+    const size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
 
-        static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
-    static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
-    static constexpr size_t kOverflowCubes = 40u;
-    const size_t direct_arena_cubes = out_cell.payload_arena.size() / kCubeScratchStride;
-    if (active_cubes > direct_arena_cubes + kOverflowCubes) {
+    if (active_cubes * kCubeScratchStride > out_cell.payload_arena.size()) {
         return false;
     }
 
-    alignas(64) static thread_local std::array<uint8_t, kOverflowCubes * kCubeScratchStride> overflow_cube_scratch{};
-
+    out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
 
@@ -2528,10 +2530,8 @@ inline bool zvd_nested_encode_macro_cell(
         );
         staged_cubes[c] = local_cube;
 
-        std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
-        uint8_t* cube_buf_base = (c < direct_arena_cubes)
-            ? (arena_base_ptr + (c * kCubeScratchStride))
-            : (overflow_cube_scratch.data() + ((c - direct_arena_cubes) * kCubeScratchStride));
+        std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_MICROS_PER_CUBE> local_dir{};
+        uint8_t* cube_buf_base = arena_base_ptr + (c * kCubeScratchStride);
         size_t cube_cursor = 0u;
         const size_t slot_b = out_cell.slot_bytes;
 
@@ -2649,6 +2649,7 @@ inline bool zvd_nested_encode_macro_cell(
         }
         const size_t c_wire_len = cube_wire_lens[c];
         const size_t cube_arena_base = out_cell.payload_used;
+        const size_t cube_stride_off = c * kCubeScratchStride;
 
         if (cube_arena_base + c_wire_len > out_cell.payload_arena.size()) {
             return false;
@@ -2657,26 +2658,13 @@ inline bool zvd_nested_encode_macro_cell(
         out_cell.cubes[c] = staged_cubes[c];
 
         if (c_wire_len > 0u) {
-            if (c < direct_arena_cubes) {
-                const size_t cube_stride_off = c * kCubeScratchStride;
-                if (cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
-                    return false;
-                }
-                if (cube_arena_base != cube_stride_off) {
-                    std::memmove(
-                        arena_base_ptr + cube_arena_base,
-                        arena_base_ptr + cube_stride_off,
-                        c_wire_len
-                    );
-                }
-            } else {
-                const size_t ov_off = (c - direct_arena_cubes) * kCubeScratchStride;
-                if (ov_off + c_wire_len > overflow_cube_scratch.size()) {
-                    return false;
-                }
-                std::memcpy(
+            if (cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
+                return false;
+            }
+            if (cube_arena_base != cube_stride_off) {
+                std::memmove(
                     arena_base_ptr + cube_arena_base,
-                    overflow_cube_scratch.data() + ov_off,
+                    arena_base_ptr + cube_stride_off,
                     c_wire_len
                 );
             }
