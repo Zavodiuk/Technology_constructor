@@ -865,7 +865,7 @@ inline bool render_live_cuneiform_vault(std::ostream &os) {
 
 // === END OF SECTION 3 ===
 /* ---------------------------------------------------------------------
- * SECTION 4.1: OUT-OF-CACHE 3-IN-1 SYNERGY (1T / 4T) & E2E PIPELINE
+ * SECTION 4.1.1 (1/2): SYNERGY STRUCTURES, HELPERS & BUCKETED BENCHMARK
  * --------------------------------------------------------------------- */
 
 #include <array>
@@ -896,7 +896,23 @@ struct SynergyComparison {
     bool exact_match{false};
 };
 
+struct E2EProfileResult {
+    const char *profile_name{"unknown"};
+    double total_ms{0.0};
+    double throughput_mbps{0.0};
+    double compression_ratio{1.0};
+    bool bit_perfect{false};
+};
+
 struct E2EPipelineMetric {
+    static constexpr std::size_t kProfileCount = 3u;
+    std::array<E2EProfileResult, kProfileCount> profiles{{
+        E2EProfileResult{"pentary", 0.0, 0.0, 1.0, false},
+        E2EProfileResult{"telemetry", 0.0, 0.0, 1.0, false},
+        E2EProfileResult{"high_ent", 0.0, 0.0, 1.0, false}
+    }};
+
+    /* Aggregate summary fields preserved for compatibility */
     double total_ms{0.0};
     double throughput_mbps{0.0};
     double compression_ratio{1.0};
@@ -963,7 +979,7 @@ inline uint64_t zvd_pack_u64_pent5(uint64_t r0) noexcept {
 inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     SynergyComparison cmp{};
     constexpr std::size_t kRecords = 1310720u; /* 1,310,720 records */
-    constexpr std::size_t kDims = 96u;        /* 120 MiB dense_w, 40 MiB packed buckets */
+    constexpr std::size_t kDims = 96u;        /* 96B dense INT8 vs 32B packed 3-in-1 */
     constexpr std::size_t kPackedBytes = 32u;
     constexpr std::size_t kSectors = 120u;
     constexpr std::size_t kQueries = 128u;
@@ -971,8 +987,8 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
 
     std::vector<int8_t> dense_w(kRecords * kDims, 0);
     std::vector<uint8_t> rec_sec(kRecords, 0u);
-    const uint8_t *src_pool = !bufs.json_buf.empty() ? bufs.json_buf.data() : bufs.text_buf.data();
-    const std::size_t src_len = !bufs.json_buf.empty() ? bufs.json_buf.size() : bufs.text_buf.size();
+    const uint8_t *src_pool = !bufs.telemetry_buf.empty() ? bufs.telemetry_buf.data() : bufs.text_buf.data();
+    const std::size_t src_len = !bufs.telemetry_buf.empty() ? bufs.telemetry_buf.size() : bufs.text_buf.size();
 
 #if ZVD_HAS_DATACENTER_CORE && ZVD_HAS_SPHERICAL_ROUTER
     ZVD_BiCore120D core{};
@@ -992,7 +1008,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         return rng;
     };
 
-    /* Fast 8-byte block initialization for 120 MiB dense_w */
+    /* Fast 8-byte block initialization for dense_w */
     constexpr std::size_t kTotalDenseBytes = kRecords * kDims;
     constexpr std::size_t kU64Words = kTotalDenseBytes / 8u;
     uint64_t *w_u64 = reinterpret_cast<uint64_t *>(dense_w.data());
@@ -1031,31 +1047,40 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         };
     }
 
-    /* Build C120 sector buckets + 3-in-1 packed 32-byte entries */
+    /* Build C120 sector buckets for both dense INT8 (96B) and ZVD 3-in-1 (32B) */
     const auto t_idx0 = std::chrono::steady_clock::now();
+    std::array<std::vector<int8_t>, kSectors> dense_buckets;
     std::array<std::vector<uint8_t>, kSectors> buckets;
     std::array<std::size_t, kSectors> bucket_counts{};
+    std::array<std::size_t, kSectors> write_pos{};
     for (std::size_t r = 0u; r < kRecords; ++r) {
         ++bucket_counts[rec_sec[r]];
     }
     for (std::size_t s = 0u; s < kSectors; ++s) {
+        dense_buckets[s].resize(bucket_counts[s] * kDims);
         buckets[s].resize(bucket_counts[s] * kPackedBytes);
-        bucket_counts[s] = 0u;
     }
     for (std::size_t r = 0u; r < kRecords; ++r) {
         const std::size_t s = rec_sec[r];
-        const std::size_t idx = bucket_counts[s]++;
-        detail::zvd_pack96_weights(dense_w.data() + (r * kDims),
-                                 buckets[s].data() + (idx * kPackedBytes));
+        const std::size_t idx = write_pos[s]++;
+        const int8_t *src_w = dense_w.data() + (r * kDims);
+        std::memcpy(dense_buckets[s].data() + (idx * kDims), src_w, kDims);
+        detail::zvd_pack96_weights(src_w, buckets[s].data() + (idx * kPackedBytes));
     }
     const auto t_idx1 = std::chrono::steady_clock::now();
     cmp.index_build_ms = detail::zvd_elapsed_sec(t_idx0, t_idx1) * 1000.0;
 
-    const double logical_bytes_total = static_cast<double>(kQueries) *
-                                       static_cast<double>(kRecords) *
+    uint64_t total_selected_recs = 0u;
+    for (std::size_t q = 0u; q < kQueries; ++q) {
+        const auto &qs = q_secs[q];
+        for (std::size_t k = 0u; k < 4u; ++k) {
+            total_selected_recs += static_cast<uint64_t>(bucket_counts[qs[k]]);
+        }
+    }
+    const double logical_bytes_total = static_cast<double>(total_selected_recs) *
                                        static_cast<double>(kDims);
 
-    /* Mode A (1T): Indexed INT8 Baseline */
+    /* Mode A (1T): Bucketed Dense INT8 Baseline (96B/rec) */
     uint64_t base_1t_hits = 0u;
     uint64_t base_1t_checksum = 0u;
     uint64_t base_1t_scanned_recs = 0u;
@@ -1066,20 +1091,21 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         uint64_t local_hits = 0u;
         uint64_t local_sum = 0u;
         uint64_t local_scanned = 0u;
-        for (std::size_t r = 0u; r < kRecords; ++r) {
-            const uint8_t rs = rec_sec[r];
-            if (rs != qs[0] && rs != qs[1] && rs != qs[2] && rs != qs[3]) {
-                continue;
-            }
-            ++local_scanned;
-            const int8_t *wv = dense_w.data() + (r * kDims);
-            int32_t dot = 0;
-            for (std::size_t d = 0u; d < kDims; ++d) {
-                dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
-            }
-            if (dot >= kScoreThreshold) {
-                ++local_hits;
-                local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+        for (std::size_t k = 0u; k < 4u; ++k) {
+            const std::size_t s = qs[k];
+            const std::size_t cnt = bucket_counts[s];
+            const int8_t *b_ptr = dense_buckets[s].data();
+            local_scanned += static_cast<uint64_t>(cnt);
+            for (std::size_t i = 0u; i < cnt; ++i) {
+                const int8_t *wv = b_ptr + (i * kDims);
+                int32_t dot = 0;
+                for (std::size_t d = 0u; d < kDims; ++d) {
+                    dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
+                }
+                if (dot >= kScoreThreshold) {
+                    ++local_hits;
+                    local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+                }
             }
         }
         base_1t_scanned_recs += local_scanned;
@@ -1094,7 +1120,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
     cmp.base_1t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), base_1t_sec);
     cmp.base_1t_gops = detail::zvd_calc_gops(base_1t_phys_bytes * 2.0, base_1t_sec);
 
-    /* Mode A (4T): Indexed INT8 Baseline */
+    /* Mode A (4T): Bucketed Dense INT8 Baseline (96B/rec) */
     uint64_t base_4t_hits = 0u;
     uint64_t base_4t_checksum = 0u;
     uint64_t base_4t_scanned_recs = 0u;
@@ -1110,20 +1136,21 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         uint64_t local_hits = 0u;
         uint64_t local_sum = 0u;
         uint64_t local_scanned = 0u;
-        for (std::size_t r = 0u; r < kRecords; ++r) {
-            const uint8_t rs = rec_sec[r];
-            if (rs != qs[0] && rs != qs[1] && rs != qs[2] && rs != qs[3]) {
-                continue;
-            }
-            ++local_scanned;
-            const int8_t *wv = dense_w.data() + (r * kDims);
-            int32_t dot = 0;
-            for (std::size_t d = 0u; d < kDims; ++d) {
-                dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
-            }
-            if (dot >= kScoreThreshold) {
-                ++local_hits;
-                local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+        for (std::size_t k = 0u; k < 4u; ++k) {
+            const std::size_t s = qs[k];
+            const std::size_t cnt = bucket_counts[s];
+            const int8_t *b_ptr = dense_buckets[s].data();
+            local_scanned += static_cast<uint64_t>(cnt);
+            for (std::size_t i = 0u; i < cnt; ++i) {
+                const int8_t *wv = b_ptr + (i * kDims);
+                int32_t dot = 0;
+                for (std::size_t d = 0u; d < kDims; ++d) {
+                    dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
+                }
+                if (dot >= kScoreThreshold) {
+                    ++local_hits;
+                    local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+                }
             }
         }
         base_4t_scanned_recs += local_scanned;
@@ -1138,7 +1165,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
     cmp.base_4t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), base_4t_sec);
     cmp.base_4t_gops = detail::zvd_calc_gops(base_4t_phys_bytes * 2.0, base_4t_sec);
 
-    /* Mode B (1T): ZVD Synergy (3-in-1 Zero-LUT + C120) */
+    /* Mode B (1T): ZVD Synergy (3-in-1 Zero-LUT + C120, 32B/rec) */
     uint64_t syn_1t_hits = 0u;
     uint64_t syn_1t_checksum = 0u;
     uint64_t syn_1t_scanned_recs = 0u;
@@ -1174,7 +1201,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
     cmp.syn_1t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), syn_1t_sec);
     cmp.syn_1t_gops = detail::zvd_calc_gops(static_cast<double>(syn_1t_scanned_recs) * static_cast<double>(kDims) * 2.0, syn_1t_sec);
 
-    /* Mode B (4T): ZVD Synergy (3-in-1 Zero-LUT + C120 + OpenMP) */
+    /* Mode B (4T): ZVD Synergy (3-in-1 Zero-LUT + C120 + OpenMP, 32B/rec) */
     uint64_t syn_4t_hits = 0u;
     uint64_t syn_4t_checksum = 0u;
     uint64_t syn_4t_scanned_recs = 0u;
@@ -1230,65 +1257,116 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
                       (base_1t_checksum == syn_4t_checksum);
     return cmp;
 }
+/* ---------------------------------------------------------------------
+ * SECTION 4.1.2 (2/2): MULTI-PROFILE E2E PIPELINE BENCHMARK
+ * --------------------------------------------------------------------- */
 
 inline E2EPipelineMetric bench_e2e_pipeline(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     E2EPipelineMetric metric{};
-    constexpr std::size_t kE2eBytes = 1048576u; /* 1 MiB */
-    std::vector<uint8_t> in_buf(kE2eBytes, 0u);
-    if (!bufs.json_buf.empty()) {
-        for (std::size_t i = 0u; i < kE2eBytes; ++i) {
-            in_buf[i] = bufs.json_buf[i % bufs.json_buf.size()];
-        }
-    } else if (!bufs.text_buf.empty()) {
-        for (std::size_t i = 0u; i < kE2eBytes; ++i) {
-            in_buf[i] = bufs.text_buf[i % bufs.text_buf.size()];
-        }
-    }
+    constexpr std::size_t kE2eBytes = 1048576u; /* 1 MiB per profile */
+
+    struct ProfileSource {
+        const char *name;
+        const std::vector<uint8_t> &vec;
+    };
+    const std::array<ProfileSource, E2EPipelineMetric::kProfileCount> sources{{
+        ProfileSource{"pentary", bufs.pentary_buf},
+        ProfileSource{"telemetry", bufs.telemetry_buf},
+        ProfileSource{"high_ent", bufs.high_ent_buf}
+    }};
 
 #if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_SPHERICAL_ROUTER || !ZVD_HAS_NESTED_STORAGE_CODEC
     (void)sink;
+    for (std::size_t p = 0u; p < E2EPipelineMetric::kProfileCount; ++p) {
+        metric.profiles[p].profile_name = sources[p].name;
+    }
     return metric;
 #else
     const char *key = "ZVD-E2E-PIPELINE-KEY";
-    ZVD_BiCore120D core{};
-    zvd_bicore_init_from_key(&core, 0, key);
     auto ws = std::make_unique<MacroCellWorkspace>();
+    std::vector<uint8_t> in_buf(kE2eBytes, 0u);
     std::vector<uint8_t> dec_buf(kE2eBytes, 0u);
 
-    const auto t0 = std::chrono::steady_clock::now();
-    ZVD_DatacenterPacket pkt{};
-    std::memset(&pkt, 0, sizeof(pkt));
-    const bool ingest_ok = zvd_node_ingest_monolith_only(in_buf.data(), kE2eBytes, &core, &pkt);
-    const uint64_t h = zvd_fast_hash64(in_buf.data(), kE2eBytes);
-    const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, h);
-    const bool enc_ok = ingest_ok &&
-                        zvd_nested_encode_macro_cell(in_buf.data(), kE2eBytes,
-                                                       key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws);
-    std::size_t dec_sz = 0u;
-    bool bp = false;
-    const bool dec_ok = enc_ok &&
-                        zvd_nested_decode_macro_cell(*ws, key,
-                                                       dec_buf.data(), dec_buf.size(), &dec_sz, &bp);
-    const auto t1 = std::chrono::steady_clock::now();
+    double sum_ms = 0.0;
+    double sum_ratio = 0.0;
+    std::size_t active_profiles = 0u;
+    bool all_bit_perfect = true;
+    uint64_t agg_sink = 0u;
 
-    const double sec = std::max(1e-9, detail::zvd_elapsed_sec(t0, t1));
-    metric.total_ms = sec * 1000.0;
-    metric.throughput_mbps = detail::zvd_calc_mbps(kE2eBytes, sec);
+    for (std::size_t p = 0u; p < E2EPipelineMetric::kProfileCount; ++p) {
+        E2EProfileResult res{};
+        res.profile_name = sources[p].name;
+        const auto &src = sources[p].vec;
 
-    const std::size_t packed_sz = sizeof(MacroCellDiskHeader) +
-                                  (ws->active_cube_count * sizeof(CubeLevel2Anchor)) +
-                                  (ws->active_micro_count * sizeof(MicroTetraDirectoryEntry)) +
-                                  ws->payload_used;
-    metric.compression_ratio = static_cast<double>(kE2eBytes) /
-                               static_cast<double>(std::max<std::size_t>(1u, packed_sz));
-    metric.bit_perfect = dec_ok && bp && (dec_sz == kE2eBytes) &&
-                         (std::memcmp(dec_buf.data(), in_buf.data(), kE2eBytes) == 0);
+        if (src.empty()) {
+            all_bit_perfect = false;
+            metric.profiles[p] = res;
+            continue;
+        }
 
-    sink = sink ^ static_cast<uint64_t>(coord.sector_id) ^ static_cast<uint64_t>(dec_sz) ^
-           (metric.bit_perfect ? 1ULL : 0ULL);
+        for (std::size_t i = 0u; i < kE2eBytes; ++i) {
+            in_buf[i] = src[i % src.size()];
+        }
+        std::fill(dec_buf.begin(), dec_buf.end(), 0u);
+
+        ZVD_BiCore120D core{};
+        zvd_bicore_init_from_key(&core, static_cast<int>(p), key);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ZVD_DatacenterPacket pkt{};
+        std::memset(&pkt, 0, sizeof(pkt));
+        const bool ingest_ok = zvd_node_ingest_monolith_only(in_buf.data(), kE2eBytes, &core, &pkt);
+        const uint64_t h = zvd_fast_hash64(in_buf.data(), kE2eBytes);
+        const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, h);
+        const bool enc_ok = ingest_ok &&
+                            zvd_nested_encode_macro_cell(in_buf.data(), kE2eBytes,
+                                                           key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws);
+        std::size_t dec_sz = 0u;
+        bool bp = false;
+        const bool dec_ok = enc_ok &&
+                            zvd_nested_decode_macro_cell(*ws, key,
+                                                           dec_buf.data(), dec_buf.size(), &dec_sz, &bp);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        const double sec = std::max(1e-9, detail::zvd_elapsed_sec(t0, t1));
+        res.total_ms = sec * 1000.0;
+        res.throughput_mbps = detail::zvd_calc_mbps(kE2eBytes, sec);
+
+        const std::size_t packed_sz = sizeof(MacroCellDiskHeader) +
+                                      (ws->active_cube_count * sizeof(CubeLevel2Anchor)) +
+                                      (ws->active_micro_count * sizeof(MicroTetraDirectoryEntry)) +
+                                      ws->payload_used;
+        res.compression_ratio = static_cast<double>(kE2eBytes) /
+                                static_cast<double>(std::max<std::size_t>(1u, packed_sz));
+        res.bit_perfect = dec_ok && bp && (dec_sz == kE2eBytes) &&
+                          (std::memcmp(dec_buf.data(), in_buf.data(), kE2eBytes) == 0);
+
+        metric.profiles[p] = res;
+        sum_ms += res.total_ms;
+        sum_ratio += res.compression_ratio;
+        ++active_profiles;
+        if (!res.bit_perfect) {
+            all_bit_perfect = false;
+        }
+        agg_sink ^= static_cast<uint64_t>(coord.sector_id) ^
+                   static_cast<uint64_t>(dec_sz) ^
+                   (res.bit_perfect ? 1ULL : 0ULL);
+    }
+
+    if (active_profiles > 0u) {
+        const double total_sec = std::max(1e-9, sum_ms / 1000.0);
+        metric.total_ms = sum_ms;
+        metric.throughput_mbps = detail::zvd_calc_mbps(active_profiles * kE2eBytes, total_sec);
+        metric.compression_ratio = sum_ratio / static_cast<double>(active_profiles);
+        metric.bit_perfect = all_bit_perfect;
+    }
+
+    sink = sink ^ agg_sink;
     return metric;
 #endif
 }
+
+} // namespace zvd::bench_short
 /* ---------------------------------------------------------------------
  * SECTION 4.2: STAGE TABLE, SYNERGY + E2E SUMMARY & BENCHMARK ENTRYPOINT
  * --------------------------------------------------------------------- */
