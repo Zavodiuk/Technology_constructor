@@ -1199,11 +1199,33 @@ inline bool zvd_qr_encode_image_buffer(
         const size_t src_y = (height - 1u) - y;
         const uint8_t* srow = gray + (src_y * width);
         uint8_t* drow = out_buf + 54u + (y * row_stride);
-        for (size_t x = 0u; x < width; ++x) {
+        size_t x = 0u;
+        const size_t w8 = width & ~static_cast<size_t>(7u);
+        for (; x < w8; x += 8u) {
+            const uint64_t p0 = srow[x + 0u];
+            const uint64_t p1 = srow[x + 1u];
+            const uint64_t p2 = srow[x + 2u];
+            const uint64_t p3 = srow[x + 3u];
+            const uint64_t p4 = srow[x + 4u];
+            const uint64_t p5 = srow[x + 5u];
+            const uint64_t p6 = srow[x + 6u];
+            const uint64_t p7 = srow[x + 7u];
+
+            const uint64_t w0 = (p0 * 0x010101ULL) | ((p1 * 0x010101ULL) << 24u) | ((p2 & 0xFFULL) << 48u) | ((p2 & 0xFFULL) << 56u);
+            const uint64_t w1 = (p2 & 0xFFULL) | ((p3 * 0x010101ULL) << 8u) | ((p4 * 0x010101ULL) << 32u) | ((p5 & 0xFFULL) << 56u);
+            const uint64_t w2 = (p5 & 0xFFULL) | ((p5 & 0xFFULL) << 8u) | ((p6 * 0x010101ULL) << 16u) | ((p7 * 0x010101ULL) << 40u);
+
+            std::memcpy(drow + 0u, &w0, 8u);
+            std::memcpy(drow + 8u, &w1, 8u);
+            std::memcpy(drow + 16u, &w2, 8u);
+            drow += 24u;
+        }
+        for (; x < width; ++x) {
             const uint8_t v = srow[x];
-            drow[x * 3u + 0u] = v;
-            drow[x * 3u + 1u] = v;
-            drow[x * 3u + 2u] = v;
+            drow[0] = v;
+            drow[1] = v;
+            drow[2] = v;
+            drow += 3u;
         }
     }
     out_len = total;
@@ -1296,11 +1318,25 @@ inline bool zvd_qr_parse_image_to_gray(
             const size_t src_y = (h - 1u) - y;
             const uint8_t* srow = img + static_cast<size_t>(off_bits) + (y * row_stride);
             uint8_t* drow = out_gray + (src_y * w);
-            for (size_t x = 0u; x < w; ++x) {
-                const uint32_t b = srow[x * 3u + 0u];
-                const uint32_t g = srow[x * 3u + 1u];
-                const uint32_t r = srow[x * 3u + 2u];
+            size_t x = 0u;
+            const size_t w4 = w & ~static_cast<size_t>(3u);
+            for (; x < w4; x += 4u) {
+                const uint32_t b0 = srow[0u], g0 = srow[1u], r0 = srow[2u];
+                const uint32_t b1 = srow[3u], g1 = srow[4u], r1 = srow[5u];
+                const uint32_t b2 = srow[6u], g2 = srow[7u], r2 = srow[8u];
+                const uint32_t b3 = srow[9u], g3 = srow[10u], r3 = srow[11u];
+                drow[x + 0u] = static_cast<uint8_t>(((77u * r0) + (150u * g0) + (29u * b0)) >> 8u);
+                drow[x + 1u] = static_cast<uint8_t>(((77u * r1) + (150u * g1) + (29u * b1)) >> 8u);
+                drow[x + 2u] = static_cast<uint8_t>(((77u * r2) + (150u * g2) + (29u * b2)) >> 8u);
+                drow[x + 3u] = static_cast<uint8_t>(((77u * r3) + (150u * g3) + (29u * b3)) >> 8u);
+                srow += 12u;
+            }
+            for (; x < w; ++x) {
+                const uint32_t b = srow[0u];
+                const uint32_t g = srow[1u];
+                const uint32_t r = srow[2u];
                 drow[x] = static_cast<uint8_t>(((77u * r) + (150u * g) + (29u * b)) >> 8u);
+                srow += 3u;
             }
         }
         out_w = w;
@@ -1400,7 +1436,7 @@ inline bool zvd_qr_vault_encode(
 
     if (wire_len > (SIZE_MAX - kHdrSz)) return false;
     const size_t stream_bytes = kHdrSz + wire_len;
-    const size_t num_words = (stream_bytes + 1u) / 2u;
+    const size_t num_words = (stream_bytes + 1u) >> 1u;
     if (num_words > (SIZE_MAX / 7u)) return false;
     const size_t total_tiles = num_words * 7u;
 
@@ -1487,18 +1523,25 @@ inline bool zvd_qr_vault_encode(
 
     const size_t ox = m + c;
     const size_t oy = m + c;
-    const int total_i = static_cast<int>(total_tiles);
+    const size_t tile_px = static_cast<size_t>(n);
+    const size_t cols_sz = static_cast<size_t>(cols);
+    const int rows_i = static_cast<int>(rows);
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(total_i > 128)
+#pragma omp parallel for schedule(static) if(rows_i > 2)
 #endif
-    for (int idx = 0; idx < total_i; ++idx) {
-        const size_t u = static_cast<size_t>(idx);
-        const size_t gx = u % static_cast<size_t>(cols);
-        const size_t gy = u / static_cast<size_t>(cols);
-        ZvdQrVaultDetail::zvd_qr_render_tile(
-            tiles[u], tile_mode, gray, canvas_w, canvas_w, canvas_h,
-            ox + (gx * static_cast<size_t>(n)), oy + (gy * static_cast<size_t>(n))
-        );
+    for (int gy_i = 0; gy_i < rows_i; ++gy_i) {
+        const size_t gy = static_cast<size_t>(gy_i);
+        const size_t row_base = gy * cols_sz;
+        if (row_base >= total_tiles) continue;
+        const size_t row_end = ((row_base + cols_sz) < total_tiles) ? (row_base + cols_sz) : total_tiles;
+        const size_t py = oy + (gy * tile_px);
+        size_t px = ox;
+        for (size_t u = row_base; u < row_end; ++u) {
+            ZvdQrVaultDetail::zvd_qr_render_tile(
+                tiles[u], tile_mode, gray, canvas_w, canvas_w, canvas_h, px, py
+            );
+            px += tile_px;
+        }
     }
 
     return ZvdQrVaultDetail::zvd_qr_encode_image_buffer(gray, canvas_w, canvas_h, fmt, out_img_buf, out_img_cap, out_img_len);
@@ -1524,7 +1567,7 @@ inline bool zvd_qr_vault_decode(
     if (!img_buf || !key.is_valid() || !scratch_buf || !out_payload) return false;
 
     constexpr size_t kHdrSz = sizeof(ZvdQrVaultDetail::ZvdQrVaultFrameHeader);
-    constexpr size_t kHdrWords = (kHdrSz + 1u) / 2u;
+    constexpr size_t kHdrWords = (kHdrSz + 1u) >> 1u;
     constexpr size_t kHdrTiles = kHdrWords * 7u;
     if (scratch_cap < (kHdrSz + 4096u)) return false;
 
@@ -1558,16 +1601,25 @@ inline bool zvd_qr_vault_decode(
         const size_t cols = static_cast<size_t>(ZvdQrVaultDetail::zvd_qr_grid_cols_for_mode(tm));
         if (max_mat_w < (cols * n) || max_mat_h < n) continue;
 
+        size_t gx = 0u;
+        size_t gy = 0u;
+        bool bad_hdr_tile = false;
         for (size_t t = 0u; t < kHdrTiles; ++t) {
-            const size_t gx = t % cols;
-            const size_t gy = t / cols;
             const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
                 gray, w, w, h, (m + c) + (gx * n), (m + c) + (gy * n), tm
             );
-            if (cls > 4u) { hdr_tiles[0] = 0xFFu; break; }
+            if (cls > 4u) {
+                bad_hdr_tile = true;
+                break;
+            }
             hdr_tiles[t] = cls;
+            ++gx;
+            if (gx == cols) {
+                gx = 0u;
+                ++gy;
+            }
         }
-        if (hdr_tiles[0] > 4u) continue;
+        if (bad_hdr_tile) continue;
 
         ZvdQrVaultDetail::zvd_qr_tiles_to_stream(hdr_tiles, kHdrWords, hdr_bytes, sizeof(hdr_bytes));
         std::memcpy(&hdr, hdr_bytes, kHdrSz);
@@ -1593,7 +1645,7 @@ inline bool zvd_qr_vault_decode(
     const size_t wire_len = static_cast<size_t>(hdr.wire_packet_bytes);
     if (wire_len > (SIZE_MAX - kHdrSz)) return false;
     const size_t stream_bytes = kHdrSz + wire_len;
-    const size_t num_words = (stream_bytes + 1u) / 2u;
+    const size_t num_words = (stream_bytes + 1u) >> 1u;
     if (num_words > (SIZE_MAX / 7u)) return false;
     const size_t total_tiles = num_words * 7u;
     if (total_tiles > (cols * rows)) return false;
@@ -1604,28 +1656,36 @@ inline bool zvd_qr_vault_decode(
 
     const size_t ox = m + c;
     const size_t oy = m + c;
-    const int total_i = static_cast<int>(total_tiles);
+    const size_t tile_px = n;
+    const int rows_i = static_cast<int>(rows);
     std::atomic<bool> bad_tile{false};
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(total_i > 128)
+#pragma omp parallel for schedule(static) if(rows_i > 2)
 #endif
-    for (int idx = 0; idx < total_i; ++idx) {
-        const size_t u = static_cast<size_t>(idx);
-        const size_t gx = u % cols;
-        const size_t gy = u / cols;
-        const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
-            gray, w, w, h, ox + (gx * n), oy + (gy * n), tile_mode
-        );
-        if (cls > 4u) {
-            bad_tile.store(true, std::memory_order_relaxed);
-        } else {
+    for (int gy_i = 0; gy_i < rows_i; ++gy_i) {
+        if (bad_tile.load(std::memory_order_relaxed)) continue;
+        const size_t gy = static_cast<size_t>(gy_i);
+        const size_t row_base = gy * cols;
+        if (row_base >= total_tiles) continue;
+        const size_t row_end = ((row_base + cols) < total_tiles) ? (row_base + cols) : total_tiles;
+        const size_t py = oy + (gy * tile_px);
+        size_t px = ox;
+        for (size_t u = row_base; u < row_end; ++u) {
+            const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
+                gray, w, w, h, px, py, tile_mode
+            );
+            if (cls > 4u) {
+                bad_tile.store(true, std::memory_order_relaxed);
+                break;
+            }
             tiles[u] = cls;
+            px += tile_px;
         }
     }
     if (bad_tile.load(std::memory_order_relaxed)) return false;
 
     const size_t rem_after_tiles = scratch_cap - (gray_used + total_tiles);
-    const size_t stream_alloc = num_words * 2u;
+    const size_t stream_alloc = num_words << 1u;
     if (stream_alloc > rem_after_tiles) return false;
     uint8_t* stream_buf = tiles + total_tiles;
     ZvdQrVaultDetail::zvd_qr_tiles_to_stream(tiles, num_words, stream_buf, stream_alloc);
@@ -1636,9 +1696,9 @@ inline bool zvd_qr_vault_decode(
 
     const size_t rem_after_wire = rem_after_tiles - (kHdrSz + wire_len);
     if (hdr.fec3x_enabled != 0u) {
-        if ((wire_len % 3u) != 0u) return false;
-        const size_t dec_fec_len = wire_len / 3u;
-        if (dec_fec_len > rem_after_wire) return false;
+        size_t dec_fec_len = static_cast<size_t>((static_cast<uint64_t>(wire_len) * 43691ULL) >> 17u);
+        if ((dec_fec_len + 1u) * 3u <= wire_len) ++dec_fec_len;
+        if ((dec_fec_len * 3u) != wire_len || dec_fec_len > rem_after_wire) return false;
         uint8_t* fec_out = wire_buf + wire_len;
         size_t actual_fec = 0u;
         if (!ZvdQrVaultDetail::zvd_qr_fec3x_decode_majority(wire_buf, wire_len, fec_out, dec_fec_len, actual_fec)) {
