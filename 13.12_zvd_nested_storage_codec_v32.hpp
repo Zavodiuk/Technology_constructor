@@ -2560,6 +2560,14 @@ inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
     return x;
 }
 
+inline uint64_t lgz345_step64(uint64_t acc, uint64_t w) noexcept {
+    const uint64_t mix = (3ULL * acc) + (4ULL * w) + (5ULL * (acc ^ w)) + 150ULL;
+    const uint64_t r6  = (mix << 6) | (mix >> 58);
+    const uint64_t r24 = ((w ^ mix) << 24) | ((w ^ mix) >> 40);
+    const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+    return r6 ^ r24 ^ r56;
+}
+
 } // namespace ZvdNestedCodecDetail
 
 inline bool zvd_nested_decode_macro_cell(
@@ -2581,15 +2589,14 @@ inline bool zvd_nested_decode_macro_cell(
     if (cell.raw_payload_bytes > out_cap || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
     if (cell.payload_used > cell.payload_arena.size()) return false;
 
-
     zvd_ensure_luts();
 
     const size_t active_cubes = cell.active_cube_count;
     const size_t active_micros = cell.active_micro_count;
     const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE;
 
-    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
-    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
 
     size_t running_raw = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
@@ -2732,12 +2739,54 @@ inline double zvd_nested_resonance_score(
     int64_t dot = 0;
     int64_t norm_a = 0;
     int64_t norm_b = 0;
+
+    uint64_t acc_f_a = 0x9E3779B97F4A7C15ULL;
+    uint64_t acc_f_b = 0xC2B2AE3D27D4EB4FULL;
+    uint64_t acc_v_a = 0x165667B19E3779F9ULL;
+    uint64_t acc_v_b = 0x85EBCA77C2B2AE63ULL;
+
+    for (size_t w = 0u; w < 20u; ++w) {
+        const size_t off = w << 3u;
+        uint64_t fa_w = 0ULL;
+        uint64_t fb_w = 0ULL;
+        uint64_t va_w = 0ULL;
+        uint64_t vb_w = 0ULL;
+        std::memcpy(&fa_w, cell_monolith.face_packed + off, sizeof(fa_w));
+        std::memcpy(&fb_w, query_monolith.face_packed + off, sizeof(fb_w));
+        std::memcpy(&va_w, cell_monolith.vertex_packed + off, sizeof(va_w));
+        std::memcpy(&vb_w, query_monolith.vertex_packed + off, sizeof(vb_w));
+
+        acc_f_a = ZvdNestedCodecDetail::lgz345_step64(acc_f_a, fa_w);
+        acc_f_b = ZvdNestedCodecDetail::lgz345_step64(acc_f_b, fb_w);
+        acc_v_a = ZvdNestedCodecDetail::lgz345_step64(acc_v_a, va_w);
+        acc_v_b = ZvdNestedCodecDetail::lgz345_step64(acc_v_b, vb_w);
+
+        const uint64_t cross_f = acc_f_a ^ acc_f_b;
+        const uint64_t cross_v = acc_v_a ^ acc_v_b;
+
+        for (unsigned lane = 0u; lane < 8u; ++lane) {
+            const int64_t af = static_cast<int64_t>(static_cast<int8_t>((acc_f_a >> (lane * 8u)) & 0xFFULL));
+            const int64_t bf = static_cast<int64_t>(static_cast<int8_t>((acc_f_b >> (lane * 8u)) & 0xFFULL));
+            const int64_t cf = static_cast<int64_t>(static_cast<int8_t>((cross_f >> (lane * 8u)) & 0xFFULL));
+            dot += (af * bf) + ((cf * cf) >> 4);
+            norm_a += (af * af) + ((cf * cf) >> 5);
+            norm_b += (bf * bf) + ((cf * cf) >> 5);
+
+            const int64_t av = static_cast<int64_t>(static_cast<int8_t>((acc_v_a >> (lane * 8u)) & 0xFFULL));
+            const int64_t bv = static_cast<int64_t>(static_cast<int8_t>((acc_v_b >> (lane * 8u)) & 0xFFULL));
+            const int64_t cv = static_cast<int64_t>(static_cast<int8_t>((cross_v >> (lane * 8u)) & 0xFFULL));
+            dot += (av * bv) + ((cv * cv) >> 4);
+            norm_a += (av * av) + ((cv * cv) >> 5);
+            norm_b += (bv * bv) + ((cv * cv) >> 5);
+        }
+    }
+
     int8_t cf_tri[3]{0, 0, 0};
     int8_t df_tri[3]{0, 0, 0};
     int8_t cv_tri[3]{0, 0, 0};
     int8_t dv_tri[3]{0, 0, 0};
 
-    for (size_t i = 0u; i < 166u; ++i) {
+    for (size_t i = 160u; i < 166u; ++i) {
         uint8_t cf_code = cell_monolith.face_packed[i];
         uint8_t df_code = query_monolith.face_packed[i];
         if (cf_code >= 125u) cf_code = static_cast<uint8_t>(cf_code - 125u);
@@ -2771,14 +2820,7 @@ inline double zvd_nested_resonance_score(
     if (norm_a > 0 && norm_b > 0) {
         const uint64_t ua = static_cast<uint64_t>(norm_a);
         const uint64_t ub = static_cast<uint64_t>(norm_b);
-        const uint64_t hi = (ua >= ub) ? ua : ub;
-        const uint64_t lo = (ua >= ub) ? ub : ua;
-        const uint64_t approx_a = hi + (lo >> 1u);
-        const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
-        const uint64_t egypt_hyp = (approx_a >= approx_b) ? approx_a : approx_b;
-        (void)egypt_hyp;
 
-        // Avoid 128-bit overflow in (ua * ub) by shifting both operands equally if needed
         unsigned shift_pairs = 0u;
         uint64_t sa = ua;
         uint64_t sb = ub;
