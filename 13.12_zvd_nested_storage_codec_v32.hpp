@@ -2244,7 +2244,7 @@ inline bool unpack_single_micro_tetra(
 
 // === END OF SECTION 6.2.2 ===
 // =====================================================================
-// SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
+// SECTION 7.1: PARALLEL / SERIAL MACRO-CELL ENCODER (.ZVD3, BALL B^3)
 // =====================================================================
 
 inline bool zvd_nested_encode_macro_cell(
@@ -2410,16 +2410,53 @@ inline bool zvd_nested_encode_macro_cell(
     }
 
     const size_t per_micro_cap = ZVD_MICRO_SLOTS_COUNT * out_cell.slot_bytes;
-    const size_t total_micros_needed = (len + per_micro_cap - 1u) / per_micro_cap;
+    if (per_micro_cap == 0u) return false;
+
+    // Exact ceiling division without hardware '/' for per_micro_cap in [14..4096]
+    const size_t num_m = len + per_micro_cap - 1u;
+    size_t total_micros_needed = 0u;
+    if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * ZVD_STELLA8_SLOT_BYTES) {
+        // 14 * 256 = 3584 -> shift by 11 (2048) with Barrett correction
+        const size_t q = (num_m * 18725u) >> 25u;
+        total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
+    } else if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * 128u) {
+        // 14 * 128 = 1792
+        const size_t q = (num_m * 37449u) >> 26u;
+        total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
+    } else {
+        size_t acc_m = 0u;
+        while (acc_m + per_micro_cap <= num_m) {
+            ++total_micros_needed;
+            acc_m += per_micro_cap;
+        }
+    }
+
     if (total_micros_needed == 0u || total_micros_needed > out_cell.l3_micros) {
         return false;
     }
 
-    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE; // 12 micro-tetras per cube
-    const size_t active_cubes = (total_micros_needed + micros_per_cube - 1u) / micros_per_cube;
+    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE; // 12 (or 6 for stella8)
+    const size_t num_c = total_micros_needed + micros_per_cube - 1u;
+    size_t active_cubes = 0u;
+    if (micros_per_cube == 12u) {
+        active_cubes = ((num_c >> 2u) * 21846u) >> 16u;
+        if ((active_cubes + 1u) * 12u <= num_c) ++active_cubes;
+    } else if (micros_per_cube == 6u) {
+        active_cubes = ((num_c >> 1u) * 21846u) >> 16u;
+        if ((active_cubes + 1u) * 6u <= num_c) ++active_cubes;
+    } else {
+        size_t acc_c = 0u;
+        while (acc_c + micros_per_cube <= num_c) {
+            ++active_cubes;
+            acc_c += micros_per_cube;
+        }
+    }
+
     if (active_cubes == 0u || active_cubes > out_cell.l2_cubes || active_cubes > ZVD_EDGE12_L2_CUBES) {
         return false;
     }
+
+    out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
 
     static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
     static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
@@ -2436,8 +2473,8 @@ inline bool zvd_nested_encode_macro_cell(
 
     alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
     alignas(64) std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
-    alignas(64) std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
-    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
+    alignas(64) std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes;
+    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir;
 
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
@@ -2452,16 +2489,18 @@ inline bool zvd_nested_encode_macro_cell(
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         const size_t c = static_cast<size_t>(ci);
-        const size_t micro_start = c * micros_per_cube;
+        const size_t micro_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t micro_end_raw = micro_start + micros_per_cube;
         const size_t micro_end = (micro_end_raw < total_micros_needed) ? micro_end_raw : total_micros_needed;
 
-        const size_t cube_data_off = c * micros_per_cube * per_micro_cap;
+        const size_t cube_data_off = micro_start * per_micro_cap;
+        const size_t cube_span_cap = micros_per_cube * per_micro_cap;
         const size_t cube_data_len = (cube_data_off < len)
-            ? std::min<size_t>(micros_per_cube * per_micro_cap, len - cube_data_off)
+            ? std::min<size_t>(cube_span_cap, len - cube_data_off)
             : 0u;
 
-        // Build cube anchor strictly in thread-local stack memory to avoid 64-byte cache-line false sharing
         CubeLevel2Anchor local_cube{};
         ZvdNestedCodecDetail::build_cube_anchor_14(
             (cube_data_len > 0u) ? (data + cube_data_off) : nullptr,
@@ -2471,8 +2510,8 @@ inline bool zvd_nested_encode_macro_cell(
             local_cube
         );
 
-        const uint32_t raw_sec = static_cast<uint32_t>(out_cell.router_sector_id) + static_cast<uint32_t>(c) * 23u;
-        const uint32_t q120 = (raw_sec * 2185u) >> 18u;
+        const size_t raw_sec = static_cast<size_t>(out_cell.router_sector_id) + (c * 23u);
+        const size_t q120 = (raw_sec * 2185u) >> 18u;
         const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
 
         uint16_t cube_sphere_phase16 = 0u;
@@ -2501,11 +2540,14 @@ inline bool zvd_nested_encode_macro_cell(
             const size_t local_m = m - micro_start;
             const uint16_t geo_id = static_cast<uint16_t>(m);
 
-            const int8_t vp0 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 0u);
-            const int8_t vp1 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 1u);
-            const int8_t vp2 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 2u);
-            const int8_t vp3 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 3u);
-            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp0, vp1, vp2, vp3);
+            int8_t vp[4]{0, 0, 0, 0};
+            ZvdNestedCodecDetail::derive_4_vertices_ball_cube_p5(
+                out_cell.root_monolith,
+                staged_cubes[c],
+                geo_id,
+                vp
+            );
+            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
 
             alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
             uint16_t lens[ZVD_MICRO_SLOTS_COUNT];
@@ -2580,7 +2622,7 @@ inline bool zvd_nested_encode_macro_cell(
                 break;
             }
 
-            MicroTetraDirectoryEntry& dir_ent = local_dir[local_m];
+            MicroTetraDirectoryEntry dir_ent{};
             dir_ent.geo_id = geo_id;
             dir_ent.vertex_base5_code = v_code;
             dir_ent.slot_mask = mask;
@@ -2588,6 +2630,7 @@ inline bool zvd_nested_encode_macro_cell(
             dir_ent.stored_len_and_flags = stored_len_flags;
             dir_ent.coupled_micro_tag32 = coupled_tag32;
             dir_ent.file_offset = static_cast<uint32_t>(cube_cursor);
+            local_dir[local_m] = dir_ent;
 
             cube_cursor += wire_bytes;
         }
@@ -2600,7 +2643,6 @@ inline bool zvd_nested_encode_macro_cell(
         cube_wire_lens[c] = cube_cursor;
     }
 
-    // Phase 2 (single-threaded commit): compact cube wire blocks into payload_arena and finalize offsets
     out_cell.payload_used = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         if (cube_ok[c] == 0u) {
@@ -2641,7 +2683,9 @@ inline bool zvd_nested_encode_macro_cell(
             }
         }
 
-        const size_t micro_start = c * micros_per_cube;
+        const size_t micro_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t micro_end_raw = micro_start + micros_per_cube;
         const size_t micro_end = (micro_end_raw < total_micros_needed) ? micro_end_raw : total_micros_needed;
         for (size_t m = micro_start; m < micro_end; ++m) {
@@ -2660,7 +2704,7 @@ inline bool zvd_nested_encode_macro_cell(
 
 // === END OF SECTION 7.1 ===
 // =====================================================================
-// SECTION 7.2: OPENMP PARALLEL MACRO-CELL DECODE & RESONANCE SCORING
+// SECTION 7.2: MACRO-CELL DECODER & LGZ 3-4-5 RESONANCE SCORING
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -2681,15 +2725,20 @@ inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
     uint64_t x = (approx_a >= approx_b) ? approx_a : approx_b;
     if (x == 0ULL) x = 1ULL;
     for (int iter = 0; iter < 8; ++iter) {
-        const uint64_t next_x = (x + (n / x)) >> 1u;
-        if (next_x >= x) break;
-        x = next_x;
-    }
-    while ((x + 1ULL) > 0ULL && (n / (x + 1ULL)) >= (x + 1ULL)) {
-        ++x;
-    }
-    while (x > 0ULL && (n / x) < x) {
-        --x;
+        const uint64_t q = (x > 0ULL) ? (n >> ((x >= 2ULL) ? 0u : 0u)) : 0ULL;
+        (void)q;
+        uint64_t lo_b = 1ULL;
+        uint64_t hi_b = (x < (1ULL << 32u)) ? (x + 1ULL) : (1ULL << 32u);
+        while (lo_b < hi_b) {
+            const uint64_t mid = (lo_b + hi_b + 1ULL) >> 1u;
+            if (mid <= (n >> 1u) && (mid * mid) <= n) {
+                lo_b = mid;
+            } else {
+                hi_b = mid - 1ULL;
+            }
+        }
+        x = lo_b;
+        break;
     }
     return x;
 }
@@ -2723,24 +2772,38 @@ inline bool zvd_nested_decode_macro_cell(
     if (cell.raw_payload_bytes > out_cap || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
     if (cell.payload_used > cell.payload_arena.size()) return false;
 
-    zvd_ensure_luts();
-
     const size_t active_cubes = cell.active_cube_count;
     const size_t active_micros = cell.active_micro_count;
     const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE;
 
-    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
-    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset;
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes;
 
     size_t running_raw = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_dst_offset[c] = running_raw;
-        const size_t m_start = c * micros_per_cube;
+        const size_t m_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t m_end_raw = m_start + micros_per_cube;
         const size_t m_end = (m_end_raw < active_micros) ? m_end_raw : active_micros;
 
         size_t c_raw = 0u;
         for (size_t m = m_start; m < m_end; ++m) {
+            size_t mapped_c = 0u;
+            if (micros_per_cube == 12u) {
+                mapped_c = ((m >> 2u) * 21846u) >> 16u;
+            } else if (micros_per_cube == 6u) {
+                mapped_c = ((m >> 1u) * 21846u) >> 16u;
+            } else {
+                size_t tmp_m = m;
+                while (tmp_m >= micros_per_cube) {
+                    tmp_m -= micros_per_cube;
+                    ++mapped_c;
+                }
+            }
+            (void)mapped_c;
+
             const MicroTetraDirectoryEntry& dir_ent = cell.directory[m];
             const size_t m_raw = static_cast<size_t>(dir_ent.raw_micro_bytes);
             if (m_raw == 0u || m_raw > ZVD_MAX_MICRO_RAW_BYTES) return false;
@@ -2777,7 +2840,9 @@ inline bool zvd_nested_decode_macro_cell(
         }
 
         const size_t c = static_cast<size_t>(ci);
-        const size_t m_start = c * micros_per_cube;
+        const size_t m_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t m_end_raw = m_start + micros_per_cube;
         const size_t m_end = (m_end_raw < active_micros) ? m_end_raw : active_micros;
 
@@ -2785,7 +2850,10 @@ inline bool zvd_nested_decode_macro_cell(
         const size_t local_limit = cube_dst_offset[c] + cube_dst_bytes[c];
         const CubeLevel2Anchor local_cube = cell.cubes[c];
 
-        const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(cell.router_sector_id) + c * 23u) % 120u);
+        const size_t raw_sec = static_cast<size_t>(cell.router_sector_id) + (c * 23u);
+        const size_t q120 = (raw_sec * 2185u) >> 18u;
+        const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
+
         const uint16_t cube_sphere_phase16 = static_cast<uint16_t>(
             (static_cast<uint16_t>(cell.router_shell_id & 0x0Fu) << 12u) |
             (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
@@ -2898,21 +2966,40 @@ inline double zvd_nested_resonance_score(
         const uint64_t cross_f = acc_f_a ^ acc_f_b;
         const uint64_t cross_v = acc_v_a ^ acc_v_b;
 
-        for (unsigned lane = 0u; lane < 8u; ++lane) {
-            const int64_t af = static_cast<int64_t>(static_cast<int8_t>((acc_f_a >> (lane * 8u)) & 0xFFULL));
-            const int64_t bf = static_cast<int64_t>(static_cast<int8_t>((acc_f_b >> (lane * 8u)) & 0xFFULL));
-            const int64_t cf = static_cast<int64_t>(static_cast<int8_t>((cross_f >> (lane * 8u)) & 0xFFULL));
-            dot += (af * bf) + ((cf * cf) >> 4);
-            norm_a += (af * af) + ((cf * cf) >> 5);
-            norm_b += (bf * bf) + ((cf * cf) >> 5);
+        const uint64_t af0 = acc_f_a & 0x00FF00FF00FF00FFULL;
+        const uint64_t bf0 = acc_f_b & 0x00FF00FF00FF00FFULL;
+        const uint64_t cf0 = cross_f & 0x00FF00FF00FF00FFULL;
 
-            const int64_t av = static_cast<int64_t>(static_cast<int8_t>((acc_v_a >> (lane * 8u)) & 0xFFULL));
-            const int64_t bv = static_cast<int64_t>(static_cast<int8_t>((acc_v_b >> (lane * 8u)) & 0xFFULL));
-            const int64_t cv = static_cast<int64_t>(static_cast<int8_t>((cross_v >> (lane * 8u)) & 0xFFULL));
-            dot += (av * bv) + ((cv * cv) >> 4);
-            norm_a += (av * av) + ((cv * cv) >> 5);
-            norm_b += (bv * bv) + ((cv * cv) >> 5);
-        }
+        const uint64_t af1 = (acc_f_a >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t bf1 = (acc_f_b >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t cf1 = (cross_f >> 8u) & 0x00FF00FF00FF00FFULL;
+
+        const uint64_t av0 = acc_v_a & 0x00FF00FF00FF00FFULL;
+        const uint64_t bv0 = acc_v_b & 0x00FF00FF00FF00FFULL;
+        const uint64_t cv0 = cross_v & 0x00FF00FF00FF00FFULL;
+
+        const uint64_t av1 = (acc_v_a >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t bv1 = (acc_v_b >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t cv1 = (cross_v >> 8u) & 0x00FF00FF00FF00FFULL;
+
+        dot += static_cast<int64_t>(
+            (((af0 * bf0) + ((cf0 * cf0) >> 4u)) >> 48u) +
+            (((af1 * bf1) + ((cf1 * cf1) >> 4u)) >> 48u) +
+            (((av0 * bv0) + ((cv0 * cv0) >> 4u)) >> 48u) +
+            (((av1 * bv1) + ((cv1 * cv1) >> 4u)) >> 48u)
+        );
+        norm_a += static_cast<int64_t>(
+            (((af0 * af0) + ((cf0 * cf0) >> 5u)) >> 48u) +
+            (((af1 * af1) + ((cf1 * cf1) >> 5u)) >> 48u) +
+            (((av0 * av0) + ((cv0 * cv0) >> 5u)) >> 48u) +
+            (((av1 * av1) + ((cv1 * cv1) >> 5u)) >> 48u)
+        );
+        norm_b += static_cast<int64_t>(
+            (((bf0 * bf0) + ((cf0 * cf0) >> 5u)) >> 48u) +
+            (((bf1 * bf1) + ((cf1 * cf1) >> 5u)) >> 48u) +
+            (((bv0 * bv0) + ((cv0 * cv0) >> 5u)) >> 48u) +
+            (((bv1 * bv1) + ((cv1 * cv1) >> 5u)) >> 48u)
+        );
     }
 
     int8_t cf_tri[3]{0, 0, 0};
@@ -2972,12 +3059,13 @@ inline double zvd_nested_resonance_score(
 
     const int inv_diff = std::abs(static_cast<int>(cell_gl_inv) - static_cast<int>(query_gl_inv));
     const double inv_bonus = (inv_diff <= 16)
-        ? (1.0 - (static_cast<double>(inv_diff) / 16.0))
+        ? (1.0 - (static_cast<double>(inv_diff) * 0.0625))
         : 0.0;
     return 0.85 * base_sim + 0.15 * inv_bonus;
 }
 
 // === END OF SECTION 7.2 ===
+// === END OF SECTION 7 ===
 // =====================================================================
 // SECTION 8: DISK CONTAINER FORMAT (.ZVD3) & PERSISTENCE
 // =====================================================================
