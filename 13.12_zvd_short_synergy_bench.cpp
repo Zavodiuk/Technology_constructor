@@ -831,12 +831,43 @@ inline bool render_live_cuneiform_vault(std::ostream &os) {
 
 // === END OF SECTION 3 ===
 /* ---------------------------------------------------------------------
- * SECTION 4: STAGE TABLE, 3-IN-1 SYNERGY, SUMMARY & BENCHMARK ENTRYPOINT
+ * SECTION 4.1: OUT-OF-CACHE 3-IN-1 SYNERGY (1T / 4T) & E2E PIPELINE
  * --------------------------------------------------------------------- */
 
 #include <array>
 
 namespace zvd::bench_short {
+
+struct SynergyComparison {
+    double index_build_ms{0.0};
+    double base_1t_ms{0.0};
+    double base_1t_phys_mbps{0.0};
+    double base_1t_eff_mbps{0.0};
+    double base_1t_gops{0.0};
+    double base_4t_ms{0.0};
+    double base_4t_phys_mbps{0.0};
+    double base_4t_eff_mbps{0.0};
+    double base_4t_gops{0.0};
+    double syn_1t_ms{0.0};
+    double syn_1t_phys_mbps{0.0};
+    double syn_1t_eff_mbps{0.0};
+    double syn_1t_gops{0.0};
+    double syn_4t_ms{0.0};
+    double syn_4t_phys_mbps{0.0};
+    double syn_4t_eff_mbps{0.0};
+    double syn_4t_gops{0.0};
+    double speedup_1t_x{1.0};
+    double speedup_4t_x{1.0};
+    uint64_t matched_records{0u};
+    bool exact_match{false};
+};
+
+struct E2EPipelineMetric {
+    double total_ms{0.0};
+    double throughput_mbps{0.0};
+    double compression_ratio{1.0};
+    bool bit_perfect{false};
+};
 
 namespace detail {
 
@@ -882,15 +913,26 @@ inline void zvd_pack96_weights(const int8_t *w96, uint8_t *out32) noexcept {
     }
 }
 
+inline uint64_t zvd_pack_u64_pent5(uint64_t r0) noexcept {
+    uint64_t word = 0u;
+    for (std::size_t b = 0u; b < 8u; ++b) {
+        const uint64_t p = ((r0 >> (b * 7u)) % 5u);
+        const int64_t signed_p = static_cast<int64_t>(p) - 2;
+        const uint64_t byte_u64 = static_cast<uint64_t>(static_cast<uint8_t>(static_cast<int8_t>(signed_p)));
+        word |= (byte_u64 << (b * 8u));
+    }
+    return word;
+}
+
 } // namespace detail
 
 inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     SynergyComparison cmp{};
-    constexpr std::size_t kRecords = 16384u;
-    constexpr std::size_t kDims = 96u;
+    constexpr std::size_t kRecords = 1310720u; /* 1,310,720 records */
+    constexpr std::size_t kDims = 96u;        /* 120 MiB dense_w, 40 MiB packed buckets */
     constexpr std::size_t kPackedBytes = 32u;
     constexpr std::size_t kSectors = 120u;
-    constexpr std::size_t kQueries = 512u;
+    constexpr std::size_t kQueries = 128u;
     constexpr int32_t kScoreThreshold = 220;
 
     std::vector<int8_t> dense_w(kRecords * kDims, 0);
@@ -916,12 +958,15 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         return rng;
     };
 
+    /* Fast 8-byte block initialization for 120 MiB dense_w */
+    constexpr std::size_t kTotalDenseBytes = kRecords * kDims;
+    constexpr std::size_t kU64Words = kTotalDenseBytes / 8u;
+    uint64_t *w_u64 = reinterpret_cast<uint64_t *>(dense_w.data());
+    for (std::size_t u = 0u; u < kU64Words; ++u) {
+        w_u64[u] = detail::zvd_pack_u64_pent5(next_u64());
+    }
+
     for (std::size_t r = 0u; r < kRecords; ++r) {
-        int8_t *w_ptr = dense_w.data() + (r * kDims);
-        for (std::size_t d = 0u; d < kDims; ++d) {
-            const int32_t pent = static_cast<int32_t>(next_u64() % 5u) - 2;
-            w_ptr[d] = static_cast<int8_t>(pent);
-        }
         const uint64_t tag = next_u64() ^
             ((src_pool != nullptr && src_len > 0u)
                  ? detail::zvd_fnv1a_scan(src_pool + ((r * 64u) % src_len),
@@ -952,6 +997,7 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         };
     }
 
+    /* Build C120 sector buckets + 3-in-1 packed 32-byte entries */
     const auto t_idx0 = std::chrono::steady_clock::now();
     std::array<std::vector<uint8_t>, kSectors> buckets;
     std::array<std::size_t, kSectors> bucket_counts{};
@@ -971,38 +1017,57 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
     const auto t_idx1 = std::chrono::steady_clock::now();
     cmp.index_build_ms = detail::zvd_elapsed_sec(t_idx0, t_idx1) * 1000.0;
 
-    uint64_t base_hits = 0u;
-    uint64_t base_checksum = 0u;
-    const auto t_base0 = std::chrono::steady_clock::now();
+    const double logical_bytes_total = static_cast<double>(kQueries) *
+                                       static_cast<double>(kRecords) *
+                                       static_cast<double>(kDims);
+
+    /* Mode A (1T): Indexed INT8 Baseline */
+    uint64_t base_1t_hits = 0u;
+    uint64_t base_1t_checksum = 0u;
+    uint64_t base_1t_scanned_recs = 0u;
+    const auto t_b1_0 = std::chrono::steady_clock::now();
     for (std::size_t q = 0u; q < kQueries; ++q) {
         const int8_t *qv = q_vecs.data() + (q * kDims);
         const auto &qs = q_secs[q];
         uint64_t local_hits = 0u;
         uint64_t local_sum = 0u;
+        uint64_t local_scanned = 0u;
         for (std::size_t r = 0u; r < kRecords; ++r) {
+            const uint8_t rs = rec_sec[r];
+            if (rs != qs[0] && rs != qs[1] && rs != qs[2] && rs != qs[3]) {
+                continue;
+            }
+            ++local_scanned;
             const int8_t *wv = dense_w.data() + (r * kDims);
             int32_t dot = 0;
             for (std::size_t d = 0u; d < kDims; ++d) {
                 dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
             }
-            const uint8_t rs = rec_sec[r];
-            const bool in_sec = (rs == qs[0] || rs == qs[1] || rs == qs[2] || rs == qs[3]);
-            if (in_sec && dot >= kScoreThreshold) {
+            if (dot >= kScoreThreshold) {
                 ++local_hits;
                 local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
             }
         }
-        base_hits += local_hits;
-        base_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
+        base_1t_scanned_recs += local_scanned;
+        base_1t_hits += local_hits;
+        base_1t_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
     }
-    const auto t_base1 = std::chrono::steady_clock::now();
-    const double base_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_base0, t_base1));
+    const auto t_b1_1 = std::chrono::steady_clock::now();
+    const double base_1t_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_b1_0, t_b1_1));
+    cmp.base_1t_ms = base_1t_sec * 1000.0;
+    const double base_1t_phys_bytes = static_cast<double>(base_1t_scanned_recs) * static_cast<double>(kDims);
+    cmp.base_1t_phys_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(base_1t_phys_bytes), base_1t_sec);
+    cmp.base_1t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), base_1t_sec);
+    cmp.base_1t_gops = detail::zvd_calc_gops(base_1t_phys_bytes * 2.0, base_1t_sec);
 
-    uint64_t syn_hits = 0u;
-    uint64_t syn_checksum = 0u;
-    const auto t_syn0 = std::chrono::steady_clock::now();
+    /* Mode A (4T): Indexed INT8 Baseline */
+    uint64_t base_4t_hits = 0u;
+    uint64_t base_4t_checksum = 0u;
+    uint64_t base_4t_scanned_recs = 0u;
+    const auto t_b4_0 = std::chrono::steady_clock::now();
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(4) reduction(+:syn_hits) reduction(^:syn_checksum) schedule(static)
+#pragma omp parallel for num_threads(4) \
+    reduction(+:base_4t_hits, base_4t_scanned_recs) reduction(^:base_4t_checksum) schedule(static)
 #endif
     for (std::ptrdiff_t qi = 0; qi < static_cast<std::ptrdiff_t>(kQueries); ++qi) {
         const std::size_t q = static_cast<std::size_t>(qi);
@@ -1010,10 +1075,51 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
         const auto &qs = q_secs[q];
         uint64_t local_hits = 0u;
         uint64_t local_sum = 0u;
+        uint64_t local_scanned = 0u;
+        for (std::size_t r = 0u; r < kRecords; ++r) {
+            const uint8_t rs = rec_sec[r];
+            if (rs != qs[0] && rs != qs[1] && rs != qs[2] && rs != qs[3]) {
+                continue;
+            }
+            ++local_scanned;
+            const int8_t *wv = dense_w.data() + (r * kDims);
+            int32_t dot = 0;
+            for (std::size_t d = 0u; d < kDims; ++d) {
+                dot += static_cast<int32_t>(wv[d]) * static_cast<int32_t>(qv[d]);
+            }
+            if (dot >= kScoreThreshold) {
+                ++local_hits;
+                local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+            }
+        }
+        base_4t_scanned_recs += local_scanned;
+        base_4t_hits += local_hits;
+        base_4t_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
+    }
+    const auto t_b4_1 = std::chrono::steady_clock::now();
+    const double base_4t_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_b4_0, t_b4_1));
+    cmp.base_4t_ms = base_4t_sec * 1000.0;
+    const double base_4t_phys_bytes = static_cast<double>(base_4t_scanned_recs) * static_cast<double>(kDims);
+    cmp.base_4t_phys_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(base_4t_phys_bytes), base_4t_sec);
+    cmp.base_4t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), base_4t_sec);
+    cmp.base_4t_gops = detail::zvd_calc_gops(base_4t_phys_bytes * 2.0, base_4t_sec);
+
+    /* Mode B (1T): ZVD Synergy (3-in-1 Zero-LUT + C120) */
+    uint64_t syn_1t_hits = 0u;
+    uint64_t syn_1t_checksum = 0u;
+    uint64_t syn_1t_scanned_recs = 0u;
+    const auto t_s1_0 = std::chrono::steady_clock::now();
+    for (std::size_t q = 0u; q < kQueries; ++q) {
+        const int8_t *qv = q_vecs.data() + (q * kDims);
+        const auto &qs = q_secs[q];
+        uint64_t local_hits = 0u;
+        uint64_t local_sum = 0u;
+        uint64_t local_scanned = 0u;
         for (std::size_t k = 0u; k < 4u; ++k) {
             const std::size_t s = qs[k];
             const std::size_t cnt = bucket_counts[s];
             const uint8_t *b_ptr = buckets[s].data();
+            local_scanned += static_cast<uint64_t>(cnt);
             for (std::size_t i = 0u; i < cnt; ++i) {
                 const int32_t dot = detail::zvd_cpu_dot96_zerolut(b_ptr + (i * kPackedBytes), qv);
                 if (dot >= kScoreThreshold) {
@@ -1022,28 +1128,136 @@ inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, v
                 }
             }
         }
-        syn_hits += local_hits;
-        syn_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
+        syn_1t_scanned_recs += local_scanned;
+        syn_1t_hits += local_hits;
+        syn_1t_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
     }
-    const auto t_syn1 = std::chrono::steady_clock::now();
-    const double syn_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_syn0, t_syn1));
+    const auto t_s1_1 = std::chrono::steady_clock::now();
+    const double syn_1t_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_s1_0, t_s1_1));
+    cmp.syn_1t_ms = syn_1t_sec * 1000.0;
+    const double syn_1t_phys_bytes = static_cast<double>(syn_1t_scanned_recs) * static_cast<double>(kPackedBytes);
+    cmp.syn_1t_phys_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(syn_1t_phys_bytes), syn_1t_sec);
+    cmp.syn_1t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), syn_1t_sec);
+    cmp.syn_1t_gops = detail::zvd_calc_gops(static_cast<double>(syn_1t_scanned_recs) * static_cast<double>(kDims) * 2.0, syn_1t_sec);
 
-    sink = sink ^ base_checksum ^ syn_checksum ^ base_hits ^ syn_hits;
+    /* Mode B (4T): ZVD Synergy (3-in-1 Zero-LUT + C120 + OpenMP) */
+    uint64_t syn_4t_hits = 0u;
+    uint64_t syn_4t_checksum = 0u;
+    uint64_t syn_4t_scanned_recs = 0u;
+    const auto t_s4_0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp parallel for num_threads(4) \
+    reduction(+:syn_4t_hits, syn_4t_scanned_recs) reduction(^:syn_4t_checksum) schedule(static)
+#endif
+    for (std::ptrdiff_t qi = 0; qi < static_cast<std::ptrdiff_t>(kQueries); ++qi) {
+        const std::size_t q = static_cast<std::size_t>(qi);
+        const int8_t *qv = q_vecs.data() + (q * kDims);
+        const auto &qs = q_secs[q];
+        uint64_t local_hits = 0u;
+        uint64_t local_sum = 0u;
+        uint64_t local_scanned = 0u;
+        for (std::size_t k = 0u; k < 4u; ++k) {
+            const std::size_t s = qs[k];
+            const std::size_t cnt = bucket_counts[s];
+            const uint8_t *b_ptr = buckets[s].data();
+            local_scanned += static_cast<uint64_t>(cnt);
+            for (std::size_t i = 0u; i < cnt; ++i) {
+                const int32_t dot = detail::zvd_cpu_dot96_zerolut(b_ptr + (i * kPackedBytes), qv);
+                if (dot >= kScoreThreshold) {
+                    ++local_hits;
+                    local_sum += static_cast<uint64_t>(static_cast<int64_t>(dot) + 0x100000000LL);
+                }
+            }
+        }
+        syn_4t_scanned_recs += local_scanned;
+        syn_4t_hits += local_hits;
+        syn_4t_checksum ^= (local_sum + (q * 0x9E3779B97F4A7C15ULL));
+    }
+    const auto t_s4_1 = std::chrono::steady_clock::now();
+    const double syn_4t_sec = std::max(1e-9, detail::zvd_elapsed_sec(t_s4_0, t_s4_1));
+    cmp.syn_4t_ms = syn_4t_sec * 1000.0;
+    const double syn_4t_phys_bytes = static_cast<double>(syn_4t_scanned_recs) * static_cast<double>(kPackedBytes);
+    cmp.syn_4t_phys_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(syn_4t_phys_bytes), syn_4t_sec);
+    cmp.syn_4t_eff_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(logical_bytes_total), syn_4t_sec);
+    cmp.syn_4t_gops = detail::zvd_calc_gops(static_cast<double>(syn_4t_scanned_recs) * static_cast<double>(kDims) * 2.0, syn_4t_sec);
 
-    const double dense_bytes_total = static_cast<double>(kQueries) *
-                                     static_cast<double>(kRecords) *
-                                     static_cast<double>(kDims);
-    const double total_ops = dense_bytes_total * 2.0;
+    sink = sink ^ base_1t_checksum ^ base_4t_checksum ^ syn_1t_checksum ^ syn_4t_checksum ^
+           base_1t_hits ^ base_4t_hits ^ syn_1t_hits ^ syn_4t_hits;
 
-    cmp.baseline_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(dense_bytes_total), base_sec);
-    cmp.baseline_gops = detail::zvd_calc_gops(total_ops, base_sec);
-    cmp.synergy_mbps = detail::zvd_calc_mbps(static_cast<std::size_t>(dense_bytes_total), syn_sec);
-    cmp.synergy_gops = detail::zvd_calc_gops(total_ops, syn_sec);
-    cmp.speedup_x = base_sec / syn_sec;
-    cmp.matched_records = syn_hits;
-    cmp.exact_match = (base_hits == syn_hits) && (base_checksum == syn_checksum) && (base_hits > 0u);
+    cmp.speedup_1t_x = cmp.base_1t_ms / std::max(1e-9, cmp.syn_1t_ms);
+    cmp.speedup_4t_x = cmp.base_4t_ms / std::max(1e-9, cmp.syn_4t_ms);
+    cmp.matched_records = syn_4t_hits;
+    cmp.exact_match = (base_1t_hits > 0u) &&
+                      (base_1t_hits == base_4t_hits) &&
+                      (base_1t_hits == syn_1t_hits) &&
+                      (base_1t_hits == syn_4t_hits) &&
+                      (base_1t_checksum == base_4t_checksum) &&
+                      (base_1t_checksum == syn_1t_checksum) &&
+                      (base_1t_checksum == syn_4t_checksum);
     return cmp;
 }
+
+inline E2EPipelineMetric bench_e2e_pipeline(const RealisticBuffers &bufs, volatile uint64_t &sink) {
+    E2EPipelineMetric metric{};
+    constexpr std::size_t kE2eBytes = 1048576u; /* 1 MiB */
+    std::vector<uint8_t> in_buf(kE2eBytes, 0u);
+    if (!bufs.json_buf.empty()) {
+        for (std::size_t i = 0u; i < kE2eBytes; ++i) {
+            in_buf[i] = bufs.json_buf[i % bufs.json_buf.size()];
+        }
+    } else if (!bufs.text_buf.empty()) {
+        for (std::size_t i = 0u; i < kE2eBytes; ++i) {
+            in_buf[i] = bufs.text_buf[i % bufs.text_buf.size()];
+        }
+    }
+
+#if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_SPHERICAL_ROUTER || !ZVD_HAS_NESTED_STORAGE_CODEC
+    (void)sink;
+    return metric;
+#else
+    const char *key = "ZVD-E2E-PIPELINE-KEY";
+    ZVD_BiCore120D core{};
+    zvd_bicore_init_from_key(&core, 0, key);
+    auto ws = std::make_unique<MacroCellWorkspace>();
+    std::vector<uint8_t> dec_buf(kE2eBytes, 0u);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ZVD_DatacenterPacket pkt{};
+    std::memset(&pkt, 0, sizeof(pkt));
+    const bool ingest_ok = zvd_node_ingest_monolith_only(in_buf.data(), kE2eBytes, &core, &pkt);
+    const uint64_t h = zvd_fast_hash64(in_buf.data(), kE2eBytes);
+    const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, h);
+    const bool enc_ok = ingest_ok &&
+                        zvd_nested_encode_macro_cell(in_buf.data(), kE2eBytes,
+                                                       key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws);
+    std::size_t dec_sz = 0u;
+    bool bp = false;
+    const bool dec_ok = enc_ok &&
+                        zvd_nested_decode_macro_cell(*ws, key,
+                                                       dec_buf.data(), dec_buf.size(), &dec_sz, &bp);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    const double sec = std::max(1e-9, detail::zvd_elapsed_sec(t0, t1));
+    metric.total_ms = sec * 1000.0;
+    metric.throughput_mbps = detail::zvd_calc_mbps(kE2eBytes, sec);
+
+    const std::size_t packed_sz = sizeof(MacroCellDiskHeader) +
+                                  (ws->active_cube_count * sizeof(CubeLevel2Anchor)) +
+                                  (ws->active_micro_count * sizeof(MicroTetraDirectoryEntry)) +
+                                  ws->payload_used;
+    metric.compression_ratio = static_cast<double>(kE2eBytes) /
+                               static_cast<double>(std::max<std::size_t>(1u, packed_sz));
+    metric.bit_perfect = dec_ok && bp && (dec_sz == kE2eBytes) &&
+                         (std::memcmp(dec_buf.data(), in_buf.data(), kE2eBytes) == 0);
+
+    sink = sink ^ static_cast<uint64_t>(coord.sector_id) ^ static_cast<uint64_t>(dec_sz) ^
+           (metric.bit_perfect ? 1ULL : 0ULL);
+    return metric;
+#endif
+}
+/* ---------------------------------------------------------------------
+ * SECTION 4.2: STAGE TABLE, SYNERGY + E2E SUMMARY & BENCHMARK ENTRYPOINT
+ * --------------------------------------------------------------------- */
 
 inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::ostream &os) {
     const HostDeviceInfo host = zvd_detect_host_device();
@@ -1057,8 +1271,12 @@ inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::o
        << "| Stage / Module                   |  1T MB/s | 1T GOPS |  4T MB/s | 4T GOPS | Pack Ratio | Shannon/Hit % |\n"
        << "+----------------------------------+----------+---------+----------+---------+------------+---------------+\n";
 
-    double peak_1t_mbps = 0.0, peak_1t_gops = 0.0, peak_4t_mbps = 0.0, peak_4t_gops = 0.0;
-    double max_ratio = 0.0, max_shannon = 0.0;
+    double peak_1t_mbps = 0.0;
+    double peak_1t_gops = 0.0;
+    double peak_4t_mbps = 0.0;
+    double peak_4t_gops = 0.0;
+    double max_ratio = 0.0;
+    double max_shannon = 0.0;
 
     os << std::fixed;
     for (const auto &s : stages) {
@@ -1089,24 +1307,37 @@ inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::o
        << "+----------------------------------+----------+---------+----------+---------+------------+---------------+\n";
 }
 
-inline void zvd_print_synergy_summary(const SynergyComparison &cmp, std::ostream &os) {
-    const double base_ms = (cmp.baseline_mbps > 1e-12)
-        ? ((static_cast<double>(512u) * 16384.0 * 96.0) / (cmp.baseline_mbps * 1e6)) * 1000.0
-        : 0.0;
-    const double syn_ms = (cmp.synergy_mbps > 1e-12)
-        ? ((static_cast<double>(512u) * 16384.0 * 96.0) / (cmp.synergy_mbps * 1e6)) * 1000.0
-        : 0.0;
-
+inline void zvd_print_synergy_summary(const SynergyComparison &cmp,
+                                      const E2EPipelineMetric &e2e,
+                                      std::ostream &os) {
     os << std::fixed
-       << "\n--- User-File Synergy Comparison (3-in-1 Zero-LUT + C120 + 4T OpenMP) ---\n"
-       << "  Index Build (3-in-1 + C120) : " << std::setprecision(3) << cmp.index_build_ms << " ms (3.00x L1 pack)\n"
-       << "  Baseline (Dense INT8 1T)    : " << std::setprecision(2) << base_ms << " ms | "
-       << cmp.baseline_mbps << " MB/s | " << std::setprecision(3) << cmp.baseline_gops << " GOPS\n"
-       << "  With ZVD-120D Synergy (4T)  : " << std::setprecision(2) << syn_ms << " ms | "
-       << cmp.synergy_mbps << " MB/s | " << std::setprecision(3) << cmp.synergy_gops << " GOPS\n"
-       << "  Acceleration Multiplier     : " << std::setprecision(2) << cmp.speedup_x << "x\n"
+       << "\n--- Out-of-Cache Synergy Comparison (120 MiB Dense / 40 MiB Packed, 1T & 4T OpenMP) ---\n"
+       << "  Index Build (3-in-1 + C120) : " << std::setprecision(3) << cmp.index_build_ms << " ms\n"
+       << "  Indexed INT8 (1T)           : " << std::setprecision(2) << cmp.base_1t_ms << " ms"
+       << " | Phys=" << cmp.base_1t_phys_mbps << " MB/s"
+       << " | Eff=" << cmp.base_1t_eff_mbps << " MB/s"
+       << " | " << std::setprecision(3) << cmp.base_1t_gops << " GOPS\n"
+       << "  Indexed INT8 (4T)           : " << std::setprecision(2) << cmp.base_4t_ms << " ms"
+       << " | Phys=" << cmp.base_4t_phys_mbps << " MB/s"
+       << " | Eff=" << cmp.base_4t_eff_mbps << " MB/s"
+       << " | " << std::setprecision(3) << cmp.base_4t_gops << " GOPS\n"
+       << "  ZVD 3-in-1 Base-5 (1T)      : " << std::setprecision(2) << cmp.syn_1t_ms << " ms"
+       << " | Phys=" << cmp.syn_1t_phys_mbps << " MB/s"
+       << " | Eff=" << cmp.syn_1t_eff_mbps << " MB/s"
+       << " | " << std::setprecision(3) << cmp.syn_1t_gops << " GOPS"
+       << " | Speedup=" << std::setprecision(2) << cmp.speedup_1t_x << "x\n"
+       << "  ZVD 3-in-1 Base-5 (4T)      : " << std::setprecision(2) << cmp.syn_4t_ms << " ms"
+       << " | Phys=" << cmp.syn_4t_phys_mbps << " MB/s"
+       << " | Eff=" << cmp.syn_4t_eff_mbps << " MB/s"
+       << " | " << std::setprecision(3) << cmp.syn_4t_gops << " GOPS"
+       << " | Speedup=" << std::setprecision(2) << cmp.speedup_4t_x << "x\n"
        << "  Exact Match Audit           : " << (cmp.exact_match ? "YES" : "NO")
-       << " (hits=" << cmp.matched_records << ")\n";
+       << " (hits=" << cmp.matched_records << ")\n"
+       << "\n--- End-to-End 1 MiB Pipeline (Ingest -> C120 -> .zvd3 Enc/Dec) ---\n"
+       << "  Total Time / Throughput     : " << std::setprecision(3) << e2e.total_ms << " ms"
+       << " | " << std::setprecision(2) << e2e.throughput_mbps << " MB/s\n"
+       << "  Compression / Bit-Perfect   : " << std::setprecision(2) << e2e.compression_ratio << "x"
+       << " | BIT-PERFECT=" << (e2e.bit_perfect ? "YES" : "NO") << "\n";
 }
 
 inline int zvd_short_bench_main() {
@@ -1135,7 +1366,8 @@ inline int zvd_short_bench_main() {
     zvd_print_stage_table(stages, std::cout);
 
     const SynergyComparison cmp = bench_user_file_synergy(bufs, sink);
-    zvd_print_synergy_summary(cmp, std::cout);
+    const E2EPipelineMetric e2e = bench_e2e_pipeline(bufs, sink);
+    zvd_print_synergy_summary(cmp, e2e, std::cout);
 
     const bool cuneiform_ok = render_live_cuneiform_vault(std::cout);
 
@@ -1145,7 +1377,7 @@ inline int zvd_short_bench_main() {
     const bool modules_ok = false;
 #endif
 
-    const bool all_ok = modules_ok && cuneiform_ok && cmp.exact_match &&
+    const bool all_ok = modules_ok && cuneiform_ok && cmp.exact_match && e2e.bit_perfect &&
                         !zvd_is_shutdown_requested() && (sink != 0xDEADBEEFULL);
     std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=" << (all_ok ? 1 : 0) << "\n";
     return all_ok ? 0 : 1;
@@ -1160,4 +1392,3 @@ int main() {
 #endif
 
 // === END OF SECTION 4 / END OF FILE ===
-
