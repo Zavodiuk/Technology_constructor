@@ -743,7 +743,7 @@ static inline bool zvd_lz4_decompress_block_safe(
 
 /* === END OF SUBSECTION 2A === */
 /* =====================================================================
- * SUBSECTION 2B: LUKASIEWICZ GEODESICS, 120D SYNTHESIS & DUAL TETRACUBE
+ * SUBSECTION 2B1 (1/3): LUKASIEWICZ GEODESICS, MONOLITH & DIRECTIVE LOCK
  * ===================================================================== */
 
 #define ZVD_FACT_3        6
@@ -882,6 +882,11 @@ int zvd_pythagorean_directive_lock(int val) {
     return sign * locked_abs;
 }
 
+/* === END OF SUBSECTION 2B1 === */
+/* =====================================================================
+ * SUBSECTION 2B2 (2/3): STRIDE COLLAPSE & VECTORIZED 120D SYNTHESIS
+ * ===================================================================== */
+
 void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float * restrict out_120) {
     if (!out_120) return;
     if (!data || len == 0U) {
@@ -968,6 +973,11 @@ float zvd_enterprise_synthesis_120d(
     if (!collapsed_120 || !core || !out_vec_120) return 0.0f;
     zvd_ensure_luts();
 
+    alignas(64) int16_t wave120[ZVD_DIM_120];
+    for (int h = 0; h < ZVD_DIM_120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     int ang_a = (int)zvd_mod360_u32(core->angle_deg_a);
     int ang_b = (int)zvd_mod360_u32(core->angle_deg_b);
 
@@ -979,30 +989,267 @@ float zvd_enterprise_synthesis_120d(
     int shift_a = (ang_a * 171) >> 12;
     int shift_b = (ang_b * 171) >> 10;
 
-    int64_t energy_q12 = 0LL;
-    int coherent_hits = 0;
+    alignas(64) int32_t ma_arr[ZVD_DIM_120];
+    alignas(64) int32_t mb_arr[ZVD_DIM_120];
+    alignas(64) int32_t triad_arr[ZVD_DIM_120];
+    alignas(64) int32_t phase_diff_arr[ZVD_DIM_120];
+
     int m_idx = 0;
     int triad_step = 3;
-
-    /* Zero-DIV, Zero-Modulo register pipeline across 120 dimensions */
-    for (int i = 0; i < ZVD_DIM_120; i++) {
+    for (int i = 0; i < ZVD_DIM_120; ++i) {
         int t_idx = (i + shift_a) & 15;
         int q_idx = (i + shift_b) & 15;
+        ma_arr[i] = (int32_t)core->matrix_a[m_idx];
+        mb_arr[i] = (int32_t)core->matrix_b[m_idx];
+        triad_arr[i] = (int32_t)triad_step;
+        phase_diff_arr[i] = (int32_t)((t_idx - q_idx) << 7);
 
-        int32_t ma = (int32_t)core->matrix_a[m_idx];
-        int32_t mb = (int32_t)core->matrix_b[m_idx];
-        int32_t wave_q15 = (int32_t)zvd_icosa_wave_q15(i);
+        m_idx++;
+        if (m_idx == 25) m_idx = 0;
+        triad_step++;
+        if (triad_step == 6) triad_step = 3;
+    }
+
+    int64_t energy_q12 = 0LL;
+    int coherent_hits = 0;
+    int i = 0;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512 v_neg_one = _mm512_set1_ps(-1.0f);
+    const __m512 v_pos_one = _mm512_set1_ps(1.0f);
+    const __m512 v_scale4096 = _mm512_set1_ps(4096.0f);
+
+    const __m512i v_cos_a = _mm512_set1_epi32(cos_a_q12);
+    const __m512i v_sin_a = _mm512_set1_epi32(sin_a_q12);
+    const __m512i v_cos_b = _mm512_set1_epi32(cos_b_q12);
+    const __m512i v_sin_b = _mm512_set1_epi32(sin_b_q12);
+
+    const __m512i v_c120 = _mm512_set1_epi32(120);
+    const __m512i v_c8 = _mm512_set1_epi32(8);
+    const __m512i v_c24 = _mm512_set1_epi32(24);
+    const __m512i v_c6 = _mm512_set1_epi32(6);
+    const __m512i v_c2 = _mm512_set1_epi32(2);
+    const __m512i v_c150 = _mm512_set1_epi32(150);
+    const __m512i v_hit_thresh = _mm512_set1_epi32(2048);
+    const __m512i v_q_bias = _mm512_set1_epi32(1024);
+    const __m512i v_lo8 = _mm512_set1_epi8(-2);
+    const __m512i v_hi8 = _mm512_set1_epi8(2);
+
+    for (; i + 16 <= ZVD_DIM_120; i += 16) {
+        __m512 xf = _mm512_loadu_ps(collapsed_120 + i);
+        xf = _mm512_max_ps(xf, v_neg_one);
+        xf = _mm512_min_ps(xf, v_pos_one);
+        const __m512i raw_q12 = _mm512_cvtps_epi32(_mm512_mul_ps(xf, v_scale4096));
+
+        const __m256i w16 = _mm256_load_si256((const __m256i *)(const void *)(wave120 + i));
+        const __m512i wave_q15 = _mm512_cvtepi16_epi32(w16);
+
+        const __m512i x = _mm512_srai_epi32(raw_q12, 2);
+        const __m512i w = _mm512_srai_epi32(wave_q15, 5);
+
+        const __m512i d5 = _mm512_sub_epi32(_mm512_mullo_epi32(x, v_c120), _mm512_mullo_epi32(x, v_c8));
+        const __m512i d4 = _mm512_add_epi32(
+            _mm512_mullo_epi32(x, v_c24),
+            _mm512_srai_epi32(_mm512_mullo_epi32(x, d5), 10)
+        );
+        const __m512i d3 = _mm512_add_epi32(
+            _mm512_mullo_epi32(x, v_c6),
+            _mm512_srai_epi32(_mm512_mullo_epi32(x, d4), 10)
+        );
+        const __m512i d2 = _mm512_add_epi32(
+            _mm512_mullo_epi32(x, v_c2),
+            _mm512_srai_epi32(_mm512_mullo_epi32(x, d3), 10)
+        );
+        const __m512i poly = _mm512_srai_epi32(_mm512_mullo_epi32(x, d2), 10);
+
+        const __m512i triad_v = _mm512_load_si256((const __m512i *)(const void *)(triad_arr + i));
+        const __m512i bridge = _mm512_mullo_epi32(w, _mm512_add_epi32(v_c150, triad_v));
+        const __m512i sem_q10 = _mm512_add_epi32(_mm512_srai_epi32(poly, 4), _mm512_srai_epi32(bridge, 4));
+        const __m512i sem_sh2 = _mm512_srai_epi32(sem_q10, 2);
+
+        const __m512i ma_v = _mm512_load_si256((const __m512i *)(const void *)(ma_arr + i));
+        const __m512i mb_v = _mm512_load_si256((const __m512i *)(const void *)(mb_arr + i));
+        const __m512i pdiff_v = _mm512_load_si256((const __m512i *)(const void *)(phase_diff_arr + i));
+
+        const __m512i rot_a_q12 = _mm512_add_epi32(
+            _mm512_srai_epi32(
+                _mm512_sub_epi32(_mm512_mullo_epi32(raw_q12, v_cos_a), _mm512_mullo_epi32(wave_q15, v_sin_a)),
+                12
+            ),
+            _mm512_mullo_epi32(ma_v, sem_sh2)
+        );
+        const __m512i rot_b_q12 = _mm512_add_epi32(
+            _mm512_srai_epi32(
+                _mm512_add_epi32(_mm512_mullo_epi32(raw_q12, v_cos_b), _mm512_mullo_epi32(wave_q15, v_sin_b)),
+                12
+            ),
+            _mm512_mullo_epi32(mb_v, sem_sh2)
+        );
+
+        const __m512i comb_q12 = _mm512_srai_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(rot_a_q12, rot_b_q12), pdiff_v),
+            1
+        );
+
+        const __m512i abs_comb = _mm512_abs_epi32(comb_q12);
+        const __mmask16 hit_mask = _mm512_cmp_epi32_mask(abs_comb, v_hit_thresh, _MM_CMPINT_GE);
+        coherent_hits += (int)__builtin_popcount((unsigned int)hit_mask);
+
+        const __m512i even_sq = _mm512_mul_epi32(comb_q12, comb_q12);
+        const __m512i odd_comb = _mm512_srli_epi64(comb_q12, 32);
+        const __m512i odd_sq = _mm512_mul_epi32(odd_comb, odd_comb);
+        alignas(64) int64_t sq_even_arr[8];
+        alignas(64) int64_t sq_odd_arr[8];
+        _mm512_store_si512((__m512i *)(void *)sq_even_arr, even_sq);
+        _mm512_store_si512((__m512i *)(void *)sq_odd_arr, odd_sq);
+        for (int k = 0; k < 8; ++k) {
+            energy_q12 += sq_even_arr[k] + sq_odd_arr[k];
+        }
+
+        const __mmask16 non_neg = _mm512_cmp_epi32_mask(comb_q12, _mm512_setzero_epi32(), _MM_CMPINT_GE);
+        const __m512i biased = _mm512_mask_sub_epi32(
+            _mm512_add_epi32(comb_q12, v_q_bias),
+            ~non_neg,
+            comb_q12,
+            v_q_bias
+        );
+        const __m512i q_val = _mm512_srai_epi32(biased, 11);
+        __m128i packed8 = _mm512_cvtsepi32_epi8(q_val);
+        packed8 = _mm_min_epi8(_mm_max_epi8(packed8, _mm256_castsi256_si128(v_lo8)), _mm256_castsi256_si128(v_hi8));
+        _mm_storel_epi64((__m128i *)(void *)(out_vec_120 + i), packed8);
+    }
+#elif defined(__AVX2__)
+    const __m256 v_neg_one = _mm256_set1_ps(-1.0f);
+    const __m256 v_pos_one = _mm256_set1_ps(1.0f);
+    const __m256 v_scale4096 = _mm256_set1_ps(4096.0f);
+
+    const __m256i v_cos_a = _mm256_set1_epi32(cos_a_q12);
+    const __m256i v_sin_a = _mm256_set1_epi32(sin_a_q12);
+    const __m256i v_cos_b = _mm256_set1_epi32(cos_b_q12);
+    const __m256i v_sin_b = _mm256_set1_epi32(sin_b_q12);
+
+    const __m256i v_c120 = _mm256_set1_epi32(120);
+    const __m256i v_c8 = _mm256_set1_epi32(8);
+    const __m256i v_c24 = _mm256_set1_epi32(24);
+    const __m256i v_c6 = _mm256_set1_epi32(6);
+    const __m256i v_c2 = _mm256_set1_epi32(2);
+    const __m256i v_c150 = _mm256_set1_epi32(150);
+    const __m256i v_hit_thresh = _mm256_set1_epi32(2047);
+    const __m256i v_q_bias = _mm256_set1_epi32(1024);
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_lo8 = _mm256_set1_epi8(-2);
+    const __m256i v_hi8 = _mm256_set1_epi8(2);
+
+    for (; i + 8 <= ZVD_DIM_120; i += 8) {
+        __m256 xf = _mm256_loadu_ps(collapsed_120 + i);
+        xf = _mm256_max_ps(xf, v_neg_one);
+        xf = _mm256_min_ps(xf, v_pos_one);
+        const __m256i raw_q12 = _mm256_cvtps_epi32(_mm256_mul_ps(xf, v_scale4096));
+
+        const __m128i w8 = _mm_loadu_si128((const __m128i *)(const void *)(wave120 + i));
+        const __m256i wave_q15 = _mm256_cvtepi16_epi32(w8);
+
+        const __m256i x = _mm256_srai_epi32(raw_q12, 2);
+        const __m256i w = _mm256_srai_epi32(wave_q15, 5);
+
+        const __m256i d5 = _mm256_sub_epi32(_mm256_mullo_epi32(x, v_c120), _mm256_mullo_epi32(x, v_c8));
+        const __m256i d4 = _mm256_add_epi32(
+            _mm256_mullo_epi32(x, v_c24),
+            _mm256_srai_epi32(_mm256_mullo_epi32(x, d5), 10)
+        );
+        const __m256i d3 = _mm256_add_epi32(
+            _mm256_mullo_epi32(x, v_c6),
+            _mm256_srai_epi32(_mm256_mullo_epi32(x, d4), 10)
+        );
+        const __m256i d2 = _mm256_add_epi32(
+            _mm256_mullo_epi32(x, v_c2),
+            _mm256_srai_epi32(_mm256_mullo_epi32(x, d3), 10)
+        );
+        const __m256i poly = _mm256_srai_epi32(_mm256_mullo_epi32(x, d2), 10);
+
+        const __m256i triad_v = _mm256_load_si256((const __m256i *)(const void *)(triad_arr + i));
+        const __m256i bridge = _mm256_mullo_epi32(w, _mm256_add_epi32(v_c150, triad_v));
+        const __m256i sem_q10 = _mm256_add_epi32(_mm256_srai_epi32(poly, 4), _mm256_srai_epi32(bridge, 4));
+        const __m256i sem_sh2 = _mm256_srai_epi32(sem_q10, 2);
+
+        const __m256i ma_v = _mm256_load_si256((const __m256i *)(const void *)(ma_arr + i));
+        const __m256i mb_v = _mm256_load_si256((const __m256i *)(const void *)(mb_arr + i));
+        const __m256i pdiff_v = _mm256_load_si256((const __m256i *)(const void *)(phase_diff_arr + i));
+
+        const __m256i rot_a_q12 = _mm256_add_epi32(
+            _mm256_srai_epi32(
+                _mm256_sub_epi32(_mm256_mullo_epi32(raw_q12, v_cos_a), _mm256_mullo_epi32(wave_q15, v_sin_a)),
+                12
+            ),
+            _mm256_mullo_epi32(ma_v, sem_sh2)
+        );
+        const __m256i rot_b_q12 = _mm256_add_epi32(
+            _mm256_srai_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(raw_q12, v_cos_b), _mm256_mullo_epi32(wave_q15, v_sin_b)),
+                12
+            ),
+            _mm256_mullo_epi32(mb_v, sem_sh2)
+        );
+
+        const __m256i comb_q12 = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(rot_a_q12, rot_b_q12), pdiff_v),
+            1
+        );
+
+        const __m256i abs_comb = _mm256_abs_epi32(comb_q12);
+        const __m256i hit_gt = _mm256_cmpgt_epi32(abs_comb, v_hit_thresh);
+        const int hit_mask = _mm256_movemask_epi8(hit_gt);
+        coherent_hits += __builtin_popcount((unsigned int)hit_mask) >> 2;
+
+        const __m256i even_sq = _mm256_mul_epi32(comb_q12, comb_q12);
+        const __m256i odd_comb = _mm256_srli_epi64(comb_q12, 32);
+        const __m256i odd_sq = _mm256_mul_epi32(odd_comb, odd_comb);
+        alignas(64) int64_t sq_even_arr[4];
+        alignas(64) int64_t sq_odd_arr[4];
+        _mm256_store_si256((__m256i *)(void *)sq_even_arr, even_sq);
+        _mm256_store_si256((__m256i *)(void *)sq_odd_arr, odd_sq);
+        for (int k = 0; k < 4; ++k) {
+            energy_q12 += sq_even_arr[k] + sq_odd_arr[k];
+        }
+
+        const __m256i is_neg = _mm256_cmpgt_epi32(v_zero, comb_q12);
+        const __m256i add_b = _mm256_add_epi32(comb_q12, v_q_bias);
+        const __m256i sub_b = _mm256_sub_epi32(comb_q12, v_q_bias);
+        const __m256i biased = _mm256_blendv_epi8(add_b, sub_b, is_neg);
+        const __m256i q_val = _mm256_srai_epi32(biased, 11);
+
+        const __m256i p32_16 = _mm256_packs_epi32(q_val, q_val);
+        const __m256i p16_8 = _mm256_packs_epi16(p32_16, p32_16);
+        const __m256i clamped8 = _mm256_min_epi8(_mm256_max_epi8(p16_8, v_lo8), v_hi8);
+        const __m128i lane0 = _mm256_castsi256_si128(clamped8);
+        const uint32_t low32 = (uint32_t)_mm_cvtsi128_si32(lane0);
+        const uint32_t high32 = (uint32_t)_mm_extract_epi32(lane0, 1);
+        out_vec_120[i + 0] = (int8_t)((low32 >> 0) & 0xFFU);
+        out_vec_120[i + 1] = (int8_t)((low32 >> 8) & 0xFFU);
+        out_vec_120[i + 2] = (int8_t)((low32 >> 16) & 0xFFU);
+        out_vec_120[i + 3] = (int8_t)((low32 >> 24) & 0xFFU);
+        out_vec_120[i + 4] = (int8_t)((high32 >> 0) & 0xFFU);
+        out_vec_120[i + 5] = (int8_t)((high32 >> 8) & 0xFFU);
+        out_vec_120[i + 6] = (int8_t)((high32 >> 16) & 0xFFU);
+        out_vec_120[i + 7] = (int8_t)((high32 >> 24) & 0xFFU);
+    }
+#endif
+
+    for (; i < ZVD_DIM_120; ++i) {
+        int32_t ma = ma_arr[i];
+        int32_t mb = mb_arr[i];
+        int32_t wave_q15 = (int32_t)wave120[i];
 
         float xf = collapsed_120[i];
         if (xf > 1.0f) xf = 1.0f;
         if (xf < -1.0f) xf = -1.0f;
         int32_t raw_q12 = (int32_t)(xf * 4096.0f);
 
-        int32_t sem_q10 = zvd_sem_base_q10(raw_q12, wave_q15, (int32_t)triad_step);
+        int32_t sem_q10 = zvd_sem_base_q10(raw_q12, wave_q15, triad_arr[i]);
         int32_t rot_a_q12 = ((raw_q12 * cos_a_q12 - wave_q15 * sin_a_q12) >> 12) + (ma * ((sem_q10 << 2) >> 4));
         int32_t rot_b_q12 = ((raw_q12 * cos_b_q12 + wave_q15 * sin_b_q12) >> 12) + (mb * ((sem_q10 << 2) >> 4));
 
-        int32_t comb_q12 = ((rot_a_q12 + rot_b_q12) + ((t_idx - q_idx) << 7)) >> 1;
+        int32_t comb_q12 = ((rot_a_q12 + rot_b_q12) + phase_diff_arr[i]) >> 1;
         int32_t abs_comb = (comb_q12 >= 0) ? comb_q12 : -comb_q12;
         if (abs_comb >= 2048) {
             coherent_hits++;
@@ -1011,11 +1258,6 @@ float zvd_enterprise_synthesis_120d(
         int q_val = (comb_q12 >= 0) ? ((comb_q12 + 1024) >> 11) : ((comb_q12 - 1024) >> 11);
         out_vec_120[i] = zvd_lukasiewicz_clamp(q_val);
         energy_q12 += (int64_t)comb_q12 * (int64_t)comb_q12;
-
-        m_idx++;
-        if (m_idx == 25) m_idx = 0;
-        triad_step++;
-        if (triad_step == 6) triad_step = 3;
     }
 
     if (out_resonance_lock) {
@@ -1027,6 +1269,11 @@ float zvd_enterprise_synthesis_120d(
     double norm_energy = ((double)energy_q12 * (1.0 / 16777216.0)) * (1.0 / 120.0);
     return (float)norm_energy;
 }
+
+/* === END OF SUBSECTION 2B2 === */
+/* =====================================================================
+ * SUBSECTION 2B3 (3/3): DUAL TETRACUBE PROJECTION, BICORE & RASHOMON AUDIT
+ * ===================================================================== */
 
 static inline void zvd_project_face_branchless(
     int32_t v_raw,
@@ -1054,6 +1301,11 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
     if (!vec_120 || !out_cube) return;
     zvd_ensure_luts();
 
+    alignas(64) int16_t wave120[ZVD_DIM_120];
+    for (int h = 0; h < ZVD_DIM_120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     int cell = 0;
     int32_t x_sq = 0;
     for (int x = 0; x < ZVD_CUBE; x++) {
@@ -1069,7 +1321,7 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
                     int32_t z5 = (z_sq << 2) + z_sq;
                     int32_t ellip_q8 = (x3 + y4 + z5) << 3;
 
-                    /* Branchless 4-face unroll stepped by 4! = 24 under AVX2 SIMD */
+                    /* Branchless 4-face unroll stepped by 4! = 24 */
                     uint32_t ucell = (uint32_t)cell;
                     uint32_t q120 = (ucell * 2185U) >> 18;
                     int idx0 = (int)(ucell - (q120 * 120U));
@@ -1081,22 +1333,28 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
                     int idx3 = idx2 + ZVD_FACT_4;
                     if (idx3 >= ZVD_DIM_120) idx3 -= ZVD_DIM_120;
 
+                    int8_t f_tmp[4];
+                    int8_t v_tmp[4];
+
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx0], (int32_t)zvd_icosa_wave_q15(idx0),
-                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 0], &out_cube->vertex_data[cell + 0]
+                        (int32_t)vec_120[idx0], (int32_t)wave120[idx0],
+                        hyper_q8, ellip_q8, &f_tmp[0], &v_tmp[0]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx1], (int32_t)zvd_icosa_wave_q15(idx1),
-                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 1], &out_cube->vertex_data[cell + 1]
+                        (int32_t)vec_120[idx1], (int32_t)wave120[idx1],
+                        hyper_q8, ellip_q8, &f_tmp[1], &v_tmp[1]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx2], (int32_t)zvd_icosa_wave_q15(idx2),
-                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 2], &out_cube->vertex_data[cell + 2]
+                        (int32_t)vec_120[idx2], (int32_t)wave120[idx2],
+                        hyper_q8, ellip_q8, &f_tmp[2], &v_tmp[2]
                     );
                     zvd_project_face_branchless(
-                        (int32_t)vec_120[idx3], (int32_t)zvd_icosa_wave_q15(idx3),
-                        hyper_q8, ellip_q8, &out_cube->face_data[cell + 3], &out_cube->vertex_data[cell + 3]
+                        (int32_t)vec_120[idx3], (int32_t)wave120[idx3],
+                        hyper_q8, ellip_q8, &f_tmp[3], &v_tmp[3]
                     );
+
+                    memcpy(&out_cube->face_data[cell], f_tmp, 4U);
+                    memcpy(&out_cube->vertex_data[cell], v_tmp, 4U);
                     cell += 4;
                 }
 
@@ -1203,6 +1461,7 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
     out_audit->risk_index = risk;
 }
 
+/* === END OF SUBSECTION 2B3 === */
 /* === END OF SUBSECTION 2B === */
  /* =====================================================================
  * SUBSECTION 3A1: FORMULAIC MOIRE HELPERS, LEHMER S5 & BICORE INIT
