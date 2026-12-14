@@ -1380,7 +1380,7 @@ inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::o
        << "  CPU    : hw_threads=" << host.hw_threads
        << ", omp_max_threads=" << host.omp_max_threads << "\n"
        << "+----------------------------------+----------+---------+----------+---------+------------+---------------+\n"
-       << "| Stage / Module                   |  1T MB/s | 1T GOPS |  4T MB/s | 4T GOPS | Pack Ratio | Shannon/Hit % |\n"
+       << "| Stage / Module                   |  1T MB/s | Est 1TG |  4T MB/s | Est 4TG | Pack Ratio | Code/Hit %    |\n"
        << "+----------------------------------+----------+---------+----------+---------+------------+---------------+\n";
 
     double peak_1t_mbps = 0.0;
@@ -1425,30 +1425,40 @@ inline void zvd_print_synergy_summary(const SynergyComparison &cmp,
     os << std::fixed
        << "\n--- Out-of-Cache Synergy Comparison (120 MiB Dense / 40 MiB Packed, 1T & 4T OpenMP) ---\n"
        << "  Index Build (3-in-1 + C120) : " << std::setprecision(3) << cmp.index_build_ms << " ms\n"
-       << "  Indexed INT8 (1T)           : " << std::setprecision(2) << cmp.base_1t_ms << " ms"
+       << "  Bucketed INT8 96B (1T)      : " << std::setprecision(2) << cmp.base_1t_ms << " ms"
        << " | Phys=" << cmp.base_1t_phys_mbps << " MB/s"
        << " | Eff=" << cmp.base_1t_eff_mbps << " MB/s"
        << " | " << std::setprecision(3) << cmp.base_1t_gops << " GOPS\n"
-       << "  Indexed INT8 (4T)           : " << std::setprecision(2) << cmp.base_4t_ms << " ms"
+       << "  Bucketed INT8 96B (4T)      : " << std::setprecision(2) << cmp.base_4t_ms << " ms"
        << " | Phys=" << cmp.base_4t_phys_mbps << " MB/s"
        << " | Eff=" << cmp.base_4t_eff_mbps << " MB/s"
        << " | " << std::setprecision(3) << cmp.base_4t_gops << " GOPS\n"
-       << "  ZVD 3-in-1 Base-5 (1T)      : " << std::setprecision(2) << cmp.syn_1t_ms << " ms"
+       << "  ZVD 3-in-1 Base-5 32B (1T)  : " << std::setprecision(2) << cmp.syn_1t_ms << " ms"
        << " | Phys=" << cmp.syn_1t_phys_mbps << " MB/s"
        << " | Eff=" << cmp.syn_1t_eff_mbps << " MB/s"
        << " | " << std::setprecision(3) << cmp.syn_1t_gops << " GOPS"
        << " | Speedup=" << std::setprecision(2) << cmp.speedup_1t_x << "x\n"
-       << "  ZVD 3-in-1 Base-5 (4T)      : " << std::setprecision(2) << cmp.syn_4t_ms << " ms"
+       << "  ZVD 3-in-1 Base-5 32B (4T)  : " << std::setprecision(2) << cmp.syn_4t_ms << " ms"
        << " | Phys=" << cmp.syn_4t_phys_mbps << " MB/s"
        << " | Eff=" << cmp.syn_4t_eff_mbps << " MB/s"
        << " | " << std::setprecision(3) << cmp.syn_4t_gops << " GOPS"
        << " | Speedup=" << std::setprecision(2) << cmp.speedup_4t_x << "x\n"
        << "  Exact Match Audit           : " << (cmp.exact_match ? "YES" : "NO")
        << " (hits=" << cmp.matched_records << ")\n"
-       << "\n--- End-to-End 1 MiB Pipeline (Ingest -> C120 -> .zvd3 Enc/Dec) ---\n"
-       << "  Total Time / Throughput     : " << std::setprecision(3) << e2e.total_ms << " ms"
-       << " | " << std::setprecision(2) << e2e.throughput_mbps << " MB/s\n"
-       << "  Compression / Bit-Perfect   : " << std::setprecision(2) << e2e.compression_ratio << "x"
+       << "\n--- End-to-End 1 MiB Pipeline (Ingest -> C120 -> .zvd3 Enc/Dec) ---\n";
+
+    for (const auto &prof : e2e.profiles) {
+        const char *pname = (prof.profile_name != nullptr) ? prof.profile_name : "unknown";
+        os << "  Profile [" << std::left << std::setw(9) << pname << std::right << "]      : "
+           << std::setprecision(3) << prof.total_ms << " ms"
+           << " | " << std::setprecision(2) << prof.throughput_mbps << " MB/s"
+           << " | Ratio=" << std::setprecision(2) << prof.compression_ratio << "x"
+           << " | BIT-PERFECT=" << (prof.bit_perfect ? "YES" : "NO") << "\n";
+    }
+
+    os << "  Aggregate (3 MiB Total)     : " << std::setprecision(3) << e2e.total_ms << " ms"
+       << " | " << std::setprecision(2) << e2e.throughput_mbps << " MB/s"
+       << " | Ratio=" << std::setprecision(2) << e2e.compression_ratio << "x"
        << " | BIT-PERFECT=" << (e2e.bit_perfect ? "YES" : "NO") << "\n";
 }
 
