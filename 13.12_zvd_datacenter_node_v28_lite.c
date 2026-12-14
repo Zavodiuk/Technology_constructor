@@ -2344,7 +2344,7 @@ void run_gateway_mode(int listen_port, const char *target_ip, int target_port) {
             (unsigned long long)pkt_counter);
 }
 
-/* =====================================================================
+  /* =====================================================================
  * SUBSECTION 3C: MULTI-FRAME ZVDM STREAMING PROTOCOL (ZVD_OpticStreamHeader + ZVDO)
  * ===================================================================== */
 
@@ -2365,7 +2365,7 @@ static inline uint64_t zvd_huygens_stream_frame_wave(
         idx -= 120U;
     }
 
-    int32_t w_q15 = (int32_t)ZVD_ICOSA_WAVE_Q15[idx];
+    int32_t w_q15 = (int32_t)zvd_icosa_wave_q15((int)idx);
     uint64_t w_u = (uint64_t)((int64_t)w_q15 + 32768LL);
 
     uint64_t fact_bridge = (3ULL * (uint64_t)frame_idx) +
@@ -2448,7 +2448,7 @@ bool zvd_optic_stream_pack(
     size_t out_pos = stream_hdr_sz;
 
     if (frame_count > 0U) {
-        enum { ZVD_STREAM_STACK_FRAMES = 256U };
+        enum { ZVD_STREAM_STACK_FRAMES = 1024U };
 
         size_t stack_sizes[ZVD_STREAM_STACK_FRAMES];
         uint64_t stack_hashes[ZVD_STREAM_STACK_FRAMES];
@@ -2551,6 +2551,7 @@ bool zvd_optic_stream_pack(
     *out_size = out_pos;
     return true;
 }
+
 bool zvd_optic_stream_unpack(
     const uint8_t *stream_buf,
     size_t stream_size,
@@ -2592,7 +2593,7 @@ bool zvd_optic_stream_unpack(
     bool all_perfect = true;
 
     if (f_count > 0U) {
-        enum { ZVD_UNPACK_STACK_FRAMES = 256U };
+        enum { ZVD_UNPACK_STACK_FRAMES = 1024U };
 
         size_t stack_offsets[ZVD_UNPACK_STACK_FRAMES];
         size_t stack_sizes[ZVD_UNPACK_STACK_FRAMES];
@@ -2736,7 +2737,6 @@ bool zvd_optic_stream_unpack(
     if (bit_perfect) *bit_perfect = all_perfect;
     return true;
 }
-
 /* =====================================================================
  * END OF SUBSECTION 3C
  * ===================================================================== */
