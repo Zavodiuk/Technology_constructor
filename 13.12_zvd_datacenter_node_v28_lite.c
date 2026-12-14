@@ -32,7 +32,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdalign.h>
-#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,10 +69,6 @@ extern std::atomic<bool> g_zvd_global_shutdown;
 #include <fcntl.h>
 #endif
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 #ifndef ZVD_DEFAULT_MASTER_KEY
 #define ZVD_DEFAULT_MASTER_KEY "ZVD-SOVEREIGN-ENTERPRISE-2026"
 #endif
@@ -96,6 +91,9 @@ extern std::atomic<bool> g_zvd_global_shutdown;
 #define ZVD_OPTIC_LEN_MASK             0x7FFFFFFFU
 #define ZVD_OPTIC_MAX_BLOCK_BYTES      65536U
 #define ZVD_LZ4_HASH_SLOTS             4096U
+#define ZVD_LZ4_SMALL_HASH_LOG         10U
+#define ZVD_LZ4_SMALL_HASH_SLOTS       1024U
+#define ZVD_LZ4_SMALL_THRESHOLD        8192U
 #define ZVD_LZ4_MIN_MATCH              4U
 #define ZVD_LZ4_MAX_DISTANCE           65535U
 
@@ -246,12 +244,13 @@ typedef struct {
 /* =====================================================================
  * FORWARD DECLARATIONS (Strict C17 & C++20 compliance)
  * ===================================================================== */
-void zvd_init_luts(void);
-#if defined(__cplusplus)
-inline void zvd_ensure_luts(void);
-#else
-static inline void zvd_ensure_luts(void);
-#endif
+static inline void zvd_init_luts(void) {}
+static inline void zvd_ensure_luts(void) {}
+
+static inline int32_t zvd_sin_q12(int deg);
+static inline int32_t zvd_cos_q12(int deg);
+static inline int16_t zvd_icosa_wave_q15(int h);
+
 void zvd_unpack_base5_triplet(uint8_t code, int8_t out_vals[3]);
 
 uint64_t zvd_fast_hash64(const uint8_t * restrict data, size_t len);
@@ -297,14 +296,15 @@ bool zvd_node_ingest_monolith_only(const uint8_t * restrict raw_data, size_t len
 size_t zvd_fabric_process_batch_mt(const uint8_t * restrict batch_buffer, const size_t * restrict packet_lens, size_t packet_size_fallback, size_t num_packets, ZVD_Monolith334 * restrict out_monoliths, uint64_t * restrict out_hashes);
 int zvd_detect_cpu_cores(void);
 void run_gateway_mode(int listen_port, const char *target_ip, int target_port);
-
 /* =====================================================================
- * SUBSECTION 1: HARDWARE CORE DETECTION & UNIFIED ATOMIC LUTs (C17 & C++20)
+ * SUBSECTION 1: HARDWARE CORE DETECTION & ZERO-LUT ANALYTICAL GEODESICS
  * ===================================================================== */
 
-#ifndef ZVD_PI_CONST
-#define ZVD_PI_CONST 3.14159265358979323846
-#endif
+static const int8_t ZVD_LUT_345[3][4] = {
+    {-2, -2, -1, -1},
+    {-1,  0,  0,  1},
+    { 0,  1,  2,  2}
+};
 
 int zvd_detect_cpu_cores(void) {
 #ifdef _OPENMP
@@ -319,63 +319,6 @@ int zvd_detect_cpu_cores(void) {
 #else
     return 1;
 #endif
-}
-
-static const int8_t ZVD_LUT_345[3][4] = {
-    {-2, -2, -1, -1},
-    {-1,  0,  0,  1},
-    { 0,  1,  2,  2}
-};
-
-#if defined(__cplusplus)
-alignas(64) static float ZVD_SIN_360[360];
-alignas(64) static float ZVD_COS_360[360];
-alignas(64) static int16_t ZVD_ICOSA_WAVE_Q15[ZVD_DIM_120];
-alignas(64) static uint8_t ZVD_POLY345_SBOX[256];
-alignas(64) static uint8_t ZVD_POLY345_INV_SBOX[256];
-alignas(64) static int8_t ZVD_UNPACK_BASE5_LUT[256][3];
-alignas(64) static uint8_t ZVD_S5_PERM[120][5];
-#else
-static float ZVD_SIN_360[360];
-static float ZVD_COS_360[360];
-static int16_t ZVD_ICOSA_WAVE_Q15[ZVD_DIM_120];
-static uint8_t ZVD_POLY345_SBOX[256];
-static uint8_t ZVD_POLY345_INV_SBOX[256];
-static int8_t ZVD_UNPACK_BASE5_LUT[256][3];
-static uint8_t ZVD_S5_PERM[120][5];
-#endif
-
-static void zvd_build_s5_perm_table_locked(void);
-
-#if defined(_MSC_VER)
-static volatile long g_luts_initialized = 0;
-#else
-static volatile int g_luts_initialized = 0;
-#endif
-
-static inline void zvd_cpu_spin_pause(void) {
-#if defined(_MSC_VER)
-    YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#endif
-}
-
-static inline uint8_t zvd_poly345_step(uint8_t x) {
-    uint32_t ux = (uint32_t)x;
-    uint32_t x2 = (ux * ux) & 0xFFU;
-    uint32_t x3 = (x2 * ux) & 0xFFU;
-    uint32_t x4 = (x3 * ux) & 0xFFU;
-    uint32_t x5 = (x4 * ux) & 0xFFU;
-    return (uint8_t)((ux + (2U * x2) + (4U * x3) + (8U * x4) + (16U * x5)) & 0xFFU);
-}
-
-static inline uint8_t zvd_eval_poly345_u8(uint8_t x) {
-    uint8_t p1 = zvd_poly345_step(x);
-    /* Invertible GF(2)^8 bit-rotation mixing breaks mod-256 triangularity */
-    uint8_t rot = (uint8_t)(((p1 << 3) | (p1 >> 5)) ^ ((p1 << 5) | (p1 >> 3)) ^ p1);
-    uint8_t p2 = zvd_poly345_step(rot);
-    return (uint8_t)(p2 ^ 0x5AU);
 }
 
 void zvd_unpack_base5_triplet(uint8_t code, int8_t out_vals[3]) {
@@ -394,140 +337,76 @@ void zvd_unpack_base5_triplet(uint8_t code, int8_t out_vals[3]) {
     out_vals[2] = (int8_t)((int)d2 - 2);
 }
 
-static inline void zvd_swap_u8_luts(uint8_t *a, uint8_t *b) {
-    uint8_t t = *a;
-    *a = *b;
-    *b = t;
+static inline uint32_t zvd_mod360_u32(int deg) {
+    if (deg < 0) {
+        uint32_t ud = (uint32_t)(-(deg + 1)) + 1U;
+        uint32_t q = (ud * 11651U) >> 22;
+        uint32_t rem = ud - (q * 360U);
+        while (rem >= 360U) rem -= 360U;
+        return (rem == 0U) ? 0U : (360U - rem);
+    }
+    uint32_t ud = (uint32_t)deg;
+    uint32_t q = (ud * 11651U) >> 22;
+    uint32_t rem = ud - (q * 360U);
+    while (rem >= 360U) rem -= 360U;
+    return rem;
 }
 
-static void zvd_build_s5_perm_table_locked(void) {
-    for (uint32_t row = 0U; row < 120U; row++) {
-        uint8_t idx_map[5] = {0U, 1U, 2U, 3U, 4U};
-        uint32_t d4 = (row * 171U) >> 12;
-        uint32_t rem24 = row - ((d4 << 4) + (d4 << 3));
-        uint32_t d3 = (rem24 * 171U) >> 10;
-        uint32_t rem6 = rem24 - ((d3 << 2) + (d3 << 1));
-        uint32_t d2 = rem6 >> 1;
-        uint32_t d1 = rem6 - (d2 << 1);
-
-        if (d4 > 0U) zvd_swap_u8_luts(&idx_map[4], &idx_map[4U - d4]);
-        if (d3 > 0U) zvd_swap_u8_luts(&idx_map[3], &idx_map[3U - d3]);
-        if (d2 > 0U) zvd_swap_u8_luts(&idx_map[2], &idx_map[2U - d2]);
-        if (d1 > 0U) zvd_swap_u8_luts(&idx_map[1], &idx_map[1U - d1]);
-
-        for (int k = 0; k < 5; k++) {
-            ZVD_S5_PERM[row][k] = idx_map[k];
-        }
+static inline int32_t zvd_sin_q12(int deg) {
+    uint32_t d = zvd_mod360_u32(deg);
+    int32_t sign = 1;
+    if (d >= 180U) {
+        sign = -1;
+        d -= 180U;
     }
+    if (d == 0U) return 0;
+    if (d == 90U) return sign * 4096;
+
+    uint32_t p = d * (180U - d);          /* [1 .. 8100] */
+    uint32_t denom = 40500U - p;          /* [32400 .. 40499] */
+    /* R0 ~ 2^31 / denom via linear slope around 36450 without '/' */
+    uint32_t r = 53024U + (((40500U - denom) * 1630U) >> 10);
+    /* 1 Newton-Raphson refinement step in Q31: r = r * (2^32 - denom * r) >> 31 */
+    uint64_t prod = (uint64_t)denom * (uint64_t)r;
+    uint64_t corr = (1ULL << 32) - prod;
+    r = (uint32_t)(((uint64_t)r * corr) >> 31);
+
+    uint64_t num = (uint64_t)p << 14;     /* 4 * p * 4096 = p * 16384 */
+    int32_t val = (int32_t)((num * (uint64_t)r) >> 31);
+    if (val > 4096) val = 4096;
+    return sign * val;
 }
 
-void zvd_init_luts(void) {
-#if defined(__GNUC__) || defined(__clang__)
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&g_luts_initialized, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&g_luts_initialized, __ATOMIC_ACQUIRE) != 2) {
-            zvd_cpu_spin_pause();
-        }
-        return;
-    }
-#elif defined(_MSC_VER)
-    if (InterlockedCompareExchange(&g_luts_initialized, 1, 0) != 0) {
-        while (InterlockedCompareExchange(&g_luts_initialized, 2, 2) != 2) {
-            zvd_cpu_spin_pause();
-        }
-        return;
-    }
-#else
-    if (g_luts_initialized == 2) return;
-#endif
-
-    for (int deg = 0; deg < 360; deg++) {
-        double rad = (double)deg * (ZVD_PI_CONST / 180.0);
-        ZVD_SIN_360[deg] = (float)sin(rad);
-        ZVD_COS_360[deg] = (float)cos(rad);
-    }
-
-    /* Counter-rotating icosahedra standing-wave bank (36 deg & 72 deg, Huygens principle) in Q15
-     * with constructive phase-resonance gain when |wave_cw + wave_ccw| exceeds threshold. */
-    for (int h = 0; h < ZVD_DIM_120; h++) {
-        double theta = (2.0 * ZVD_PI_CONST * (double)h) / (double)ZVD_DIM_120;
-        double phi36 = theta + (36.0 * ZVD_PI_CONST / 180.0);
-        double phi72 = theta - (72.0 * ZVD_PI_CONST / 180.0);
-
-        double wave_cw  = cos(5.0 * phi36) + 0.5 * cos(3.0 * phi72);
-        double wave_ccw = cos(-5.0 * phi36) + 0.5 * cos(-3.0 * phi72);
-        double coh_sum  = wave_cw + wave_ccw;
-        double huygens_standing = (0.5 * coh_sum) / 1.5;
-
-        double abs_coh = fabs(coh_sum);
-        if (abs_coh > 1.8) {
-            double excess = (abs_coh - 1.8) / 1.2;
-            if (excess > 1.0) excess = 1.0;
-            huygens_standing *= (1.0 + 0.25 * excess);
-        }
-
-        double scaled = huygens_standing * 32767.0;
-        if (scaled > 32767.0) scaled = 32767.0;
-        if (scaled < -32767.0) scaled = -32767.0;
-        ZVD_ICOSA_WAVE_Q15[h] = (int16_t)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
-    }
-
-    /* Reversible degree 3-4-5 polynomial S-box & inverse S-box over Z / 256 Z */
-    uint8_t seen[256] = {0};
-    for (int x = 0; x < 256; x++) {
-        uint8_t fx = zvd_eval_poly345_u8((uint8_t)x);
-        ZVD_POLY345_SBOX[x] = fx;
-        ZVD_POLY345_INV_SBOX[fx] = (uint8_t)x;
-        seen[fx]++;
-    }
-    bool sbox_bijective = true;
-    for (int x = 0; x < 256; x++) {
-        if (seen[x] != 1U) {
-            sbox_bijective = false;
-            break;
-        }
-    }
-    if (!sbox_bijective) {
-        for (int x = 0; x < 256; x++) {
-            ZVD_POLY345_SBOX[x] = (uint8_t)x;
-            ZVD_POLY345_INV_SBOX[x] = (uint8_t)x;
-        }
-    }
-    for (int code = 0; code < 256; code++) {
-        zvd_unpack_base5_triplet((uint8_t)code, ZVD_UNPACK_BASE5_LUT[code]);
-    }
-
-    zvd_build_s5_perm_table_locked();
-
-#if defined(__GNUC__) || defined(__clang__)
-    __atomic_store_n(&g_luts_initialized, 2, __ATOMIC_RELEASE);
-#elif defined(_MSC_VER)
-    InterlockedExchange(&g_luts_initialized, 2);
-#else
-    g_luts_initialized = 2;
-#endif
+static inline int32_t zvd_cos_q12(int deg) {
+    return zvd_sin_q12(deg + 90);
 }
 
-#if defined(__cplusplus)
-inline void zvd_ensure_luts(void)
-#else
-static inline void zvd_ensure_luts(void)
-#endif
-{
-#if defined(__GNUC__) || defined(__clang__)
-    if (__atomic_load_n(&g_luts_initialized, __ATOMIC_ACQUIRE) != 2) {
-        zvd_init_luts();
+static inline int16_t zvd_icosa_wave_q15(int h) {
+    int deg_a = (h * 15) + 180;
+    int deg_b = (h * 9) + 144;
+    int32_t cw = zvd_cos_q12(deg_a);
+    int32_t ccw = zvd_cos_q12(deg_b);
+    int32_t coh_q12 = (cw << 1) + ccw;    /* [-12288 .. +12288] */
+
+    /* Base standing wave in Q15: (coh_q12 / 1.5) * 8 = coh_q12 * (16 / 3) */
+    int32_t wave_q15 = (coh_q12 * 21845) >> 12;
+
+    /* Constructive phase-resonance gain when |coh_q12| > 7373 (1.8 * 4096) */
+    int32_t abs_coh = (coh_q12 >= 0) ? coh_q12 : -coh_q12;
+    if (abs_coh > 7373) {
+        int32_t excess_q12 = abs_coh - 7373;
+        if (excess_q12 > 4915) excess_q12 = 4915;
+        int32_t gain_q12 = 4096 + ((excess_q12 * 853) >> 12);
+        wave_q15 = (int32_t)(((int64_t)wave_q15 * (int64_t)gain_q12) >> 12);
     }
-#elif defined(_MSC_VER)
-    if (InterlockedCompareExchange(&g_luts_initialized, 2, 2) != 2) {
-        zvd_init_luts();
-    }
-#else
-    if (g_luts_initialized != 2) {
-        zvd_init_luts();
-    }
-#endif
+
+    if (wave_q15 > 32767) wave_q15 = 32767;
+    if (wave_q15 < -32767) wave_q15 = -32767;
+    return (int16_t)wave_q15;
 }
+
+/* === END OF SUBSECTION 1 === */
+
 /* =====================================================================
  * SUBSECTION 2A: HASHING, Q16 FORMULAIC ENTROPY & STACK LZ4 CODEC
  * ===================================================================== */
