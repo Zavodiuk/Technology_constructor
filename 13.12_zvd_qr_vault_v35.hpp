@@ -224,7 +224,11 @@ struct ZvdQrVaultKey {
     uint64_t quant_schedule_seed{0ULL};
 
     constexpr uint16_t normalized_angle() const noexcept {
-        return static_cast<uint16_t>(icosa_angle_deg % 360u);
+        const uint32_t d = static_cast<uint32_t>(icosa_angle_deg);
+        const uint32_t q = (d * 11651u) >> 22u;
+        uint32_t rem = d - (q * 360u);
+        if (rem >= 360u) rem -= 360u;
+        return static_cast<uint16_t>(rem);
     }
 
     constexpr bool is_valid() const noexcept {
@@ -272,51 +276,25 @@ inline int8_t zvd_qr_alternating_quantize_345(
     uint64_t schedule_seed,
     uint8_t phase_byte
 ) noexcept {
-    static constexpr int8_t kSym3[5][3] = {
-        {-2, 0, 2}, {-1, 0, 1}, {-2, 1, 2}, {-2, -1, 2}, {-1, 1, 2}
-    };
-    static constexpr int8_t kSym4[5][4] = {
-        {-2, -1, 1, 2}, {-2, 0, 1, 2}, {-2, -1, 0, 2}, {-2, -1, 0, 1}, {-1, 0, 1, 2}
-    };
-    static constexpr int8_t kSym5[5][5] = {
-        {-2, -1, 0, 1, 2}, {2, -1, 0, 1, -2}, {-1, 2, 0, -2, 1}, {1, -2, 0, 2, -1}, {0, -2, -1, 1, 2}
-    };
-    static constexpr int32_t kCut3[4][2] = {
-        {-10923, 0}, {-21846, -10923}, {0, 10922}, {-21846, 10922}
-    };
-    static constexpr int32_t kCut4[4][3] = {
-        {-24576, -8192, 16383}, {-16384, 0, 16383}, {-24576, 0, 8191}, {-16384, 8191, 24575}
-    };
-    static constexpr int32_t kCut5[4][4] = {
-        {-24576, -12288, 8191, 20479}, {-20480, -4096, 12287, 24575},
-        {-24576, -16384, 4095, 16383}, {-20480, -8192, 4095, 20479}
-    };
+    const uint64_t a = (static_cast<uint64_t>(node_idx) * 2654435761ULL) ^ schedule_seed;
+    const uint64_t b = (static_cast<uint64_t>(deg) << 16u) | static_cast<uint64_t>(phase_byte);
+    const uint64_t lgz = (3ULL * a) + (4ULL * b) + (5ULL * (a ^ b)) + 150ULL;
 
-    const uint64_t mix = static_cast<uint64_t>(node_idx) * 1315423911ULL +
-                          static_cast<uint64_t>(deg) * 2654435761ULL +
-                          schedule_seed + static_cast<uint64_t>(phase_byte);
-    const uint32_t arity = static_cast<uint32_t>(mix % 3ULL);
-    const uint32_t prof = static_cast<uint32_t>((mix >> 8u) & 3u);
-    const uint32_t perm = static_cast<uint32_t>((mix >> 16u) % 5ULL);
+    /* Arity in {0, 1, 2} corresponding to {3-valued Lukasiewicz, 4-valued Godel, 5-valued Zavodiuk} via Barrett / 3 */
+    const uint32_t u16 = static_cast<uint32_t>((lgz >> 16u) & 0xFFFFu);
+    const uint32_t q3 = (u16 * 21846u) >> 16u;
+    const uint32_t arity = u16 - ((q3 << 1u) + q3);
 
-    if (arity == 0u) {
-        const size_t z = (combined_q15 < kCut3[prof][0])
-            ? 0u
-            : ((combined_q15 < kCut3[prof][1]) ? 1u : 2u);
-        return zvd_lukasiewicz_clamp(kSym3[perm][z]);
+    /* Dynamic threshold jitter in Q15 without lookup tables */
+    const int32_t jitter_q15 = static_cast<int32_t>((lgz >> 32u) & 0x1FFFu) - 4096;
+    const int32_t w = combined_q15 + (jitter_q15 >> (arity + 1u));
+
+    /* Quantize Q15 [-65536..+65536] into pentary [-2..+2] via shifts */
+    int32_t q_val = (w >= 0) ? ((w + 8192) >> 14) : ((w - 8192) >> 14);
+    if ((lgz & 0x8000ULL) != 0ULL) {
+        q_val = -q_val;
     }
-    if (arity == 1u) {
-        const int32_t* c = kCut4[prof];
-        const size_t z = (combined_q15 < c[0])
-            ? 0u
-            : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : 3u));
-        return zvd_lukasiewicz_clamp(kSym4[perm][z]);
-    }
-    const int32_t* c = kCut5[prof];
-    const size_t z = (combined_q15 < c[0])
-        ? 0u
-        : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : ((combined_q15 < c[3]) ? 3u : 4u)));
-    return zvd_lukasiewicz_clamp(kSym5[perm][z]);
+    return zvd_lukasiewicz_clamp(q_val);
 }
 
 inline bool zvd_qr_build_moire_state(
@@ -361,16 +339,23 @@ inline bool zvd_qr_build_moire_state(
     uint64_t pwd_hash64 = 0ULL;
     std::memcpy(&pwd_hash64, chain_digest.data(), sizeof(pwd_hash64));
 
-    const uint32_t shift_a = static_cast<uint32_t>((static_cast<uint32_t>(deg) * 120u) / 360u) % 120u;
-    const uint32_t shift_b = static_cast<uint32_t>(((360u - static_cast<uint32_t>(deg)) * 120u) / 360u) % 120u;
+    const uint32_t shift_a = (static_cast<uint32_t>(deg) * 21846u) >> 16u;
+    const uint32_t shift_b = ((360u - static_cast<uint32_t>(deg)) * 21846u) >> 16u;
 
     int8_t nodes_60[60]{};
     for (size_t k = 0u; k < 60u; ++k) {
-        const size_t idx_a = (k * 2u + static_cast<size_t>(shift_a)) % 120u;
-        const size_t idx_b = (k * 2u + 1u + static_cast<size_t>(shift_b)) % 120u;
+        const uint32_t raw_a = static_cast<uint32_t>(k << 1u) + shift_a;
+        const uint32_t qa = (raw_a * 2185u) >> 18u;
+        uint32_t idx_a = raw_a - (qa * 120u);
+        while (idx_a >= 120u) idx_a -= 120u;
 
-        const int32_t wave_a = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_a]);
-        const int32_t wave_b = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_b]);
+        const uint32_t raw_b = static_cast<uint32_t>(k << 1u) + 1u + shift_b;
+        const uint32_t qb = (raw_b * 2185u) >> 18u;
+        uint32_t idx_b = raw_b - (qb * 120u);
+        while (idx_b >= 120u) idx_b -= 120u;
+
+        const int32_t wave_a = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(idx_a)));
+        const int32_t wave_b = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(idx_b)));
         const uint8_t phase_byte = chain_digest[k & 31u];
         const int32_t key_pert = (static_cast<int32_t>(phase_byte) - 128) * 128;
         const int32_t combined_q15 = (wave_a - wave_b) + key_pert;
