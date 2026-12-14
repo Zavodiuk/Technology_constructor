@@ -1856,7 +1856,6 @@ inline uint32_t compute_coupled_micro_tag32(
 // =====================================================================
 // SECTION 6.2.1: BALL B^3 + LGZ 3-4-5 PHASE RESONATOR & MICRO PACK
 // =====================================================================
-namespace ZvdNestedCodecDetail {
 
 inline uint16_t compute_ball_lgz345_sphere_mask(
     uint16_t geo_id,
@@ -2065,7 +2064,7 @@ inline bool pack_single_micro_tetra(
 }
 
 // === END OF SECTION 6.2.1 ===
-}
+namespace ZvdNestedCodecDetail {
 // =====================================================================
 // SECTION 6.2.2: BALL B^3 + LGZ 3-4-5 MICRO UNPACK (ZERO-HEAP)
 // =====================================================================
