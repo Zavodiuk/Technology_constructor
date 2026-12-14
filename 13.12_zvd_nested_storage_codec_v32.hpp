@@ -1056,71 +1056,10 @@ inline void pyth_345_transform_buffer(
 
 // === END OF SECTION 4 ===
 // =====================================================================
-// SECTION 5: KEYS, ANCHORS, LEHMER S5 & WAVE64 HUYGENS CRYPT (V35.0)
+// SECTION 5.1: HORNER-ZAVODYUK POLYNOMIAL, LGZ 3-4-5 & WAVE64 CRYPT
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
-
-namespace {
-
-inline void write_hex_u64(char* dst, uint64_t val) noexcept {
-    static constexpr char kHex[16] = {
-        '0', '1', '2', '3', '4', '5', '6', '7',
-        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
-    };
-    for (size_t i = 0u; i < 16u; ++i) {
-        const size_t shift = (15u - i) * 4u;
-        dst[i] = kHex[static_cast<size_t>((val >> shift) & 0x0FULL)];
-    }
-}
-
-inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
-    static constexpr uint64_t kHornerAdd =
-        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
-    uint64_t s = state * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) + kHornerAdd + mix;
-    s ^= (s >> 27u);
-    return s;
-}
-
-inline void swap_u64(uint64_t& a, uint64_t& b) noexcept {
-    const uint64_t tmp = a;
-    a = b;
-    b = tmp;
-}
-
-inline void decompose_lehmer_s5(
-    uint32_t lehmer_idx,
-    uint32_t& out_d4,
-    uint32_t& out_d3,
-    uint32_t& out_d2,
-    uint32_t& out_d1
-) noexcept {
-    uint32_t rem = (lehmer_idx < 120u) ? lehmer_idx : (lehmer_idx % 120u);
-    uint32_t d4 = 0u;
-    while (rem >= 24u) {
-        rem -= 24u;
-        ++d4;
-    }
-    uint32_t d3 = 0u;
-    while (rem >= 6u) {
-        rem -= 6u;
-        ++d3;
-    }
-    uint32_t d2 = 0u;
-    while (rem >= 2u) {
-        rem -= 2u;
-        ++d2;
-    }
-    out_d4 = d4;
-    out_d3 = d3;
-    out_d2 = d2;
-    out_d1 = rem;
-}
-
-} // namespace
 
 inline uint64_t rotl64_s5(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63u;
@@ -1130,6 +1069,64 @@ inline uint64_t rotl64_s5(uint64_t x, unsigned r) noexcept {
 inline uint64_t rotr64_s5(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63u;
     return (s == 0u) ? x : ((x >> s) | (x << (64u - s)));
+}
+
+namespace {
+
+inline void write_hex_u64(char* dst, uint64_t val) noexcept {
+    for (size_t i = 0u; i < 16u; ++i) {
+        const unsigned shift = static_cast<unsigned>((15u - i) * 4u);
+        const uint8_t nib = static_cast<uint8_t>((val >> shift) & 0x0Fu);
+        dst[i] = static_cast<char>((nib < 10u) ? ('0' + nib) : ('a' + (nib - 10u)));
+    }
+}
+
+} // namespace
+
+inline uint64_t horner_zavodyuk_step(uint64_t state, uint64_t mix, unsigned degree) noexcept {
+    const unsigned d = (degree < 2u) ? 2u : ((degree > 5u) ? 5u : degree);
+
+    uint64_t mult = 150ULL;
+    unsigned rot_bits = 56u;
+    uint64_t bridge = 0ULL;
+
+    if (d == 2u) {
+        mult = 5ULL;
+        rot_bits = 2u;
+    } else if (d == 3u) {
+        mult = 28ULL;
+        rot_bits = 6u;
+    } else if (d == 4u) {
+        mult = 257ULL;
+        rot_bits = 24u;
+    } else {
+        mult = 150ULL;
+        rot_bits = 56u;
+        bridge = 152ULL;
+    }
+
+    static constexpr uint64_t kFactSum =
+        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
+
+    uint64_t s = state;
+    for (unsigned k = 1u; k <= d; ++k) {
+        const uint64_t term =
+            (3ULL * s) +
+            (4ULL * mix) +
+            (5ULL * (s ^ mix)) +
+            kFactSum +
+            (bridge * static_cast<uint64_t>(k));
+        s = rotl64_s5((s * mult) + term, rot_bits + k);
+        s ^= (s >> 27u);
+    }
+    return s;
+}
+
+inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
+    return horner_zavodyuk_step(state, mix, 5u);
 }
 
 inline void derive_coupled_slot_state64(
@@ -1167,7 +1164,7 @@ inline void derive_coupled_slot_state64(
                 (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[a]) + 2)) << 0u) |
                 (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[b]) + 2)) << 8u) |
                 (static_cast<uint64_t>(e) << 16u);
-            h0 = horner_step_s5(h0, edge_mix);
+            h0 = horner_zavodyuk_step(h0, edge_mix, 4u);
         }
         h1 ^= (v_pack << 40u);
     }
@@ -1181,72 +1178,14 @@ inline void derive_coupled_slot_state64(
                 ++chunk;
             }
             std::memcpy(&word, master_key + pos, chunk);
-            h0 = horner_step_s5(h0, word ^ static_cast<uint64_t>(pos));
-            h1 = horner_step_s5(h1, rotl64_s5(word, 11u));
+            h0 = horner_zavodyuk_step(h0, word ^ static_cast<uint64_t>(pos), 5u);
+            h1 = horner_zavodyuk_step(h1, rotl64_s5(word, 11u), 5u);
             pos += chunk;
         }
     }
 
-    out_k0 = horner_step_s5(h0, h1 ^ 0x9E3779B97F4A7C15ULL);
-    out_k1 = horner_step_s5(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL);
-}
-
-inline uint64_t lehmer_s5_permute_forward(uint64_t w, uint32_t lehmer_idx) noexcept {
-    uint32_t d4 = 0u;
-    uint32_t d3 = 0u;
-    uint32_t d2 = 0u;
-    uint32_t d1 = 0u;
-    decompose_lehmer_s5(lehmer_idx, d4, d3, d2, d1);
-
-    uint64_t lane[5]{
-        (w >> 0u)  & 0x0FFFULL,
-        (w >> 12u) & 0x0FFFULL,
-        (w >> 24u) & 0x0FFFULL,
-        (w >> 36u) & 0x0FFFULL,
-        (w >> 48u) & 0x0FFFULL
-    };
-    const uint64_t top4 = w & 0xF000000000000000ULL;
-
-    swap_u64(lane[4], lane[4u - d4]);
-    swap_u64(lane[3], lane[3u - d3]);
-    swap_u64(lane[2], lane[2u - d2]);
-    swap_u64(lane[1], lane[1u - d1]);
-
-    return lane[0] |
-           (lane[1] << 12u) |
-           (lane[2] << 24u) |
-           (lane[3] << 36u) |
-           (lane[4] << 48u) |
-           top4;
-}
-
-inline uint64_t lehmer_s5_permute_inverse(uint64_t w, uint32_t lehmer_idx) noexcept {
-    uint32_t d4 = 0u;
-    uint32_t d3 = 0u;
-    uint32_t d2 = 0u;
-    uint32_t d1 = 0u;
-    decompose_lehmer_s5(lehmer_idx, d4, d3, d2, d1);
-
-    uint64_t lane[5]{
-        (w >> 0u)  & 0x0FFFULL,
-        (w >> 12u) & 0x0FFFULL,
-        (w >> 24u) & 0x0FFFULL,
-        (w >> 36u) & 0x0FFFULL,
-        (w >> 48u) & 0x0FFFULL
-    };
-    const uint64_t top4 = w & 0xF000000000000000ULL;
-
-    swap_u64(lane[1], lane[1u - d1]);
-    swap_u64(lane[2], lane[2u - d2]);
-    swap_u64(lane[3], lane[3u - d3]);
-    swap_u64(lane[4], lane[4u - d4]);
-
-    return lane[0] |
-           (lane[1] << 12u) |
-           (lane[2] << 24u) |
-           (lane[3] << 36u) |
-           (lane[4] << 48u) |
-           top4;
+    out_k0 = horner_zavodyuk_step(h0, h1 ^ 0x9E3779B97F4A7C15ULL, 5u);
+    out_k1 = horner_zavodyuk_step(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL, 5u);
 }
 
 inline void wave64_huygens_lehmer_crypt_buffer(
@@ -1259,56 +1198,50 @@ inline void wave64_huygens_lehmer_crypt_buffer(
 ) noexcept {
     if (!buf || len == 0u) return;
 
+    const unsigned deg = 2u + (static_cast<unsigned>(k0 ^ static_cast<uint64_t>(geo_id)) & 3u);
     const size_t blocks = len >> 3u;
     const size_t tail = len & 7u;
-    static constexpr uint32_t kPyth[3] = {3u, 4u, 5u};
 
-    uint64_t wave1 = horner_step_s5(k0 ^ static_cast<uint64_t>(geo_id), k1 ^ static_cast<uint64_t>(len));
-    uint32_t l_idx1 = (static_cast<uint32_t>(geo_id) * 23u) % 120u;
-
-    uint64_t wave2 = horner_step_s5(k1 ^ static_cast<uint64_t>(geo_id), k0 + static_cast<uint64_t>(len));
-    uint32_t l_idx2 = (static_cast<uint32_t>(geo_id) * 37u) % 120u;
+    uint64_t wave1 = horner_zavodyuk_step(
+        k0 ^ static_cast<uint64_t>(geo_id),
+        k1 ^ static_cast<uint64_t>(len),
+        deg
+    );
+    uint64_t wave2 = horner_zavodyuk_step(
+        k1 ^ static_cast<uint64_t>(geo_id),
+        k0 + static_cast<uint64_t>(len),
+        deg
+    );
 
     if (forward) {
-        unsigned p3 = 0u;
         for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, buf + (i * 8u), 8u);
+            uint64_t w_in = 0ULL;
+            std::memcpy(&w_in, buf + (i * 8u), sizeof(w_in));
 
-            w = w + wave1;
-            w = lehmer_s5_permute_forward(w, l_idx1);
-            const uint32_t rot1 = ((kPyth[p3] * 6u) + static_cast<uint32_t>(wave1 & 31u)) & 63u;
-            w = rotl64_s5(w, rot1) ^ k1;
+            const uint64_t lgz1 = (3ULL * wave1) + (4ULL * k1) + (5ULL * (wave1 ^ k1)) + 150ULL;
+            const uint32_t rot1 = static_cast<uint32_t>((lgz1 + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_out = rotl64_s5((w_in + wave1) ^ lgz1, rot1) ^ k1;
 
-            std::memcpy(buf + (i * 8u), &w, 8u);
-
-            wave1 = horner_step_s5(wave1, w);
-            l_idx1 += 23u;
-            if (l_idx1 >= 120u) l_idx1 -= 120u;
-            if (++p3 == 3u) p3 = 0u;
+            std::memcpy(buf + (i * 8u), &w_out, sizeof(w_out));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz1, deg);
         }
 
-        unsigned p3_rev = 0u;
         for (size_t i = blocks; i > 0u; --i) {
             const size_t idx = i - 1u;
-            uint64_t w = 0ULL;
-            std::memcpy(&w, buf + (idx * 8u), 8u);
+            uint64_t w_in = 0ULL;
+            std::memcpy(&w_in, buf + (idx * 8u), sizeof(w_in));
 
-            w = w + wave2;
-            w = lehmer_s5_permute_forward(w, l_idx2);
-            const uint32_t rot2 = ((kPyth[p3_rev] * 6u) + static_cast<uint32_t>(wave2 & 31u)) & 63u;
-            w = rotl64_s5(w, rot2) ^ k0;
+            const uint64_t lgz2 = (3ULL * wave2) + (4ULL * k0) + (5ULL * (wave2 ^ k0)) + 150ULL;
+            const uint32_t rot2 = static_cast<uint32_t>((lgz2 + (wave2 & 31ULL) + ((idx & 3u) * 6u)) & 63ULL);
+            const uint64_t w_out = rotl64_s5((w_in + wave2) ^ lgz2, rot2) ^ k0;
 
-            std::memcpy(buf + (idx * 8u), &w, 8u);
-
-            wave2 = horner_step_s5(wave2, w);
-            l_idx2 += 37u;
-            if (l_idx2 >= 120u) l_idx2 -= 120u;
-            if (++p3_rev == 3u) p3_rev = 0u;
+            std::memcpy(buf + (idx * 8u), &w_out, sizeof(w_out));
+            wave2 = horner_zavodyuk_step(wave2, w_in ^ lgz2, deg);
         }
 
         if (tail > 0u) {
-            const uint64_t tail_key = horner_step_s5(wave1, wave2);
+            const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
             const size_t base = blocks * 8u;
             for (size_t r = 0u; r < tail; ++r) {
                 buf[base + r] = static_cast<uint8_t>(
@@ -1317,47 +1250,34 @@ inline void wave64_huygens_lehmer_crypt_buffer(
             }
         }
     } else {
-        unsigned p3_rev = 0u;
         for (size_t i = blocks; i > 0u; --i) {
             const size_t idx = i - 1u;
-            uint64_t w_cipher = 0ULL;
-            std::memcpy(&w_cipher, buf + (idx * 8u), 8u);
+            uint64_t w_out = 0ULL;
+            std::memcpy(&w_out, buf + (idx * 8u), sizeof(w_out));
 
-            const uint64_t next_wave2 = horner_step_s5(wave2, w_cipher);
-            const uint32_t rot2 = ((kPyth[p3_rev] * 6u) + static_cast<uint32_t>(wave2 & 31u)) & 63u;
-            uint64_t w = rotr64_s5(w_cipher ^ k0, rot2);
-            w = lehmer_s5_permute_inverse(w, l_idx2);
-            w = w - wave2;
+            const uint64_t lgz2 = (3ULL * wave2) + (4ULL * k0) + (5ULL * (wave2 ^ k0)) + 150ULL;
+            const uint32_t rot2 = static_cast<uint32_t>((lgz2 + (wave2 & 31ULL) + ((idx & 3u) * 6u)) & 63ULL);
+            const uint64_t w_in = (rotr64_s5(w_out ^ k0, rot2) ^ lgz2) - wave2;
 
-            std::memcpy(buf + (idx * 8u), &w, 8u);
-
-            wave2 = next_wave2;
-            l_idx2 += 37u;
-            if (l_idx2 >= 120u) l_idx2 -= 120u;
-            if (++p3_rev == 3u) p3_rev = 0u;
+            std::memcpy(buf + (idx * 8u), &w_in, sizeof(w_in));
+            wave2 = horner_zavodyuk_step(wave2, w_in ^ lgz2, deg);
         }
 
-        unsigned p3 = 0u;
         for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w_mid = 0ULL;
-            std::memcpy(&w_mid, buf + (i * 8u), 8u);
+            uint64_t w_out = 0ULL;
+            std::memcpy(&w_out, buf + (i * 8u), sizeof(w_out));
 
-            const uint64_t next_wave1 = horner_step_s5(wave1, w_mid);
-            const uint32_t rot1 = ((kPyth[p3] * 6u) + static_cast<uint32_t>(wave1 & 31u)) & 63u;
-            uint64_t w = rotr64_s5(w_mid ^ k1, rot1);
-            w = lehmer_s5_permute_inverse(w, l_idx1);
-            w = w - wave1;
+            const uint64_t lgz1 = (3ULL * wave1) + (4ULL * k1) + (5ULL * (wave1 ^ k1)) + 150ULL;
+            const uint32_t rot1 = static_cast<uint32_t>((lgz1 + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_in = (rotr64_s5(w_out ^ k1, rot1) ^ lgz1) - wave1;
 
-            std::memcpy(buf + (i * 8u), &w, 8u);
-
-            wave1 = next_wave1;
-            l_idx1 += 23u;
-            if (l_idx1 >= 120u) l_idx1 -= 120u;
-            if (++p3 == 3u) p3 = 0u;
+            std::memcpy(buf + (i * 8u), &w_in, sizeof(w_in));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz1, deg);
         }
 
         if (tail > 0u) {
-            const uint64_t tail_key = horner_step_s5(wave1, wave2);
+            const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
             const size_t base = blocks * 8u;
             for (size_t r = 0u; r < tail; ++r) {
                 buf[base + r] = static_cast<uint8_t>(
