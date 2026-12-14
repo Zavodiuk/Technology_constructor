@@ -865,10 +865,13 @@ inline bool render_live_cuneiform_vault(std::ostream &os) {
 
 // === END OF SECTION 3 ===
 /* ---------------------------------------------------------------------
- * SECTION 4.1.1 (1/2): SYNERGY STRUCTURES, HELPERS & BUCKETED BENCHMARK
+ * SECTION 4.1.1a (1/2): SYNERGY STRUCTURES & DETAIL HELPERS (AVX2)
  * --------------------------------------------------------------------- */
 
 #include <array>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace zvd::bench_short {
 
@@ -950,11 +953,96 @@ inline int32_t zvd_cpu_dot3_zerolut(uint8_t code, const int8_t *x) noexcept {
 }
 
 inline int32_t zvd_cpu_dot96_zerolut(const uint8_t *packed32, const int8_t *x96) noexcept {
+#if defined(__AVX2__)
+    const __m256i v_c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(packed32));
+    const __m128i c_lo128 = _mm256_castsi256_si128(v_c);
+    const __m128i c_hi128 = _mm256_extracti128_si256(v_c, 1);
+
+    const __m256i c_lo16 = _mm256_cvtepu8_epi16(c_lo128);
+    const __m256i c_hi16 = _mm256_cvtepu8_epi16(c_hi128);
+
+    const __m256i v_205 = _mm256_set1_epi16(205);
+    const __m256i v_5 = _mm256_set1_epi16(5);
+
+    /* Unsigned division by 5 for c in [0..124]: ((c * 205) >> 10) == (c / 5) */
+    const __m256i q0_lo = _mm256_srli_epi16(_mm256_mullo_epi16(c_lo16, v_205), 10);
+    const __m256i q0_hi = _mm256_srli_epi16(_mm256_mullo_epi16(c_hi16, v_205), 10);
+
+    const __m256i u0_lo = _mm256_sub_epi16(c_lo16, _mm256_mullo_epi16(q0_lo, v_5));
+    const __m256i u0_hi = _mm256_sub_epi16(c_hi16, _mm256_mullo_epi16(q0_hi, v_5));
+
+    const __m256i q1_lo = _mm256_srli_epi16(_mm256_mullo_epi16(q0_lo, v_205), 10);
+    const __m256i q1_hi = _mm256_srli_epi16(_mm256_mullo_epi16(q0_hi, v_205), 10);
+
+    const __m256i u1_lo = _mm256_sub_epi16(q0_lo, _mm256_mullo_epi16(q1_lo, v_5));
+    const __m256i u1_hi = _mm256_sub_epi16(q0_hi, _mm256_mullo_epi16(q1_hi, v_5));
+
+    const __m256i u2_lo = q1_lo;
+    const __m256i u2_hi = q1_hi;
+
+    alignas(32) uint16_t a0[16];
+    alignas(32) uint16_t a1[16];
+    alignas(32) uint16_t a2[16];
+    alignas(32) uint16_t b0[16];
+    alignas(32) uint16_t b1[16];
+    alignas(32) uint16_t b2[16];
+
+    _mm256_store_si256(reinterpret_cast<__m256i *>(a0), u0_lo);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(a1), u1_lo);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(a2), u2_lo);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(b0), u0_hi);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(b1), u1_hi);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(b2), u2_hi);
+
+    alignas(32) uint8_t u96[96];
+    for (std::size_t g = 0u; g < 16u; ++g) {
+        u96[g * 3u + 0u] = static_cast<uint8_t>(a0[g]);
+        u96[g * 3u + 1u] = static_cast<uint8_t>(a1[g]);
+        u96[g * 3u + 2u] = static_cast<uint8_t>(a2[g]);
+    }
+    for (std::size_t g = 0u; g < 16u; ++g) {
+        const std::size_t dst = 48u + (g * 3u);
+        u96[dst + 0u] = static_cast<uint8_t>(b0[g]);
+        u96[dst + 1u] = static_cast<uint8_t>(b1[g]);
+        u96[dst + 2u] = static_cast<uint8_t>(b2[g]);
+    }
+
+    const __m256i v_ones16 = _mm256_set1_epi16(1);
+    const __m256i v_ones_u8 = _mm256_set1_epi8(1);
+    __m256i v_acc32 = _mm256_setzero_si256();
+    __m256i v_xsum32 = _mm256_setzero_si256();
+
+    /* 3 x 32 bytes = 96 bytes: (u_k - 2) * x_k = u_k * x_k - 2 * x_k */
+    for (std::size_t chunk = 0u; chunk < 96u; chunk += 32u) {
+        const __m256i u_vec = _mm256_load_si256(reinterpret_cast<const __m256i *>(u96 + chunk));
+        const __m256i x_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x96 + chunk));
+        const __m256i prod16 = _mm256_maddubs_epi16(u_vec, x_vec);
+        v_acc32 = _mm256_add_epi32(v_acc32, _mm256_madd_epi16(prod16, v_ones16));
+
+        const __m256i xsum16 = _mm256_maddubs_epi16(v_ones_u8, x_vec);
+        v_xsum32 = _mm256_add_epi32(v_xsum32, _mm256_madd_epi16(xsum16, v_ones16));
+    }
+
+    alignas(32) int32_t acc_lanes32[8];
+    alignas(32) int32_t xsum_lanes32[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(acc_lanes32), v_acc32);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(xsum_lanes32), v_xsum32);
+
+    int32_t u_dot_x = 0;
+    int32_t x_sum = 0;
+    for (std::size_t k = 0u; k < 8u; ++k) {
+        u_dot_x += acc_lanes32[k];
+        x_sum += xsum_lanes32[k];
+    }
+
+    return u_dot_x - (2 * x_sum);
+#else
     int32_t acc = 0;
     for (std::size_t g = 0u; g < 32u; ++g) {
         acc += zvd_cpu_dot3_zerolut(packed32[g], x96 + (g * 3u));
     }
     return acc;
+#endif
 }
 
 inline void zvd_pack96_weights(const int8_t *w96, uint8_t *out32) noexcept {
@@ -975,6 +1063,9 @@ inline uint64_t zvd_pack_u64_pent5(uint64_t r0) noexcept {
 }
 
 } // namespace detail
+/* ---------------------------------------------------------------------
+ * SECTION 4.1.1b (2/2): BUCKETED SYNERGY BENCHMARK (1T & 4T OPENMP)
+ * --------------------------------------------------------------------- */
 
 inline SynergyComparison bench_user_file_synergy(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     SynergyComparison cmp{};
