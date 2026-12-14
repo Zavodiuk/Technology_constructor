@@ -1588,6 +1588,8 @@ inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) no
 // =====================================================================
 // SECTION 6.1: BALL B^3 + LGZ 3-4-5 ANALYTICS, PLANE SPLIT & TAG32
 // =====================================================================
+#include <bit>
+
 namespace ZvdNestedCodecDetail {
 
 struct MicroTetraAnalysis {
@@ -1697,106 +1699,90 @@ inline MicroTetraAnalysis analyze_micro_tetra(
         (static_cast<uint64_t>(ball.radial_shell) << 8u) |
         static_cast<uint64_t>(ball.local_cube ^ cube_sig);
 
-    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
-    uint8_t mn = 255u;
-    uint8_t mx = 0u;
-    size_t zeros = 0u;
-    size_t smooth_hits = 0u;
-    uint32_t evens_energy = 0u;
-    uint32_t odds_energy = 0u;
-
     bool ok_base2 = true;
     bool ok_base5 = true;
     bool seen_v0 = false;
     bool seen_v1 = false;
     uint8_t v0 = 0u;
     uint8_t v1 = 0u;
-    bool has_prev = false;
-    uint8_t prev_v = 0u;
 
-    auto step_byte = [&](uint8_t v, size_t pos) noexcept {
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-        if (v == 0u) ++zeros;
-
-        if (has_prev) {
-            const uint8_t diff = (v >= prev_v)
-                ? static_cast<uint8_t>(v - prev_v)
-                : static_cast<uint8_t>(prev_v - v);
-            if (diff <= 16u) {
-                ++smooth_hits;
-            }
-        }
-        prev_v = v;
-        has_prev = true;
-
-        if ((pos & 1u) == 0u) {
-            evens_energy += static_cast<uint32_t>(v) * 3u;
-        } else {
-            odds_energy += static_cast<uint32_t>(v) * 4u;
-        }
-
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t u = data[i];
         if (ok_base2) {
             if (!seen_v0) {
-                v0 = v;
+                v0 = u;
                 seen_v0 = true;
-            } else if (v != v0) {
+            } else if (u != v0) {
                 if (!seen_v1) {
-                    v1 = v;
+                    v1 = u;
                     seen_v1 = true;
-                } else if (v != v1) {
+                } else if (u != v1) {
                     ok_base2 = false;
                 }
             }
         }
-
         if (ok_base5) {
-            const int s = static_cast<int>(static_cast<int8_t>(v));
+            const int s = static_cast<int>(static_cast<int8_t>(u));
             if (static_cast<unsigned>(s + 2) > 4u) {
                 ok_base5 = false;
             }
         }
-    };
+        if (!ok_base2 && !ok_base5) break;
+    }
+    res.try_lgz = (ok_base2 || ok_base5);
+
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t v = data[i];
+        mn = (v < mn) ? v : mn;
+        mx = (v > mx) ? v : mx;
+    }
+
+    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
+    size_t zeros = 0u;
+    uint64_t evens_energy = 0ULL;
+    uint64_t odds_energy = 0ULL;
 
     const size_t words = len >> 3u;
     for (size_t i = 0u; i < words; ++i) {
         uint64_t w = 0ULL;
-        const size_t base = i << 3u;
-        std::memcpy(&w, data + base, sizeof(w));
+        std::memcpy(&w, data + (i << 3u), sizeof(w));
         lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
 
-        for (size_t b = 0u; b < 8u; ++b) {
-            const uint8_t v = static_cast<uint8_t>((w >> (b << 3u)) & 0xFFu);
-            step_byte(v, base + b);
-        }
+        const uint64_t zmask = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+        zeros += static_cast<size_t>(std::popcount(zmask));
+
+        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
     }
 
     const size_t tail_start = words << 3u;
     const size_t rem = len & 7u;
-    if (rem > 0u) {
-        uint64_t tail_w = 0ULL;
-        std::memcpy(&tail_w, data + tail_start, rem);
-        lgz_acc = (3ULL * lgz_acc) + (4ULL * tail_w) + (5ULL * (lgz_acc ^ tail_w)) + 150ULL;
-        for (size_t r = 0u; r < rem; ++r) {
-            const uint8_t v = static_cast<uint8_t>((tail_w >> (r << 3u)) & 0xFFu);
-            step_byte(v, tail_start + r);
-        }
+    for (size_t r = 0u; r < rem; ++r) {
+        const uint8_t v = data[tail_start + r];
+        if (v == 0u) ++zeros;
+        if ((r & 1u) == 0u) evens_energy += v;
+        else odds_energy += v;
     }
 
     res.min_val = mn;
     res.max_val = mx;
     res.zero_count = zeros;
-    res.try_lgz = (ok_base2 || ok_base5);
 
-    const uint32_t hyp = egypt_345_hypot_u32(evens_energy, odds_energy);
-    const uint32_t max_eo = (evens_energy >= odds_energy) ? evens_energy : odds_energy;
+    const uint32_t e3 = static_cast<uint32_t>((evens_energy * 3ULL) & 0xFFFFFFFFULL);
+    const uint32_t o4 = static_cast<uint32_t>((odds_energy * 4ULL) & 0xFFFFFFFFULL);
+    const uint32_t hyp = egypt_345_hypot_u32(e3, o4);
+    const uint32_t max_eo = (e3 >= o4) ? e3 : o4;
     res.egypt_resonance = (max_eo > 0u) && (hyp > max_eo + (max_eo >> 3u));
 
     if (len >= 32u) {
         const unsigned span = static_cast<unsigned>(mx - mn);
         const size_t lgz_bonus = static_cast<size_t>((lgz_acc ^ (lgz_acc >> 32u)) & 7u);
-        const size_t structure_score = ((zeros + smooth_hits) << 3u) + lgz_bonus;
-        res.try_lz4 = res.try_lgz || (span <= 192u) || (structure_score >= len);
+        const size_t zero_score = (zeros << 3u) + lgz_bonus;
+        res.try_lz4 = res.try_lgz || (span <= 192u) || (zero_score >= len);
     }
 
     return res;
