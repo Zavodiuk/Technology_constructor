@@ -1794,8 +1794,8 @@ static uint64_t zvd_huygens_optic_channel_wave(uint16_t src_rack, uint16_t dst_r
     int idx_a = (int)zvd_mod120_u32(raw_a);
     int idx_b = (int)zvd_mod120_u32(raw_b);
 
-    int32_t w_a = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_a];
-    int32_t w_b = (int32_t)ZVD_ICOSA_WAVE_Q15[idx_b];
+    int32_t w_a = (int32_t)zvd_icosa_wave_q15(idx_a);
+    int32_t w_b = (int32_t)zvd_icosa_wave_q15(idx_b);
 
     uint64_t diff_u = (uint64_t)((w_a >= w_b) ? (w_a - w_b) : (w_b - w_a));
     uint64_t avg_ab = (uint64_t)(((int64_t)w_a + (int64_t)w_b) >> 1);
@@ -1888,6 +1888,7 @@ bool zvd_optic_frame_pack(
     *out_size = hdr_sz + body_len;
     return true;
 }
+
 bool zvd_optic_frame_unpack(
     const uint8_t *packet,
     size_t packet_size,
@@ -1995,11 +1996,11 @@ bool zvd_node_ingest_monolith_only(
 
     ZVD_TetraCube120D dual_cube;
     zvd_project_120d_to_dual_cube(vec_120, &dual_cube);
-    float sym_score = zvd_verify_dual_symmetry(&dual_cube);
 
     ZVD_Monolith334 monolith;
     zvd_cube_pack_monolith(&dual_cube, &monolith);
 
+    int64_t agree = 0LL;
     int64_t face_energy = 0LL;
     int64_t vertex_energy = 0LL;
     int64_t diff_sq_sum = 0LL;
@@ -2007,20 +2008,31 @@ bool zvd_node_ingest_monolith_only(
         int f = (int)dual_cube.face_data[i];
         int v = (int)dual_cube.vertex_data[i];
         int d = f - v;
+        int abs_d = (d >= 0) ? d : -d;
+        if (abs_d <= 1) {
+            agree += (int64_t)(4 - abs_d);
+        }
         face_energy += (int64_t)(f * f);
         vertex_energy += (int64_t)(v * v);
         diff_sq_sum += (int64_t)(d * d);
     }
+    double sym_d = (double)agree * (1.0 / (double)(ZVD_CELLS_PER_LAYER * 4));
+    if (sym_d < 0.0) sym_d = 0.0;
+    if (sym_d > 1.0) sym_d = 1.0;
+    float sym_score = (float)sym_d;
+
     int64_t denom = 2LL * (face_energy + vertex_energy + 1LL);
     double dual_asym = (double)diff_sq_sum / (double)denom;
     if (dual_asym < 0.0) dual_asym = 0.0;
     if (dual_asym > 1.0) dual_asym = 1.0;
 
+    float abs_syn = (synthesis_energy >= 0.0f) ? synthesis_energy : -synthesis_energy;
+
     out_pkt->fast_hash64 = h64;
     out_pkt->gl_invariant = gl_inv;
     out_pkt->original_size = len;
     out_pkt->entropy = ent;
-    out_pkt->risk_index = audit.risk_index + (double)(fabsf(synthesis_energy) * 0.001f);
+    out_pkt->risk_index = audit.risk_index + (double)(abs_syn * 0.001f);
     out_pkt->dual_asymmetry = dual_asym + (double)(sym_score * 0.01f);
     out_pkt->compression_ratio = (double)len * (1.0 / (double)ZVD_MONOLITH_SIZE);
     out_pkt->resonance_lock = lock_val;
@@ -2123,8 +2135,7 @@ size_t zvd_fabric_process_batch_mt(
     return processed_count;
 }
 
-/* =====================================================================
- * END OF SUBSECTION 3B
+/* END OF SUBSECTION 3B */
  * ===================================================================== */
 /* =====================================================================
  * INTEGRATED EDGE GATEWAY MODE (Pure C17 / C++20)
