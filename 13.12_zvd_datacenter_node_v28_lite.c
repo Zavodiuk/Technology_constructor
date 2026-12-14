@@ -1592,6 +1592,14 @@ static inline void zvd_codec345_crypt_monolith_334(
  * CODEC 3-4-5 KEYED STREAM ENCODE / DECODE
  * ===================================================================== */
 
+static inline size_t zvd_ceil_div_322(size_t n) {
+    if (n == 0U) return 0U;
+    size_t num = n + 321U;
+    size_t q = ((num >> 1) * 407U) >> 16;
+    if ((q + 1U) * 322U <= num) ++q;
+    return q;
+}
+
 ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
     const uint8_t * restrict data,
     size_t len,
@@ -1610,7 +1618,7 @@ ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
     zvd_build_wave64_schedule(synth, p_hash, 0U, 0x5AU, &base_sched);
 
     const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
-    size_t num_monos = (len + payload_per_mono - 1U) / payload_per_mono;
+    size_t num_monos = zvd_ceil_div_322(len);
     if (num_monos == 0U) num_monos = 1U;
 
     ZVD_Monolith334 *monos = (ZVD_Monolith334 *)calloc(num_monos, sizeof(ZVD_Monolith334));
@@ -1620,7 +1628,7 @@ ZVD_Monolith334 *zvd_codec345_encode_stream_keyed(
 #pragma omp parallel for schedule(static) if(num_monos >= 16U)
 #endif
     for (size_t m = 0U; m < num_monos; m++) {
-        uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+        alignas(64) uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
         memset(raw_cube, 0, sizeof(raw_cube));
         size_t src_off = m * payload_per_mono;
         size_t chunk_sz = len - src_off;
@@ -1663,7 +1671,7 @@ uint8_t *zvd_codec345_decode_stream_keyed(
     const size_t payload_per_mono = (size_t)(ZVD_MONOLITH_SIZE - 12);
     size_t max_cap = count * payload_per_mono;
 
-    uint8_t cube0[(size_t)ZVD_MONOLITH_SIZE];
+    alignas(64) uint8_t cube0[(size_t)ZVD_MONOLITH_SIZE];
     memcpy(cube0, monoliths[0].face_packed, (size_t)ZVD_LAYER_BYTES);
     memcpy(cube0 + (size_t)ZVD_LAYER_BYTES, monoliths[0].vertex_packed, (size_t)ZVD_LAYER_BYTES);
     zvd_codec345_crypt_monolith_334(cube0, &base_sched, p_hash, 0U, false);
@@ -1678,7 +1686,7 @@ uint8_t *zvd_codec345_decode_stream_keyed(
         return NULL;
     }
 
-    size_t needed_monos = ((size_t)expected_total + payload_per_mono - 1U) / payload_per_mono;
+    size_t needed_monos = zvd_ceil_div_322((size_t)expected_total);
     if (needed_monos != count) {
         return NULL;
     }
@@ -1702,7 +1710,7 @@ uint8_t *zvd_codec345_decode_stream_keyed(
             local_err = any_err;
 
             if (!local_err) {
-                uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
+                alignas(64) uint8_t raw_cube[(size_t)ZVD_MONOLITH_SIZE];
                 memcpy(raw_cube, monoliths[m].face_packed, (size_t)ZVD_LAYER_BYTES);
                 memcpy(raw_cube + (size_t)ZVD_LAYER_BYTES, monoliths[m].vertex_packed, (size_t)ZVD_LAYER_BYTES);
 
