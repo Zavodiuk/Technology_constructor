@@ -393,7 +393,7 @@ static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must 
 
 // === END OF SECTION 3 ===
 // =====================================================================
-// SECTION 4.1: GEOMETRY DIMS, BASE-5, TETRA SPLIT & LGZ345 ENCODE
+// SECTION 4.1.1: GEOMETRY DIMS & BASE-5 VERTEX CODEC
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -473,66 +473,10 @@ inline int8_t derive_vertex_p5_from_monolith(
     ::zvd_unpack_base5_triplet(code, tri);
     const size_t lane = (static_cast<size_t>(geo_id) + static_cast<size_t>(vertex_slot)) % 3u;
     return zvd_lukasiewicz_clamp(tri[lane]);
-}
-
-inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 40u || len > ZVD_MAX_MICRO_RAW_BYTES + 2048u) return;
-
-    alignas(64) uint8_t tmp[ZVD_MAX_MICRO_RAW_BYTES + 2048u];
-    const size_t quads = len >> 2u;
-    const size_t rem = len & 3u;
-
-    uint8_t* p0 = tmp;
-    uint8_t* p1 = tmp + quads;
-    uint8_t* p2 = tmp + (quads * 2u);
-    uint8_t* p3 = tmp + (quads * 3u);
-
-    const uint8_t* src = buf;
-    for (size_t q = 0u; q < quads; ++q) {
-        const size_t off = q << 2u;
-        p0[q] = src[off + 0u];
-        p1[q] = src[off + 1u];
-        p2[q] = src[off + 2u];
-        p3[q] = src[off + 3u];
     }
-    if (rem != 0u) {
-        const size_t tail_off = quads << 2u;
-        for (size_t r = 0u; r < rem; ++r) {
-            tmp[tail_off + r] = src[tail_off + r];
-        }
-    }
-    std::memcpy(buf, tmp, len);
-}
-
-inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 40u || len > ZVD_MAX_MICRO_RAW_BYTES + 2048u) return;
-
-    alignas(64) uint8_t tmp[ZVD_MAX_MICRO_RAW_BYTES + 2048u];
-    std::memcpy(tmp, buf, len);
-
-    const size_t quads = len >> 2u;
-    const size_t rem = len & 3u;
-
-    const uint8_t* p0 = tmp;
-    const uint8_t* p1 = tmp + quads;
-    const uint8_t* p2 = tmp + (quads * 2u);
-    const uint8_t* p3 = tmp + (quads * 3u);
-
-    uint8_t* dst = buf;
-    for (size_t q = 0u; q < quads; ++q) {
-        const size_t off = q << 2u;
-        dst[off + 0u] = p0[q];
-        dst[off + 1u] = p1[q];
-        dst[off + 2u] = p2[q];
-        dst[off + 3u] = p3[q];
-    }
-    if (rem != 0u) {
-        const size_t tail_off = quads << 2u;
-        for (size_t r = 0u; r < rem; ++r) {
-            dst[tail_off + r] = tmp[tail_off + r];
-        }
-    }
-}
+// =====================================================================
+// SECTION 4.1.2: ADAPTIVE LGZ345 WIRE SIZING & ENCODER
+// =====================================================================
 
 inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
     if (raw_len == 0u) return 0u;
@@ -614,6 +558,8 @@ inline bool lgz345_encode_adaptive(
             const unsigned d5 = static_cast<unsigned>(s + 2);
             if (d5 > 4u) ok5 = false;
         }
+
+        if (!ok2 && !ok3 && !ok4 && !ok5) break;
     }
 
     uint8_t best_base = 0u;
