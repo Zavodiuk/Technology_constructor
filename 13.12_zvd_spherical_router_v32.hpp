@@ -148,6 +148,25 @@ constexpr void zvd_sincos_q15_from_phase32(uint32_t phase32, int32_t* out_sin_q1
     *out_cos_q15 = c;
 }
 
+// 5th-order Horner polynomial for r(z) = sqrt(1 - u) in Q15, where u = z^2 in [0, 32768].
+constexpr int32_t zvd_radius_horner5_q15(uint32_t u_q15) noexcept {
+    if (u_q15 >= 32768U) return 0;
+    const int64_t u = static_cast<int64_t>(u_q15);
+
+    constexpr int64_t C1 = 16384LL;
+    constexpr int64_t C2 = 4096LL;
+    constexpr int64_t C3 = 2048LL;
+    constexpr int64_t C4 = 1280LL;
+    constexpr int64_t C5 = 1150LL;
+
+    const int64_t h4 = C4 + ((u * C5) >> 15);
+    const int64_t h3 = C3 + ((u * h4) >> 15);
+    const int64_t h2 = C2 + ((u * h3) >> 15);
+    const int64_t h1 = C1 + ((u * h2) >> 15);
+    const int64_t r  = 32767LL - ((u * h1) >> 15);
+    return (r > 0LL) ? static_cast<int32_t>(r) : 0;
+}
+
 constexpr SphereNodeQ15 zvd_c120_node_q15(uint8_t sector_id) noexcept {
     const uint16_t sec = static_cast<uint16_t>(sector_id % ZVD_SPHERE_SECTORS);
     const bool south = (sec >= ZVD_SPHERE_HEMISPHERE_SECTORS);
@@ -213,7 +232,11 @@ inline uint8_t nearest_hemisphere_node(
 ) noexcept {
     constexpr int M = static_cast<int>(ZVD_SPHERE_HEMISPHERE_SECTORS);
     constexpr int64_t SCALE = static_cast<int64_t>(ZVD_SPHERE_HEMISPHERE_SECTORS) * 2LL;
-    constexpr int kWindow = 10;
+    constexpr int kWindow = 8;
+    constexpr uint32_t GOLDEN_PHASE32 = 1640531527U;
+    constexpr uint32_t HUYGENS_PLUS_36_PHASE32 = 0x19999999U;
+    constexpr uint32_t HUYGENS_MINUS_72_PHASE32 = 0xCCCCCCCCU;
+    constexpr int64_t HUYGENS_COH_THRESHOLD = 29490LL;
 
     const bool is_data = (domain == ZvdSphereDomain::DATA);
     const uint8_t base = is_data ? static_cast<uint8_t>(M) : 0U;
@@ -223,7 +246,7 @@ inline uint8_t nearest_hemisphere_node(
     const int64_t py14 = py >> 1;
     const int64_t pz14 = pz >> 1;
 
-    const int64_t z_scaled = (qz * SCALE) / 32767LL;
+    const int64_t z_scaled = (qz * SCALE) >> 15;
     int i_center = static_cast<int>((SCALE - z_scaled - 1LL) >> 1);
     if (i_center < 0) i_center = 0;
     if (i_center >= M) i_center = M - 1;
@@ -231,19 +254,64 @@ inline uint8_t nearest_hemisphere_node(
     const int i_start = (i_center - kWindow > 0) ? (i_center - kWindow) : 0;
     const int i_end = (i_center + kWindow < (M - 1)) ? (i_center + kWindow) : (M - 1);
 
+    uint32_t phi = static_cast<uint32_t>(i_start) * GOLDEN_PHASE32;
+    int32_t s0 = 0;
+    int32_t c0 = 0;
+    zvd_sincos_q15_from_phase32(phi, &s0, &c0);
+    int64_t u_q28 = static_cast<int64_t>(c0) << 13;
+    int64_t v_q28 = static_cast<int64_t>(s0) << 13;
+
+    int64_t step_c = 0LL;
+    int64_t step_s = 0LL;
+    zvd_golden_step_q28(step_c, step_s);
+
+    int64_t z_q15 = (SCALE - (2LL * static_cast<int64_t>(i_start) + 1LL)) * 273LL;
+
     int best_i = i_start;
     int64_t best_dot = (-9223372036854775807LL - 1);
 
     for (int i = i_start; i <= i_end; ++i) {
-        const uint8_t sec_id = static_cast<uint8_t>(base + static_cast<uint8_t>(i));
-        const SphereNodeQ15 node = zvd_c120_node_q15(sec_id);
-        const int64_t dot = (px14 * static_cast<int64_t>(node.x)) +
-                            (py14 * static_cast<int64_t>(node.y)) +
-                            (pz14 * static_cast<int64_t>(node.z));
+        const uint32_t u_q15 = static_cast<uint32_t>((z_q15 * z_q15) >> 15);
+        const int32_t r_q15 = zvd_radius_horner5_q15(u_q15);
+
+        int64_t nx = (static_cast<int64_t>(r_q15) * (u_q28 >> 13)) >> 15;
+        int64_t ny = (static_cast<int64_t>(r_q15) * (v_q28 >> 13)) >> 15;
+        int64_t nz = z_q15;
+
+        if (is_data) {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+
+        int64_t dot = (px14 * nx) + (py14 * ny) + (pz14 * nz);
+
+        const uint32_t p5 = (phi + HUYGENS_PLUS_36_PHASE32) * 5U;
+        const uint32_t p3 = (phi + HUYGENS_MINUS_72_PHASE32) * 3U;
+        int32_t s5 = 0, c5 = 0;
+        int32_t s3 = 0, c3 = 0;
+        zvd_sincos_q15_from_phase32(p5, &s5, &c5);
+        zvd_sincos_q15_from_phase32(p3, &s3, &c3);
+        (void)s5;
+        (void)s3;
+
+        const int64_t raw_coh = static_cast<int64_t>(c5) + (static_cast<int64_t>(c3) >> 1);
+        const int64_t coh = (raw_coh < 0LL) ? -raw_coh : raw_coh;
+        if (coh > HUYGENS_COH_THRESHOLD && dot > 0LL) {
+            dot += (dot * 46LL) >> 8;
+        }
+
         if (dot > best_dot) {
             best_dot = dot;
             best_i = i;
         }
+
+        const int64_t next_u = (u_q28 * step_c - v_q28 * step_s) >> 28;
+        const int64_t next_v = (u_q28 * step_s + v_q28 * step_c) >> 28;
+        u_q28 = next_u;
+        v_q28 = next_v;
+        z_q15 -= 546LL;
+        phi += GOLDEN_PHASE32;
     }
 
     return static_cast<uint8_t>(base + static_cast<uint8_t>(best_i));
