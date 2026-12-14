@@ -465,7 +465,7 @@ static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must 
 
 // === END OF SECTION 3.2 ===
 // =====================================================================
-// SECTION 4.1.1: GEOMETRY DIMS & BASE-5 VERTEX CODEC
+// SECTION 4.1.1: GEOMETRY DIMS & BALL-CUBE BASE-5 VERTEX CODEC
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -519,7 +519,9 @@ inline uint16_t pack_vertices_base5(int8_t v0, int8_t v1, int8_t v2, int8_t v3) 
 }
 
 inline void unpack_vertices_base5(uint16_t code, int8_t out_v[4]) noexcept {
-    const uint32_t q0 = static_cast<uint32_t>(code % 625u);
+    const uint32_t q0 = (code >= 625u)
+        ? static_cast<uint32_t>(code - 625u)
+        : static_cast<uint32_t>(code);
     const uint32_t q1 = (q0 * 205u) >> 10u;
     out_v[0] = static_cast<int8_t>(static_cast<int>(q0 - ((q1 << 2u) + q1)) - 2);
 
@@ -533,25 +535,100 @@ inline void unpack_vertices_base5(uint16_t code, int8_t out_v[4]) noexcept {
     out_v[3] = static_cast<int8_t>(static_cast<int>(q3 - ((q4 << 2u) + q4)) - 2);
 }
 
+inline void derive_4_vertices_ball_cube_p5(
+    const ZVD_Monolith334& monolith,
+    const CubeLevel2Anchor& cube_anchor,
+    uint16_t geo_id,
+    int8_t out_vp[4]
+) noexcept {
+    if (!out_vp) return;
+
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const size_t m_loc = gid - ((c_idx << 3u) + (c_idx << 2u));
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+
+    const size_t cv_idx = m_loc & 7u;
+    const size_t cf_idx = 8u + (m_loc & 3u) + (m_loc >> 3u);
+    const uint8_t ca_v = cube_anchor.data[cv_idx];
+    const uint8_t ca_f = cube_anchor.data[cf_idx];
+
+    const size_t m_idx = (
+        (gid * 7u) +
+        (static_cast<size_t>(ball.zone_idx) * 19u) +
+        (static_cast<size_t>(ca_v) >> 1u)
+    ) & 127u;
+    const uint8_t mf = monolith.face_packed[m_idx];
+    const uint8_t mv = monolith.vertex_packed[m_idx];
+
+    const uint64_t sig_ball =
+        (static_cast<uint64_t>(ball.hemisphere) << 40u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 32u) |
+        (static_cast<uint64_t>(ball.local_cube) << 24u) |
+        (static_cast<uint64_t>(m_loc) << 16u) |
+        (static_cast<uint64_t>(ca_v) << 8u) |
+        static_cast<uint64_t>(ca_f);
+
+    const uint64_t sig_mono =
+        (static_cast<uint64_t>(mf) << 8u) |
+        static_cast<uint64_t>(mv) |
+        (static_cast<uint64_t>(gid) << 16u);
+
+    const uint64_t lgz =
+        (3ULL * sig_ball) +
+        (4ULL * sig_mono) +
+        (5ULL * (sig_ball ^ sig_mono)) +
+        150ULL;
+
+    uint32_t acc = static_cast<uint32_t>((lgz ^ (lgz >> 19u) ^ (lgz >> 37u)) & 0xFFFFu);
+    for (size_t k = 0u; k < 4u; ++k) {
+        const uint32_t q = (acc * 205u) >> 10u;
+        const uint32_t d = acc - ((q << 2u) + q);
+        out_vp[k] = zvd_lukasiewicz_clamp(static_cast<int>(d) - 2);
+        acc = q + static_cast<uint32_t>((lgz >> ((k + 1u) * 8u)) & 0xFFu);
+    }
+}
+
 inline int8_t derive_vertex_p5_from_monolith(
     const ZVD_Monolith334& monolith,
     uint16_t geo_id,
     uint16_t vertex_slot
 ) noexcept {
-    const size_t idx = (static_cast<size_t>(geo_id) * 7u + static_cast<size_t>(vertex_slot) * 19u) % 166u;
-    uint8_t code = ((vertex_slot & 1u) == 0u) ? monolith.vertex_packed[idx] : monolith.face_packed[idx];
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t vslot = static_cast<size_t>(vertex_slot);
+    const size_t idx = ((gid * 7u) + (vslot * 19u)) & 127u;
+    uint8_t code = ((vertex_slot & 1u) == 0u)
+        ? monolith.vertex_packed[idx]
+        : monolith.face_packed[idx];
     if (code >= 125u) code = static_cast<uint8_t>(code - 125u);
+
     int8_t tri[3]{0, 0, 0};
     ::zvd_unpack_base5_triplet(code, tri);
-    const size_t lane = (static_cast<size_t>(geo_id) + static_cast<size_t>(vertex_slot)) % 3u;
+
+    const size_t x = gid + vslot;
+    const size_t q3 = (x * 21846u) >> 16u;
+    const size_t lane = x - ((q3 << 1u) + q3);
     return zvd_lukasiewicz_clamp(tri[lane]);
-    }
+}
+
+// === END OF SECTION 4.1.1 ===
 // =====================================================================
-// SECTION 4.1.2: ADAPTIVE LGZ345 WIRE SIZING & ENCODER
+// SECTION 4.1.2: ADAPTIVE LGZ345 WIRE SIZING & ENCODER (ZERO-DIV)
 // =====================================================================
 
+constexpr void divmod3_u32(uint32_t x, uint32_t& q3, uint32_t& rem3) noexcept {
+    q3 = (x * 43691u) >> 17u;
+    rem3 = x - ((q3 << 1u) + q3);
+}
+
+constexpr void divmod5_u32(uint32_t x, uint32_t& q5, uint32_t& rem5) noexcept {
+    q5 = (x * 52429u) >> 18u;
+    rem5 = x - ((q5 << 2u) + q5);
+}
+
 inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
-    if (raw_len == 0u) return 0u;
+    if (raw_len == 0u || raw_len > 65535u) return 0u;
+    const uint32_t len32 = static_cast<uint32_t>(raw_len);
     switch (base_id) {
         case 2u: {
             const size_t blocks = raw_len >> 3u;
@@ -559,9 +636,9 @@ inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
             return 4u + 2u + blocks + rem;
         }
         case 3u: {
-            const size_t blocks = raw_len / 5u;
-            const size_t rem = raw_len % 5u;
-            return 4u + blocks + rem;
+            uint32_t q5 = 0u, rem5 = 0u;
+            divmod5_u32(len32, q5, rem5);
+            return 4u + static_cast<size_t>(q5) + static_cast<size_t>(rem5);
         }
         case 4u: {
             const size_t blocks = raw_len >> 2u;
@@ -569,9 +646,9 @@ inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
             return 4u + blocks + rem;
         }
         case 5u: {
-            const size_t blocks = raw_len / 3u;
-            const size_t rem = raw_len % 3u;
-            return 4u + blocks + rem;
+            uint32_t q3 = 0u, rem3 = 0u;
+            divmod3_u32(len32, q3, rem3);
+            return 4u + static_cast<size_t>(q3) + static_cast<size_t>(rem3);
         }
         default:
             return 0u;
@@ -586,7 +663,7 @@ inline bool lgz345_encode_adaptive(
     size_t& out_len
 ) noexcept {
     out_len = 0u;
-    if (!src || !dst || src_len < 8u || dst_cap < 8u) return false;
+    if (!src || !dst || src_len < 8u || src_len > 65535u || dst_cap < 8u) return false;
 
     bool ok2 = true;
     bool ok3 = true;
@@ -670,11 +747,17 @@ inline bool lgz345_encode_adaptive(
         return false;
     }
 
+    const uint32_t len32 = static_cast<uint32_t>(src_len);
+    uint32_t q5 = 0u, rem5 = 0u;
+    uint32_t q3 = 0u, rem3 = 0u;
+    divmod5_u32(len32, q5, rem5);
+    divmod3_u32(len32, q3, rem3);
+
     size_t rem = 0u;
     if (best_base == 2u) rem = src_len & 7u;
-    else if (best_base == 3u) rem = src_len % 5u;
+    else if (best_base == 3u) rem = static_cast<size_t>(rem5);
     else if (best_base == 4u) rem = src_len & 3u;
-    else rem = src_len % 3u;
+    else rem = static_cast<size_t>(rem3);
 
     dst[0] = 0x4Cu; // 'L'
     dst[1] = 0x47u; // 'G'
@@ -706,7 +789,7 @@ inline bool lgz345_encode_adaptive(
             pos += rem;
         }
     } else if (best_base == 3u) {
-        const size_t blocks = src_len / 5u;
+        const size_t blocks = static_cast<size_t>(q5);
         size_t idx = 0u;
         for (size_t blk = 0u; blk < blocks; ++blk) {
             const unsigned t0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 1);
@@ -739,7 +822,7 @@ inline bool lgz345_encode_adaptive(
             pos += rem;
         }
     } else {
-        const size_t blocks = src_len / 3u;
+        const size_t blocks = static_cast<size_t>(q3);
         size_t idx = 0u;
         for (size_t blk = 0u; blk < blocks; ++blk) {
             const unsigned u0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 2);
@@ -758,6 +841,8 @@ inline bool lgz345_encode_adaptive(
     out_len = pos;
     return (pos == best_wire) && (pos < src_len);
 }
+
+// === END OF SECTION 4.1.2 ===
 // =====================================================================
 // SECTION 4.2: LGZ345 DECODE & HUYGENS DOUBLE-ICOSA TRANSFORM
 // =====================================================================
