@@ -1832,15 +1832,22 @@ inline uint32_t compute_coupled_micro_tag32(
     const uint8_t* payload,
     size_t payload_len
 ) noexcept {
+    uint64_t cube_lo = 0ULL;
+    uint64_t cube_hi = 0ULL;
+    static_assert(sizeof(CubeLevel2Anchor) <= 16u, "CubeLevel2Anchor size check");
+    std::memcpy(&cube_lo, &cube_anchor, sizeof(CubeLevel2Anchor) >= 8u ? 8u : sizeof(CubeLevel2Anchor));
+    if (sizeof(CubeLevel2Anchor) > 8u) {
+        std::memcpy(&cube_hi, reinterpret_cast<const uint8_t*>(&cube_anchor) + 8u, sizeof(CubeLevel2Anchor) - 8u);
+    }
+
     uint64_t acc =
         (static_cast<uint64_t>(geo_id) * 11400714819323198485ULL) ^
         (static_cast<uint64_t>(vertex_base5_code) * 14029467366897019727ULL) ^
         (static_cast<uint64_t>(slot_mask) * 7046029254386353131ULL) ^
         (static_cast<uint64_t>(raw_micro_bytes) << 32) ^
         static_cast<uint64_t>(stored_len_and_flags) ^
-        (static_cast<uint64_t>(cube_anchor.cube_index) * 2870177450012600261ULL) ^
-        (static_cast<uint64_t>(cube_anchor.active_micro_mask) << 16) ^
-        (static_cast<uint64_t>(cube_anchor.edge_or_face_id) << 8);
+        (cube_lo * 2870177450012600261ULL) ^
+        ((cube_hi << 16) | (cube_hi >> 48));
 
     if (payload && payload_len > 0u) {
         const size_t words = payload_len >> 3u;
