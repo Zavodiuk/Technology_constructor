@@ -2295,7 +2295,7 @@ inline bool zvd_nested_encode_macro_cell(
         return false;
     }
 
-    alignas(64) static std::array<uint8_t, kOverflowCubes * kCubeScratchStride> overflow_cube_scratch{};
+    alignas(64) static thread_local std::array<uint8_t, kOverflowCubes * kCubeScratchStride> overflow_cube_scratch{};
 
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
