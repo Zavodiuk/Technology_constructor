@@ -190,39 +190,78 @@ inline HostDeviceInfo zvd_detect_host_device() noexcept {
 namespace zvd::bench_short {
 
 struct RealisticBuffers {
-    std::vector<uint8_t> json_buf;
+    std::vector<uint8_t> telemetry_buf;
     std::vector<uint8_t> text_buf;
     std::vector<uint8_t> pentary_buf;
+    std::vector<uint8_t> high_ent_buf;
 };
 
 inline RealisticBuffers zvd_fill_realistic_buffers(std::size_t each_bytes = 262144u) {
     RealisticBuffers bufs{};
-    bufs.json_buf.resize(each_bytes);
+    bufs.telemetry_buf.resize(each_bytes);
     bufs.text_buf.resize(each_bytes);
     bufs.pentary_buf.resize(each_bytes);
-
-    constexpr const char kJsonTpl[] =
-        "{\"node\":\"zvd-120d-rack-101\",\"sector\":42,\"pent\":[-2,-1,0,1,2],"
-        "\"drift\":0.012,\"temp_c\":38.5,\"status\":\"LOCKED\"},";
-    constexpr std::size_t kJsonLen = sizeof(kJsonTpl) - 1u;
-    for (std::size_t i = 0u; i < each_bytes; ++i) {
-        bufs.json_buf[i] = static_cast<uint8_t>(kJsonTpl[i % kJsonLen]);
-    }
-
-    constexpr const char kTextTpl[] =
-        "ZVD-120D GEODESIC TELEMETRY: ICOSAHEDRON SECTOR INVARIANT CHECK PASS; "
-        "PENTARY QUANTA {-2,-1,0,+1,+2} ALIGNED WITH LUKASIEWICZ REDUCTION.\n";
-    constexpr std::size_t kTextLen = sizeof(kTextTpl) - 1u;
-    for (std::size_t i = 0u; i < each_bytes; ++i) {
-        bufs.text_buf[i] = static_cast<uint8_t>(kTextTpl[i % kTextLen]);
-    }
+    bufs.high_ent_buf.resize(each_bytes);
 
     uint32_t rng = 0x1312C0DEu;
-    for (std::size_t i = 0u; i < each_bytes; ++i) {
+    auto next_u32 = [&rng]() noexcept -> uint32_t {
         rng ^= rng << 13;
         rng ^= rng >> 17;
         rng ^= rng << 5;
-        bufs.pentary_buf[i] = static_cast<uint8_t>(rng % 5u);
+        return rng;
+    };
+
+    // 1. Dynamic Telemetry (varying sequence IDs, sectors, pentary samples, drift, hashes)
+    {
+        std::size_t pos = 0u;
+        uint64_t seq = 1000000ULL;
+        char line[192];
+        while (pos < each_bytes) {
+            const uint32_t r = next_u32();
+            const unsigned sec = r % 120u;
+            const int p0 = static_cast<int>((r >> 8) % 5u) - 2;
+            const int p1 = static_cast<int>((r >> 11) % 5u) - 2;
+            const double drift = static_cast<double>(r & 0x3FFu) * 0.0001;
+            const int n = std::snprintf(
+                line, sizeof(line),
+                "{\"seq\":%llu,\"sec\":%u,\"q\":[%d,%d],\"drift\":%.4f,\"h\":\"%08x\"},\n",
+                static_cast<unsigned long long>(seq++), sec, p0, p1, drift, r
+            );
+            if (n <= 0) break;
+            const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(n), each_bytes - pos);
+            std::memcpy(bufs.telemetry_buf.data() + pos, line, take);
+            pos += take;
+        }
+    }
+
+    // 2. Protocol & Geodesic Text Logs with varying frame IDs, sectors, shells, locks, and GL invariants
+    {
+        std::size_t pos = 0u;
+        uint32_t frame = 1u;
+        char line[192];
+        while (pos < each_bytes) {
+            const uint32_t r = next_u32();
+            const int n = std::snprintf(
+                line, sizeof(line),
+                "ZVD-120D FRAME=%06u SECTOR=%03u SHELL=%02u LOCK=%03u GL=%+d STATUS=OK\n",
+                frame++, r % 120u, (r >> 8) & 0x0Fu, (r >> 12) & 0xFFu, static_cast<int>((r >> 20) % 5u) - 2
+            );
+            if (n <= 0) break;
+            const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(n), each_bytes - pos);
+            std::memcpy(bufs.text_buf.data() + pos, line, take);
+            pos += take;
+        }
+    }
+
+    // 3. Pentary Quantized Tensor Data {-2, -1, 0, +1, +2} stored as uint8_t from signed int8_t
+    for (std::size_t i = 0u; i < each_bytes; ++i) {
+        const int8_t q_signed = static_cast<int8_t>(static_cast<int>(next_u32() % 5u) - 2);
+        bufs.pentary_buf[i] = static_cast<uint8_t>(q_signed);
+    }
+
+    // 4. High-Entropy Binary Stream (uniformly distributed bytes 0..255)
+    for (std::size_t i = 0u; i < each_bytes; ++i) {
+        bufs.high_ent_buf[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
     }
 
     return bufs;
@@ -259,7 +298,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
     zvd_bicore_init_from_key(&base_core, 0, key);
 
     constexpr std::size_t kChunk = 4096u;
-    const std::size_t n_chunks = std::max<std::size_t>(1u, bufs.json_buf.size() / kChunk);
+    const std::size_t n_chunks = std::max<std::size_t>(1u, bufs.telemetry_buf.size() / kChunk);
     constexpr double kOpsPerByte = 18.0;
 
     auto run_1t = [&]() -> double {
@@ -268,7 +307,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
         for (std::size_t c = 0u; c < n_chunks; ++c) {
             ZVD_DatacenterPacket pkt{};
             std::memset(&pkt, 0, sizeof(pkt));
-            const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
+            const uint8_t *ptr = bufs.telemetry_buf.data() + ((c * kChunk) % bufs.telemetry_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &base_core, &pkt)) {
                 acc ^= static_cast<uint64_t>(pkt.resonance_lock) +
                        reinterpret_cast<const uint8_t *>(&pkt.monolith)[0];
@@ -290,7 +329,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             ZVD_BiCore120D local_core = base_core;
             ZVD_DatacenterPacket pkt{};
             std::memset(&pkt, 0, sizeof(pkt));
-            const uint8_t *ptr = bufs.json_buf.data() + ((c * kChunk) % bufs.json_buf.size());
+            const uint8_t *ptr = bufs.telemetry_buf.data() + ((c * kChunk) % bufs.telemetry_buf.size());
             if (zvd_node_ingest_monolith_only(ptr, kChunk, &local_core, &pkt)) {
                 acc ^= static_cast<uint64_t>(pkt.resonance_lock) +
                        reinterpret_cast<const uint8_t *>(&pkt.monolith)[c % sizeof(pkt.monolith)];
@@ -358,15 +397,21 @@ inline StageMetric bench_stage2_spherical_router(const RealisticBuffers &bufs, v
 
     constexpr double kOpsPerRoute = 140.0;
     const std::size_t bytes_per_pass = kMonoliths * sizeof(ZVD_Monolith334);
+    std::size_t valid_sectors_1t = 0u;
 
     auto run_1t = [&]() -> double {
         uint64_t acc = 0u;
+        std::size_t valid = 0u;
         const auto t0 = std::chrono::steady_clock::now();
         for (std::size_t i = 0u; i < kMonoliths; ++i) {
             const ZvdSphericalCoord c = zvd_spherical_route_monolith_active(monoliths[i], hashes[i]);
-            acc += static_cast<uint64_t>(c.sector_id < 120u ? c.sector_id : 0u);
+            if (c.sector_id < 120u) {
+                ++valid;
+                acc += static_cast<uint64_t>(c.sector_id);
+            }
         }
         const auto t1 = std::chrono::steady_clock::now();
+        valid_sectors_1t = valid;
         sink = sink ^ acc;
         return detail::zvd_elapsed_sec(t0, t1);
     };
@@ -396,7 +441,7 @@ inline StageMetric bench_stage2_spherical_router(const RealisticBuffers &bufs, v
     m.mbps_4t = detail::zvd_calc_mbps(bytes_per_pass, sec_4t);
     m.gops_4t = detail::zvd_calc_gops(ops, sec_4t);
     m.packing_ratio = 1.00;
-    m.shannon_pct = 94.00; /* 120-sector geodesic locality hit rate */
+    m.shannon_pct = (static_cast<double>(valid_sectors_1t) / static_cast<double>(kMonoliths)) * 100.0;
     return m;
 #endif
 }
