@@ -966,6 +966,7 @@ inline bool zvd_qr_deserialize_active_workspace(
 } // namespace ZvdQrVaultDetail
 
 // === END OF SECTION 3.1 ===
+
 // === BEGIN OF SECTION 3.2 ===
 
 namespace ZvdQrVaultDetail {
@@ -1071,11 +1072,11 @@ inline bool zvd_qr_fec3x_encode(
     out_len = 0u;
     if (len == 0u) return true;
     if (!src || !dst) return false;
-    if (len > (dst_cap / 3u)) return false;
+    if (len > (SIZE_MAX >> 2u) || (len * 3u) > dst_cap) return false;
 
     std::memcpy(dst, src, len);
     std::memcpy(dst + len, src, len);
-    std::memcpy(dst + (len * 2u), src, len);
+    std::memcpy(dst + (len << 1u), src, len);
     out_len = len * 3u;
     return true;
 }
@@ -1089,15 +1090,27 @@ inline bool zvd_qr_fec3x_decode_majority(
 ) noexcept {
     out_len = 0u;
     if (fec_len == 0u) return true;
-    if (!src || !dst || (fec_len % 3u) != 0u) return false;
+    if (!src || !dst) return false;
 
-    const size_t n = fec_len / 3u;
-    if (n > dst_cap) return false;
+    size_t n = static_cast<size_t>((static_cast<uint64_t>(fec_len) * 43691ULL) >> 17u);
+    if ((n + 1u) * 3u <= fec_len) ++n;
+    if ((n * 3u) != fec_len || n > dst_cap) return false;
 
     const uint8_t* c0 = src;
     const uint8_t* c1 = src + n;
-    const uint8_t* c2 = src + (n * 2u);
-    for (size_t i = 0u; i < n; ++i) {
+    const uint8_t* c2 = src + (n << 1u);
+
+    size_t i = 0u;
+    const size_t n_aligned = n & ~static_cast<size_t>(7u);
+    for (; i < n_aligned; i += 8u) {
+        uint64_t a = 0ULL, b = 0ULL, c = 0ULL;
+        std::memcpy(&a, c0 + i, 8u);
+        std::memcpy(&b, c1 + i, 8u);
+        std::memcpy(&c, c2 + i, 8u);
+        const uint64_t maj = (a & b) | (b & c) | (a & c);
+        std::memcpy(dst + i, &maj, 8u);
+    }
+    for (; i < n; ++i) {
         const uint8_t a = c0[i];
         const uint8_t b = c1[i];
         const uint8_t c = c2[i];
