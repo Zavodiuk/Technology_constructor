@@ -1370,7 +1370,7 @@ inline E2EPipelineMetric bench_e2e_pipeline(const RealisticBuffers &bufs, volati
 /* ---------------------------------------------------------------------
  * SECTION 4.2: STAGE TABLE, SYNERGY + E2E SUMMARY & BENCHMARK ENTRYPOINT
  * --------------------------------------------------------------------- */
-
+namespace zvd::bench_short {
 inline void zvd_print_stage_table(const std::vector<StageMetric> &stages, std::ostream &os) {
     const HostDeviceInfo host = zvd_detect_host_device();
     os << "\n+============================================================================================+\n"
