@@ -458,7 +458,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
     return m;
 #else
     const char *key = "ZVD-CODEC-BENCH-KEY";
-    const std::size_t sample_sz = std::min<std::size_t>(bufs.json_buf.size(), 4096u);
+    const std::size_t sample_sz = std::min<std::size_t>(bufs.telemetry_buf.size(), 4096u);
     auto ws_1t = std::make_unique<MacroCellWorkspace>();
     std::vector<uint8_t> dec_buf(sample_sz, 0u);
     std::size_t dec_sz = 0u;
@@ -466,7 +466,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
 
     std::size_t actual_packed_sz = 1u;
     if (sample_sz > 0u &&
-        zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
+        zvd_nested_encode_macro_cell(bufs.telemetry_buf.data(), sample_sz,
                                      key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws_1t) &&
         zvd_nested_decode_macro_cell(*ws_1t, key,
                                      dec_buf.data(), dec_buf.size(), &dec_sz, &bit_ok) &&
@@ -486,7 +486,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
         for (std::size_t it = 0u; it < kIters; ++it) {
             std::size_t out_sz = 0u;
             bool bp = false;
-            if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
+            if (zvd_nested_encode_macro_cell(bufs.telemetry_buf.data(), sample_sz,
                                              key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws_1t) &&
                 zvd_nested_decode_macro_cell(*ws_1t, key,
                                              dec_buf.data(), dec_buf.size(), &out_sz, &bp)) {
@@ -525,7 +525,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
                 (void)idx;
                 std::size_t out_sz = 0u;
                 bool bp = false;
-                if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
+                if (zvd_nested_encode_macro_cell(bufs.telemetry_buf.data(), sample_sz,
                                                  key, ZvdCodecTopologyMode::EDGE12_TETRA, *local_ws) &&
                     zvd_nested_decode_macro_cell(*local_ws, key,
                                                  local_dec.data(), local_dec.size(), &out_sz, &bp)) {
@@ -561,7 +561,7 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
     double ent = 8.0;
 #if ZVD_HAS_DATACENTER_CORE
     if (sample_sz > 0u) {
-        ent = zvd_shannon_entropy(bufs.json_buf.data(), sample_sz);
+        ent = zvd_shannon_entropy(bufs.telemetry_buf.data(), sample_sz);
     }
 #endif
     const double max_ratio = 8.0 / std::max(0.25, ent);
