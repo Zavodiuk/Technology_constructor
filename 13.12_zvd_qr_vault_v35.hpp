@@ -28,7 +28,7 @@
 #ifndef ZVD_HAS_QR_VAULT_V35
 #define ZVD_HAS_QR_VAULT_V35 1
 #endif
-
+#include <bit>
 #ifndef ZVD_NO_MAIN
 #define ZVD_NO_MAIN 1
 #define ZVD_QR_VAULT_TEMP_NO_MAIN 1
@@ -417,6 +417,10 @@ inline void zvd_qr_derive_nonce_96(
 // === END OF SECTION 1.2 ===
 // === BEGIN OF SECTION 2 ===
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace ZvdQrVaultDetail {
 
 inline uint8_t zvd_qr_clamp_pent_digit(uint8_t v) noexcept {
@@ -467,6 +471,58 @@ constexpr bool zvd_qr_tile_pixel_is_dark(uint8_t tile_val, uint32_t x, uint32_t 
     }
 }
 
+constexpr uint64_t zvd_qr_tile_row_mask8(uint8_t tile_val, uint32_t y) noexcept {
+    switch (tile_val) {
+        case 0u: return 0xFFULL;
+        case 1u: return (0xFFULL << y) & 0xFFULL;             /* x >= y */
+        case 2u: return (0xFFULL >> y);                      /* x + y <= 7 */
+        case 3u: return (0xFFULL << (7u - y)) & 0xFFULL;     /* x + y >= 7 */
+        case 4u: return (0xFFULL >> (7u - y));               /* x <= y */
+        default: return 0ULL;
+    }
+}
+
+constexpr uint32_t zvd_qr_tile_row_mask4(uint8_t tile_val, uint32_t y) noexcept {
+    switch (tile_val) {
+        case 0u: return 0x0Fu;
+        case 1u: return (0x0Fu << y) & 0x0Fu;                /* x >= y */
+        case 2u: return (0x0Fu >> y);                        /* x + y <= 3 */
+        case 3u: return (0x0Fu << (3u - y)) & 0x0Fu;         /* x + y >= 3 */
+        case 4u: return (0x0Fu >> (3u - y));                 /* x <= y */
+        default: return 0u;
+    }
+}
+
+constexpr uint64_t zvd_qr_expand_mask8_to_bytes64(uint64_t m8) noexcept {
+    uint64_t spread = ((m8 & 0x01ULL) ? 0x00000000000000FFULL : 0ULL) |
+                      ((m8 & 0x02ULL) ? 0x000000000000FF00ULL : 0ULL) |
+                      ((m8 & 0x04ULL) ? 0x0000000000FF0000ULL : 0ULL) |
+                      ((m8 & 0x08ULL) ? 0x00000000FF000000ULL : 0ULL) |
+                      ((m8 & 0x10ULL) ? 0x000000FF00000000ULL : 0ULL) |
+                      ((m8 & 0x20ULL) ? 0x0000FF0000000000ULL : 0ULL) |
+                      ((m8 & 0x40ULL) ? 0x00FF000000000000ULL : 0ULL) |
+                      ((m8 & 0x80ULL) ? 0xFF00000000000000ULL : 0ULL);
+    return ~spread; /* dark = 0x00, light = 0xFF */
+}
+
+inline uint32_t zvd_qr_mod120_u32(uint32_t val) noexcept {
+    const uint32_t q = (val * 2185u) >> 18u;
+    uint32_t rem = val - (q * 120u);
+    while (rem >= 120u) {
+        rem -= 120u;
+    }
+    return rem;
+}
+
+inline uint32_t zvd_qr_mod20_u32(uint32_t val) noexcept {
+    const uint32_t q20 = (val * 3277u) >> 16u;
+    uint32_t rem20 = val - (q20 * 20u);
+    while (rem20 >= 20u) {
+        rem20 -= 20u;
+    }
+    return rem20;
+}
+
 inline bool zvd_qr_render_tile(
     uint8_t tile_val,
     ZvdQrTileMode mode,
@@ -485,11 +541,50 @@ inline bool zvd_qr_render_tile(
         return false;
     }
 
-    for (uint32_t y = 0u; y < n; ++y) {
-        uint8_t* row = canvas + ((origin_y + static_cast<size_t>(y)) * stride_px) + origin_x;
-        for (uint32_t x = 0u; x < n; ++x) {
-            row[x] = zvd_qr_tile_pixel_is_dark(tile_val, x, y, n) ? 0u : 255u;
+    if (mode == ZvdQrTileMode::PHOTO_8X8) {
+        const uint64_t r0 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 0u));
+        const uint64_t r1 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 1u));
+        const uint64_t r2 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 2u));
+        const uint64_t r3 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 3u));
+        const uint64_t r4 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 4u));
+        const uint64_t r5 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 5u));
+        const uint64_t r6 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 6u));
+        const uint64_t r7 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 7u));
+
+#if defined(__AVX2__)
+        if (stride_px == 8u) {
+            uint8_t* dst = canvas + (origin_y * stride_px) + origin_x;
+            const __m256i v_lo = _mm256_set_epi64x(
+                static_cast<long long>(r3),
+                static_cast<long long>(r2),
+                static_cast<long long>(r1),
+                static_cast<long long>(r0)
+            );
+            const __m256i v_hi = _mm256_set_epi64x(
+                static_cast<long long>(r7),
+                static_cast<long long>(r6),
+                static_cast<long long>(r5),
+                static_cast<long long>(r4)
+            );
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v_lo);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 32u), v_hi);
+            return true;
         }
+#endif
+        const uint64_t rows[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        for (size_t y = 0u; y < 8u; ++y) {
+            uint8_t* row = canvas + ((origin_y + y) * stride_px) + origin_x;
+            std::memcpy(row, &rows[y], 8u);
+        }
+        return true;
+    }
+
+    for (size_t y = 0u; y < 4u; ++y) {
+        uint8_t* row = canvas + ((origin_y + y) * stride_px) + origin_x;
+        const uint32_t w32 = static_cast<uint32_t>(
+            zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask4(tile_val, static_cast<uint32_t>(y))) & 0xFFFFFFFFULL
+        );
+        std::memcpy(row, &w32, 4u);
     }
     return true;
 }
@@ -511,30 +606,85 @@ inline uint8_t zvd_qr_classify_tile(
         return 0xFFu;
     }
 
-    uint32_t total_dark = 0u;
-    uint32_t dark_m1 = 0u; // x >= y
-    uint32_t dark_m2 = 0u; // x + y <= n - 1
-    uint32_t dark_m3 = 0u; // x + y >= n - 1
-    uint32_t dark_m4 = 0u; // x <= y
+    if (mode == ZvdQrTileMode::PHOTO_8X8) {
+        uint64_t dark64 = 0ULL;
 
-    for (uint32_t y = 0u; y < n; ++y) {
-        const uint8_t* row = gray_canvas + ((origin_y + static_cast<size_t>(y)) * stride_px) + origin_x;
-        for (uint32_t x = 0u; x < n; ++x) {
-            if (row[x] < 128u) {
-                ++total_dark;
-                if (x >= y) ++dark_m1;
-                if ((x + y) <= (n - 1u)) ++dark_m2;
-                if ((x + y) >= (n - 1u)) ++dark_m3;
-                if (x <= y) ++dark_m4;
+#if defined(__AVX2__)
+        if (stride_px == 8u) {
+            const uint8_t* src = gray_canvas + (origin_y * stride_px) + origin_x;
+            const __m256i v_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+            const __m256i v_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32u));
+            const uint32_t m_lo = ~static_cast<uint32_t>(_mm256_movemask_epi8(v_lo));
+            const uint32_t m_hi = ~static_cast<uint32_t>(_mm256_movemask_epi8(v_hi));
+            dark64 = static_cast<uint64_t>(m_lo) | (static_cast<uint64_t>(m_hi) << 32u);
+        } else
+#endif
+        {
+            for (size_t y = 0u; y < 8u; ++y) {
+                const uint8_t* row = gray_canvas + ((origin_y + y) * stride_px) + origin_x;
+                uint64_t w = 0ULL;
+                std::memcpy(&w, row, 8u);
+                const uint64_t row_dark = (((~w) & 0x8080808080808080ULL) * 0x0002040810204081ULL) >> 56u;
+                dark64 |= (row_dark & 0xFFULL) << (y << 3u);
             }
         }
+
+        const uint32_t total_dark = static_cast<uint32_t>(std::popcount(dark64));
+        if (total_dark >= 47u) {
+            return 0u;
+        }
+
+        static constexpr uint64_t kMaskM1 = 0x80C0E0F0F8FCFEFFULL; /* x >= y */
+        static constexpr uint64_t kMaskM2 = 0x0103070F1F3F7FFFULL; /* x + y <= 7 */
+        static constexpr uint64_t kMaskM3 = 0xFFFEFCF8F0E0C080ULL; /* x + y >= 7 */
+        static constexpr uint64_t kMaskM4 = 0xFF7F3F1F0F070301ULL; /* x <= y */
+
+        const uint32_t dark_m1 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM1));
+        const uint32_t dark_m2 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM2));
+        const uint32_t dark_m3 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM3));
+        const uint32_t dark_m4 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM4));
+
+        const int32_t scores[4] = {
+            static_cast<int32_t>(dark_m1) - static_cast<int32_t>(total_dark - dark_m1),
+            static_cast<int32_t>(dark_m2) - static_cast<int32_t>(total_dark - dark_m2),
+            static_cast<int32_t>(dark_m3) - static_cast<int32_t>(total_dark - dark_m3),
+            static_cast<int32_t>(dark_m4) - static_cast<int32_t>(total_dark - dark_m4)
+        };
+
+        uint8_t best_id = 1u;
+        int32_t best_score = scores[0];
+        for (uint8_t i = 1u; i < 4u; ++i) {
+            if (scores[i] > best_score) {
+                best_score = scores[i];
+                best_id = static_cast<uint8_t>(i + 1u);
+            }
+        }
+        return best_id;
     }
 
-    const uint32_t area = n * n;
-    const uint32_t full_dark_thresh = (area * 72u + 99u) / 100u;
-    if (total_dark >= full_dark_thresh) {
+    uint32_t dark16 = 0u;
+    for (size_t y = 0u; y < 4u; ++y) {
+        const uint8_t* row = gray_canvas + ((origin_y + y) * stride_px) + origin_x;
+        uint32_t w32 = 0u;
+        std::memcpy(&w32, row, 4u);
+        const uint32_t m4 = static_cast<uint32_t>((((~w32) & 0x80808080U) * 0x00204081U) >> 28u) & 0x0Fu;
+        dark16 |= (m4 << (static_cast<uint32_t>(y) << 2u));
+    }
+
+    const uint32_t total_dark = static_cast<uint32_t>(std::popcount(dark16));
+    if (total_dark >= 12u) {
         return 0u;
     }
+
+    static constexpr uint32_t kMask4M1 = 0x8CEFu; /* x >= y */
+    static constexpr uint32_t kMask4M2 = 0x137Fu; /* x + y <= 3 */
+    static constexpr uint32_t kMask4M3 = 0xFEC8u; /* x + y >= 3 */
+    static constexpr uint32_t kMask4M4 = 0xF731u; /* x <= y */
+
+    const uint32_t dark_m1 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M1));
+    const uint32_t dark_m2 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M2));
+    const uint32_t dark_m3 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M3));
+    const uint32_t dark_m4 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M4));
 
     const int32_t scores[4] = {
         static_cast<int32_t>(dark_m1) - static_cast<int32_t>(total_dark - dark_m1),
@@ -574,7 +724,8 @@ inline bool zvd_qr_render_corner_marker_32(
 
     zvd_ensure_luts();
     const uint32_t cid = static_cast<uint32_t>(corner_id);
-    const uint32_t nb = static_cast<uint32_t>(state.neighbors_3[cid % 3u]);
+    const uint8_t nb_idx = (cid == 3u) ? 0u : static_cast<uint8_t>(cid);
+    const uint32_t nb = static_cast<uint32_t>(state.neighbors_3[nb_idx]);
     const uint32_t sec = static_cast<uint32_t>(state.coord.sector_id);
     const uint32_t ang = static_cast<uint32_t>(state.angle_deg);
 
@@ -592,12 +743,13 @@ inline bool zvd_qr_render_corner_marker_32(
                 continue;
             }
 
-            const size_t ia = static_cast<size_t>((dx * 3u + ang + cid * 17u) % 120u);
-            const size_t ib = static_cast<size_t>((dy * 5u + sec + nb) % 120u);
-            const uint8_t pent_b = state.packed_pentary_20[((dx + dy + cid) % 20u)];
+            const uint32_t ia = zvd_qr_mod120_u32((dx * 3u) + ang + (cid * 17u));
+            const uint32_t ib = zvd_qr_mod120_u32((dy * 5u) + sec + nb);
+            const uint32_t p_idx = zvd_qr_mod20_u32(dx + dy + cid);
+            const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ia]) +
-                                    static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ib]) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ia))) +
+                                    static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ib))) + p_term;
             row[dx] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
@@ -625,12 +777,14 @@ inline bool zvd_qr_render_bottom_strip_32(
         uint8_t* row = canvas + ((origin_y + static_cast<size_t>(dy)) * stride_px);
         for (size_t x = 0u; x < canvas_w; ++x) {
             const uint32_t ux = static_cast<uint32_t>(x & 0xFFFFFFFFu);
-            const size_t ia = static_cast<size_t>((ux * 3u + ang + shl * 7u) % 120u);
-            const size_t ib = static_cast<size_t>((dy * 5u + sec + (ux % 120u)) % 120u);
-            const uint8_t pent_b = state.packed_pentary_20[(x + static_cast<size_t>(dy)) % 20u];
+            const uint32_t mod_x120 = zvd_qr_mod120_u32(ux);
+            const uint32_t ia = zvd_qr_mod120_u32((ux * 3u) + ang + (shl * 7u));
+            const uint32_t ib = zvd_qr_mod120_u32((dy * 5u) + sec + mod_x120);
+            const uint32_t p_idx = zvd_qr_mod20_u32(ux + dy);
+            const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ia]) +
-                                    static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ib]) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ia))) +
+                                    static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(ib))) + p_term;
             row[x] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
