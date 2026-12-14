@@ -1854,8 +1854,52 @@ inline uint32_t compute_coupled_micro_tag32(
     return static_cast<uint32_t>(folded & 0xFFFFFFFFULL);
 }
 // =====================================================================
-// SECTION 6.2: SINGLE MICRO-TETRA PACK & UNPACK (ZERO-HEAP)
+// SECTION 6.2.1: BALL B^3 + LGZ 3-4-5 PHASE RESONATOR & MICRO PACK
 // =====================================================================
+namespace ZvdNestedCodecDetail {
+
+inline uint16_t compute_ball_lgz345_sphere_mask(
+    uint16_t geo_id,
+    uint16_t slot_mask,
+    uint16_t sphere_phase16,
+    uint32_t v_sum,
+    uint32_t e_sum,
+    uint32_t f_sum,
+    const CubeLevel2Anchor& cube_anchor
+) noexcept {
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const size_t m_loc = gid - ((c_idx << 3u) + (c_idx << 2u));
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+
+    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
+    const uint64_t lgz_tetra =
+        (3ULL * static_cast<uint64_t>(v_sum)) +
+        (4ULL * static_cast<uint64_t>(e_sum)) +
+        (5ULL * static_cast<uint64_t>(f_sum)) +
+        150ULL;
+
+    const uint64_t ball_sig =
+        (static_cast<uint64_t>(ball.hemisphere) << 12u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 8u) |
+        (static_cast<uint64_t>(ball.local_cube) << 4u) |
+        static_cast<uint64_t>(cube_anchor.data[m_loc & 7u] & 0x0Fu);
+
+    const uint64_t lgz_ball =
+        (3ULL * lgz_tetra) +
+        (4ULL * ball_sig) +
+        (5ULL * (lgz_tetra ^ ball_sig)) +
+        150ULL;
+
+    const uint16_t ball_phase = static_cast<uint16_t>((lgz_ball ^ (lgz_ball >> 16u)) & 0xFFFFu);
+    return static_cast<uint16_t>(
+        (slot_mask & 0x0Fu) ^
+        sphere_phase16 ^
+        static_cast<uint16_t>(tetra_hypot & 0xFFFFu) ^
+        ball_phase
+    );
+}
+
 inline bool pack_single_micro_tetra(
     const char* master_key,
     ZvdCodecTopologyMode mode,
@@ -1916,9 +1960,8 @@ inline bool pack_single_micro_tetra(
         } else {
             f_sum += static_cast<uint32_t>(slen);
         }
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        len_table[t_off + 0u] = static_cast<uint8_t>(slen & 0xFFu);
-        len_table[t_off + 1u] = static_cast<uint8_t>((slen >> 8) & 0xFFu);
+        const size_t t_off = static_cast<size_t>(s) << 1u;
+        std::memcpy(len_table + t_off, &slen, sizeof(slen));
     }
 
     if (raw_total == 0u || raw_total > 65535u) return false;
@@ -1933,7 +1976,7 @@ inline bool pack_single_micro_tetra(
         flags |= ZVD3_SLOT_FLAG_PLANE_SPLIT;
     }
 
-    const MicroTetraAnalysis analysis = analyze_micro_tetra(cur_ptr, cur_len);
+    const MicroTetraAnalysis analysis = analyze_micro_tetra(cur_ptr, cur_len, geo_id, &cube_anchor);
     if (analysis.egypt_resonance) {
         flags |= ZVD3_SLOT_FLAG_EGYPT345;
     }
@@ -1972,9 +2015,8 @@ inline bool pack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
-    const uint16_t coupled_sphere_mask = static_cast<uint16_t>(
-        (slot_mask & 0x0Fu) ^ sphere_phase16 ^ static_cast<uint16_t>(tetra_hypot & 0xFFFFu)
+    const uint16_t coupled_sphere_mask = compute_ball_lgz345_sphere_mask(
+        geo_id, slot_mask, sphere_phase16, v_sum, e_sum, f_sum, cube_anchor
     );
 
     uint64_t slot_k0 = 0ULL;
@@ -2022,6 +2064,15 @@ inline bool pack_single_micro_tetra(
     return true;
 }
 
+} // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 6.2.1 ===
+
+// =====================================================================
+// SECTION 6.2.2: BALL B^3 + LGZ 3-4-5 MICRO UNPACK (ZERO-HEAP)
+// =====================================================================
+namespace ZvdNestedCodecDetail {
+
 inline bool unpack_single_micro_tetra(
     const char* master_key,
     ZvdCodecTopologyMode mode,
@@ -2066,15 +2117,19 @@ inline bool unpack_single_micro_tetra(
     }
     if (out_tag_valid) *out_tag_valid = true;
 
+    uint16_t parsed_lens[ZVD_MICRO_SLOTS_COUNT]{};
     uint32_t v_sum = 0u;
     uint32_t e_sum = 0u;
     uint32_t f_sum = 0u;
+
     for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        const uint16_t slen = static_cast<uint16_t>(
-            static_cast<uint16_t>(wire_blob[t_off + 0u]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(wire_blob[t_off + 1u]) << 8)
-        );
+        uint16_t slen = 0u;
+        const size_t t_off = static_cast<size_t>(s) << 1u;
+        std::memcpy(&slen, wire_blob + t_off, sizeof(slen));
+        if ((slot_mask & static_cast<uint16_t>(1u << s)) == 0u && slen != 0u) {
+            return false;
+        }
+        parsed_lens[s] = slen;
         if (s < 4u) {
             v_sum += static_cast<uint32_t>(slen);
         } else if (s < 10u) {
@@ -2091,9 +2146,8 @@ inline bool unpack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
-    const uint16_t coupled_sphere_mask = static_cast<uint16_t>(
-        (slot_mask & 0x0Fu) ^ sphere_phase16 ^ static_cast<uint16_t>(tetra_hypot & 0xFFFFu)
+    const uint16_t coupled_sphere_mask = compute_ball_lgz345_sphere_mask(
+        geo_id, slot_mask, sphere_phase16, v_sum, e_sum, f_sum, cube_anchor
     );
 
     uint64_t slot_k0 = 0ULL;
@@ -2161,11 +2215,7 @@ inline bool unpack_single_micro_tetra(
 
     size_t cursor = 0u;
     for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        const uint16_t slen = static_cast<uint16_t>(
-            static_cast<uint16_t>(wire_blob[t_off + 0u]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(wire_blob[t_off + 1u]) << 8)
-        );
+        const uint16_t slen = parsed_lens[s];
         out_slot_lens[s] = slen;
 
         if ((slot_mask & static_cast<uint16_t>(1u << s)) == 0u) {
@@ -2195,6 +2245,8 @@ inline bool unpack_single_micro_tetra(
 }
 
 } // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 6.2.2 ===
 // =====================================================================
 // SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
 // =====================================================================
