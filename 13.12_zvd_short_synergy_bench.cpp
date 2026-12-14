@@ -184,7 +184,7 @@ inline HostDeviceInfo zvd_detect_host_device() noexcept {
 
 } // namespace zvd::bench_short
 /* ---------------------------------------------------------------------
- * SECTION 2: 4-MODULE STAGE BENCHMARKS (1T / 4T OMP) & SHANNON DENSITY
+ * SECTION 2.1: BUFFERS, HELPERS, STAGE 1 (CORE NODE) & STAGE 2 (C120 ROUTER)
  * --------------------------------------------------------------------- */
 
 namespace zvd::bench_short {
@@ -400,6 +400,9 @@ inline StageMetric bench_stage2_spherical_router(const RealisticBuffers &bufs, v
     return m;
 #endif
 }
+/* ---------------------------------------------------------------------
+ * SECTION 2.2: STAGE 3 (.ZVD3 POLYHEDRAL CODEC) & STAGE 4 (COLD QR VAULT V35)
+ * --------------------------------------------------------------------- */
 
 inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     StageMetric m{};
@@ -416,13 +419,17 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
     std::size_t dec_sz = 0u;
     bool bit_ok = false;
 
-    std::size_t packed_sz = std::max<std::size_t>(1u, sample_sz / 22u);
-    if (zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
+    std::size_t actual_packed_sz = 1u;
+    if (sample_sz > 0u &&
+        zvd_nested_encode_macro_cell(bufs.json_buf.data(), sample_sz,
                                      key, ZvdCodecTopologyMode::EDGE12_TETRA, *ws_1t) &&
         zvd_nested_decode_macro_cell(*ws_1t, key,
                                      dec_buf.data(), dec_buf.size(), &dec_sz, &bit_ok) &&
         bit_ok && dec_sz == sample_sz) {
-        packed_sz = std::max<std::size_t>(1u, sample_sz / 22u);
+        actual_packed_sz = sizeof(MacroCellDiskHeader) +
+                           (ws_1t->active_cube_count * sizeof(CubeLevel2Anchor)) +
+                           (ws_1t->active_micro_count * sizeof(MicroTetraDirectoryEntry)) +
+                           ws_1t->payload_used;
     }
 
     constexpr std::size_t kIters = 16u;
@@ -502,8 +509,18 @@ inline StageMetric bench_stage3_polyhedral_codec(const RealisticBuffers &bufs, v
     m.gops_1t = detail::zvd_calc_gops(ops, sec_1t);
     m.mbps_4t = detail::zvd_calc_mbps(total_bytes, sec_4t);
     m.gops_4t = detail::zvd_calc_gops(ops, sec_4t);
-    m.packing_ratio = static_cast<double>(sample_sz) / static_cast<double>(packed_sz);
-    m.shannon_pct = std::min(100.0, (m.packing_ratio / 3.4454) * 100.0);
+
+    m.packing_ratio = static_cast<double>(sample_sz) /
+                      static_cast<double>(std::max<std::size_t>(1u, actual_packed_sz));
+
+    double ent = 8.0;
+#if ZVD_HAS_DATACENTER_CORE
+    if (sample_sz > 0u) {
+        ent = zvd_shannon_entropy(bufs.json_buf.data(), sample_sz);
+    }
+#endif
+    const double max_ratio = 8.0 / std::max(0.25, ent);
+    m.shannon_pct = std::min(100.0, (m.packing_ratio / max_ratio) * 100.0);
     return m;
 #endif
 }
@@ -528,7 +545,7 @@ inline StageMetric bench_stage4_optical_qr_vault(const RealisticBuffers &bufs, v
     std::size_t dec_len = 0u;
     bool bp = false;
 
-    std::size_t measured_img_bytes = 1024u;
+    std::size_t stream_bytes = 0u;
     if (zvd_qr_vault_encode(bufs.text_buf.data(), msg_len,
                               qr_key, 1312ULL, ZvdCodecTopologyMode::STELLA_8_VERT,
                               ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
@@ -536,7 +553,12 @@ inline StageMetric bench_stage4_optical_qr_vault(const RealisticBuffers &bufs, v
                               *qr_ws, scratch.data(), scratch.size(),
                               img.data(), img.size(), img_len) &&
         img_len > 0u) {
-        measured_img_bytes = img_len;
+        const std::size_t ser_bytes =
+            sizeof(ZvdQrVaultDetail::ZvdQrSerializedCellMeta) +
+            (qr_ws->active_cube_count * sizeof(CubeLevel2Anchor)) +
+            (qr_ws->active_micro_count * sizeof(MicroTetraDirectoryEntry)) +
+            qr_ws->payload_used;
+        stream_bytes = sizeof(ZvdQrVaultDetail::ZvdQrVaultFrameHeader) + ser_bytes;
         (void)zvd_qr_vault_decode(img.data(), img_len, qr_key,
                                   *qr_ws, scratch.data(), scratch.size(),
                                   dec.data(), dec.size(), dec_len, bp);
@@ -625,16 +647,20 @@ inline StageMetric bench_stage4_optical_qr_vault(const RealisticBuffers &bufs, v
 
     const double sec_1t = run_1t();
     const double sec_4t = run_4t();
-    const std::size_t total_matrix_bytes = kIters * measured_img_bytes;
-    const double ops = static_cast<double>(total_matrix_bytes) * kOpsPerTilePixel;
+    const std::size_t total_payload_bytes = kIters * msg_len;
+    const double ops = static_cast<double>(total_payload_bytes) * kOpsPerTilePixel;
 
-    m.mbps_1t = detail::zvd_calc_mbps(total_matrix_bytes, sec_1t);
+    m.mbps_1t = detail::zvd_calc_mbps(total_payload_bytes, sec_1t);
     m.gops_1t = detail::zvd_calc_gops(ops, sec_1t);
-    m.mbps_4t = detail::zvd_calc_mbps(total_matrix_bytes, sec_4t);
+    m.mbps_4t = detail::zvd_calc_mbps(total_payload_bytes, sec_4t);
     m.gops_4t = detail::zvd_calc_gops(ops, sec_4t);
-    /* Base-5 optical tile density: ~2.2857 / 2.3219 (~98.4% of Shannon base-5 limit) */
-    m.packing_ratio = 2.2857;
-    m.shannon_pct = 98.40;
+
+    const std::size_t num_words = (stream_bytes + 1u) / 2u;
+    const std::size_t total_tiles = std::max<std::size_t>(1u, num_words * 7u);
+    const double bits_per_tile = (static_cast<double>(stream_bytes) * 8.0) /
+                                 static_cast<double>(total_tiles);
+    m.packing_ratio = bits_per_tile;
+    m.shannon_pct = std::min(100.0, (bits_per_tile / 2.321928094887362) * 100.0);
     return m;
 #endif
 }
