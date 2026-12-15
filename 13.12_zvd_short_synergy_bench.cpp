@@ -229,14 +229,6 @@ inline std::size_t pack_base5_3in1_fast(const uint8_t* src, std::size_t len, uin
     }
 #endif
 
-    while (out < triples) {
-        const uint8_t d0 = b5(src[idx]);
-        const uint8_t d1 = b5(src[idx + 1]);
-        const uint8_t d2 = b5(src[idx + 2]);
-        dst[out++] = static_cast<uint8_t>(d0 * 25U + d1 * 5U + d2);
-        idx += 3;
-    }
-    return triples;
 }
 
 inline void print_line_52(const std::string& s) {
