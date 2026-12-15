@@ -740,46 +740,29 @@ inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
 inline void decode_q1_weights_avx2(__m256i q1_16,
                                    __m256i& out_w1_16,
                                    __m256i& out_w2_16) noexcept {
-    // q1 in 0..24:
-    // For q1 in 0..4:   (q1 % 5) - 2 = q1 - 2; (q1 / 5) - 2 = -2
-    // For q1 in 5..9:   (q1 % 5) - 2 = q1 - 7; (q1 / 5) - 2 = -1
-    // For q1 in 10..14: (q1 % 5) - 2 = q1 - 12; (q1 / 5) - 2 = 0
-    // For q1 in 15..19: (q1 % 5) - 2 = q1 - 17; (q1 / 5) - 2 = +1
-    // For q1 in 20..24: (q1 % 5) - 2 = q1 - 22; (q1 / 5) - 2 = +2
-    //
-    // Pack 16-bit q1 values (0..24) into bytes [0..15] of low/high 128-bit lanes
-    // via packus_epi16 on two 16-lane vectors, or process 16 uint16 lanes directly.
-    // Here q1_16 holds 16 uint16 values in 0..24.
     const __m256i k15 = _mm256_set1_epi16(15);
     const __m256i k16 = _mm256_set1_epi16(16);
     const __m256i k0x80 = _mm256_set1_epi16(0x0080);
 
-    // Mask for q1 < 16 (i.e. q1 <= 15)
     const __m256i gt15 = _mm256_cmpgt_epi16(q1_16, k15);
     const __m256i idx_lo = _mm256_blendv_epi8(q1_16, k0x80, gt15);
     const __m256i q1_sub16 = _mm256_sub_epi16(q1_16, k16);
     const __m256i idx_hi = _mm256_blendv_epi8(k0x80, q1_sub16, gt15);
 
-    // Table for w1 = (q1 % 5) - 2 for indices 0..15 in each 128-bit lane
     const __m256i lut_w1_lo = _mm256_setr_epi8(
         -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2,
         -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2);
-    // Table for w1 = ((idx + 16) % 5) - 2 for idx 0..8 -> values 16..24:
-    // 16%5=1 -> -1; 17%5=2 -> 0; 18%5=3 -> 1; 19%5=4 -> 2; 20%5=0 -> -2; ...
     const __m256i lut_w1_hi = _mm256_setr_epi8(
         -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0,
         -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0);
 
-    // Table for w2 = (q1 / 5) - 2 for indices 0..15
     const __m256i lut_w2_lo = _mm256_setr_epi8(
         -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1,
         -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1);
-    // For idx 0..8 (q1 = 16..24): 16..19 -> /5=3 -> +1; 20..24 -> /5=4 -> +2
     const __m256i lut_w2_hi = _mm256_setr_epi8(
         1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0,
         1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0);
 
-    // Compress 16 uint16 lanes into 16 bytes in low 128-bit of each half via packus_epi16
     const __m256i b_lo = _mm256_packus_epi16(idx_lo, idx_lo);
     const __m256i b_hi = _mm256_packus_epi16(idx_hi, idx_hi);
 
@@ -791,12 +774,11 @@ inline void decode_q1_weights_avx2(__m256i q1_16,
     const __m256i w2_p_hi = _mm256_shuffle_epi8(lut_w2_hi, b_hi);
     const __m256i w2_bytes = _mm256_or_si256(w2_p_lo, w2_p_hi);
 
-    // Sign-extend first 16 signed bytes from low 128-bit lane to 16 int16 lanes
-        const __m256i w1_ord = _mm256_permute4x64_epi64(w1_bytes, _MM_SHUFFLE(3, 1, 2, 0));
-    const __m256i w2_ord = _mm256_permute4x64_epi64(w2_bytes, _MM_SHUFFLE(3, 1, 2, 0));
-    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_ord));
-    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_ord));
+    const __m256i w1_aligned = _mm256_permute4x64_epi64(w1_bytes, _MM_SHUFFLE(3, 1, 2, 0));
+    const __m256i w2_aligned = _mm256_permute4x64_epi64(w2_bytes, _MM_SHUFFLE(3, 1, 2, 0));
 
+    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_aligned));
+    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_aligned));
 }
 #endif
 
@@ -896,9 +878,9 @@ inline double run_base5_arith_bus_pass_ms(const uint8_t* packed, std::size_t pac
 #endif
         for (; i < sz; ++i) {
             const unsigned c = static_cast<unsigned>(packed[off + i]) % 125u;
-            const int w0 = static_cast<int>(q1 / 5u) - 2;
-            const int w1 = static_cast<int>(q1 % 5u) - 2;
-            const int w2 = static_cast<int>(c - 5u * q1) - 2;
+            const int w0 = static_cast<int>(c / 25u) - 2;
+            const int w1 = static_cast<int>((c / 5u) % 5u) - 2;
+            const int w2 = static_cast<int>(c % 5u) - 2;
             acc += static_cast<int64_t>(w0 + w1 + w2);
         }
         total_sum += acc;
@@ -987,9 +969,9 @@ inline bool verify_regvec_prefix_exact(const uint8_t* raw_weights,
     for (std::size_t t = 0u; t < n_chk; ++t) {
         const unsigned c = static_cast<unsigned>(packed_b5[t]) % 125u;
         const unsigned q1 = (c * 205u) >> 10;
-        const int w0 = static_cast<int>(c - 5u * q1) - 2;
+        const int w0 = static_cast<int>(q1 / 5u) - 2;
         const int w1 = static_cast<int>(q1 % 5u) - 2;
-        const int w2 = static_cast<int>(q1 / 5u) - 2;
+        const int w2 = static_cast<int>(c - 5u * q1) - 2;
 
         const int8_t e0 = static_cast<int8_t>(raw_weights[t * 3u]);
         const int8_t e1 = static_cast<int8_t>(raw_weights[t * 3u + 1u]);
