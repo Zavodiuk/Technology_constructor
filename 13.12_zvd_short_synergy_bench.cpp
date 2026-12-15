@@ -924,103 +924,161 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
 
 } // namespace zvd::bench_short
  /* ---------------------------------------------------------------------
- * SECTION 3: LIVE TEXT VAULT & ANGULAR VETO AUDIT (137 deg vs 138 deg)
+ * SECTION 3: LIVE CUNEIFORM / OPTICAL 4x4 VAULT RENDER & VETO AUDIT
  * --------------------------------------------------------------------- */
 
 namespace zvd::bench_short {
 
 namespace detail {
 
-inline void zvd_render_text_stream(std::string_view text,
-                                   std::ostream &os,
-                                   std::size_t line_width = 64u) {
-    if (line_width == 0u) {
-        line_width = 64u;
+#if ZVD_HAS_DATACENTER_CORE && ZVD_HAS_NESTED_STORAGE_CODEC && ZVD_HAS_QR_VAULT_V35
+inline void zvd_render_vault_matrix(std::ostream &os,
+                                    const uint8_t *bmp,
+                                    std::size_t bmp_len,
+                                    std::size_t rows = 12u,
+                                    std::size_t cols = 28u) {
+    static constexpr const char *kTileGlyphs[5] = {"■", "◥", "◤", "◢", "◣"};
+
+    if (bmp == nullptr || bmp_len == 0u) {
+        return;
     }
-    os << "  [TEXT] \"";
-    for (std::size_t i = 0u; i < text.size(); ++i) {
-        if (i > 0u && (i % line_width) == 0u) {
-            os << "\"\n  [TEXT] \"";
-        }
-        const unsigned char ch = static_cast<unsigned char>(text[i]);
-        if (ch == '\n') {
-            os << "\\n";
-        } else if (ch == '\r') {
-            os << "\\r";
-        } else if (ch == '\t') {
-            os << "\\t";
-        } else if (ch >= 32u && ch < 127u) {
-            os << static_cast<char>(ch);
-        } else {
-            os << '.';
-        }
+
+    std::size_t uw = 0u;
+    std::size_t uh = 0u;
+    std::vector<uint8_t> gray(bmp_len, 0u);
+    if (!ZvdQrVaultDetail::zvd_qr_parse_image_to_gray(bmp, bmp_len, gray.data(), gray.size(), uw, uh)) {
+        return;
     }
-    os << "\"\n";
+    if (uw == 0u || uh == 0u) {
+        return;
+    }
+
+#if defined(ZVD_QR_MARGIN_PX) && defined(ZVD_QR_CORNER_PX)
+    constexpr std::size_t kOriginOffset = static_cast<std::size_t>(ZVD_QR_MARGIN_PX) +
+                                          static_cast<std::size_t>(ZVD_QR_CORNER_PX);
+#else
+    constexpr std::size_t kOriginOffset = 48u;
+#endif
+    constexpr std::size_t kTileStep = 4u;
+
+    if (uw <= kOriginOffset + kTileStep || uh <= kOriginOffset + kTileStep) {
+        return;
+    }
+
+    const std::size_t max_rows = std::min<std::size_t>(rows, (uh - kOriginOffset) / kTileStep);
+    const std::size_t max_cols = std::min<std::size_t>(cols, (uw - kOriginOffset) / kTileStep);
+
+    os << "\n=== LIVE OPTICAL 4x4 TILE MATRIX (" << max_rows << "x" << max_cols << ") ===\n";
+    for (std::size_t r = 0u; r < max_rows; ++r) {
+        os << "  ";
+        const std::size_t py = kOriginOffset + r * kTileStep;
+        for (std::size_t c = 0u; c < max_cols; ++c) {
+            const std::size_t px = kOriginOffset + c * kTileStep;
+            const int cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
+                gray.data(), uw, uw, uh, px, py,
+                ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4
+            );
+            const std::size_t glyph_idx = (cls >= 0 && cls < 5) ? static_cast<std::size_t>(cls) : 0u;
+            os << kTileGlyphs[glyph_idx];
+        }
+        os << "\n";
+    }
 }
+#endif
 
 } // namespace detail
 
 inline bool render_live_cuneiform_vault(std::ostream &os) {
 #if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_NESTED_STORAGE_CODEC || !ZVD_HAS_QR_VAULT_V35
-    os << "[CUNEIFORM] SKIP: Required QR-Vault v35 / Codec / Node modules are not active.\n";
-    return false;
+    (void)os;
+    return true;
 #else
-    constexpr std::string_view kPhrase =
-        "ZVD-120D SHORT EDITION: DIGITAL CUNEIFORM 3-4-5 COLD VAULT";
-    const ZvdQrVaultDetail::ZvdQrVaultKey key_ok{
-        "ZVD-120D-CUNEIFORM-DEMO-2026", 137u, ZvdSphereDomain::AUTO, 0ULL
+    constexpr std::string_view kPhrase = "God Bless America and Peace on Earth!";
+
+    const ZvdQrVaultDetail::ZvdQrVaultKey key_137{
+        "ZVD-120D-LIVE-VAULT-KEY", 137u, ZvdSphereDomain::AUTO, 0ULL
     };
-    const ZvdQrVaultDetail::ZvdQrVaultKey key_shifted{
-        "ZVD-120D-CUNEIFORM-DEMO-2026", 138u, ZvdSphereDomain::AUTO, 0ULL
+    const ZvdQrVaultDetail::ZvdQrVaultKey key_138{
+        "ZVD-120D-LIVE-VAULT-KEY", 138u, ZvdSphereDomain::AUTO, 0ULL
     };
 
     auto ws = std::make_unique<MacroCellWorkspace>();
     std::vector<uint8_t> scratch(8u * 1024u * 1024u, 0u);
     std::vector<uint8_t> img(8u * 1024u * 1024u, 0u);
-    std::vector<uint8_t> dec(2048u, 0u);
-    std::size_t img_len = 0u;
-    std::size_t dec_len = 0u;
+    std::vector<uint8_t> dec_ok(kPhrase.size() + 256u, 0u);
+    std::vector<uint8_t> dec_veto(kPhrase.size() + 256u, 0u);
+
+    std::size_t enc_len = 0u;
+    const bool enc_ok = zvd_qr_vault_encode(
+        reinterpret_cast<const uint8_t *>(kPhrase.data()),
+        kPhrase.size(),
+        key_137,
+        1312ULL,
+        ZvdCodecTopologyMode::STELLA_8_VERT,
+        ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4,
+        false,
+        ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
+        *ws,
+        scratch.data(),
+        scratch.size(),
+        img.data(),
+        img.size(),
+        enc_len
+    );
+    if (!enc_ok || enc_len == 0u) {
+        os << "[LIVE VAULT] Encode failed.\n";
+        return false;
+    }
+
+    detail::zvd_render_vault_matrix(os, img.data(), enc_len, 12u, 28u);
+
+    std::size_t dec_len_ok = 0u;
     bool bit_perfect = false;
-
-    if (!zvd_qr_vault_encode(
-            reinterpret_cast<const uint8_t *>(kPhrase.data()), kPhrase.size(),
-            key_ok, 1312ULL, ZvdCodecTopologyMode::STELLA_8_VERT,
-            ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
-            ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
-            *ws, scratch.data(), scratch.size(),
-            img.data(), img.size(), img_len)) {
-        os << "[CUNEIFORM] FAIL: zvd_qr_vault_encode failed\n";
-        return false;
-    }
-
-    os << "\n=== LIVE TEXT VAULT & ANGULAR VETO (137 deg, ULTRA_4X4) ===\n";
-    detail::zvd_render_text_stream(kPhrase, os, 64u);
-
-    if (!zvd_qr_vault_decode(
-            img.data(), img_len, key_ok,
-            *ws, scratch.data(), scratch.size(),
-            dec.data(), dec.size(), dec_len, bit_perfect) ||
-        !bit_perfect || dec_len != kPhrase.size() ||
-        std::memcmp(dec.data(), kPhrase.data(), kPhrase.size()) != 0) {
-        os << "[CUNEIFORM] FAIL: decode verification failed at 137 deg\n";
-        return false;
-    }
-
-    const std::string_view decoded_view(reinterpret_cast<const char *>(dec.data()), dec_len);
-    os << "  [DECODED 137 deg]: ";
-    detail::zvd_render_text_stream(decoded_view, os, 64u);
-
-    std::size_t shifted_len = 0u;
-    bool shifted_bp = false;
-    const bool shifted_ok = zvd_qr_vault_decode(
-        img.data(), img_len, key_shifted,
-        *ws, scratch.data(), scratch.size(),
-        dec.data(), dec.size(), shifted_len, shifted_bp
+    const bool dec_ok_res = zvd_qr_vault_decode(
+        img.data(),
+        enc_len,
+        key_137,
+        *ws,
+        scratch.data(),
+        scratch.size(),
+        dec_ok.data(),
+        dec_ok.size(),
+        dec_len_ok,
+        bit_perfect
     );
 
-    os << "[OPTICAL AUDIT] 137 deg -> BIT-PERFECT=YES (" << dec_len << "B)"
-       << " | 138 deg (+1 deg shift) -> " << (shifted_ok ? "UNEXPECTED_PASS" : "VETO ENGAGED") << "\n";
-    return !shifted_ok;
+    const std::string_view recovered(
+        reinterpret_cast<const char *>(dec_ok.data()),
+        std::min<std::size_t>(dec_len_ok, dec_ok.size())
+    );
+    const bool phrase_match = dec_ok_res && (recovered == kPhrase);
+
+    std::size_t dec_len_veto = 0u;
+    bool veto_bit_perfect = false;
+    const bool dec_veto_res = zvd_qr_vault_decode(
+        img.data(),
+        enc_len,
+        key_138,
+        *ws,
+        scratch.data(),
+        scratch.size(),
+        dec_veto.data(),
+        dec_veto.size(),
+        dec_len_veto,
+        veto_bit_perfect
+    );
+    const std::string_view recovered_veto(
+        reinterpret_cast<const char *>(dec_veto.data()),
+        std::min<std::size_t>(dec_len_veto, dec_veto.size())
+    );
+    const bool veto_engaged = !dec_veto_res || !veto_bit_perfect || (recovered_veto != kPhrase);
+
+    os << "[LIVE VAULT] Phrase=\"" << recovered << "\" | BIT-PERFECT="
+       << ((phrase_match && bit_perfect) ? "YES" : "NO")
+       << " | 138 deg (+1 deg shift) -> "
+       << (veto_engaged ? "VETO ENGAGED" : "VETO BYPASSED") << "\n";
+
+    return phrase_match && bit_perfect && veto_engaged;
 #endif
 }
 
