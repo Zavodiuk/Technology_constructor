@@ -722,8 +722,8 @@ inline double calc_gops(uint64_t ops, double ms) noexcept {
     return (static_cast<double>(ops) / 1e9) / (ms / 1000.0);
 }
 
-inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
 #if defined(__AVX2__)
+inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
     const __m128i lo = _mm256_castsi256_si128(v);
     const __m128i hi = _mm256_extracti128_si256(v, 1);
     const __m128i s128 = _mm_add_epi32(lo, hi);
@@ -732,22 +732,81 @@ inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
     const __m128i shuf2 = _mm_shuffle_epi32(s64, _MM_SHUFFLE(2, 3, 0, 1));
     const __m128i s32 = _mm_add_epi32(s64, shuf2);
     return _mm_cvtsi128_si32(s32);
-#else
-    (void)v;
-    return 0;
-#endif
 }
 
+// Lookup weights (d1 - 2) and (d2 - 2) for q1 in [0..24] purely in registers
+// using two 16-byte shuffle lanes per 256-bit register (0..15 and 16..24).
+inline void decode_q1_weights_avx2(__m256i q1_16,
+                                   __m256i& out_w1_16,
+                                   __m256i& out_w2_16) noexcept {
+    // q1 in 0..24:
+    // For q1 in 0..4:   (q1 % 5) - 2 = q1 - 2; (q1 / 5) - 2 = -2
+    // For q1 in 5..9:   (q1 % 5) - 2 = q1 - 7; (q1 / 5) - 2 = -1
+    // For q1 in 10..14: (q1 % 5) - 2 = q1 - 12; (q1 / 5) - 2 = 0
+    // For q1 in 15..19: (q1 % 5) - 2 = q1 - 17; (q1 / 5) - 2 = +1
+    // For q1 in 20..24: (q1 % 5) - 2 = q1 - 22; (q1 / 5) - 2 = +2
+    //
+    // Pack 16-bit q1 values (0..24) into bytes [0..15] of low/high 128-bit lanes
+    // via packus_epi16 on two 16-lane vectors, or process 16 uint16 lanes directly.
+    // Here q1_16 holds 16 uint16 values in 0..24.
+    const __m256i k15 = _mm256_set1_epi16(15);
+    const __m256i k16 = _mm256_set1_epi16(16);
+    const __m256i k0x80 = _mm256_set1_epi16(0x0080);
+
+    // Mask for q1 < 16 (i.e. q1 <= 15)
+    const __m256i gt15 = _mm256_cmpgt_epi16(q1_16, k15);
+    const __m256i idx_lo = _mm256_blendv_epi8(q1_16, k0x80, gt15);
+    const __m256i q1_sub16 = _mm256_sub_epi16(q1_16, k16);
+    const __m256i idx_hi = _mm256_blendv_epi8(k0x80, q1_sub16, gt15);
+
+    // Table for w1 = (q1 % 5) - 2 for indices 0..15 in each 128-bit lane
+    const __m256i lut_w1_lo = _mm256_setr_epi8(
+        -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2,
+        -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2);
+    // Table for w1 = ((idx + 16) % 5) - 2 for idx 0..8 -> values 16..24:
+    // 16%5=1 -> -1; 17%5=2 -> 0; 18%5=3 -> 1; 19%5=4 -> 2; 20%5=0 -> -2; ...
+    const __m256i lut_w1_hi = _mm256_setr_epi8(
+        -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0,
+        -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0);
+
+    // Table for w2 = (q1 / 5) - 2 for indices 0..15
+    const __m256i lut_w2_lo = _mm256_setr_epi8(
+        -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1,
+        -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1);
+    // For idx 0..8 (q1 = 16..24): 16..19 -> /5=3 -> +1; 20..24 -> /5=4 -> +2
+    const __m256i lut_w2_hi = _mm256_setr_epi8(
+        1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0);
+
+    // Compress 16 uint16 lanes into 16 bytes in low 128-bit of each half via packus_epi16
+    const __m256i b_lo = _mm256_packus_epi16(idx_lo, idx_lo);
+    const __m256i b_hi = _mm256_packus_epi16(idx_hi, idx_hi);
+
+    const __m256i w1_p_lo = _mm256_shuffle_epi8(lut_w1_lo, b_lo);
+    const __m256i w1_p_hi = _mm256_shuffle_epi8(lut_w1_hi, b_hi);
+    const __m256i w1_bytes = _mm256_or_si256(w1_p_lo, w1_p_hi);
+
+    const __m256i w2_p_lo = _mm256_shuffle_epi8(lut_w2_lo, b_lo);
+    const __m256i w2_p_hi = _mm256_shuffle_epi8(lut_w2_hi, b_hi);
+    const __m256i w2_bytes = _mm256_or_si256(w2_p_lo, w2_p_hi);
+
+    // Sign-extend first 16 signed bytes from low 128-bit lane to 16 int16 lanes
+    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_bytes));
+    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_bytes));
+}
+#endif
+
 inline double run_int8_bus_pass_ms(const uint8_t* buf, std::size_t bytes, int threads,
-                                   uint64_t& out_ops) {
+                                   uint64_t& out_ops, int64_t& out_sum) {
     constexpr std::size_t kChunk = 1048576u; // 1 MiB
     const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
     uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
     double sink_acc = 0.0;
 
     set_omp_threads_safe(threads);
     const auto t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static) reduction(+:total_ops, sink_acc)
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc)
     for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
         const std::size_t u = static_cast<std::size_t>(idx);
         const std::size_t off = u * kChunk;
@@ -772,26 +831,29 @@ inline double run_int8_bus_pass_ms(const uint8_t* buf, std::size_t bytes, int th
         for (; i < sz; ++i) {
             acc += static_cast<int64_t>(static_cast<int8_t>(buf[off + i]));
         }
+        total_sum += acc;
         sink_acc += static_cast<double>(acc & 0xFF);
         total_ops += static_cast<uint64_t>(sz);
     }
     const auto t1 = std::chrono::steady_clock::now();
 
     out_ops = total_ops;
+    out_sum = total_sum;
     g_sink = g_sink + sink_acc;
     return elapsed_ms(t0, t1);
 }
 
-inline double run_base5_bus_pass_ms(const uint8_t* packed, std::size_t packed_bytes,
-                                    int threads, uint64_t& out_ops) {
+inline double run_base5_arith_bus_pass_ms(const uint8_t* packed, std::size_t packed_bytes,
+                                          int threads, uint64_t& out_ops, int64_t& out_sum) {
     constexpr std::size_t kChunk = 262144u; // 256k packed bytes = 786k weights
     const std::size_t n_chunks = (packed_bytes + kChunk - 1u) / kChunk;
     uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
     double sink_acc = 0.0;
 
     set_omp_threads_safe(threads);
     const auto t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static) reduction(+:total_ops, sink_acc)
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc)
     for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
         const std::size_t u = static_cast<std::size_t>(idx);
         const std::size_t off = u * kChunk;
@@ -835,14 +897,107 @@ inline double run_base5_bus_pass_ms(const uint8_t* packed, std::size_t packed_by
             const int w2 = static_cast<int>(c % 5u) - 2;
             acc += static_cast<int64_t>(w0 + w1 + w2);
         }
+        total_sum += acc;
         sink_acc += static_cast<double>(acc & 0xFF);
         total_ops += static_cast<uint64_t>(sz) * 3u;
     }
     const auto t1 = std::chrono::steady_clock::now();
 
     out_ops = total_ops;
+    out_sum = total_sum;
     g_sink = g_sink + sink_acc;
     return elapsed_ms(t0, t1);
+}
+
+inline double run_base5_regvec_bus_pass_ms(const uint8_t* packed, std::size_t packed_bytes,
+                                           int threads, uint64_t& out_ops, int64_t& out_sum) {
+    constexpr std::size_t kChunk = 262144u; // 256k packed bytes = 786k weights
+    const std::size_t n_chunks = (packed_bytes + kChunk - 1u) / kChunk;
+    uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
+    double sink_acc = 0.0;
+
+    set_omp_threads_safe(threads);
+    const auto t0 = std::chrono::steady_clock::now();
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc)
+    for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
+        const std::size_t u = static_cast<std::size_t>(idx);
+        const std::size_t off = u * kChunk;
+        const std::size_t sz = std::min<std::size_t>(kChunk, packed_bytes - off);
+        int64_t acc = 0;
+        std::size_t i = 0u;
+
+#if defined(__AVX2__)
+        const __m256i c205 = _mm256_set1_epi16(205);
+        const __m256i c5 = _mm256_set1_epi16(5);
+        const __m256i c2 = _mm256_set1_epi16(2);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        __m256i vsum32 = _mm256_setzero_si256();
+
+        auto eval_half16_regvec = [&](__m256i c16) noexcept -> __m256i {
+            const __m256i q1 = _mm256_srli_epi16(_mm256_mullo_epi16(c16, c205), 10);
+            const __m256i d0 = _mm256_sub_epi16(c16, _mm256_mullo_epi16(q1, c5));
+            const __m256i w0 = _mm256_sub_epi16(d0, c2);
+            __m256i w1 = _mm256_setzero_si256();
+            __m256i w2 = _mm256_setzero_si256();
+            decode_q1_weights_avx2(q1, w1, w2);
+            const __m256i sum3 = _mm256_add_epi16(_mm256_add_epi16(w0, w1), w2);
+            return _mm256_madd_epi16(sum3, ones16);
+        };
+
+        for (; i + 32u <= sz; i += 32u) {
+            const __m256i v8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed + off + i));
+            const __m128i lo8 = _mm256_castsi256_si128(v8);
+            const __m128i hi8 = _mm256_extracti128_si256(v8, 1);
+            const __m256i lo16 = _mm256_cvtepu8_epi16(lo8);
+            const __m256i hi16 = _mm256_cvtepu8_epi16(hi8);
+            vsum32 = _mm256_add_epi32(vsum32, eval_half16_regvec(lo16));
+            vsum32 = _mm256_add_epi32(vsum32, eval_half16_regvec(hi16));
+        }
+        acc += static_cast<int64_t>(hsum_epi32_avx2(vsum32));
+#endif
+        for (; i < sz; ++i) {
+            const unsigned c = static_cast<unsigned>(packed[off + i]) % 125u;
+            const int w0 = static_cast<int>(c / 25u) - 2;
+            const int w1 = static_cast<int>((c / 5u) % 5u) - 2;
+            const int w2 = static_cast<int>(c % 5u) - 2;
+            acc += static_cast<int64_t>(w0 + w1 + w2);
+        }
+        total_sum += acc;
+        sink_acc += static_cast<double>(acc & 0xFF);
+        total_ops += static_cast<uint64_t>(sz) * 3u;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    out_ops = total_ops;
+    out_sum = total_sum;
+    g_sink = g_sink + sink_acc;
+    return elapsed_ms(t0, t1);
+}
+
+inline bool verify_regvec_prefix_exact(const uint8_t* raw_weights,
+                                     const uint8_t* packed_b5,
+                                     std::size_t total_triples) noexcept {
+    constexpr std::size_t kCheckTriples = 32768u; // 98,304 weights
+    const std::size_t n_chk = std::min<std::size_t>(kCheckTriples, total_triples);
+    for (std::size_t t = 0u; t < n_chk; ++t) {
+        const unsigned c = static_cast<unsigned>(packed_b5[t]) % 125u;
+        const unsigned q1 = (c * 205u) >> 10;
+        const int w0 = static_cast<int>(c - 5u * q1) - 2;
+        const int w1 = static_cast<int>(q1 % 5u) - 2;
+        const int w2 = static_cast<int>(q1 / 5u) - 2;
+
+        const int8_t e0 = static_cast<int8_t>(raw_weights[t * 3u]);
+        const int8_t e1 = static_cast<int8_t>(raw_weights[t * 3u + 1u]);
+        const int8_t e2 = static_cast<int8_t>(raw_weights[t * 3u + 2u]);
+
+        if (static_cast<int>(e0) != w0 ||
+            static_cast<int>(e1) != w1 ||
+            static_cast<int>(e2) != w2) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace detail
@@ -852,7 +1007,7 @@ inline bool run_section3_memory_bus_synergy(int max_threads) {
     constexpr std::size_t kBusBytes = 128u * 1024u * 1024u; // 128 MiB
 
     print_sep_52('=');
-    print_line_52("3.1 RAM BUS 128 MiB: INT8 VS BASE-5 3-IN-1");
+    print_line_52("3.1 RAM BUS 128 MiB: INT8 VS B5 ARITH VS REGVEC");
     print_sep_52('-');
 
     std::vector<uint8_t> raw_weights(kBusBytes, 0u);
@@ -868,12 +1023,13 @@ inline bool run_section3_memory_bus_synergy(int max_threads) {
     }
 
     const std::size_t triples = kBusBytes / 3u;
+    const std::size_t usable_bytes = triples * 3u;
     std::vector<uint8_t> packed_b5(triples, 0u);
     {
-        std::vector<uint8_t> pent04(kBusBytes, 0u);
+        std::vector<uint8_t> pent04(usable_bytes, 0u);
         detail::set_omp_threads_safe(t4);
 #pragma omp parallel for schedule(static)
-        for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kBusBytes); ++idx) {
+        for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(usable_bytes); ++idx) {
             const std::size_t i = static_cast<std::size_t>(idx);
             const int sv = static_cast<int>(static_cast<int8_t>(raw_weights[i]));
             const int s = sv + 2;
@@ -895,49 +1051,71 @@ inline bool run_section3_memory_bus_synergy(int max_threads) {
         }
     }
 
-    warmup_cache_local(raw_weights.data(), raw_weights.size(), 100);
+    const bool prefix_ok = detail::verify_regvec_prefix_exact(
+        raw_weights.data(), packed_b5.data(), triples);
+
+    warmup_cache_local(raw_weights.data(), usable_bytes, 100);
 
     uint64_t ops_i8_1 = 0u, ops_i8_4 = 0u;
-    const double ms_i8_1 = detail::run_int8_bus_pass_ms(raw_weights.data(), kBusBytes, 1, ops_i8_1);
-    const double ms_i8_4 = detail::run_int8_bus_pass_ms(raw_weights.data(), kBusBytes, t4, ops_i8_4);
+    int64_t sum_i8_1 = 0, sum_i8_4 = 0;
+    const double ms_i8_1 = detail::run_int8_bus_pass_ms(raw_weights.data(), usable_bytes, 1, ops_i8_1, sum_i8_1);
+    const double ms_i8_4 = detail::run_int8_bus_pass_ms(raw_weights.data(), usable_bytes, t4, ops_i8_4, sum_i8_4);
 
     warmup_cache_local(packed_b5.data(), packed_b5.size(), 100);
 
-    uint64_t ops_b5_1 = 0u, ops_b5_4 = 0u;
-    const double ms_b5_1 = detail::run_base5_bus_pass_ms(packed_b5.data(), packed_b5.size(), 1, ops_b5_1);
-    const double ms_b5_4 = detail::run_base5_bus_pass_ms(packed_b5.data(), packed_b5.size(), t4, ops_b5_4);
+    uint64_t ops_ar_1 = 0u, ops_ar_4 = 0u;
+    int64_t sum_ar_1 = 0, sum_ar_4 = 0;
+    const double ms_ar_1 = detail::run_base5_arith_bus_pass_ms(packed_b5.data(), packed_b5.size(), 1, ops_ar_1, sum_ar_1);
+    const double ms_ar_4 = detail::run_base5_arith_bus_pass_ms(packed_b5.data(), packed_b5.size(), t4, ops_ar_4, sum_ar_4);
 
-    const double i8_ram_1 = detail::calc_mib_s(kBusBytes, ms_i8_1);
-    const double i8_ram_4 = detail::calc_mib_s(kBusBytes, ms_i8_4);
+    uint64_t ops_rv_1 = 0u, ops_rv_4 = 0u;
+    int64_t sum_rv_1 = 0, sum_rv_4 = 0;
+    const double ms_rv_1 = detail::run_base5_regvec_bus_pass_ms(packed_b5.data(), packed_b5.size(), 1, ops_rv_1, sum_rv_1);
+    const double ms_rv_4 = detail::run_base5_regvec_bus_pass_ms(packed_b5.data(), packed_b5.size(), t4, ops_rv_4, sum_rv_4);
+
+    const double i8_ram_1 = detail::calc_mib_s(usable_bytes, ms_i8_1);
+    const double i8_ram_4 = detail::calc_mib_s(usable_bytes, ms_i8_4);
     const double i8_g_1 = detail::calc_gops(ops_i8_1, ms_i8_1);
     const double i8_g_4 = detail::calc_gops(ops_i8_4, ms_i8_4);
 
-    const double b5_ram_1 = detail::calc_mib_s(packed_b5.size(), ms_b5_1);
-    const double b5_ram_4 = detail::calc_mib_s(packed_b5.size(), ms_b5_4);
-    const double b5_eff_1 = detail::calc_mib_s(static_cast<std::size_t>(ops_b5_1), ms_b5_1);
-    const double b5_eff_4 = detail::calc_mib_s(static_cast<std::size_t>(ops_b5_4), ms_b5_4);
-    const double b5_g_1 = detail::calc_gops(ops_b5_1, ms_b5_1);
-    const double b5_g_4 = detail::calc_gops(ops_b5_4, ms_b5_4);
+    const double ar_eff_1 = detail::calc_mib_s(static_cast<std::size_t>(ops_ar_1), ms_ar_1);
+    const double ar_eff_4 = detail::calc_mib_s(static_cast<std::size_t>(ops_ar_4), ms_ar_4);
+    const double ar_g_1 = detail::calc_gops(ops_ar_1, ms_ar_1);
+    const double ar_g_4 = detail::calc_gops(ops_ar_4, ms_ar_4);
+
+    const double rv_ram_4 = detail::calc_mib_s(packed_b5.size(), ms_rv_4);
+    const double rv_eff_1 = detail::calc_mib_s(static_cast<std::size_t>(ops_rv_1), ms_rv_1);
+    const double rv_eff_4 = detail::calc_mib_s(static_cast<std::size_t>(ops_rv_4), ms_rv_4);
+    const double rv_g_1 = detail::calc_gops(ops_rv_1, ms_rv_1);
+    const double rv_g_4 = detail::calc_gops(ops_rv_4, ms_rv_4);
 
     char line[96];
-    std::snprintf(line, sizeof(line), "INT8 RAM 1T/4T: %.0f / %.0f MiB/s", i8_ram_1, i8_ram_4);
+    std::snprintf(line, sizeof(line), "INT8 RAM 1T/4T : %.0f / %.0f MiB/s", i8_ram_1, i8_ram_4);
     print_line_52(line);
 
     std::snprintf(line, sizeof(line), "INT8 GOPS 1T/4T: %.2f / %.2f", i8_g_1, i8_g_4);
     print_line_52(line);
 
-    std::snprintf(line, sizeof(line), "B5 RAM rd 1T/4T: %.0f / %.0f MiB/s", b5_ram_1, b5_ram_4);
+    std::snprintf(line, sizeof(line), "B5 Arith Eff   : %.0f / %.0f MiB/s", ar_eff_1, ar_eff_4);
     print_line_52(line);
 
-    std::snprintf(line, sizeof(line), "B5 Eff    1T/4T: %.0f / %.0f MiB/s", b5_eff_1, b5_eff_4);
+    std::snprintf(line, sizeof(line), "B5 Arith GOPS  : %.2f / %.2f", ar_g_1, ar_g_4);
     print_line_52(line);
 
-    std::snprintf(line, sizeof(line), "B5 GOPS   1T/4T: %.2f / %.2f", b5_g_1, b5_g_4);
+    std::snprintf(line, sizeof(line), "B5 RegVec Eff  : %.0f / %.0f MiB/s", rv_eff_1, rv_eff_4);
     print_line_52(line);
 
-    const bool ok = (ops_i8_1 == kBusBytes) && (ops_i8_4 == kBusBytes) &&
-                    (ops_b5_1 == triples * 3u) && (ops_b5_4 == triples * 3u);
-    return ok;
+    std::snprintf(line, sizeof(line), "B5 RegVec GOPS : %.2f / %.2f (RAM %.0f)",
+                  rv_g_1, rv_g_4, rv_ram_4);
+    print_line_52(line);
+
+    const bool sums_ok = (sum_i8_1 == sum_i8_4) &&
+                         (sum_ar_1 == sum_i8_1) && (sum_ar_4 == sum_i8_4) &&
+                         (sum_rv_1 == sum_i8_1) && (sum_rv_4 == sum_i8_4);
+    const bool ops_ok = (ops_i8_1 == usable_bytes) && (ops_i8_4 == usable_bytes) &&
+                        (ops_ar_1 == usable_bytes) && (ops_ar_4 == usable_bytes) &&
+                        (ops_rv_1 == usable_bytes) && (ops_rv_4 == usable_bytes);
+    return prefix_ok && sums_ok && ops_ok;
 }
 
 } // namespace zvd::short_bench
