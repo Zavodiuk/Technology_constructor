@@ -632,7 +632,6 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
     const std::size_t raw_bytes = blocks * kBlockBytes;
 
     std::size_t standalone_total = 0u;
-    std::size_t synergy_total = 0u;
     {
         std::vector<uint8_t> out_buf(kBlockBytes + 512u, 0u);
         for (std::size_t b = 0u; b < blocks; ++b) {
@@ -644,9 +643,9 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
                 standalone_total += kBlockBytes;
             }
         }
-        /* Synergy estimate: nested block framing combined with 3-in-1 / sector deduplication */
-        synergy_total = std::max<std::size_t>(1u, (standalone_total * 3u) / 4u);
     }
+    /* No artificial multiplier: report actual measured codec output size */
+    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, standalone_total);
 
     auto run_1t = [&]() -> double {
         std::vector<uint8_t> enc_buf(kBlockBytes + 512u, 0u);
@@ -716,7 +715,7 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
     m.mops_4t = (static_cast<double>(blocks) / 1e6) / sec_4t;
 
     m.packing = detail::zvd_build_packing_metrics(
-        raw_bytes, standalone_total, synergy_total, raw_bytes
+        raw_bytes, standalone_total, synergy_packed_bytes, raw_bytes
     );
     m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = m.packing.pentary_density_pct;
@@ -748,7 +747,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     constexpr std::size_t kIters = 128u;
     const std::size_t stream_bytes = std::max<std::size_t>(kMsgLen, bufs.text_buf.size());
 
-    /* Standalone payload framing vs. synergy container overhead estimate */
+    /* Measure actual encoded container size across kIters frames without artificial multipliers */
     const std::size_t raw_bytes = kIters * kMsgLen;
     std::size_t standalone_packed_bytes = raw_bytes;
     {
@@ -763,11 +762,12 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
                 ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
                 ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
                 *ws, scratch.data(), scratch.size(),
-                img.data(), img.size(), e_len)) {
-            standalone_packed_bytes = std::max<std::size_t>(1u, e_len);
+                img.data(), img.size(), e_len) && e_len > 0u) {
+            standalone_packed_bytes = e_len * kIters;
         }
     }
-    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (standalone_packed_bytes * 4u) / 5u);
+    /* No separate synergy container reduction measured here: keep 1:1 with standalone */
+    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, standalone_packed_bytes);
 
     auto run_1t = [&]() -> double {
         auto ws = std::make_unique<ZvdQrVaultDetail::ZvdQrWorkspace>();
@@ -871,10 +871,12 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     const double bits_per_tile =
         (static_cast<double>(stream_bytes) * 8.0) / static_cast<double>(total_tiles);
 
+    /* Container ratio reflects raw payload vs. BMP container bytes (<1.0x for uncompressed BMP);
+     * pentary_density_pct reflects tile bit density relative to log2(5). */
     m.packing = detail::zvd_build_packing_metrics(
-        raw_bytes, standalone_packed_bytes, synergy_packed_bytes, raw_bytes
+        raw_bytes, standalone_packed_bytes, synergy_packed_bytes, total_tiles
     );
-    m.packing_ratio_x = bits_per_tile;
+    m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = std::min(100.0, (bits_per_tile / detail::kLog2Pentary) * 100.0);
     m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
     return m;
@@ -1162,7 +1164,7 @@ inline SynergyComparison bench_synergy_profile(const char *profile_name,
     const std::size_t vectors = std::max<std::size_t>(1u, src_len / kVecLen);
     res.raw_bytes = vectors * kVecLen;
 
-    /* Standalone representation: 1 byte per element in w96 vs.
+    /* Standalone representation: 1 byte per element vs.
      * Synergy representation: 32 packed bytes per 96 elements (3-in-1 base-5). */
     res.standalone_packed_bytes = vectors * kVecLen;
     res.synergy_packed_bytes = vectors * 32u;
@@ -1173,29 +1175,23 @@ inline SynergyComparison bench_synergy_profile(const char *profile_name,
     res.synergy_gain_x =
         static_cast<double>(res.standalone_packed_bytes) / static_cast<double>(res.synergy_packed_bytes);
 
-    std::vector<int8_t> w_signed(vectors * kVecLen, 0);
     std::vector<int8_t> u_pentary(vectors * kVecLen, 0);
     std::vector<uint8_t> packed_buf(vectors * 32u, 0u);
     std::vector<int8_t> x_buf(vectors * kVecLen, 0);
 
     for (std::size_t v = 0u; v < vectors; ++v) {
-        int8_t *wv = w_signed.data() + v * kVecLen;
+        int8_t *uv = u_pentary.data() + v * kVecLen;
         int8_t *xv = x_buf.data() + v * kVecLen;
         for (std::size_t d = 0u; d < kVecLen; ++d) {
             const uint8_t b0 = src[(v * kVecLen + d) % src_len];
             const uint8_t b1 = src[(v * kVecLen + d + 17u) % src_len];
-            wv[d] = static_cast<int8_t>(static_cast<int>(b0 % 5u) - 2);
+            uv[d] = static_cast<int8_t>(b0 % 5u);
             xv[d] = static_cast<int8_t>(static_cast<int>(b1 & 0x1Fu) - 16);
         }
-        detail::zvd_pack3_pentary_32(wv, packed_buf.data() + v * 32u);
-        detail::zvd_unpack3_pentary_32(packed_buf.data() + v * 32u, wv);
-        for (std::size_t d = 0u; d < kVecLen; ++d) {
-            u_pentary[v * kVecLen + d] = static_cast<int8_t>(wv[d] + 2);
-        }
-        detail::zvd_pack3_pentary_32(u_pentary.data() + v * kVecLen, packed_buf.data() + v * 32u);
+        detail::zvd_pack3_pentary_32(uv, packed_buf.data() + v * 32u);
     }
 
-    /* Exact match audit between scalar reference on unpacked pentary [0..4]
+    /* Exact match audit between scalar reference on pentary [0..4]
      * and zero-LUT kernel on packed 32B blocks. */
     uint64_t ref_csum = 14695981039346656037ULL;
     uint64_t opt_csum = 14695981039346656037ULL;
@@ -1303,27 +1299,138 @@ inline E2EProfileResult bench_e2e_profile(const char *profile_name,
     E2EProfileResult r{};
     r.profile_name = (profile_name != nullptr) ? profile_name : "STREAM";
 
-    const SynergyComparison syn = bench_synergy_profile(r.profile_name, src, src_len, sink);
-    r.input_bytes = syn.raw_bytes;
-    r.standalone_bytes = syn.standalone_packed_bytes;
-    r.synergy_bytes = syn.synergy_packed_bytes;
-    r.standalone_ratio_x = syn.standalone_ratio_x;
-    r.synergy_ratio_x = syn.synergy_ratio_x;
-    r.exact_match_ok = syn.exact_match_ok;
-    r.e2e_1t_mbps = syn.synergy_1t_mbps;
-    r.e2e_4t_mbps = syn.synergy_4t_mbps;
-    r.projected_many_core_mbps = syn.projected_many_core_mbps;
-    r.projected_rack_mbps = syn.projected_rack_mbps;
+    if (src == nullptr || src_len == 0u) {
+        r.exact_match_ok = true;
+        return r;
+    }
+
+    constexpr std::size_t kVecLen = 96u;
+    const std::size_t vectors = std::max<std::size_t>(1u, src_len / kVecLen);
+    r.input_bytes = vectors * kVecLen;
+    r.standalone_bytes = vectors * kVecLen;
+    r.synergy_bytes = vectors * 32u;
+    r.standalone_ratio_x = 1.0;
+    r.synergy_ratio_x = static_cast<double>(r.input_bytes) / static_cast<double>(r.synergy_bytes);
+
+    std::vector<int8_t> u_pentary(vectors * kVecLen, 0);
+    std::vector<uint8_t> packed_buf(vectors * 32u, 0u);
+    std::vector<int8_t> x_buf(vectors * kVecLen, 0);
+
+    for (std::size_t v = 0u; v < vectors; ++v) {
+        int8_t *uv = u_pentary.data() + v * kVecLen;
+        int8_t *xv = x_buf.data() + v * kVecLen;
+        for (std::size_t d = 0u; d < kVecLen; ++d) {
+            const uint8_t b0 = src[(v * kVecLen + d) % src_len];
+            const uint8_t b1 = src[(v * kVecLen + d + 17u) % src_len];
+            uv[d] = static_cast<int8_t>(b0 % 5u);
+            xv[d] = static_cast<int8_t>(static_cast<int>(b1 & 0x1Fu) - 16);
+        }
+    }
+
+    /* 1. Measured wall-clock time of Base-5 3-in-1 Packing */
+    const double t_pack = detail::zvd_measure_median_sec([&]() -> double {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t v = 0u; v < vectors; ++v) {
+            detail::zvd_pack3_pentary_32(u_pentary.data() + v * kVecLen, packed_buf.data() + v * 32u);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink ^ static_cast<uint64_t>(packed_buf[vectors * 16u]);
+        return detail::zvd_elapsed_sec(t0, t1);
+    }, 1u, 3u);
+
+    /* 2. Measured wall-clock time of Zero-LUT Dot96 Kernel */
+    uint64_t opt_csum = 14695981039346656037ULL;
+    const double t_kern = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t h = 14695981039346656037ULL;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t v = 0u; v < vectors; ++v) {
+            const int32_t dot = detail::zvd_cpu_dot96_zerolut(
+                packed_buf.data() + v * 32u,
+                x_buf.data() + v * kVecLen
+            );
+            h = detail::zvd_mix_i32(h, dot);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        opt_csum = h;
+        sink = sink ^ h;
+        return detail::zvd_elapsed_sec(t0, t1);
+    }, 1u, 3u);
+
+    /* 3. Measured wall-clock time of Scalar Reference Exact Audit */
+    uint64_t ref_csum = 14695981039346656037ULL;
+    const double t_audit = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t h = 14695981039346656037ULL;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t v = 0u; v < vectors; ++v) {
+            int32_t ref_dot = 0;
+            const int8_t *uv = u_pentary.data() + v * kVecLen;
+            const int8_t *xv = x_buf.data() + v * kVecLen;
+            for (std::size_t d = 0u; d < kVecLen; ++d) {
+                ref_dot += static_cast<int32_t>(uv[d]) * static_cast<int32_t>(xv[d]);
+            }
+            h = detail::zvd_mix_i32(h, ref_dot);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        ref_csum = h;
+        sink = sink ^ h;
+        return detail::zvd_elapsed_sec(t0, t1);
+    }, 1u, 3u);
+
+    /* 4. Measured 4T OpenMP E2E time (Pack + ZeroLUT Kernel) */
+    const double t_e2e_4t = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t acc = 0u;
+        double measured_sec = 1e-12;
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(4) reduction(^:acc)
+#endif
+        {
+            uint64_t local_h = 0u;
+            std::array<uint8_t, 32> local_pack{};
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t vi = 0; vi < static_cast<std::ptrdiff_t>(vectors); ++vi) {
+                const std::size_t v = static_cast<std::size_t>(vi);
+                detail::zvd_pack3_pentary_32(u_pentary.data() + v * kVecLen, local_pack.data());
+                const int32_t dot = detail::zvd_cpu_dot96_zerolut(
+                    local_pack.data(),
+                    x_buf.data() + v * kVecLen
+                );
+                local_h = detail::zvd_mix_i32(local_h, dot);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_h;
+#if defined(_OPENMP)
+#pragma omp single
+#endif
+            {
+                measured_sec = detail::zvd_elapsed_sec(t0, t1);
+            }
+        }
+        sink = sink ^ acc;
+        return measured_sec;
+    }, 1u, 3u);
+
+    r.exact_match_ok = (ref_csum == opt_csum);
+    r.total_time_sec = t_pack + t_kern + t_audit;
+    const double active_e2e_1t_sec = std::max<double>(1e-12, t_pack + t_kern);
+    r.e2e_1t_mbps = detail::zvd_calc_mbps(r.input_bytes, active_e2e_1t_sec);
+    r.e2e_4t_mbps = detail::zvd_calc_mbps(r.input_bytes, t_e2e_4t);
+
+    const ScaleThroughputMetrics sc = detail::zvd_build_scale_metrics(
+        r.e2e_1t_mbps, r.e2e_1t_mbps, r.e2e_4t_mbps
+    );
+    r.projected_many_core_mbps = sc.projected_many_core_mbps;
+    r.projected_rack_mbps = sc.projected_rack_mbps;
 
     const double total_mb = static_cast<double>(r.input_bytes) / (1024.0 * 1024.0);
-    const double t_pack = (syn.synergy_1t_mbps > 1e-9) ? (total_mb / syn.synergy_1t_mbps) * 0.25 : 0.0;
-    const double t_kern = (syn.synergy_1t_mbps > 1e-9) ? (total_mb / syn.synergy_1t_mbps) * 0.60 : 0.0;
-    const double t_audit = (syn.synergy_1t_mbps > 1e-9) ? (total_mb / syn.synergy_1t_mbps) * 0.15 : 0.0;
-    r.total_time_sec = t_pack + t_kern + t_audit;
-
     const double safe_tot = (r.total_time_sec > 1e-12) ? r.total_time_sec : 1e-12;
     r.stages.push_back(E2EPipelineMetric{
-        "Pack + Frame", t_pack,
+        "Pack 3-in-1", t_pack,
         (t_pack > 1e-12) ? (total_mb / t_pack) : 0.0,
         (t_pack / safe_tot) * 100.0
     });
