@@ -156,8 +156,6 @@ inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
     const __m256i n1 = norm_0_4_avx2(v1);
     const __m256i n2 = norm_0_4_avx2(v2);
 
-    // Extract d0, d1, d2 for each of the 32 triples: triple k has bytes at 3*k, 3*k+1, 3*k+2.
-    // Pack into three 32-byte arrays on stack for clean, exact index selection in 16-bit lanes.
     alignas(32) uint8_t b0_arr[32];
     alignas(32) uint8_t b1_arr[32];
     alignas(32) uint8_t b2_arr[32];
@@ -203,10 +201,7 @@ inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
     acc16_hi = _mm256_add_epi16(acc16_hi, _mm256_mullo_epi16(vb1_16_hi, c5));
     acc16_hi = _mm256_add_epi16(acc16_hi, vb2_16_hi);
 
-    // Pack two 16-bit vectors back into 32 bytes (within each 128-bit lane)
-    const __m256i packed = _mm256_packus_epi16(acc16, acc16_hi);
-    // _mm256_packus_epi16 interleaves low/hi halves per 128-bit lane; permute to [0..15, 16..31]
-    const __m256i ordered = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+    const __m256i ordered = _mm256_packus_epi16(acc16, acc16_hi);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst32), ordered);
 }
 
