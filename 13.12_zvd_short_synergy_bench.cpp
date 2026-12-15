@@ -725,7 +725,7 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
 }
 
 } // namespace zvd::bench_short
-/* ---------------------------------------------------------------------
+ /* ---------------------------------------------------------------------
  * SECTION 2.3: STAGE 4 (QR-VAULT v35)
  * --------------------------------------------------------------------- */
 
@@ -740,7 +740,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     return m;
 #else
     const ZvdQrVaultDetail::ZvdQrVaultKey qr_key{
-        "ZVD-120D-BENCH-VAULT-KEY", 137u, ZvdSphereDomain::AUTO
+        "ZVD-120D-BENCH-VAULT-KEY", 137u, ZvdSphereDomain::AUTO, 0ULL
     };
 
     constexpr std::size_t kMsgLen = 256u;
