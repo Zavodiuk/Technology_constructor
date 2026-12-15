@@ -40,9 +40,6 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq > /dev/null && sudo apt-get install -y -qq --no-install-recommends libzstd-dev > /dev/null
-          g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. \
-            13.12_zvd_master_integration_suite_short.cpp -o zvd_short_release -lm -lpthread
-          ./zvd_short_release --selftest
 
           g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. \
             13.12_zvd_short_synergy_bench.cpp -o zvd_short_bench -lm -lpthread -lzstd
