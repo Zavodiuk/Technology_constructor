@@ -39,12 +39,13 @@ jobs:
       - name: 2. Release O3 Build & Run Short Synergy Benchmark + Live Cuneiform
         run: |
           set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libzstd-dev
           g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. \
             13.12_zvd_master_integration_suite_short.cpp -o zvd_short_release -lm -lpthread
           ./zvd_short_release --selftest
 
           g++ -std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Werror -pedantic -I. \
-            13.12_zvd_short_synergy_bench.cpp -o zvd_short_bench -lm -lpthread
+            13.12_zvd_short_synergy_bench.cpp -o zvd_short_bench -lm -lpthread -lzstd
           ./zvd_short_bench | tee zvd_short_bench.log
           grep -q "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1" zvd_short_bench.log
           
