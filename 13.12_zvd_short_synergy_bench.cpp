@@ -1845,6 +1845,8 @@ inline void print_stage_table(std::ostream &os, const std::vector<StageMetric> &
        << std::setw(12) << "PackSyn"
        << std::setw(12) << "1T (MiB/s)"
        << std::setw(12) << "4T (MiB/s)"
+       << std::setw(11) << "1T GOPS"
+       << std::setw(11) << "4T GOPS"
        << std::setw(15) << "64C Est*"
        << std::setw(15) << "512C Rack*"
        << "\n";
@@ -1856,6 +1858,8 @@ inline void print_stage_table(std::ostream &os, const std::vector<StageMetric> &
            << std::setw(11) << s.packing.synergy_ratio_x << "x"
            << std::setw(12) << s.mbps_1t
            << std::setw(12) << s.mbps_4t
+           << std::setw(11) << s.gops_1t
+           << std::setw(11) << s.gops_4t
            << std::setw(15) << s.scaling.projected_many_core_mbps
            << std::setw(15) << s.scaling.projected_rack_mbps
            << "\n";
@@ -1874,6 +1878,9 @@ inline void print_synergy_table(std::ostream &os, const std::vector<SynergyCompa
        << std::setw(13) << "Alone 1T"
        << std::setw(13) << "Syn 1T"
        << std::setw(13) << "Syn 4T"
+       << std::setw(13) << "Alone1T GOPS"
+       << std::setw(12) << "Syn1T GOPS"
+       << std::setw(12) << "Syn4T GOPS"
        << std::setw(15) << "64C Est*"
        << std::setw(15) << "512C Rack*"
        << std::setw(12) << "ExactAudit"
@@ -1887,6 +1894,9 @@ inline void print_synergy_table(std::ostream &os, const std::vector<SynergyCompa
            << std::setw(13) << r.standalone_1t_mbps
            << std::setw(13) << r.synergy_1t_mbps
            << std::setw(13) << r.synergy_4t_mbps
+           << std::setw(13) << r.standalone_1t_gops
+           << std::setw(12) << r.synergy_1t_gops
+           << std::setw(12) << r.synergy_4t_gops
            << std::setw(15) << r.projected_many_core_mbps
            << std::setw(15) << r.projected_rack_mbps
            << std::setw(12) << (r.exact_match_ok ? "PASS" : "FAIL")
@@ -1903,16 +1913,58 @@ inline void print_e2e_report(std::ostream &os, const std::vector<E2EProfileResul
            << " | SynPack=" << e.synergy_ratio_x << "x"
            << " | 1T=" << e.e2e_1t_mbps << " MiB/s"
            << " | 4T=" << e.e2e_4t_mbps << " MiB/s"
+           << " | 1T_GOPS=" << e.e2e_1t_gops
+           << " | 4T_GOPS=" << e.e2e_4t_gops
            << " | 64C Est*=" << e.projected_many_core_mbps << " MiB/s"
            << " | 512C Rack*=" << e.projected_rack_mbps << " MiB/s"
+           << " | 64C_GOPS*=" << e.projected_many_core_gops
+           << " | 512C_GOPS*=" << e.projected_rack_gops
            << " | Audit=" << (e.exact_match_ok ? "PASS" : "FAIL")
            << "\n";
         for (const auto &st : e.stages) {
             os << "   - " << std::left << std::setw(16) << st.stage_label
                << std::right << std::fixed << std::setprecision(2)
                << " share=" << std::setw(5) << st.share_pct << "%"
-               << " | rate=" << st.throughput_mbps << " MiB/s\n";
+               << " | rate=" << st.throughput_mbps << " MiB/s"
+               << " | gops=" << st.gops << "\n";
         }
+    }
+}
+
+inline void print_fullstack_zstd_table(std::ostream &os, const std::vector<FullStackZstdResult> &rows) {
+    os << "\n=== FULL-STACK SYNERGY: STANDALONE ZVD VS. ZSTD + ZVD ===\n";
+    os << std::left << std::setw(13) << "Profile"
+       << std::right
+       << std::setw(10) << "ZSTD Pack"
+       << std::setw(10) << "ZVD Pack"
+       << std::setw(11) << "Joint Pack"
+       << std::setw(11) << "ZVD 1T"
+       << std::setw(11) << "ZVD 4T"
+       << std::setw(11) << "ZVD1T GOPS"
+       << std::setw(11) << "ZVD4T GOPS"
+       << std::setw(12) << "Joint 1T"
+       << std::setw(12) << "Joint 4T"
+       << std::setw(12) << "Jnt1T GOPS"
+       << std::setw(12) << "Jnt4T GOPS"
+       << std::setw(10) << "Verify"
+       << "\n";
+
+    for (const auto &fs : rows) {
+        os << std::left << std::setw(13) << fs.profile_name
+           << std::right << std::fixed << std::setprecision(2)
+           << std::setw(9) << fs.zstd_ratio_x << "x"
+           << std::setw(9) << fs.synergy_zvd_ratio_x << "x"
+           << std::setw(10) << fs.joint_ratio_x << "x"
+           << std::setw(11) << fs.standalone_zvd_1t_mbps
+           << std::setw(11) << fs.standalone_zvd_4t_mbps
+           << std::setw(11) << fs.standalone_zvd_1t_gops
+           << std::setw(11) << fs.standalone_zvd_4t_gops
+           << std::setw(12) << fs.joint_1t_mbps
+           << std::setw(12) << fs.joint_4t_mbps
+           << std::setw(12) << fs.joint_1t_gops
+           << std::setw(12) << fs.joint_4t_gops
+           << std::setw(10) << (fs.roundtrip_ok ? "PASS" : "FAIL")
+           << "\n";
     }
 }
 
@@ -1955,6 +2007,7 @@ inline int run_short_synergy_benchmark(std::ostream &os) {
 
     std::vector<SynergyComparison> syn_rows;
     std::vector<E2EProfileResult> e2e_rows;
+    std::vector<FullStackZstdResult> fullstack_rows;
     bool all_exact_ok = true;
 
     for (const auto &p : profiles) {
@@ -1963,11 +2016,15 @@ inline int run_short_synergy_benchmark(std::ostream &os) {
         all_exact_ok = all_exact_ok && sc.exact_match_ok;
         syn_rows.push_back(sc);
         e2e_rows.push_back(bench_e2e_profile(p.name, p.buf->data(), p.buf->size(), sink));
+        FullStackZstdResult fs = bench_fullstack_zstd_synergy(p.name, p.buf->data(), p.buf->size(), sink);
+        all_exact_ok = all_exact_ok && fs.roundtrip_ok;
+        fullstack_rows.push_back(fs);
     }
 
     print_stage_table(os, stages);
     print_synergy_table(os, syn_rows);
     print_e2e_report(os, e2e_rows);
+    print_fullstack_zstd_table(os, fullstack_rows);
 
     if (!zvd_is_shutdown_requested()) {
         (void)render_live_cuneiform_vault(os);
@@ -1976,6 +2033,10 @@ inline int run_short_synergy_benchmark(std::ostream &os) {
     const uint64_t final_sink = sink;
     os << "\n[AUDIT SUMMARY] ExactMatchAll=" << (all_exact_ok ? "YES" : "NO")
        << " | VolatileSink=0x" << std::hex << final_sink << std::dec << "\n";
+
+    if (all_exact_ok) {
+        os << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
+    }
 
     return all_exact_ok ? 0 : 2;
 }
