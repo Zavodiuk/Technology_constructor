@@ -55,7 +55,7 @@
 #endif
 
 #ifndef ZVD_NO_MAIN
-#define ZVD_NO_MAIN 1
+#define ZVD_NO_MAIN 0
 #endif
 
 #ifndef ZVD_DATACENTER_CORE_IMPL_INCLUDED
@@ -81,7 +81,7 @@
 #endif
 
 extern "C" {
-extern std::atomic<bool> g_zvd_global_shutdown;
+std::atomic<bool> g_zvd_global_shutdown{false};
 }
 
 namespace zvd::bench_short {
