@@ -431,7 +431,7 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
     /* Standalone baseline: 1 byte per symbol (8-bit storage per pentary symbol)
      * vs. synergy 3-in-1 base-5 packing (1 byte per 3 symbols -> 32B per 96 symbols). */
     const std::size_t raw_bytes = chunks * kChunkBytes;
-    const std::size_t standalone_packed_bytes = raw_bytes; /* Unpacked 1B/sym baseline */
+    const std::size_t standalone_packed_bytes = raw_bytes;
     const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (raw_bytes + 2u) / 3u);
 
     auto run_1t = [&]() -> double {
@@ -443,8 +443,9 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
             std::memset(&pkt, 0, sizeof(pkt));
             const uint8_t *ptr = bufs.pentary_buf.data() + (c * kChunkBytes);
             (void)zvd_node_ingest_monolith_only(ptr, kChunkBytes, &core, &pkt);
-            acc ^= static_cast<uint64_t>(pkt.monolith.header.seq_id) ^
-                   static_cast<uint64_t>(pkt.monolith.header.sector_id);
+            acc ^= static_cast<uint64_t>(pkt.monolith.face_packed[0]) ^
+                   (static_cast<uint64_t>(pkt.monolith.vertex_packed[0]) << 8u) ^
+                   pkt.fast_hash64;
         }
         const auto t1 = std::chrono::steady_clock::now();
         sink = sink ^ acc;
@@ -473,8 +474,9 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
                 std::memset(&local_pkt, 0, sizeof(local_pkt));
                 const uint8_t *ptr = bufs.pentary_buf.data() + (c * kChunkBytes);
                 (void)zvd_node_ingest_monolith_only(ptr, kChunkBytes, &local_core, &local_pkt);
-                local_acc ^= static_cast<uint64_t>(local_pkt.monolith.header.seq_id) ^
-                             static_cast<uint64_t>(local_pkt.monolith.header.sector_id);
+                local_acc ^= static_cast<uint64_t>(local_pkt.monolith.face_packed[0]) ^
+                             (static_cast<uint64_t>(local_pkt.monolith.vertex_packed[0]) << 8u) ^
+                             local_pkt.fast_hash64;
             }
             const auto t1 = std::chrono::steady_clock::now();
             acc ^= local_acc;
@@ -509,10 +511,115 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
 
 } // namespace zvd::bench_short
 /* ---------------------------------------------------------------------
- * SECTION 2.2: STAGE 3 (NESTED STORAGE CODEC v32 / v33)
+ * SECTION 2.2: STAGE 2 (C120 ROUTER) & STAGE 3 (NESTED CODEC v32 / v33)
  * --------------------------------------------------------------------- */
 
 namespace zvd::bench_short {
+
+inline StageMetric bench_stage2_c120_router(const RealisticBuffers &bufs, volatile uint64_t &sink) {
+    StageMetric m{};
+    m.stage_name = "2. C120 Spherical Router";
+#if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_SPHERICAL_ROUTER
+    (void)bufs;
+    (void)sink;
+    return m;
+#else
+    const char *key = "ZVD-BENCH-KEY-120D";
+    ZVD_BiCore120D core{};
+    zvd_bicore_init_from_key(&core, 0, key);
+
+    ZVD_DatacenterPacket pkt{};
+    std::memset(&pkt, 0, sizeof(pkt));
+    if (!bufs.telemetry_buf.empty()) {
+        (void)zvd_node_ingest_monolith_only(
+            bufs.telemetry_buf.data(),
+            std::min<std::size_t>(bufs.telemetry_buf.size(), 4096u),
+            &core,
+            &pkt
+        );
+    }
+
+    constexpr std::size_t kRoutes = 1310720u;
+    const std::size_t src_len = std::max<std::size_t>(1u, bufs.telemetry_buf.size());
+
+    const std::size_t raw_bytes = kRoutes * sizeof(uint64_t);
+    const std::size_t standalone_packed_bytes = kRoutes * sizeof(uint8_t);
+    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (kRoutes * 7u + 7u) / 8u);
+
+    auto run_1t = [&]() -> double {
+        uint64_t acc = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t i = 0u; i < kRoutes; ++i) {
+            const std::size_t off = (i * 32u) % src_len;
+            const uint8_t *p = bufs.telemetry_buf.data() + off;
+            const std::size_t chunk = std::min<std::size_t>(32u, src_len - off);
+            const uint64_t tag = zvd_fast_hash64(p, chunk) ^
+                                 (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL);
+            const ZvdSphericalCoord coord =
+                zvd_spherical_route_monolith_active(pkt.monolith, tag, ZvdSphereDomain::AUTO);
+            acc ^= static_cast<uint64_t>(coord.sector_id);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink ^ acc;
+        return detail::zvd_elapsed_sec(t0, t1);
+    };
+
+    auto run_4t = [&]() -> double {
+        uint64_t acc = 0u;
+        double measured_sec = 1e-12;
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(4) reduction(^:acc)
+#endif
+        {
+            uint64_t local_acc = 0u;
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(kRoutes); ++ii) {
+                const std::size_t i = static_cast<std::size_t>(ii);
+                const std::size_t off = (i * 32u) % src_len;
+                const uint8_t *p = bufs.telemetry_buf.data() + off;
+                const std::size_t chunk = std::min<std::size_t>(32u, src_len - off);
+                const uint64_t tag = zvd_fast_hash64(p, chunk) ^
+                                     (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL);
+                const ZvdSphericalCoord coord =
+                    zvd_spherical_route_monolith_active(pkt.monolith, tag, ZvdSphereDomain::AUTO);
+                local_acc ^= static_cast<uint64_t>(coord.sector_id);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_acc;
+#if defined(_OPENMP)
+#pragma omp single
+#endif
+            {
+                measured_sec = detail::zvd_elapsed_sec(t0, t1);
+            }
+        }
+        sink = sink ^ acc;
+        return measured_sec;
+    };
+
+    const double sec_1t = detail::zvd_measure_median_sec(run_1t, 1u, 3u);
+    const double sec_4t = detail::zvd_measure_median_sec(run_4t, 1u, 3u);
+
+    m.mbps_1t = detail::zvd_calc_mbps(raw_bytes, sec_1t);
+    m.mops_1t = (static_cast<double>(kRoutes) / 1e6) / sec_1t;
+    m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
+    m.mops_4t = (static_cast<double>(kRoutes) / 1e6) / sec_4t;
+
+    m.packing = detail::zvd_build_packing_metrics(
+        raw_bytes, standalone_packed_bytes, synergy_packed_bytes, kRoutes
+    );
+    m.packing_ratio_x = m.packing.synergy_ratio_x;
+    m.pentary_density_pct = m.packing.pentary_density_pct;
+    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
+    return m;
+#endif
+}
 
 inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     StageMetric m{};
