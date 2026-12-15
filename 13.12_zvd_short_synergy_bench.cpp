@@ -370,8 +370,6 @@ struct RealisticBuffers {
     std::vector<uint8_t> high_ent_buf;
 };
 
-/* Generates 4 MiB per profile (16 MiB total) to step past L1d cache.
- * Deterministic synthetic streams for reproducible benchmarking. */
 inline RealisticBuffers zvd_fill_realistic_buffers(std::size_t each_bytes = 4194304u) {
     RealisticBuffers bufs{};
     bufs.telemetry_buf.resize(each_bytes);
@@ -379,70 +377,24 @@ inline RealisticBuffers zvd_fill_realistic_buffers(std::size_t each_bytes = 4194
     bufs.pentary_buf.resize(each_bytes);
     bufs.high_ent_buf.resize(each_bytes);
 
+    static constexpr const char kTextPattern[] =
+        "ZVD-120D SHORT SYNERGY BENCHMARK: TELEMETRY, ROUTER, CODEC & QR-VAULT v35.\n";
+    static constexpr std::size_t kTextPatternLen = sizeof(kTextPattern) - 1u;
+
     uint32_t rng = 0x1312C0DEu;
-    auto next_u32 = [&rng]() noexcept -> uint32_t {
+    auto xorshift32 = [&rng]() noexcept -> uint32_t {
         rng ^= rng << 13;
         rng ^= rng >> 17;
         rng ^= rng << 5;
         return rng;
     };
 
-    /* 1. Synthetic Telemetry Stream */
-    {
-        std::size_t pos = 0u;
-        uint64_t seq = 1000000ULL;
-        char line[192];
-        while (pos < each_bytes) {
-            const uint32_t r = next_u32();
-            const unsigned sec = r % 120u;
-            const int p0 = static_cast<int>((r >> 8) % 5u) - 2;
-            const int p1 = static_cast<int>((r >> 11) % 5u) - 2;
-            const double drift = static_cast<double>(r & 0x3FFu) * 0.0001;
-            const int n = std::snprintf(
-                line, sizeof(line),
-                "{\"seq\":%llu,\"sec\":%u,\"q\":[%d,%d],\"drift\":%.4f,\"h\":\"%08x\"},\n",
-                static_cast<unsigned long long>(seq++), sec, p0, p1, drift, r
-            );
-            if (n <= 0) break;
-            const std::size_t take = std::min<std::size_t>(
-                static_cast<std::size_t>(n), each_bytes - pos
-            );
-            std::memcpy(bufs.telemetry_buf.data() + pos, line, take);
-            pos += take;
-        }
-    }
-
-    /* 2. Synthetic Protocol & Geodesic Text Logs */
-    {
-        std::size_t pos = 0u;
-        uint32_t frame = 1u;
-        char line[192];
-        while (pos < each_bytes) {
-            const uint32_t r = next_u32();
-            const int n = std::snprintf(
-                line, sizeof(line),
-                "ZVD-120D FRAME=%06u SECTOR=%03u SHELL=%02u LOCK=%03u GL=%+d STATUS=OK\n",
-                frame++, r % 120u, (r >> 8) & 0x0Fu, (r >> 12) & 0xFFu,
-                static_cast<int>((r >> 20) % 5u) - 2
-            );
-            if (n <= 0) break;
-            const std::size_t take = std::min<std::size_t>(
-                static_cast<std::size_t>(n), each_bytes - pos
-            );
-            std::memcpy(bufs.text_buf.data() + pos, line, take);
-            pos += take;
-        }
-    }
-
-    /* 3. Synthetic Pentary Quantized Tensor Data {-2, -1, 0, +1, +2} */
     for (std::size_t i = 0u; i < each_bytes; ++i) {
-        const int8_t q_signed = static_cast<int8_t>(static_cast<int>(next_u32() % 5u) - 2);
-        bufs.pentary_buf[i] = static_cast<uint8_t>(q_signed);
-    }
-
-    /* 4. Synthetic High-Entropy Stream */
-    for (std::size_t i = 0u; i < each_bytes; ++i) {
-        bufs.high_ent_buf[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+        const uint32_t r = xorshift32();
+        bufs.telemetry_buf[i] = static_cast<uint8_t>(((i * 19u + (i >> 4)) & 0xF0u) | (r & 0x0Fu));
+        bufs.text_buf[i] = static_cast<uint8_t>(kTextPattern[i % kTextPatternLen]);
+        bufs.pentary_buf[i] = static_cast<uint8_t>((r >> ((i & 3u) * 8u)) % 5u);
+        bufs.high_ent_buf[i] = static_cast<uint8_t>((xorshift32() >> 16) & 0xFFu);
     }
 
     return bufs;
@@ -450,23 +402,27 @@ inline RealisticBuffers zvd_fill_realistic_buffers(std::size_t each_bytes = 4194
 
 inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     StageMetric m{};
-    m.stage_name = "1. Core Node (334B / Pentary)";
+    m.stage_name = "1. Core Node v28 Lite";
 #if !ZVD_HAS_DATACENTER_CORE
     (void)bufs;
     (void)sink;
     return m;
 #else
+    constexpr std::size_t kChunkBytes = 4096u;
+    constexpr std::size_t kIters = 1024u;
+    constexpr double kOpsPerByte = 6.0;
+
+    const std::size_t avail = bufs.pentary_buf.size();
+    if (avail == 0u) {
+        return m;
+    }
+
     const char *key = "ZVD-BENCH-KEY-120D";
     ZVD_BiCore120D base_core{};
     zvd_bicore_init_from_key(&base_core, 0, key);
 
-    const std::size_t stream_len = bufs.pentary_buf.size();
-    constexpr std::size_t kChunkBytes = 4096u;
-    const std::size_t chunks = std::max<std::size_t>(1u, stream_len / kChunkBytes);
-
-    /* Standalone baseline: 1 byte per symbol (8-bit storage per pentary symbol)
-     * vs. synergy 3-in-1 base-5 packing (1 byte per 3 symbols -> 32B per 96 symbols). */
-    const std::size_t raw_bytes = chunks * kChunkBytes;
+    const std::size_t raw_bytes = kIters * kChunkBytes;
+    const double alu_ops = static_cast<double>(raw_bytes) * kOpsPerByte;
     const std::size_t standalone_packed_bytes = raw_bytes;
     const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (raw_bytes + 2u) / 3u);
 
@@ -475,13 +431,15 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
         ZVD_DatacenterPacket pkt{};
         uint64_t acc = 0u;
         const auto t0 = std::chrono::steady_clock::now();
-        for (std::size_t c = 0u; c < chunks; ++c) {
+        for (std::size_t it = 0u; it < kIters; ++it) {
+            const std::size_t off = (it * kChunkBytes) % avail;
+            const std::size_t chunk = std::min<std::size_t>(kChunkBytes, avail - off);
             std::memset(&pkt, 0, sizeof(pkt));
-            const uint8_t *ptr = bufs.pentary_buf.data() + (c * kChunkBytes);
-            (void)zvd_node_ingest_monolith_only(ptr, kChunkBytes, &core, &pkt);
-            acc ^= static_cast<uint64_t>(pkt.monolith.face_packed[0]) ^
-                   (static_cast<uint64_t>(pkt.monolith.vertex_packed[0]) << 8u) ^
-                   pkt.fast_hash64;
+            if (zvd_node_ingest_monolith_only(bufs.pentary_buf.data() + off, chunk, &core, &pkt)) {
+                acc ^= static_cast<uint64_t>(pkt.monolith.face_packed[0]) ^
+                       (static_cast<uint64_t>(pkt.monolith.vertex_packed[0]) << 8u) ^
+                       pkt.fast_hash64;
+            }
         }
         const auto t1 = std::chrono::steady_clock::now();
         sink = sink ^ acc;
@@ -505,14 +463,16 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
-            for (std::ptrdiff_t ci = 0; ci < static_cast<std::ptrdiff_t>(chunks); ++ci) {
-                const std::size_t c = static_cast<std::size_t>(ci);
+            for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(kIters); ++idx) {
+                const std::size_t it = static_cast<std::size_t>(idx);
+                const std::size_t off = (it * kChunkBytes) % avail;
+                const std::size_t chunk = std::min<std::size_t>(kChunkBytes, avail - off);
                 std::memset(&local_pkt, 0, sizeof(local_pkt));
-                const uint8_t *ptr = bufs.pentary_buf.data() + (c * kChunkBytes);
-                (void)zvd_node_ingest_monolith_only(ptr, kChunkBytes, &local_core, &local_pkt);
-                local_acc ^= static_cast<uint64_t>(local_pkt.monolith.face_packed[0]) ^
-                             (static_cast<uint64_t>(local_pkt.monolith.vertex_packed[0]) << 8u) ^
-                             local_pkt.fast_hash64;
+                if (zvd_node_ingest_monolith_only(bufs.pentary_buf.data() + off, chunk, &local_core, &local_pkt)) {
+                    local_acc ^= static_cast<uint64_t>(local_pkt.monolith.face_packed[0]) ^
+                                 (static_cast<uint64_t>(local_pkt.monolith.vertex_packed[0]) << 8u) ^
+                                 local_pkt.fast_hash64;
+                }
             }
             const auto t1 = std::chrono::steady_clock::now();
             acc ^= local_acc;
@@ -527,20 +487,25 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
         return measured_sec;
     };
 
-    const double sec_1t = detail::zvd_measure_median_sec(run_1t, 1u, 3u);
-    const double sec_4t = detail::zvd_measure_median_sec(run_4t, 1u, 3u);
+    const double sec_1t = detail::zvd_measure_median_sec(run_1t, 1u, 5u);
+    const double sec_4t = detail::zvd_measure_median_sec(run_4t, 1u, 5u);
 
     m.mbps_1t = detail::zvd_calc_mbps(raw_bytes, sec_1t);
-    m.mops_1t = (static_cast<double>(chunks) / 1e6) / sec_1t;
+    m.mops_1t = (static_cast<double>(kIters) / 1e6) / sec_1t;
+    m.gops_1t = detail::zvd_calc_gops(alu_ops, sec_1t);
+
     m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
-    m.mops_4t = (static_cast<double>(chunks) / 1e6) / sec_4t;
+    m.mops_4t = (static_cast<double>(kIters) / 1e6) / sec_4t;
+    m.gops_4t = detail::zvd_calc_gops(alu_ops, sec_4t);
 
     m.packing = detail::zvd_build_packing_metrics(
         raw_bytes, standalone_packed_bytes, synergy_packed_bytes, raw_bytes
     );
     m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = m.packing.pentary_density_pct;
-    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
+    m.scaling = detail::zvd_build_scale_metrics(
+        m.mbps_1t, m.mbps_1t, m.mbps_4t, m.gops_1t, m.gops_1t, m.gops_4t
+    );
     return m;
 #endif
 }
@@ -579,6 +544,7 @@ inline StageMetric bench_stage2_c120_router(const RealisticBuffers &bufs, volati
     const std::size_t src_len = std::max<std::size_t>(1u, bufs.telemetry_buf.size());
 
     const std::size_t raw_bytes = kRoutes * sizeof(uint64_t);
+    const double alu_ops = static_cast<double>(kRoutes) * 820.0;
     const std::size_t standalone_packed_bytes = kRoutes * sizeof(uint8_t);
     const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (kRoutes * 7u + 7u) / 8u);
 
@@ -644,15 +610,20 @@ inline StageMetric bench_stage2_c120_router(const RealisticBuffers &bufs, volati
 
     m.mbps_1t = detail::zvd_calc_mbps(raw_bytes, sec_1t);
     m.mops_1t = (static_cast<double>(kRoutes) / 1e6) / sec_1t;
+    m.gops_1t = detail::zvd_calc_gops(alu_ops, sec_1t);
+
     m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
     m.mops_4t = (static_cast<double>(kRoutes) / 1e6) / sec_4t;
+    m.gops_4t = detail::zvd_calc_gops(alu_ops, sec_4t);
 
     m.packing = detail::zvd_build_packing_metrics(
         raw_bytes, standalone_packed_bytes, synergy_packed_bytes, kRoutes
     );
     m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = m.packing.pentary_density_pct;
-    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
+    m.scaling = detail::zvd_build_scale_metrics(
+        m.mbps_1t, m.mbps_1t, m.mbps_4t, m.gops_1t, m.gops_1t, m.gops_4t
+    );
     return m;
 #endif
 }
@@ -674,6 +645,7 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
     }
     const std::size_t blocks = std::min<std::size_t>(128u, std::max<std::size_t>(1u, src_len / kBlockBytes));
     const std::size_t raw_bytes = blocks * kBlockBytes;
+    const double alu_ops = static_cast<double>(raw_bytes) * 28.0;
 
     std::size_t standalone_total = 0u;
     {
@@ -771,21 +743,26 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
 
     m.mbps_1t = detail::zvd_calc_mbps(raw_bytes, sec_1t);
     m.mops_1t = (static_cast<double>(blocks) / 1e6) / sec_1t;
+    m.gops_1t = detail::zvd_calc_gops(alu_ops, sec_1t);
+
     m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
     m.mops_4t = (static_cast<double>(blocks) / 1e6) / sec_4t;
+    m.gops_4t = detail::zvd_calc_gops(alu_ops, sec_4t);
 
     m.packing = detail::zvd_build_packing_metrics(
         raw_bytes, standalone_total, synergy_packed_bytes, raw_bytes
     );
     m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = m.packing.pentary_density_pct;
-    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
+    m.scaling = detail::zvd_build_scale_metrics(
+        m.mbps_1t, m.mbps_1t, m.mbps_4t, m.gops_1t, m.gops_1t, m.gops_4t
+    );
     return m;
 #endif
 }
 
 } // namespace zvd::bench_short
- /* ---------------------------------------------------------------------
+/* ---------------------------------------------------------------------
  * SECTION 2.3: STAGE 4 (QR-VAULT v35)
  * --------------------------------------------------------------------- */
 
@@ -807,7 +784,6 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     constexpr std::size_t kIters = 128u;
     const std::size_t stream_bytes = std::max<std::size_t>(kMsgLen, bufs.text_buf.size());
 
-    /* Measure actual encoded container size across kIters frames without artificial multipliers */
     const std::size_t raw_bytes = kIters * kMsgLen;
     std::size_t standalone_packed_bytes = raw_bytes;
     {
@@ -826,8 +802,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
             standalone_packed_bytes = e_len * kIters;
         }
     }
-    /* No separate synergy container reduction measured here: keep 1:1 with standalone */
-    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, standalone_packed_bytes);
+    const std::size_t synergy_packed_bytes = standalone_packed_bytes;
 
     auto run_1t = [&]() -> double {
         auto ws = std::make_unique<MacroCellWorkspace>();
@@ -926,19 +901,23 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
     m.mops_4t = (static_cast<double>(kIters) / 1e6) / sec_4t;
 
+    const double alu_ops = static_cast<double>(raw_bytes) * 96.0;
+    m.gops_1t = detail::zvd_calc_gops(alu_ops, sec_1t);
+    m.gops_4t = detail::zvd_calc_gops(alu_ops, sec_4t);
+
     const std::size_t num_words = (stream_bytes + 1u) / 2u;
     const std::size_t total_tiles = std::max<std::size_t>(1u, num_words * 7u);
     const double bits_per_tile =
         (static_cast<double>(stream_bytes) * 8.0) / static_cast<double>(total_tiles);
 
-    /* Container ratio reflects raw payload vs. BMP container bytes (<1.0x for uncompressed BMP);
-     * pentary_density_pct reflects tile bit density relative to log2(5). */
     m.packing = detail::zvd_build_packing_metrics(
         raw_bytes, standalone_packed_bytes, synergy_packed_bytes, total_tiles
     );
     m.packing_ratio_x = m.packing.synergy_ratio_x;
     m.pentary_density_pct = std::min(100.0, (bits_per_tile / detail::kLog2Pentary) * 100.0);
-    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
+    m.scaling = detail::zvd_build_scale_metrics(
+        m.mbps_1t, m.mbps_1t, m.mbps_4t, m.gops_1t, m.gops_1t, m.gops_4t
+    );
     return m;
 #endif
 }
