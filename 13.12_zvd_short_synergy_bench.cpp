@@ -1200,7 +1200,41 @@ inline int32_t zvd_cpu_dot96_zerolut(const uint8_t *packed32, const int8_t *x96)
 
 namespace zvd::bench_short {
 
+struct FullStackZstdResult {
+    const char *profile_name{"FULL_STACK"};
+    std::size_t raw_bytes{0u};
+    std::size_t zstd_compressed_bytes{0u};
+    std::size_t standalone_zvd_bytes{0u};
+    std::size_t synergy_zvd_bytes{0u};
+    std::size_t joint_stack_bytes{0u};
+
+    double zstd_ratio_x{1.0};
+    double standalone_zvd_ratio_x{3.0};
+    double synergy_zvd_ratio_x{3.0};
+    double joint_ratio_x{1.0};
+
+    double zstd_1t_mbps{0.0};
+    double zstd_4t_mbps{0.0};
+    double standalone_zvd_1t_mbps{0.0};
+    double standalone_zvd_4t_mbps{0.0};
+    double joint_1t_mbps{0.0};
+    double joint_4t_mbps{0.0};
+
+    double standalone_zvd_1t_gops{0.0};
+    double standalone_zvd_4t_gops{0.0};
+    double joint_1t_gops{0.0};
+    double joint_4t_gops{0.0};
+
+    bool zstd_available{false};
+    bool roundtrip_ok{false};
+    uint64_t checksum{0u};
+};
+
 namespace detail {
+
+inline constexpr double kDot96StandaloneOps = 192.0; /* 96 mul + 96 add per 96-elem vector */
+inline constexpr double kDot96SynergyOps = 216.0;    /* 192 MAC + 24 base-5 unpack ops per 32B */
+inline constexpr double kPack3Ops = 48.0;           /* packing 96 elements into 32 bytes */
 
 inline uint64_t zvd_mix_i32(uint64_t h, int32_t v) noexcept {
     const uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9E3779B97F4A7C15ULL;
@@ -1368,11 +1402,20 @@ inline SynergyComparison bench_synergy_profile(const char *profile_name,
     res.synergy_1t_mbps = detail::zvd_calc_mbps(res.raw_bytes, sec_syn_1t);
     res.synergy_4t_mbps = detail::zvd_calc_mbps(res.raw_bytes, sec_syn_4t);
 
+    const double sa_ops = static_cast<double>(vectors) * detail::kDot96StandaloneOps;
+    const double syn_ops = static_cast<double>(vectors) * detail::kDot96SynergyOps;
+    res.standalone_1t_gops = detail::zvd_calc_gops(sa_ops, sec_sa_1t);
+    res.synergy_1t_gops = detail::zvd_calc_gops(syn_ops, sec_syn_1t);
+    res.synergy_4t_gops = detail::zvd_calc_gops(syn_ops, sec_syn_4t);
+
     const ScaleThroughputMetrics sc = detail::zvd_build_scale_metrics(
-        res.standalone_1t_mbps, res.synergy_1t_mbps, res.synergy_4t_mbps
+        res.standalone_1t_mbps, res.synergy_1t_mbps, res.synergy_4t_mbps,
+        res.standalone_1t_gops, res.synergy_1t_gops, res.synergy_4t_gops
     );
     res.projected_many_core_mbps = sc.projected_many_core_mbps;
     res.projected_rack_mbps = sc.projected_rack_mbps;
+    res.projected_many_core_gops = sc.projected_many_core_gops;
+    res.projected_rack_gops = sc.projected_rack_gops;
     return res;
 }
 
@@ -1505,30 +1548,286 @@ inline E2EProfileResult bench_e2e_profile(const char *profile_name,
     r.e2e_1t_mbps = detail::zvd_calc_mbps(r.input_bytes, active_e2e_1t_sec);
     r.e2e_4t_mbps = detail::zvd_calc_mbps(r.input_bytes, t_e2e_4t);
 
+    const double vec_f = static_cast<double>(vectors);
+    const double pack_ops = vec_f * detail::kPack3Ops;
+    const double kern_ops = vec_f * detail::kDot96SynergyOps;
+    const double audit_ops = vec_f * detail::kDot96StandaloneOps;
+    const double e2e_ops = pack_ops + kern_ops;
+
+    r.e2e_1t_gops = detail::zvd_calc_gops(e2e_ops, active_e2e_1t_sec);
+    r.e2e_4t_gops = detail::zvd_calc_gops(e2e_ops, t_e2e_4t);
+
     const ScaleThroughputMetrics sc = detail::zvd_build_scale_metrics(
-        r.e2e_1t_mbps, r.e2e_1t_mbps, r.e2e_4t_mbps
+        r.e2e_1t_mbps, r.e2e_1t_mbps, r.e2e_4t_mbps,
+        r.e2e_1t_gops, r.e2e_1t_gops, r.e2e_4t_gops
     );
     r.projected_many_core_mbps = sc.projected_many_core_mbps;
     r.projected_rack_mbps = sc.projected_rack_mbps;
+    r.projected_many_core_gops = sc.projected_many_core_gops;
+    r.projected_rack_gops = sc.projected_rack_gops;
 
     const double total_mb = static_cast<double>(r.input_bytes) / (1024.0 * 1024.0);
     const double safe_tot = (r.total_time_sec > 1e-12) ? r.total_time_sec : 1e-12;
     r.stages.push_back(E2EPipelineMetric{
         "Pack 3-in-1", t_pack,
         (t_pack > 1e-12) ? (total_mb / t_pack) : 0.0,
-        (t_pack / safe_tot) * 100.0
+        (t_pack / safe_tot) * 100.0,
+        detail::zvd_calc_gops(pack_ops, t_pack)
     });
     r.stages.push_back(E2EPipelineMetric{
         "ZeroLUT Dot96", t_kern,
         (t_kern > 1e-12) ? (total_mb / t_kern) : 0.0,
-        (t_kern / safe_tot) * 100.0
+        (t_kern / safe_tot) * 100.0,
+        detail::zvd_calc_gops(kern_ops, t_kern)
     });
     r.stages.push_back(E2EPipelineMetric{
         "Exact Audit", t_audit,
         (t_audit > 1e-12) ? (total_mb / t_audit) : 0.0,
-        (t_audit / safe_tot) * 100.0
+        (t_audit / safe_tot) * 100.0,
+        detail::zvd_calc_gops(audit_ops, t_audit)
     });
     return r;
+}
+inline FullStackZstdResult bench_fullstack_zstd_synergy(const char *profile_name,
+                                                        const uint8_t *src,
+                                                        std::size_t src_len,
+                                                        volatile uint64_t &sink) {
+    FullStackZstdResult out{};
+    out.profile_name = (profile_name != nullptr) ? profile_name : "FULL_STACK";
+
+    if (src == nullptr || src_len == 0u) {
+        out.roundtrip_ok = true;
+        return out;
+    }
+
+    constexpr std::size_t kVecLen = 96u;
+    const std::size_t vectors = std::max<std::size_t>(1u, src_len / kVecLen);
+    out.raw_bytes = vectors * kVecLen;
+    out.standalone_zvd_bytes = out.raw_bytes;
+    out.synergy_zvd_bytes = vectors * 32u;
+    out.standalone_zvd_ratio_x =
+        static_cast<double>(out.raw_bytes) / static_cast<double>(out.standalone_zvd_bytes);
+    out.synergy_zvd_ratio_x =
+        static_cast<double>(out.raw_bytes) / static_cast<double>(out.synergy_zvd_bytes);
+
+    std::vector<uint8_t> raw_stream(out.raw_bytes, 0u);
+    std::vector<int8_t> u_pentary(out.raw_bytes, 0);
+    std::vector<int8_t> x_buf(out.raw_bytes, 0);
+    std::vector<uint8_t> zvd_packed(vectors * 32u, 0u);
+
+    for (std::size_t v = 0u; v < vectors; ++v) {
+        int8_t *uv = u_pentary.data() + v * kVecLen;
+        int8_t *xv = x_buf.data() + v * kVecLen;
+        for (std::size_t d = 0u; d < kVecLen; ++d) {
+            const std::size_t idx = v * kVecLen + d;
+            const uint8_t b0 = src[idx % src_len];
+            const uint8_t b1 = src[(idx + 17u) % src_len];
+            raw_stream[idx] = b0;
+            uv[d] = static_cast<int8_t>(b0 % 5u);
+            xv[d] = static_cast<int8_t>(static_cast<int>(b1 & 0x1Fu) - 16);
+        }
+        detail::zvd_pack3_pentary_32(uv, zvd_packed.data() + v * 32u);
+    }
+
+#if defined(ZVD_HAS_LIBZSTD) && ZVD_HAS_LIBZSTD
+    out.zstd_available = true;
+    const std::size_t c_bound = ZSTD_compressBound(out.raw_bytes);
+    std::vector<uint8_t> zstd_comp(std::max<std::size_t>(1u, c_bound), 0u);
+    std::vector<uint8_t> zstd_decomp(out.raw_bytes, 0u);
+
+    std::size_t comp_size = 0u;
+    bool ok_roundtrip = false;
+    {
+        const std::size_t c_ret = ZSTD_compress(
+            zstd_comp.data(), zstd_comp.size(),
+            raw_stream.data(), out.raw_bytes, 3
+        );
+        if (!ZSTD_isError(c_ret)) {
+            comp_size = c_ret;
+            const std::size_t d_ret = ZSTD_decompress(
+                zstd_decomp.data(), zstd_decomp.size(),
+                zstd_comp.data(), comp_size
+            );
+            ok_roundtrip = (!ZSTD_isError(d_ret) && d_ret == out.raw_bytes &&
+                            std::memcmp(zstd_decomp.data(), raw_stream.data(), out.raw_bytes) == 0);
+        }
+    }
+    out.zstd_compressed_bytes = std::max<std::size_t>(1u, comp_size);
+
+    const std::size_t joint_bound = ZSTD_compressBound(zvd_packed.size());
+    std::vector<uint8_t> joint_comp(std::max<std::size_t>(1u, joint_bound), 0u);
+    std::size_t joint_size = out.synergy_zvd_bytes;
+    {
+        const std::size_t j_ret = ZSTD_compress(
+            joint_comp.data(), joint_comp.size(),
+            zvd_packed.data(), zvd_packed.size(), 3
+        );
+        if (!ZSTD_isError(j_ret)) {
+            joint_size = j_ret;
+        }
+    }
+    out.joint_stack_bytes = std::max<std::size_t>(1u, joint_size);
+    out.roundtrip_ok = ok_roundtrip;
+#else
+    out.zstd_available = false;
+    out.zstd_compressed_bytes = out.raw_bytes;
+    out.joint_stack_bytes = std::max<std::size_t>(1u, out.synergy_zvd_bytes);
+    out.roundtrip_ok = true;
+#endif
+
+    out.zstd_ratio_x =
+        static_cast<double>(out.raw_bytes) / static_cast<double>(out.zstd_compressed_bytes);
+    out.joint_ratio_x =
+        static_cast<double>(out.raw_bytes) / static_cast<double>(out.joint_stack_bytes);
+
+    /* 1. Standalone ZVD 1T & 4T (Pack + ZeroLUT Dot96) */
+    const double sec_zvd_1t = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t h = 0u;
+        std::array<uint8_t, 32> local_pack{};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t v = 0u; v < vectors; ++v) {
+            detail::zvd_pack3_pentary_32(u_pentary.data() + v * kVecLen, local_pack.data());
+            const int32_t dot = detail::zvd_cpu_dot96_zerolut(
+                local_pack.data(),
+                x_buf.data() + v * kVecLen
+            );
+            h = detail::zvd_mix_i32(h, dot);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink ^ h;
+        return detail::zvd_elapsed_sec(t0, t1);
+    }, 1u, 3u);
+
+    const double sec_zvd_4t = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t acc = 0u;
+        double measured_sec = 1e-12;
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(4) reduction(^:acc)
+#endif
+        {
+            uint64_t local_h = 0u;
+            std::array<uint8_t, 32> local_pack{};
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t vi = 0; vi < static_cast<std::ptrdiff_t>(vectors); ++vi) {
+                const std::size_t v = static_cast<std::size_t>(vi);
+                detail::zvd_pack3_pentary_32(u_pentary.data() + v * kVecLen, local_pack.data());
+                const int32_t dot = detail::zvd_cpu_dot96_zerolut(
+                    local_pack.data(),
+                    x_buf.data() + v * kVecLen
+                );
+                local_h = detail::zvd_mix_i32(local_h, dot);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_h;
+#if defined(_OPENMP)
+#pragma omp single
+#endif
+            {
+                measured_sec = detail::zvd_elapsed_sec(t0, t1);
+            }
+        }
+        sink = sink ^ acc;
+        return measured_sec;
+    }, 1u, 3u);
+
+    /* 2. ZSTD Baseline 1T & 4T */
+    const double sec_zstd_1t = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t h = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+#if defined(ZVD_HAS_LIBZSTD) && ZVD_HAS_LIBZSTD
+        std::vector<uint8_t> tmp_c(std::max<std::size_t>(1u, ZSTD_compressBound(out.raw_bytes)), 0u);
+        std::vector<uint8_t> tmp_d(out.raw_bytes, 0u);
+        const std::size_t cs = ZSTD_compress(tmp_c.data(), tmp_c.size(), raw_stream.data(), out.raw_bytes, 3);
+        const std::size_t ds = (!ZSTD_isError(cs))
+            ? ZSTD_decompress(tmp_d.data(), tmp_d.size(), tmp_c.data(), cs)
+            : 0u;
+        h = static_cast<uint64_t>(cs) ^ (static_cast<uint64_t>(ds) << 32);
+#else
+        for (std::size_t i = 0u; i < out.raw_bytes; ++i) {
+            h ^= static_cast<uint64_t>(raw_stream[i]) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        }
+#endif
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink ^ h;
+        return detail::zvd_elapsed_sec(t0, t1);
+    }, 1u, 3u);
+
+    const double sec_zstd_4t = detail::zvd_measure_median_sec([&]() -> double {
+        uint64_t acc = 0u;
+        double measured_sec = 1e-12;
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(4) reduction(^:acc)
+#endif
+        {
+            uint64_t local_h = 0u;
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t ti = 0; ti < 4; ++ti) {
+                const std::size_t t = static_cast<std::size_t>(ti);
+                const std::size_t seg = out.raw_bytes / 4u;
+                const std::size_t beg = t * seg;
+                const std::size_t len = (t == 3u) ? (out.raw_bytes - beg) : seg;
+                if (len > 0u) {
+#if defined(ZVD_HAS_LIBZSTD) && ZVD_HAS_LIBZSTD
+                    std::vector<uint8_t> lc(std::max<std::size_t>(1u, ZSTD_compressBound(len)), 0u);
+                    std::vector<uint8_t> ld(len, 0u);
+                    const std::size_t cs = ZSTD_compress(lc.data(), lc.size(), raw_stream.data() + beg, len, 3);
+                    const std::size_t ds = (!ZSTD_isError(cs))
+                        ? ZSTD_decompress(ld.data(), ld.size(), lc.data(), cs)
+                        : 0u;
+                    local_h ^= static_cast<uint64_t>(cs) ^ (static_cast<uint64_t>(ds) << 32);
+#else
+                    for (std::size_t i = 0u; i < len; ++i) {
+                        local_h ^= static_cast<uint64_t>(raw_stream[beg + i]) +
+                                   0x9E3779B97F4A7C15ULL + (local_h << 6) + (local_h >> 2);
+                    }
+#endif
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            acc ^= local_h;
+#if defined(_OPENMP)
+#pragma omp single
+#endif
+            {
+                measured_sec = detail::zvd_elapsed_sec(t0, t1);
+            }
+        }
+        sink = sink ^ acc;
+        return measured_sec;
+    }, 1u, 3u);
+
+    out.standalone_zvd_1t_mbps = detail::zvd_calc_mbps(out.raw_bytes, sec_zvd_1t);
+    out.standalone_zvd_4t_mbps = detail::zvd_calc_mbps(out.raw_bytes, sec_zvd_4t);
+    out.zstd_1t_mbps = detail::zvd_calc_mbps(out.raw_bytes, sec_zstd_1t);
+    out.zstd_4t_mbps = detail::zvd_calc_mbps(out.raw_bytes, sec_zstd_4t);
+
+    const double total_joint_sec_1t = std::max<double>(1e-12, sec_zstd_1t + sec_zvd_1t);
+    const double total_joint_sec_4t = std::max<double>(1e-12, sec_zstd_4t + sec_zvd_4t);
+    out.joint_1t_mbps = detail::zvd_calc_mbps(out.raw_bytes, total_joint_sec_1t);
+    out.joint_4t_mbps = detail::zvd_calc_mbps(out.raw_bytes, total_joint_sec_4t);
+
+    const double zvd_ops = static_cast<double>(vectors) * (detail::kPack3Ops + detail::kDot96SynergyOps);
+    out.standalone_zvd_1t_gops = detail::zvd_calc_gops(zvd_ops, sec_zvd_1t);
+    out.standalone_zvd_4t_gops = detail::zvd_calc_gops(zvd_ops, sec_zvd_4t);
+    out.joint_1t_gops = detail::zvd_calc_gops(zvd_ops, total_joint_sec_1t);
+    out.joint_4t_gops = detail::zvd_calc_gops(zvd_ops, total_joint_sec_4t);
+
+    out.checksum = static_cast<uint64_t>(out.zstd_compressed_bytes) ^
+                   static_cast<uint64_t>(out.joint_stack_bytes << 16) ^
+                   static_cast<uint64_t>(zvd_packed[0]);
+    return out;
 }
 
 } // namespace zvd::bench_short
