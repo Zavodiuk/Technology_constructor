@@ -792,8 +792,11 @@ inline void decode_q1_weights_avx2(__m256i q1_16,
     const __m256i w2_bytes = _mm256_or_si256(w2_p_lo, w2_p_hi);
 
     // Sign-extend first 16 signed bytes from low 128-bit lane to 16 int16 lanes
-    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_bytes));
-    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_bytes));
+        const __m256i w1_ord = _mm256_permute4x64_epi64(w1_bytes, _MM_SHUFFLE(3, 1, 2, 0));
+    const __m256i w2_ord = _mm256_permute4x64_epi64(w2_bytes, _MM_SHUFFLE(3, 1, 2, 0));
+    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_ord));
+    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_ord));
+
 }
 #endif
 
