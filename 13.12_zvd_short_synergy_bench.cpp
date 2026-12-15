@@ -751,7 +751,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     const std::size_t raw_bytes = kIters * kMsgLen;
     std::size_t standalone_packed_bytes = raw_bytes;
     {
-        auto ws = std::make_unique<ZvdQrVaultDetail::ZvdQrWorkspace>();
+        auto ws = std::make_unique<MacroCellWorkspace>();
         std::vector<uint8_t> scratch(8u * 1024u * 1024u, 0u);
         std::vector<uint8_t> img(8u * 1024u * 1024u, 0u);
         std::size_t e_len = 0u;
@@ -770,7 +770,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
     const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, standalone_packed_bytes);
 
     auto run_1t = [&]() -> double {
-        auto ws = std::make_unique<ZvdQrVaultDetail::ZvdQrWorkspace>();
+        auto ws = std::make_unique<MacroCellWorkspace>();
         std::vector<uint8_t> scratch(8u * 1024u * 1024u, 0u);
         std::vector<uint8_t> img(8u * 1024u * 1024u, 0u);
         std::vector<uint8_t> dec(kMsgLen + 256u, 0u);
@@ -810,7 +810,7 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
 #pragma omp parallel num_threads(4) reduction(^:acc)
 #endif
         {
-            auto local_ws = std::make_unique<ZvdQrVaultDetail::ZvdQrWorkspace>();
+            auto local_ws = std::make_unique<MacroCellWorkspace>();
             std::vector<uint8_t> local_scratch(8u * 1024u * 1024u, 0u);
             std::vector<uint8_t> local_img(8u * 1024u * 1024u, 0u);
             std::vector<uint8_t> local_dec(kMsgLen + 256u, 0u);
