@@ -18,7 +18,27 @@
  *  - Packing ratios distinguish standalone module packing from joint synergy
  *    packing and report bit density relative to log2(5) (~2.32193 bits/sym)
  *    rather than claiming measured stream Shannon entropy.
- * ============================================================================= */
+ * ======================================================================= */
+// SECTION 0: INCLUDES & SUITE CORE
+#define ZVD_NO_MAIN 1
+#define ZVD_SUITE_NO_MAIN 1
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+#include <immintrin.h>
+#include <omp.h>
+#include <zstd.h>
+
+#include "13.12_zvd_master_integration_suite_v30.cpp"
 // SECTION 1: WARMUP, 52-CHAR FORMATTER & BASE-5 3-IN-1 PACKER
 namespace zvd::short_bench {
 
