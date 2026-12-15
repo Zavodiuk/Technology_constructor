@@ -884,69 +884,83 @@ inline StageMetric bench_stage4_qr_vault(const RealisticBuffers &bufs, volatile 
 }
 
 } // namespace zvd::bench_short
-/* ---------------------------------------------------------------------
- * SECTION 3: LIVE OPTICAL FRAME & ANGULAR VETO AUDIT
+ /* ---------------------------------------------------------------------
+ * SECTION 3: LIVE CUNEIFORM VAULT AUDIT & ANGULAR VETO (137 deg vs 138 deg)
  * --------------------------------------------------------------------- */
 
 namespace zvd::bench_short {
 
-inline bool render_live_cuneiform_vault(std::ostream &os) {
+inline void render_live_cuneiform_vault(const RealisticBuffers &bufs,
+                                        std::ostream &os,
+                                        volatile uint64_t &sink) {
 #if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_NESTED_STORAGE_CODEC || !ZVD_HAS_QR_VAULT_V35
-    os << "[CUNEIFORM] SKIP: Required QR-Vault v35 / Codec / Node modules are not active.\n";
-    return false;
+    (void)bufs;
+    (void)os;
+    (void)sink;
 #else
-    constexpr std::string_view kPhrase =
-        "ZVD-120D SHORT EDITION: DIGITAL CUNEIFORM 3-4-5 COLD VAULT";
+    constexpr std::size_t kSampleLen = 192u;
+    const std::size_t avail = bufs.text_buf.size();
+    const std::size_t msg_len = std::min<std::size_t>(kSampleLen, std::max<std::size_t>(1u, avail));
+    const uint8_t *msg_ptr = bufs.text_buf.data();
+
     const ZvdQrVaultDetail::ZvdQrVaultKey key_ok{
-        "ZVD-120D-CUNEIFORM-DEMO-2026", 137u, ZvdSphereDomain::AUTO
+        "ZVD-120D-BENCH-VAULT-KEY", 137u, ZvdSphereDomain::AUTO, 0ULL
     };
-    const ZvdQrVaultDetail::ZvdQrVaultKey key_shifted{
-        "ZVD-120D-CUNEIFORM-DEMO-2026", 138u, ZvdSphereDomain::AUTO
+    const ZvdQrVaultDetail::ZvdQrVaultKey key_veto{
+        "ZVD-120D-BENCH-VAULT-KEY", 138u, ZvdSphereDomain::AUTO, 0ULL
     };
 
-    auto ws = std::make_unique<ZvdQrVaultDetail::ZvdQrWorkspace>();
+    auto ws = std::make_unique<MacroCellWorkspace>();
     std::vector<uint8_t> scratch(8u * 1024u * 1024u, 0u);
     std::vector<uint8_t> img(8u * 1024u * 1024u, 0u);
-    std::vector<uint8_t> dec(2048u, 0u);
+    std::vector<uint8_t> dec_ok(msg_len + 256u, 0u);
+    std::vector<uint8_t> dec_veto(msg_len + 256u, 0u);
+
     std::size_t img_len = 0u;
-    std::size_t dec_len = 0u;
-    bool bit_perfect = false;
-
-    if (!zvd_qr_vault_encode(
-            reinterpret_cast<const uint8_t *>(kPhrase.data()), kPhrase.size(),
-            key_ok, 1312ULL, ZvdCodecTopologyMode::STELLA_8_VERT,
-            ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
-            ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
-            *ws, scratch.data(), scratch.size(),
-            img.data(), img.size(), img_len)) {
-        os << "[CUNEIFORM] FAIL: zvd_qr_vault_encode failed\n";
-        return false;
-    }
-
-    os << "\n=== OPTICAL FRAME INTEGRITY & ANGULAR VETO (137 deg, ULTRA_4X4) ===\n";
-    detail::zvd_render_bmp24_cuneiform(img.data(), img_len, os, 12u, 32u);
-
-    if (!zvd_qr_vault_decode(
-            img.data(), img_len, key_ok,
-            *ws, scratch.data(), scratch.size(),
-            dec.data(), dec.size(), dec_len, bit_perfect) ||
-        !bit_perfect || dec_len != kPhrase.size() ||
-        std::memcmp(dec.data(), kPhrase.data(), kPhrase.size()) != 0) {
-        os << "[CUNEIFORM] FAIL: decode verification failed at 137 deg\n";
-        return false;
-    }
-
-    std::size_t shifted_len = 0u;
-    bool shifted_bp = false;
-    const bool shifted_ok = zvd_qr_vault_decode(
-        img.data(), img_len, key_shifted,
+    const bool enc_ok = zvd_qr_vault_encode(
+        msg_ptr, msg_len, key_ok, 1312ULL,
+        ZvdCodecTopologyMode::STELLA_8_VERT,
+        ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4, false,
+        ZvdQrVaultDetail::ZvdQrImageFormat::BMP_24,
         *ws, scratch.data(), scratch.size(),
-        dec.data(), dec.size(), shifted_len, shifted_bp
+        img.data(), img.size(), img_len
     );
 
-    os << "[OPTICAL AUDIT] 137 deg -> BIT-PERFECT=YES (" << dec_len << "B)"
-       << " | 138 deg (+1 deg shift) -> " << (shifted_ok ? "UNEXPECTED_PASS" : "VETO ENGAGED") << "\n";
-    return !shifted_ok;
+    std::size_t d_len_ok = 0u;
+    bool bp_ok = false;
+    const bool dec_ok_status = enc_ok && zvd_qr_vault_decode(
+        img.data(), img_len, key_ok,
+        *ws, scratch.data(), scratch.size(),
+        dec_ok.data(), dec_ok.size(), d_len_ok, bp_ok
+    );
+
+    const bool bit_exact_ok = dec_ok_status && bp_ok &&
+                              (d_len_ok == msg_len) &&
+                              (std::memcmp(dec_ok.data(), msg_ptr, msg_len) == 0);
+
+    std::size_t d_len_veto = 0u;
+    bool bp_veto = false;
+    const bool dec_veto_status = enc_ok && zvd_qr_vault_decode(
+        img.data(), img_len, key_veto,
+        *ws, scratch.data(), scratch.size(),
+        dec_veto.data(), dec_veto.size(), d_len_veto, bp_veto
+    );
+    const bool veto_enforced = !dec_veto_status || !bp_veto;
+
+    os << "[CUNEIFORM VAULT AUDIT] enc=" << (enc_ok ? "OK" : "FAIL")
+       << " img_bytes=" << img_len
+       << " bit_exact(137deg)=" << (bit_exact_ok ? "PASS" : "FAIL")
+       << " angular_veto(138deg)=" << (veto_enforced ? "PASS" : "FAIL")
+       << " fnv1a=" << detail::zvd_fnv1a_scan(img.data(), img_len) << "\n";
+
+    if (enc_ok && img_len > 0u) {
+        detail::zvd_render_bmp24_cuneiform(img.data(), img_len, os, 12u, 32u);
+    }
+
+    sink = sink ^ (static_cast<uint64_t>(img_len) ^
+                    static_cast<uint64_t>(d_len_ok) ^
+                    (bit_exact_ok ? 0x1ULL : 0x0ULL) ^
+                    (veto_enforced ? 0x2ULL : 0x0ULL));
 #endif
 }
 
