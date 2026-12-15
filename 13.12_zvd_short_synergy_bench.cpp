@@ -289,9 +289,9 @@ inline double calc_mib_s(std::size_t bytes, double ms) noexcept {
     return mib / (ms / 1000.0);
 }
 
-inline std::vector<StreamSample> build_three_streams() {
+inline std::vector<StreamSample> build_five_streams() {
     std::vector<StreamSample> out;
-    out.reserve(3);
+    out.reserve(5);
 
     // 1. TELEMETRY: repeating header + changing counter
     {
@@ -342,6 +342,54 @@ inline std::vector<StreamSample> build_three_streams() {
             buf[i] = static_cast<uint8_t>((state >> 24) & 0xFFu);
         }
         out.push_back(StreamSample{"HIGH_ENT", false, std::move(buf)});
+    }
+
+    // 4. SPARSE_MIX: ~80% zeros, ~20% {-2, -1, 1, 2}
+    {
+        static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
+        std::vector<uint8_t> buf(kStreamBytes, 0u);
+        uint64_t state = 0x517CC1B727220A95ULL;
+        for (std::size_t i = 0u; i < kStreamBytes; ++i) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            const unsigned bucket = static_cast<unsigned>(state % 10u);
+            const int8_t sv = (bucket < 8u)
+                ? int8_t{0}
+                : kNonZero[static_cast<std::size_t>((state >> 8) & 3u)];
+            buf[i] = static_cast<uint8_t>(sv);
+        }
+        out.push_back(StreamSample{"SPARSE_MIX", true, std::move(buf)});
+    }
+
+    // 5. STRUCT_LOG: semi-synthetic JSON node logs with monotonic counters
+    {
+        std::vector<uint8_t> buf(kStreamBytes, 0u);
+        uint64_t ts = 1700000123ULL;
+        uint32_t sec = 42u;
+        uint32_t lock = 218u;
+        std::size_t off = 0u;
+        char rec[128];
+        while (off < kStreamBytes) {
+            const int n_fmt = std::snprintf(
+                rec, sizeof(rec),
+                "{\"ts\":%llu,\"sec\":%u,\"lock\":%u,\"status\":\"OK\"}\n",
+                static_cast<unsigned long long>(ts),
+                static_cast<unsigned>(sec),
+                static_cast<unsigned>(lock));
+            const std::size_t rec_len = (n_fmt > 0) ? static_cast<std::size_t>(n_fmt) : 0u;
+            const std::size_t copy_n = std::min<std::size_t>(rec_len, kStreamBytes - off);
+            if (copy_n > 0u) {
+                std::memcpy(buf.data() + off, rec, copy_n);
+                off += copy_n;
+            } else {
+                break;
+            }
+            ts += 1ULL;
+            sec = (sec + 1u) % 100000u;
+            lock = (lock * 17u + 3u) % 4096u;
+        }
+        out.push_back(StreamSample{"STRUCT_LOG", false, std::move(buf)});
     }
 
     return out;
@@ -564,7 +612,7 @@ inline bool run_section2_compression_and_stack(int max_threads) {
     print_line_52("2.2 ZSTD VS ZVD VS SYNERGY (1T / 4T)");
     print_sep_52('-');
 
-    const auto streams = detail::build_three_streams();
+    const auto streams = detail::build_five_streams();
 
     for (const auto& st : streams) {
         warmup_cache_local(
