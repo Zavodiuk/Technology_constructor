@@ -713,7 +713,7 @@ inline bool run_section2_compression_and_stack(int max_threads) {
 }
 
 } // namespace zvd::short_bench
-// SECTION 3: 128 MiB MEMORY BUS SYNERGY (1T / 4T) & ENTRY POINT
+// SECTION 3.1: REDUCTIONS, REGVEC DECODER & 128 MiB BUS PASSES
 namespace zvd::short_bench {
 
 namespace detail {
@@ -734,6 +734,14 @@ inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
     const __m128i s32 = _mm_add_epi32(s64, shuf2);
     return _mm_cvtsi128_si32(s32);
 }
+
+#if defined(__AVX512BW__)
+inline int32_t hsum_epi32_avx512(__m512i v) noexcept {
+    const __m256i lo256 = _mm512_castsi512_si256(v);
+    const __m256i hi256 = _mm512_extracti64x4_epi64(v, 1);
+    return hsum_epi32_avx2(_mm256_add_epi32(lo256, hi256));
+}
+#endif
 
 // Lookup weights (d1 - 2) and (d2 - 2) for q1 in [0..24] purely in registers
 // using two 16-byte shuffle lanes per 256-bit register (0..15 and 16..24).
@@ -800,7 +808,32 @@ inline double run_int8_bus_pass_ms(const uint8_t* buf, std::size_t bytes, int th
         int64_t acc = 0;
         std::size_t i = 0u;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX2__)
+        const __m512i ones16_512 = _mm512_set1_epi16(1);
+        __m512i vsum32_a = _mm512_setzero_si512();
+        __m512i vsum32_b = _mm512_setzero_si512();
+
+        auto step_int8_64 = [&](const uint8_t* p, __m512i& vacc) noexcept {
+            const __m512i v8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p));
+            const __m256i lo8 = _mm512_castsi512_si256(v8);
+            const __m256i hi8 = _mm512_extracti64x4_epi64(v8, 1);
+            const __m512i lo16 = _mm512_cvtepi8_epi16(lo8);
+            const __m512i hi16 = _mm512_cvtepi8_epi16(hi8);
+            vacc = _mm512_add_epi32(vacc, _mm512_madd_epi16(lo16, ones16_512));
+            vacc = _mm512_add_epi32(vacc, _mm512_madd_epi16(hi16, ones16_512));
+        };
+
+        for (; i + 128u <= sz; i += 128u) {
+            step_int8_64(buf + off + i, vsum32_a);
+            step_int8_64(buf + off + i + 64u, vsum32_b);
+        }
+        if (i + 64u <= sz) {
+            step_int8_64(buf + off + i, vsum32_a);
+            i += 64u;
+        }
+        vsum32_a = _mm512_add_epi32(vsum32_a, vsum32_b);
+        acc += static_cast<int64_t>(hsum_epi32_avx512(vsum32_a));
+#elif defined(__AVX2__)
         const __m256i ones16 = _mm256_set1_epi16(1);
         __m256i vsum32 = _mm256_setzero_si256();
         for (; i + 32u <= sz; i += 32u) {
@@ -847,7 +880,46 @@ inline double run_base5_arith_bus_pass_ms(const uint8_t* packed, std::size_t pac
         int64_t acc = 0;
         std::size_t i = 0u;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX2__)
+        const __m512i c205_512 = _mm512_set1_epi16(205);
+        const __m512i c5_512 = _mm512_set1_epi16(5);
+        const __m512i c6_512 = _mm512_set1_epi16(6);
+        const __m512i ones16_512 = _mm512_set1_epi16(1);
+        __m512i vsum32_a = _mm512_setzero_si512();
+        __m512i vsum32_b = _mm512_setzero_si512();
+
+        auto eval_half32_512 = [&](__m512i c16) noexcept -> __m512i {
+            const __m512i q1 = _mm512_srli_epi16(_mm512_mullo_epi16(c16, c205_512), 10);
+            const __m512i d0 = _mm512_sub_epi16(c16, _mm512_mullo_epi16(q1, c5_512));
+            const __m512i q2 = _mm512_srli_epi16(_mm512_mullo_epi16(q1, c205_512), 10);
+            const __m512i d1 = _mm512_sub_epi16(q1, _mm512_mullo_epi16(q2, c5_512));
+            const __m512i d2 = q2;
+            const __m512i sum3 = _mm512_add_epi16(_mm512_add_epi16(d0, d1), d2);
+            const __m512i weights_sum = _mm512_sub_epi16(sum3, c6_512);
+            return _mm512_madd_epi16(weights_sum, ones16_512);
+        };
+
+        auto step_b5_64 = [&](const uint8_t* p, __m512i& vacc) noexcept {
+            const __m512i v8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p));
+            const __m256i lo8 = _mm512_castsi512_si256(v8);
+            const __m256i hi8 = _mm512_extracti64x4_epi64(v8, 1);
+            const __m512i lo16 = _mm512_cvtepu8_epi16(lo8);
+            const __m512i hi16 = _mm512_cvtepu8_epi16(hi8);
+            vacc = _mm512_add_epi32(vacc, eval_half32_512(lo16));
+            vacc = _mm512_add_epi32(vacc, eval_half32_512(hi16));
+        };
+
+        for (; i + 128u <= sz; i += 128u) {
+            step_b5_64(packed + off + i, vsum32_a);
+            step_b5_64(packed + off + i + 64u, vsum32_b);
+        }
+        if (i + 64u <= sz) {
+            step_b5_64(packed + off + i, vsum32_a);
+            i += 64u;
+        }
+        vsum32_a = _mm512_add_epi32(vsum32_a, vsum32_b);
+        acc += static_cast<int64_t>(hsum_epi32_avx512(vsum32_a));
+#elif defined(__AVX2__)
         const __m256i c205 = _mm256_set1_epi16(205);
         const __m256i c5 = _mm256_set1_epi16(5);
         const __m256i c6 = _mm256_set1_epi16(6);
@@ -960,6 +1032,13 @@ inline double run_base5_regvec_bus_pass_ms(const uint8_t* packed, std::size_t pa
     g_sink = g_sink + sink_acc;
     return elapsed_ms(t0, t1);
 }
+
+} // namespace detail
+} // namespace zvd::short_bench
+// SECTION 3.2: VERIFICATION, SYNERGY DRIVER & ENTRY POINT
+namespace zvd::short_bench {
+
+namespace detail {
 
 inline bool verify_regvec_prefix_exact(const uint8_t* raw_weights,
                                      const uint8_t* packed_b5,
