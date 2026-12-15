@@ -42,6 +42,18 @@
 #include <thread>
 #include <vector>
 
+#if defined(__has_include)
+#if __has_include(<zstd.h>)
+#include <zstd.h>
+#define ZVD_HAS_LIBZSTD 1
+#else
+#define ZVD_HAS_LIBZSTD 0
+#endif
+#else
+#include <zstd.h>
+#define ZVD_HAS_LIBZSTD 1
+#endif
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -106,11 +118,15 @@ struct PackingMetrics {
     double pentary_density_pct{0.0};       /* bits_per_symbol / log2(5) * 100 */
 };
 
-/* Throughput metrics across measured 1T/4T and projected multi-core/rack scales */
+/* Throughput & GOPS metrics across measured 1T/4T and projected multi-core/rack scales */
 struct ScaleThroughputMetrics {
     double standalone_1t_mbps{0.0};
     double synergy_1t_mbps{0.0};
     double synergy_4t_mbps{0.0};
+
+    double standalone_1t_gops{0.0};
+    double synergy_1t_gops{0.0};
+    double synergy_4t_gops{0.0};
 
     /* Projected scaling (explicitly labeled as model estimates in reports) */
     std::size_t projected_many_cores{64u};
@@ -118,6 +134,8 @@ struct ScaleThroughputMetrics {
     double scaling_efficiency{0.85};       /* Parallel efficiency factor in (0, 1] */
     double projected_many_core_mbps{0.0};
     double projected_rack_mbps{0.0};
+    double projected_many_core_gops{0.0};
+    double projected_rack_gops{0.0};
 };
 
 } // namespace zvd::bench_short
