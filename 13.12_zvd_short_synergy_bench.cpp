@@ -1044,6 +1044,11 @@ struct SynergyComparison {
     double synergy_4t_mbps{0.0};
     double projected_many_core_mbps{0.0};
     double projected_rack_mbps{0.0};
+    double standalone_1t_gops{0.0};
+    double synergy_1t_gops{0.0};
+    double synergy_4t_gops{0.0};
+    double projected_many_core_gops{0.0};
+    double projected_rack_gops{0.0};
     bool exact_match_ok{false};
     uint64_t ref_checksum{0u};
     uint64_t opt_checksum{0u};
@@ -1054,6 +1059,7 @@ struct E2EPipelineMetric {
     double time_sec{0.0};
     double throughput_mbps{0.0};
     double share_pct{0.0};
+    double gops{0.0};
 };
 
 struct E2EProfileResult {
@@ -1068,6 +1074,10 @@ struct E2EProfileResult {
     double e2e_4t_mbps{0.0};
     double projected_many_core_mbps{0.0};
     double projected_rack_mbps{0.0};
+    double e2e_1t_gops{0.0};
+    double e2e_4t_gops{0.0};
+    double projected_many_core_gops{0.0};
+    double projected_rack_gops{0.0};
     bool exact_match_ok{false};
     std::vector<E2EPipelineMetric> stages;
 };
