@@ -198,8 +198,10 @@ struct StageMetric {
     const char *stage_name{"STAGE"};
     double mbps_1t{0.0};
     double mops_1t{0.0};
+    double gops_1t{0.0};
     double mbps_4t{0.0};
     double mops_4t{0.0};
+    double gops_4t{0.0};
     double packing_ratio_x{1.0};
     double pentary_density_pct{0.0};
     PackingMetrics packing{};
@@ -313,26 +315,42 @@ inline PackingMetrics zvd_build_packing_metrics(std::size_t raw_bytes,
     return p;
 }
 
-/* Extrapolates measured 1T synergy throughput to larger core counts using
- * efficiency factor eta in (0, 1]. Explicitly a model projection, not a measurement. */
+/* Extrapolates measured 1T/4T throughput and GOPS using measured parallel efficiency */
 inline ScaleThroughputMetrics zvd_build_scale_metrics(double standalone_1t_mbps,
                                                       double synergy_1t_mbps,
                                                       double synergy_4t_mbps,
+                                                      double standalone_1t_gops = 0.0,
+                                                      double synergy_1t_gops = 0.0,
+                                                      double synergy_4t_gops = 0.0,
                                                       std::size_t many_cores = 64u,
-                                                      std::size_t rack_cores = 512u,
-                                                      double efficiency = 0.85) noexcept {
+                                                      std::size_t rack_cores = 512u) noexcept {
     ScaleThroughputMetrics sc{};
     sc.standalone_1t_mbps = standalone_1t_mbps;
     sc.synergy_1t_mbps = synergy_1t_mbps;
     sc.synergy_4t_mbps = synergy_4t_mbps;
+    sc.standalone_1t_gops = standalone_1t_gops;
+    sc.synergy_1t_gops = synergy_1t_gops;
+    sc.synergy_4t_gops = synergy_4t_gops;
     sc.projected_many_cores = std::max<std::size_t>(1u, many_cores);
     sc.projected_rack_cores = std::max<std::size_t>(1u, rack_cores);
-    sc.scaling_efficiency = std::clamp(efficiency, 0.05, 1.0);
+
+    const double base_1t = (synergy_1t_mbps > 0.0) ? synergy_1t_mbps : standalone_1t_mbps;
+    if (base_1t > 0.0 && synergy_4t_mbps > 0.0) {
+        sc.scaling_efficiency = std::clamp((synergy_4t_mbps / base_1t) / 4.0, 0.15, 1.0);
+    } else {
+        sc.scaling_efficiency = 0.85;
+    }
 
     sc.projected_many_core_mbps =
-        synergy_1t_mbps * static_cast<double>(sc.projected_many_cores) * sc.scaling_efficiency;
+        base_1t * static_cast<double>(sc.projected_many_cores) * sc.scaling_efficiency;
     sc.projected_rack_mbps =
-        synergy_1t_mbps * static_cast<double>(sc.projected_rack_cores) * sc.scaling_efficiency;
+        base_1t * static_cast<double>(sc.projected_rack_cores) * (sc.scaling_efficiency * 0.85);
+
+    const double base_gops = (synergy_1t_gops > 0.0) ? synergy_1t_gops : standalone_1t_gops;
+    sc.projected_many_core_gops =
+        base_gops * static_cast<double>(sc.projected_many_cores) * sc.scaling_efficiency;
+    sc.projected_rack_gops =
+        base_gops * static_cast<double>(sc.projected_rack_cores) * (sc.scaling_efficiency * 0.85);
     return sc;
 }
 
