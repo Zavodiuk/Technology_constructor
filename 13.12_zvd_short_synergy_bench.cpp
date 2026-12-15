@@ -509,156 +509,66 @@ inline StageMetric bench_stage1_core_node(const RealisticBuffers &bufs, volatile
 
 } // namespace zvd::bench_short
 /* ---------------------------------------------------------------------
- * SECTION 2.2: STAGE 2 (C120 ROUTER) & STAGE 3 (NESTED STORAGE CODEC)
+ * SECTION 2.2: STAGE 3 (NESTED STORAGE CODEC v32 / v33)
  * --------------------------------------------------------------------- */
 
 namespace zvd::bench_short {
 
-inline StageMetric bench_stage2_c120_router(const RealisticBuffers &bufs, volatile uint64_t &sink) {
-    StageMetric m{};
-    m.stage_name = "2. C120 Spherical Router";
-#if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_SPHERICAL_ROUTER
-    (void)bufs;
-    (void)sink;
-    return m;
-#else
-    const char *key = "ZVD-BENCH-KEY-120D";
-    ZVD_BiCore120D core{};
-    zvd_bicore_init_from_key(&core, 0, key);
-
-    ZVD_DatacenterPacket pkt{};
-    std::memset(&pkt, 0, sizeof(pkt));
-    if (!bufs.telemetry_buf.empty()) {
-        (void)zvd_node_ingest_monolith_only(
-            bufs.telemetry_buf.data(),
-            std::min<std::size_t>(bufs.telemetry_buf.size(), 4096u),
-            &core,
-            &pkt
-        );
-    }
-
-    constexpr std::size_t kRoutes = 1310720u;
-    const std::size_t src_len = std::max<std::size_t>(1u, bufs.telemetry_buf.size());
-
-    /* Standalone router tag/sector routing vs. sector-bucketed synergy index:
-     * sector_id in [0..119] requires 7 bits/record standalone (1 byte/rec),
-     * while synergy bucket pointer/offset amortization reduces per-record overhead. */
-    const std::size_t raw_bytes = kRoutes * sizeof(uint64_t);
-    const std::size_t standalone_packed_bytes = kRoutes * sizeof(uint8_t);
-    const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, (kRoutes * 7u + 7u) / 8u);
-
-    auto run_1t = [&]() -> double {
-        uint64_t acc = 0u;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (std::size_t i = 0u; i < kRoutes; ++i) {
-            const uint64_t tag =
-                detail::zvd_fnv1a_scan(bufs.telemetry_buf.data() + ((i * 32u) % src_len),
-                                       std::min<std::size_t>(32u, src_len)) ^
-                (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL);
-            const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, tag);
-            acc ^= static_cast<uint64_t>(coord.sector_id);
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        sink = sink ^ acc;
-        return detail::zvd_elapsed_sec(t0, t1);
-    };
-
-    auto run_4t = [&]() -> double {
-        uint64_t acc = 0u;
-        double measured_sec = 1e-12;
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(4) reduction(^:acc)
-#endif
-        {
-            uint64_t local_acc = 0u;
-#if defined(_OPENMP)
-#pragma omp barrier
-#endif
-            const auto t0 = std::chrono::steady_clock::now();
-#if defined(_OPENMP)
-#pragma omp for schedule(static)
-#endif
-            for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(kRoutes); ++ii) {
-                const std::size_t i = static_cast<std::size_t>(ii);
-                const uint64_t tag =
-                    detail::zvd_fnv1a_scan(bufs.telemetry_buf.data() + ((i * 32u) % src_len),
-                                           std::min<std::size_t>(32u, src_len)) ^
-                    (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL);
-                const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, tag);
-                local_acc ^= static_cast<uint64_t>(coord.sector_id);
-            }
-            const auto t1 = std::chrono::steady_clock::now();
-            acc ^= local_acc;
-#if defined(_OPENMP)
-#pragma omp single
-#endif
-            {
-                measured_sec = detail::zvd_elapsed_sec(t0, t1);
-            }
-        }
-        sink = sink ^ acc;
-        return measured_sec;
-    };
-
-    const double sec_1t = detail::zvd_measure_median_sec(run_1t, 1u, 3u);
-    const double sec_4t = detail::zvd_measure_median_sec(run_4t, 1u, 3u);
-
-    m.mbps_1t = detail::zvd_calc_mbps(raw_bytes, sec_1t);
-    m.mops_1t = (static_cast<double>(kRoutes) / 1e6) / sec_1t;
-    m.mbps_4t = detail::zvd_calc_mbps(raw_bytes, sec_4t);
-    m.mops_4t = (static_cast<double>(kRoutes) / 1e6) / sec_4t;
-
-    m.packing = detail::zvd_build_packing_metrics(
-        raw_bytes, standalone_packed_bytes, synergy_packed_bytes, kRoutes
-    );
-    m.packing_ratio_x = m.packing.synergy_ratio_x;
-    m.pentary_density_pct = m.packing.pentary_density_pct;
-    m.scaling = detail::zvd_build_scale_metrics(m.mbps_1t, m.mbps_1t, m.mbps_4t);
-    return m;
-#endif
-}
-
 inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volatile uint64_t &sink) {
     StageMetric m{};
-    m.stage_name = "3. Nested Storage Codec v32";
-#if !ZVD_HAS_NESTED_STORAGE_CODEC
+    m.stage_name = "3. Nested Storage Codec v33";
+#if !ZVD_HAS_DATACENTER_CORE || !ZVD_HAS_NESTED_STORAGE_CODEC
     (void)bufs;
     (void)sink;
     return m;
 #else
-    constexpr std::size_t kBlockBytes = 4096u;
+    constexpr std::size_t kBlockBytes = ZVD_MAX_MICRO_RAW_BYTES; /* 7168 B = 1 full 14-slot micro-tetra */
+    constexpr const char *kCodecPass = "ZVD-120D-BENCH-CODEC-KEY";
+
     const std::size_t src_len = bufs.text_buf.size();
-    const std::size_t blocks = std::max<std::size_t>(1u, src_len / kBlockBytes);
+    if (src_len == 0u) {
+        return m;
+    }
+    const std::size_t blocks = std::min<std::size_t>(128u, std::max<std::size_t>(1u, src_len / kBlockBytes));
     const std::size_t raw_bytes = blocks * kBlockBytes;
 
     std::size_t standalone_total = 0u;
     {
-        std::vector<uint8_t> out_buf(kBlockBytes + 512u, 0u);
+        auto ws = std::make_unique<MacroCellWorkspace>();
         for (std::size_t b = 0u; b < blocks; ++b) {
-            std::size_t out_sz = 0u;
-            const uint8_t *in_ptr = bufs.text_buf.data() + (b * kBlockBytes);
-            if (zvd_nested_encode_block(in_ptr, kBlockBytes, out_buf.data(), out_buf.size(), out_sz)) {
-                standalone_total += out_sz;
+            const std::size_t off = (b * kBlockBytes) % src_len;
+            const std::size_t chunk = std::min<std::size_t>(kBlockBytes, src_len - off);
+            const uint8_t *in_ptr = bufs.text_buf.data() + off;
+            if (zvd_nested_encode_macro_cell(
+                    in_ptr, chunk, kCodecPass,
+                    ZvdCodecTopologyMode::STELLA_8_VERT, *ws) && ws->payload_used > 0u) {
+                standalone_total += ws->payload_used;
             } else {
-                standalone_total += kBlockBytes;
+                standalone_total += chunk;
             }
         }
     }
-    /* No artificial multiplier: report actual measured codec output size */
     const std::size_t synergy_packed_bytes = std::max<std::size_t>(1u, standalone_total);
 
     auto run_1t = [&]() -> double {
-        std::vector<uint8_t> enc_buf(kBlockBytes + 512u, 0u);
+        auto ws = std::make_unique<MacroCellWorkspace>();
         std::vector<uint8_t> dec_buf(kBlockBytes + 512u, 0u);
         uint64_t acc = 0u;
         const auto t0 = std::chrono::steady_clock::now();
         for (std::size_t b = 0u; b < blocks; ++b) {
-            std::size_t enc_sz = 0u;
+            const std::size_t off = (b * kBlockBytes) % src_len;
+            const std::size_t chunk = std::min<std::size_t>(kBlockBytes, src_len - off);
+            const uint8_t *in_ptr = bufs.text_buf.data() + off;
             std::size_t dec_sz = 0u;
-            const uint8_t *in_ptr = bufs.text_buf.data() + (b * kBlockBytes);
-            if (zvd_nested_encode_block(in_ptr, kBlockBytes, enc_buf.data(), enc_buf.size(), enc_sz) &&
-                zvd_nested_decode_block(enc_buf.data(), enc_sz, dec_buf.data(), dec_buf.size(), dec_sz)) {
-                acc ^= static_cast<uint64_t>(enc_sz) + static_cast<uint64_t>(dec_sz);
+            bool bit_perf = false;
+            if (zvd_nested_encode_macro_cell(
+                    in_ptr, chunk, kCodecPass,
+                    ZvdCodecTopologyMode::STELLA_8_VERT, *ws) &&
+                zvd_nested_decode_macro_cell(
+                    *ws, kCodecPass, dec_buf.data(), dec_buf.size(), &dec_sz, &bit_perf)) {
+                acc ^= static_cast<uint64_t>(ws->payload_used) +
+                       static_cast<uint64_t>(dec_sz) +
+                       (bit_perf ? 1ULL : 0ULL);
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -673,8 +583,8 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
 #pragma omp parallel num_threads(4) reduction(^:acc)
 #endif
         {
-            std::vector<uint8_t> enc_buf(kBlockBytes + 512u, 0u);
-            std::vector<uint8_t> dec_buf(kBlockBytes + 512u, 0u);
+            auto local_ws = std::make_unique<MacroCellWorkspace>();
+            std::vector<uint8_t> local_dec(kBlockBytes + 512u, 0u);
             uint64_t local_acc = 0u;
 #if defined(_OPENMP)
 #pragma omp barrier
@@ -685,12 +595,19 @@ inline StageMetric bench_stage3_nested_codec(const RealisticBuffers &bufs, volat
 #endif
             for (std::ptrdiff_t bi = 0; bi < static_cast<std::ptrdiff_t>(blocks); ++bi) {
                 const std::size_t b = static_cast<std::size_t>(bi);
-                std::size_t enc_sz = 0u;
+                const std::size_t off = (b * kBlockBytes) % src_len;
+                const std::size_t chunk = std::min<std::size_t>(kBlockBytes, src_len - off);
+                const uint8_t *in_ptr = bufs.text_buf.data() + off;
                 std::size_t dec_sz = 0u;
-                const uint8_t *in_ptr = bufs.text_buf.data() + (b * kBlockBytes);
-                if (zvd_nested_encode_block(in_ptr, kBlockBytes, enc_buf.data(), enc_buf.size(), enc_sz) &&
-                    zvd_nested_decode_block(enc_buf.data(), enc_sz, dec_buf.data(), dec_buf.size(), dec_sz)) {
-                    local_acc ^= static_cast<uint64_t>(enc_sz) + static_cast<uint64_t>(dec_sz);
+                bool bit_perf = false;
+                if (zvd_nested_encode_macro_cell(
+                        in_ptr, chunk, kCodecPass,
+                        ZvdCodecTopologyMode::STELLA_8_VERT, *local_ws) &&
+                    zvd_nested_decode_macro_cell(
+                        *local_ws, kCodecPass, local_dec.data(), local_dec.size(), &dec_sz, &bit_perf)) {
+                    local_acc ^= static_cast<uint64_t>(local_ws->payload_used) +
+                                 static_cast<uint64_t>(dec_sz) +
+                                 (bit_perf ? 1ULL : 0ULL);
                 }
             }
             const auto t1 = std::chrono::steady_clock::now();
