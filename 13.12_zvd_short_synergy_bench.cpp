@@ -896,9 +896,9 @@ inline double run_base5_arith_bus_pass_ms(const uint8_t* packed, std::size_t pac
 #endif
         for (; i < sz; ++i) {
             const unsigned c = static_cast<unsigned>(packed[off + i]) % 125u;
-            const int w0 = static_cast<int>(c / 25u) - 2;
-            const int w1 = static_cast<int>((c / 5u) % 5u) - 2;
-            const int w2 = static_cast<int>(c % 5u) - 2;
+            const int w0 = static_cast<int>(q1 / 5u) - 2;
+            const int w1 = static_cast<int>(q1 % 5u) - 2;
+            const int w2 = static_cast<int>(c - 5u * q1) - 2;
             acc += static_cast<int64_t>(w0 + w1 + w2);
         }
         total_sum += acc;
