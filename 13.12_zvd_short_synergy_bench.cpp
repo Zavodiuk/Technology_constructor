@@ -1631,7 +1631,8 @@ inline bool run_section3_4_end_to_end_triad(int max_threads) {
         uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
         uint8_t w_q3[4]{0u, 0u, 0u, 0u};
         uint8_t cnt = 0u;
-        detail::route_triad_item_120d(
+        zvd::gemv34::detail::route_triad_item_120d(
+                    
             x_batch.data() + b * kCols, kCols, 0u, true, c_ref, exp_ids, cnt, w_q3);
         const std::size_t sec_b =
             (static_cast<std::size_t>(exp_ids[0]) % kSphereSectors120) % 12u;
