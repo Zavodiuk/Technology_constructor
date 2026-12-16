@@ -202,10 +202,9 @@ inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
     acc16_hi = _mm256_add_epi16(acc16_hi, _mm256_mullo_epi16(vb1_16_hi, c5));
     acc16_hi = _mm256_add_epi16(acc16_hi, vb2_16_hi);
 
-    const __m256i ordered = _mm256_permute4x64_epi64(
-    _mm256_packus_epi16(acc16, acc16_hi), _MM_SHUFFLE(3, 1, 2, 0));
+    const __m256i ordered = _mm256_packus_epi16(acc16, acc16_hi);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst32), ordered);
-      
+         
 }
 
 } // namespace detail
