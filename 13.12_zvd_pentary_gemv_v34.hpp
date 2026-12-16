@@ -1186,6 +1186,97 @@ inline __m512i mod5_u8_no_shift_avx512(__m512i b8, __m512i q8) ZVD_GEMV_NOEXCEPT
     return _mm512_sub_epi8(b8, mul5_q);
 }
 
+inline void unpack_64bytes_base5_u8_avx512(
+    __m512i b8,
+    __m512i v_recip,
+    __m512i& out_d0,
+    __m512i& out_d1,
+    __m512i& out_d2) ZVD_GEMV_NOEXCEPT {
+    const __m512i q1 = div5_u8_to_u8_avx512(b8, v_recip);
+    out_d2 = mod5_u8_no_shift_avx512(b8, q1);
+
+    const __m512i q2 = div5_u8_to_u8_avx512(q1, v_recip);
+    out_d1 = mod5_u8_no_shift_avx512(q1, q2);
+    out_d0 = q2;
+}
+
+inline void flush_acc16_to_32_avx512(
+    __m512i acc_dx_16,
+    __m512i& acc_dx_32) ZVD_GEMV_NOEXCEPT {
+    const __m512i lo_dx = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_dx_16));
+    const __m512i hi_dx = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_dx_16, 1));
+    acc_dx_32 = _mm512_add_epi32(acc_dx_32, _mm512_add_epi32(lo_dx, hi_dx));
+}
+
+inline int64_t sum_int8_vec_avx512_i64(
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols) ZVD_GEMV_NOEXCEPT {
+    if (!x || cols == 0u) {
+        return 0LL;
+    }
+    int64_t acc = 0LL;
+    std::size_t i = 0u;
+    const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
+    const __m512i v_zero8 = _mm512_setzero_si512();
+    __m512i v_sum64 = _mm512_setzero_si512();
+
+    for (; i + 64u <= cols; i += 64u) {
+        const __m512i raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x + i));
+        const __m512i shifted = _mm512_xor_si512(raw, v_u128);
+        v_sum64 = _mm512_add_epi64(v_sum64, _mm512_sad_epu8(shifted, v_zero8));
+    }
+    if (i > 0u) {
+        const uint64_t sad_u64 = _mm512_reduce_add_epi64(v_sum64);
+        acc += static_cast<int64_t>(sad_u64) - (128LL * static_cast<int64_t>(i));
+    }
+    for (; i < cols; ++i) {
+        acc += static_cast<int64_t>(x[i]);
+    }
+    return acc;
+}
+
+inline void step_reg_64_nobias_avx512(
+    __m512i b8,
+    __m512i x0,
+    __m512i x1,
+    __m512i x2,
+    __m512i v_recip,
+    __m512i& v_max_code,
+    __m512i& acc_dx_16) ZVD_GEMV_NOEXCEPT {
+    v_max_code = _mm512_max_epu8(v_max_code, b8);
+
+    __m512i d0 = _mm512_setzero_si512();
+    __m512i d1 = _mm512_setzero_si512();
+    __m512i d2 = _mm512_setzero_si512();
+    unpack_64bytes_base5_u8_avx512(b8, v_recip, d0, d1, d2);
+
+    const __m512i p0 = _mm512_maddubs_epi16(d0, x0);
+    const __m512i p1 = _mm512_maddubs_epi16(d1, x1);
+    const __m512i p2 = _mm512_maddubs_epi16(d2, x2);
+    const __m512i prod_sum = _mm512_adds_epi16(_mm512_adds_epi16(p0, p1), p2);
+    acc_dx_16 = _mm512_adds_epi16(acc_dx_16, prod_sum);
+}
+
+inline void step_row_64_nobias_avx512(
+    const uint8_t* w_ptr,
+    __m512i x0,
+    __m512i x1,
+    __m512i x2,
+    __m512i v_zero62,
+    __m512i v_recip,
+    __m512i& v_max_code,
+    __m512i& acc_dx_16) ZVD_GEMV_NOEXCEPT {
+    const __m512i b8_raw = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(w_ptr));
+    const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(b8_raw, v_zero62);
+    if (nz_mask == 0ULL) {
+        return;
+    }
+
+    const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, nz_mask, b8_raw);
+    step_reg_64_nobias_avx512(b8, x0, x1, x2, v_recip, v_max_code, acc_dx_16);
+}
+
+// Compatibility wrappers for SECTION 4C and SECTION 5C until migrated.
 inline void unpack_64bytes_base5_avx512(
     __m512i b8,
     __m512i v_recip,
@@ -1193,24 +1284,13 @@ inline void unpack_64bytes_base5_avx512(
     __m512i& out_w0,
     __m512i& out_w1,
     __m512i& out_w2) ZVD_GEMV_NOEXCEPT {
-    const __m512i q1 = div5_u8_to_u8_avx512(b8, v_recip);
-    const __m512i d2 = mod5_u8_no_shift_avx512(b8, q1);
-
-    const __m512i q2 = div5_u8_to_u8_avx512(q1, v_recip);
-    const __m512i d1 = mod5_u8_no_shift_avx512(q1, q2);
-    const __m512i d0 = q2;
-
+    __m512i d0 = _mm512_setzero_si512();
+    __m512i d1 = _mm512_setzero_si512();
+    __m512i d2 = _mm512_setzero_si512();
+    unpack_64bytes_base5_u8_avx512(b8, v_recip, d0, d1, d2);
     out_w0 = _mm512_sub_epi8(d0, v_two);
     out_w1 = _mm512_sub_epi8(d1, v_two);
     out_w2 = _mm512_sub_epi8(d2, v_two);
-}
-
-inline void flush_acc16_to_32_avx512(
-    __m512i acc_ux_16,
-    __m512i& acc_ux_32) ZVD_GEMV_NOEXCEPT {
-    const __m512i lo_ux = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_ux_16));
-    const __m512i hi_ux = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_ux_16, 1));
-    acc_ux_32 = _mm512_add_epi32(acc_ux_32, _mm512_add_epi32(lo_ux, hi_ux));
 }
 
 inline void step_reg_64_maddubs_nobias_avx512(
@@ -1318,48 +1398,39 @@ inline bool gemv_dense_row_avx512bw(
 
     if (macro_blocks > 0u) {
         const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
-        const __m512i v_zero8 = _mm512_setzero_si512();
-        const __m512i v_six = _mm512_set1_epi8(6);
-        const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
         const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-        const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
         const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
 
-        __m512i acc_ux_32 = _mm512_setzero_si512();
-        __m512i acc_wsum_64 = _mm512_setzero_si512();
+        __m512i acc_dx_32 = _mm512_setzero_si512();
         __m512i v_max_code = _mm512_setzero_si512();
-        std::size_t non_skipped_bytes = 0u;
 
         for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
             const uint8_t* w_ptr = packed_row + mb * kMacroBlockPackedBytes320;
             const int8_t* x_base = x + mb * kMacroBlockElems960;
 
-            __m512i acc_ux_16 = _mm512_setzero_si512();
+            __m512i acc_dx_16 = _mm512_setzero_si512();
 
             for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 64u) {
-                const __m512i ux0 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k)), v_u128);
-                const __m512i ux1 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k + kMacroBlockPackedBytes320)),
-                    v_u128);
-                const __m512i ux2 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k + 2u * kMacroBlockPackedBytes320)),
-                    v_u128);
+                const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k));
+                const __m512i x1 = _mm512_loadu_si512(
+                    reinterpret_cast<const __m512i*>(x_base + k + kMacroBlockPackedBytes320));
+                const __m512i x2 = _mm512_loadu_si512(
+                    reinterpret_cast<const __m512i*>(x_base + k + 2u * kMacroBlockPackedBytes320));
 
-                detail::step_row_64_maddubs_nobias_avx512(
-                    w_ptr + k, ux0, ux1, ux2, v_zero62, v_zero8, v_six, v_recip, v_two,
-                    v_max_code, acc_ux_16, acc_wsum_64, non_skipped_bytes);
+                detail::step_row_64_nobias_avx512(
+                    w_ptr + k, x0, x1, x2, v_zero62, v_recip, v_max_code, acc_dx_16);
             }
 
-            detail::flush_acc16_to_32_avx512(acc_ux_16, acc_ux_32);
+            detail::flush_acc16_to_32_avx512(acc_dx_16, acc_dx_32);
         }
 
         if (_mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
             return false;
         }
 
-        net_total = detail::finalize_nobias_row_sum_avx512(
-            acc_ux_32, acc_wsum_64, non_skipped_bytes);
+        const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32));
+        const int64_t sum_x = detail::sum_int8_vec_avx512_i64(x, macro_cols);
+        net_total = static_cast<int32_t>(sum_dx - 2LL * sum_x);
     }
 
     const std::size_t rem_cols = cols - macro_cols;
@@ -1406,20 +1477,12 @@ inline bool gemv_dense_4rows_avx512bw(
 
     if (macro_blocks > 0u) {
         const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
-        const __m512i v_zero8 = _mm512_setzero_si512();
-        const __m512i v_six = _mm512_set1_epi8(6);
-        const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
         const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-        const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
         const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
 
-        __m512i acc_ux_32[4]{
+        __m512i acc_dx_32[4]{
             _mm512_setzero_si512(), _mm512_setzero_si512(),
             _mm512_setzero_si512(), _mm512_setzero_si512()};
-        __m512i acc_wsum_64[4]{
-            _mm512_setzero_si512(), _mm512_setzero_si512(),
-            _mm512_setzero_si512(), _mm512_setzero_si512()};
-        std::size_t non_skipped[4]{0u, 0u, 0u, 0u};
         __m512i v_max_code = _mm512_setzero_si512();
 
         const uint8_t* r_ptrs[4]{row0, row1, row2, row3};
@@ -1428,30 +1491,26 @@ inline bool gemv_dense_4rows_avx512bw(
             const int8_t* x_base = x + mb * kMacroBlockElems960;
             const std::size_t mb_off = mb * kMacroBlockPackedBytes320;
 
-            __m512i acc_ux_16[4]{
+            __m512i acc_dx_16[4]{
                 _mm512_setzero_si512(), _mm512_setzero_si512(),
                 _mm512_setzero_si512(), _mm512_setzero_si512()};
 
             for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 64u) {
-                const __m512i ux0 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k)), v_u128);
-                const __m512i ux1 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k + kMacroBlockPackedBytes320)),
-                    v_u128);
-                const __m512i ux2 = _mm512_xor_si512(
-                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k + 2u * kMacroBlockPackedBytes320)),
-                    v_u128);
+                const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + k));
+                const __m512i x1 = _mm512_loadu_si512(
+                    reinterpret_cast<const __m512i*>(x_base + k + kMacroBlockPackedBytes320));
+                const __m512i x2 = _mm512_loadu_si512(
+                    reinterpret_cast<const __m512i*>(x_base + k + 2u * kMacroBlockPackedBytes320));
 
                 for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                    detail::step_row_64_maddubs_nobias_avx512(
-                        r_ptrs[lane] + mb_off + k, ux0, ux1, ux2,
-                        v_zero62, v_zero8, v_six, v_recip, v_two,
-                        v_max_code, acc_ux_16[lane], acc_wsum_64[lane], non_skipped[lane]);
+                    detail::step_row_64_nobias_avx512(
+                        r_ptrs[lane] + mb_off + k, x0, x1, x2,
+                        v_zero62, v_recip, v_max_code, acc_dx_16[lane]);
                 }
             }
 
             for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                detail::flush_acc16_to_32_avx512(acc_ux_16[lane], acc_ux_32[lane]);
+                detail::flush_acc16_to_32_avx512(acc_dx_16[lane], acc_dx_32[lane]);
             }
         }
 
@@ -1459,9 +1518,10 @@ inline bool gemv_dense_4rows_avx512bw(
             return false;
         }
 
+        const int64_t sum_x = detail::sum_int8_vec_avx512_i64(x, macro_cols);
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            net[lane] = detail::finalize_nobias_row_sum_avx512(
-                acc_ux_32[lane], acc_wsum_64[lane], non_skipped[lane]);
+            const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32[lane]));
+            net[lane] = static_cast<int32_t>(sum_dx - 2LL * sum_x);
         }
     }
 
@@ -1553,7 +1613,7 @@ inline bool gemv_dense_matrix_avx512bw(
 } // namespace zvd::gemv34
 // ============================================================================
 // END OF SECTION 4B
-//=================
+// ============================================================================
 // ============================================================================
 // SECTION 4C: AVX-512BW FACTORIAL S5 SPARSE120 KERNELS (4-ROW BLOCKING)
 // ============================================================================
@@ -1650,22 +1710,17 @@ inline bool gemv_sparse120_row_avx512bw(
     const std::size_t full_sb = cols / kSuperblockElems120;
     const std::size_t full_sb_aligned8 = (full_sb / 8u) * 8u;
 
-    const __m512i v_zero8 = _mm512_setzero_si512();
-    const __m512i v_six = _mm512_set1_epi8(6);
-    const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
     const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-    const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
     const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
     constexpr __mmask64 kMask40 = 0x000000FFFFFFFFFFULL;
 
-    __m512i acc_ux_32 = _mm512_setzero_si512();
-    __m512i acc_wsum_64 = _mm512_setzero_si512();
+    __m512i acc_dx_32 = _mm512_setzero_si512();
     __m512i v_max_code = _mm512_setzero_si512();
-    std::size_t non_skipped_bytes = 0u;
+    int64_t row_sum_x = 0LL;
     std::size_t nz_idx = nz_start_idx;
 
     for (std::size_t grp = 0u; grp < full_sb_aligned8; grp += 8u) {
-        __m512i acc_ux_16 = _mm512_setzero_si512();
+        __m512i acc_dx_16 = _mm512_setzero_si512();
 
         for (std::size_t j = 0u; j < 8u; ++j) {
             const std::size_t sb = grp + j;
@@ -1683,27 +1738,24 @@ inline bool gemv_sparse120_row_avx512bw(
             nz_idx += consumed;
 
             const int8_t* x_sb = x + sb * kSuperblockElems120;
-            const __m512i ux0 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb), v_u128);
-            const __m512i ux1 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40), v_u128);
-            const __m512i ux2 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40), v_u128);
+            const __m512i x0 = _mm512_maskz_loadu_epi8(kMask40, x_sb);
+            const __m512i x1 = _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40);
+            const __m512i x2 = _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40);
 
-            detail::step_reg_64_maddubs_nobias_avx512(
-                b8, ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
-                v_max_code, acc_ux_16, acc_wsum_64, non_skipped_bytes);
+            detail::step_reg_64_nobias_avx512(
+                b8, x0, x1, x2, v_recip, v_max_code, acc_dx_16);
+            row_sum_x += detail::sum_int8_vec_avx512_i64(x_sb, kSuperblockElems120);
         }
 
-        detail::flush_acc16_to_32_avx512(acc_ux_16, acc_ux_32);
+        detail::flush_acc16_to_32_avx512(acc_dx_16, acc_dx_32);
     }
 
     if (_mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
         return false;
     }
 
-    const int32_t vec_y = detail::finalize_nobias_row_sum_avx512(
-        acc_ux_32, acc_wsum_64, non_skipped_bytes);
+    const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32));
+    const int32_t vec_y = static_cast<int32_t>(sum_dx - 2LL * row_sum_x);
 
     int32_t tail_y = 0;
     if (full_sb_aligned8 < sb_row) {
@@ -1755,21 +1807,14 @@ inline bool gemv_sparse120_4rows_avx512bw(
     const std::size_t full_sb = cols / kSuperblockElems120;
     const std::size_t full_sb_aligned8 = (full_sb / 8u) * 8u;
 
-    const __m512i v_zero8 = _mm512_setzero_si512();
-    const __m512i v_six = _mm512_set1_epi8(6);
-    const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
     const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-    const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
     const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
     constexpr __mmask64 kMask40 = 0x000000FFFFFFFFFFULL;
 
-    __m512i acc_ux_32[4]{
+    __m512i acc_dx_32[4]{
         _mm512_setzero_si512(), _mm512_setzero_si512(),
         _mm512_setzero_si512(), _mm512_setzero_si512()};
-    __m512i acc_wsum_64[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512()};
-    std::size_t non_skipped[4]{0u, 0u, 0u, 0u};
+    int64_t row_sum_x[4]{0LL, 0LL, 0LL, 0LL};
     std::size_t nz_idx[4]{nz_start[0], nz_start[1], nz_start[2], nz_start[3]};
     __m512i v_max_code = _mm512_setzero_si512();
 
@@ -1777,22 +1822,32 @@ inline bool gemv_sparse120_4rows_avx512bw(
     const uint64_t* m_ptrs[4]{masks0, masks1, masks2, masks3};
 
     for (std::size_t grp = 0u; grp < full_sb_aligned8; grp += 8u) {
-        __m512i acc_ux_16[4]{
+        __m512i acc_dx_16[4]{
             _mm512_setzero_si512(), _mm512_setzero_si512(),
             _mm512_setzero_si512(), _mm512_setzero_si512()};
 
         for (std::size_t j = 0u; j < 8u; ++j) {
             const std::size_t sb = grp + j;
             const int8_t* x_sb = x + sb * kSuperblockElems120;
-            const __m512i ux0 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb), v_u128);
-            const __m512i ux1 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40), v_u128);
-            const __m512i ux2 = _mm512_xor_si512(
-                _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40), v_u128);
+            const __m512i x0 = _mm512_maskz_loadu_epi8(kMask40, x_sb);
+            const __m512i x1 = _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40);
+            const __m512i x2 = _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40);
+
+            const uint64_t m_lane[4]{
+                m_ptrs[0][sb] & kMask40,
+                m_ptrs[1][sb] & kMask40,
+                m_ptrs[2][sb] & kMask40,
+                m_ptrs[3][sb] & kMask40};
+
+            const bool any_active =
+                (m_lane[0] != 0ULL) || (m_lane[1] != 0ULL) ||
+                (m_lane[2] != 0ULL) || (m_lane[3] != 0ULL);
+            const int64_t sb_sum_x = any_active
+                ? detail::sum_int8_vec_avx512_i64(x_sb, kSuperblockElems120)
+                : 0LL;
 
             for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                const uint64_t mask40 = m_ptrs[lane][sb] & kMask40;
+                const uint64_t mask40 = m_lane[lane];
                 if (mask40 == 0ULL) {
                     continue;
                 }
@@ -1805,14 +1860,14 @@ inline bool gemv_sparse120_4rows_avx512bw(
                     mask40, nz_ptrs[lane] + nz_idx[lane], consumed);
                 nz_idx[lane] += consumed;
 
-                detail::step_reg_64_maddubs_nobias_avx512(
-                    b8, ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
-                    v_max_code, acc_ux_16[lane], acc_wsum_64[lane], non_skipped[lane]);
+                detail::step_reg_64_nobias_avx512(
+                    b8, x0, x1, x2, v_recip, v_max_code, acc_dx_16[lane]);
+                row_sum_x[lane] += sb_sum_x;
             }
         }
 
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            detail::flush_acc16_to_32_avx512(acc_ux_16[lane], acc_ux_32[lane]);
+            detail::flush_acc16_to_32_avx512(acc_dx_16[lane], acc_dx_32[lane]);
         }
     }
 
@@ -1822,8 +1877,8 @@ inline bool gemv_sparse120_4rows_avx512bw(
 
     int32_t vec_y[4]{0, 0, 0, 0};
     for (std::size_t lane = 0u; lane < 4u; ++lane) {
-        vec_y[lane] = detail::finalize_nobias_row_sum_avx512(
-            acc_ux_32[lane], acc_wsum_64[lane], non_skipped[lane]);
+        const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32[lane]));
+        vec_y[lane] = static_cast<int32_t>(sum_dx - 2LL * row_sum_x[lane]);
     }
 
     int32_t* outs[4]{&out_y0, &out_y1, &out_y2, &out_y3};
