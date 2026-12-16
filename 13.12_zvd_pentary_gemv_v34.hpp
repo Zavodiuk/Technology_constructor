@@ -841,23 +841,9 @@ inline void step_row_32_maddubs_avx2(
     __m256i& v_max_code,
     __m256i& acc_ux_16,
     __m256i& acc_bias_16) ZVD_GEMV_NOEXCEPT {
-    const __m256i b8_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr));
-    const uint32_t nz_mask32 =
-        ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(b8_raw, v_zero62))); 
-    if (nz_mask32 == 0u) {
+    const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr));
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(b8, v_zero62)) == -1) {
         return;
-    }
-
-    // Hierarchical factorial skip: 32 bytes = 96 weights (4 x 4! = 4 x 24)
-    __m256i b8 = b8_raw;
-    const uint32_t lo16_mask = nz_mask32 & 0x0000FFFFu;
-    const uint32_t hi16_mask = nz_mask32 & 0xFFFF0000u;
-    if (lo16_mask == 0u || hi16_mask == 0u) {
-        const __m128i lo128 =
-            (lo16_mask != 0u) ? _mm256_castsi256_si128(b8_raw) : _mm256_castsi256_si128(v_zero62);
-        const __m128i hi128 =
-            (hi16_mask != 0u) ? _mm256_extracti128_si256(b8_raw, 1) : _mm256_castsi256_si128(v_zero62);
-        b8 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo128), hi128, 1);
     }
 
     v_max_code = _mm256_max_epu8(v_max_code, b8);
