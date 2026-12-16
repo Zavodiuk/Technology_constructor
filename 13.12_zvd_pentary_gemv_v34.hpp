@@ -198,59 +198,54 @@ struct alignas(kCacheLineBytes) ZvdPentarySparse120Matrix {
 // END OF SECTION 0
 // ============================================================================
 // ============================================================================
-// SECTION 1: ZERO-LUT BASE-5 CODEC, FACTORIAL S5 & KIRCHHOFF PRIMITIVES
+// SECTION 1A: ZERO-LUT BASE-5 CODEC & LGZ-345 DECOMPOSITION
 // ============================================================================
 namespace zvd::gemv34 {
 
-constexpr int8_t clamp_pentary(int8_t v) ZVD_GEMV_NOEXCEPT {
-    if (v < -2) return static_cast<int8_t>(-2);
-    if (v > 2) return static_cast<int8_t>(2);
-    return v;
+constexpr int8_t clamp_pentary(int v) ZVD_GEMV_NOEXCEPT {
+    return static_cast<int8_t>(v < -2 ? -2 : (v > 2 ? 2 : v));
 }
 
 constexpr uint8_t pack_triplet_base5(int8_t w0, int8_t w1, int8_t w2) ZVD_GEMV_NOEXCEPT {
-    const unsigned d0 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w0)) + kPentaryBias);
-    const unsigned d1 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w1)) + kPentaryBias);
-    const unsigned d2 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w2)) + kPentaryBias);
-
-    unsigned acc = d0;
-    acc = (acc << 2u) + acc + d1; // *5 + d1
-    acc = (acc << 2u) + acc + d2; // *5 + d2
-    return static_cast<uint8_t>(acc);
+    const unsigned d0 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w0)) + 2);
+    const unsigned d1 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w1)) + 2);
+    const unsigned d2 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w2)) + 2);
+    return static_cast<uint8_t>((d0 * 25u) + (d1 * 5u) + d2);
 }
 
-inline bool unpack_triplet_zerolut(uint8_t code, int8_t out_w[3]) ZVD_GEMV_NOEXCEPT {
-    if (!out_w || static_cast<unsigned>(code) >= static_cast<unsigned>(kPentaryCodeSpace)) {
+constexpr bool unpack_triplet_zerolut(uint8_t code, int8_t out_w[3]) ZVD_GEMV_NOEXCEPT {
+    if (!out_w || code >= kPentaryCodeSpace) {
         return false;
     }
-    if (code == kZeroTripletByte) {
-        out_w[0] = 0;
-        out_w[1] = 0;
-        out_w[2] = 0;
-        return true;
-    }
+    const unsigned u = static_cast<unsigned>(code);
+    const unsigned q01 = (u * kRecip5Q10) >> 10u;
+    const unsigned d2 = u - ((q01 << 2u) + q01);
+    const unsigned d0 = (q01 * kRecip5Q10) >> 10u;
+    const unsigned d1 = q01 - ((d0 << 2u) + d0);
 
-    const uint32_t recip = static_cast<uint32_t>(kRecip5Q10);
-    const uint32_t v0 = static_cast<uint32_t>(code);
-    const uint32_t q1 = (v0 * recip) >> 10u;
-    const uint32_t d2 = v0 - ((q1 << 2u) + q1);
-
-    const uint32_t q2 = (q1 * recip) >> 10u;
-    const uint32_t d1 = q1 - ((q2 << 2u) + q2);
-    const uint32_t d0 = q2;
-
-    out_w[0] = static_cast<int8_t>(static_cast<int>(d0) - kPentaryBias);
-    out_w[1] = static_cast<int8_t>(static_cast<int>(d1) - kPentaryBias);
-    out_w[2] = static_cast<int8_t>(static_cast<int>(d2) - kPentaryBias);
+    out_w[0] = static_cast<int8_t>(static_cast<int>(d0) - 2);
+    out_w[1] = static_cast<int8_t>(static_cast<int>(d1) - 2);
+    out_w[2] = static_cast<int8_t>(static_cast<int>(d2) - 2);
     return true;
 }
 
+constexpr void decompose_pentary_lgz345(int8_t w, int8_t& out_t3, uint8_t& out_q4) ZVD_GEMV_NOEXCEPT {
+    const int8_t cw = clamp_pentary(static_cast<int>(w));
+    if (cw > 0) {
+        out_t3 = 1;
+        out_q4 = (cw == 2) ? 1u : 0u;
+    } else if (cw < 0) {
+        out_t3 = -1;
+        out_q4 = (cw == -2) ? 1u : 0u;
+    } else {
+        out_t3 = 0;
+        out_q4 = 0u;
+    }
+}
+
 constexpr std::size_t calc_dense_row_stride_bytes(std::size_t cols) ZVD_GEMV_NOEXCEPT {
-    const std::size_t macro_blocks = cols / kMacroBlockElems960;
-    const std::size_t rem_cols = cols - macro_blocks * kMacroBlockElems960;
-    const std::size_t rem_bytes = (rem_cols + 2u) / 3u;
-    const std::size_t raw_bytes = macro_blocks * kMacroBlockPackedBytes320 + rem_bytes;
-    const std::size_t aligned = ((raw_bytes + 63u) / 64u) * 64u;
+    const std::size_t triplets = (cols + 2u) / 3u;
+    const std::size_t aligned = ((triplets + kCacheLineBytes - 1u) / kCacheLineBytes) * kCacheLineBytes;
     return (aligned > 0u) ? aligned : 64u;
 }
 
@@ -259,29 +254,35 @@ constexpr std::size_t calc_superblocks_per_row(std::size_t cols) ZVD_GEMV_NOEXCE
 }
 
 inline bool pack_row_planar_dense(
-    const int8_t* ZVD_GEMV_RESTRICT weights,
+    const int8_t* ZVD_GEMV_RESTRICT row_w,
     std::size_t cols,
-    uint8_t* ZVD_GEMV_RESTRICT out_packed_row,
-    std::size_t row_stride_packed) ZVD_GEMV_NOEXCEPT {
+    uint8_t* ZVD_GEMV_RESTRICT dst_packed,
+    std::size_t dst_stride_bytes) ZVD_GEMV_NOEXCEPT {
+    if (!dst_packed) {
+        return false;
+    }
+    const std::size_t min_stride = calc_dense_row_stride_bytes(cols);
+    if (dst_stride_bytes < min_stride) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < dst_stride_bytes; ++i) {
+        dst_packed[i] = kZeroTripletByte;
+    }
     if (cols == 0u) {
         return true;
     }
-    if (!weights || !out_packed_row || row_stride_packed < calc_dense_row_stride_bytes(cols)) {
+    if (!row_w) {
         return false;
-    }
-
-    for (std::size_t i = 0u; i < row_stride_packed; ++i) {
-        out_packed_row[i] = kZeroTripletByte;
     }
 
     const std::size_t macro_blocks = cols / kMacroBlockElems960;
     for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
         const std::size_t base_col = mb * kMacroBlockElems960;
-        uint8_t* dst_mb = out_packed_row + mb * kMacroBlockPackedBytes320;
+        uint8_t* dst_mb = dst_packed + mb * kMacroBlockPackedBytes320;
         for (std::size_t t = 0u; t < kMacroBlockPackedBytes320; ++t) {
-            const int8_t w0 = weights[base_col + t];
-            const int8_t w1 = weights[base_col + t + kMacroBlockPackedBytes320];
-            const int8_t w2 = weights[base_col + t + 2u * kMacroBlockPackedBytes320];
+            const int8_t w0 = row_w[base_col + t];
+            const int8_t w1 = row_w[base_col + t + kMacroBlockPackedBytes320];
+            const int8_t w2 = row_w[base_col + t + (2u * kMacroBlockPackedBytes320)];
             dst_mb[t] = pack_triplet_base5(w0, w1, w2);
         }
     }
@@ -289,82 +290,88 @@ inline bool pack_row_planar_dense(
     const std::size_t rem_start = macro_blocks * kMacroBlockElems960;
     const std::size_t rem_cols = cols - rem_start;
     if (rem_cols > 0u) {
-        uint8_t* dst_rem = out_packed_row + macro_blocks * kMacroBlockPackedBytes320;
+        uint8_t* dst_rem = dst_packed + macro_blocks * kMacroBlockPackedBytes320;
         const std::size_t rem_triplets = (rem_cols + 2u) / 3u;
         for (std::size_t t = 0u; t < rem_triplets; ++t) {
-            const std::size_t c0 = rem_start + t;
-            const std::size_t c1 = rem_start + t + rem_triplets;
-            const std::size_t c2 = rem_start + t + 2u * rem_triplets;
-            const int8_t w0 = (c0 < cols) ? weights[c0] : int8_t{0};
-            const int8_t w1 = (c1 < cols) ? weights[c1] : int8_t{0};
-            const int8_t w2 = (c2 < cols) ? weights[c2] : int8_t{0};
+            const std::size_t idx0 = rem_start + t;
+            const std::size_t idx1 = idx0 + rem_triplets;
+            const std::size_t idx2 = idx1 + rem_triplets;
+            const int8_t w0 = (idx0 < cols) ? row_w[idx0] : int8_t{0};
+            const int8_t w1 = (idx1 < cols) ? row_w[idx1] : int8_t{0};
+            const int8_t w2 = (idx2 < cols) ? row_w[idx2] : int8_t{0};
             dst_rem[t] = pack_triplet_base5(w0, w1, w2);
         }
     }
-
     return true;
 }
 
 inline bool pack_row_sparse120(
-    const int8_t* ZVD_GEMV_RESTRICT weights,
+    const int8_t* ZVD_GEMV_RESTRICT row_w,
     std::size_t cols,
-    uint64_t* ZVD_GEMV_RESTRICT out_masks40,
-    std::size_t sb_row,
-    uint8_t* ZVD_GEMV_RESTRICT out_nz_bytes,
-    std::size_t nz_capacity,
-    std::size_t* out_row_nz_count) ZVD_GEMV_NOEXCEPT {
+    uint64_t* ZVD_GEMV_RESTRICT out_masks,
+    std::size_t mask_cap,
+    uint8_t* ZVD_GEMV_RESTRICT out_nz_packed,
+    std::size_t nz_cap_bytes,
+    std::size_t* out_row_nz_count = nullptr) ZVD_GEMV_NOEXCEPT {
     if (out_row_nz_count) {
         *out_row_nz_count = 0u;
     }
-    if (cols == 0u) {
+    const std::size_t sb_cnt = calc_superblocks_per_row(cols);
+    if (sb_cnt == 0u) {
         return true;
     }
-    const std::size_t needed_sb = calc_superblocks_per_row(cols);
-    if (!weights || !out_masks40 || sb_row < needed_sb) {
+    if (!row_w || !out_masks || mask_cap < sb_cnt || !out_nz_packed) {
         return false;
     }
 
     std::size_t written = 0u;
-    for (std::size_t sb = 0u; sb < needed_sb; ++sb) {
-        const std::size_t base_col = sb * kSuperblockElems120;
+    for (std::size_t sb = 0u; sb < sb_cnt; ++sb) {
         uint64_t mask = 0ULL;
-
+        const std::size_t base_col = sb * kSuperblockElems120;
         for (std::size_t t = 0u; t < kSuperblockPackedBytes40; ++t) {
-            const std::size_t c0 = base_col + t;
-            const std::size_t c1 = base_col + t + kSuperblockPackedBytes40;
-            const std::size_t c2 = base_col + t + 2u * kSuperblockPackedBytes40;
-
-            const int8_t w0 = (c0 < cols) ? weights[c0] : int8_t{0};
-            const int8_t w1 = (c1 < cols) ? weights[c1] : int8_t{0};
-            const int8_t w2 = (c2 < cols) ? weights[c2] : int8_t{0};
-
-            const uint8_t code = pack_triplet_base5(w0, w1, w2);
-            if (code != kZeroTripletByte) {
-                if (!out_nz_bytes || written >= nz_capacity) {
+            const std::size_t idx0 = base_col + t;
+            const std::size_t idx1 = idx0 + kSuperblockPackedBytes40;
+            const std::size_t idx2 = idx1 + kSuperblockPackedBytes40;
+            const int8_t w0 = (idx0 < cols) ? clamp_pentary(row_w[idx0]) : int8_t{0};
+            const int8_t w1 = (idx1 < cols) ? clamp_pentary(row_w[idx1]) : int8_t{0};
+            const int8_t w2 = (idx2 < cols) ? clamp_pentary(row_w[idx2]) : int8_t{0};
+            if (w0 != 0 || w1 != 0 || w2 != 0) {
+                mask |= (1ULL << t);
+                if (written >= nz_cap_bytes) {
                     return false;
                 }
-                out_nz_bytes[written++] = code;
-                mask |= (1ULL << t);
+                out_nz_packed[written++] = pack_triplet_base5(w0, w1, w2);
             }
         }
-        out_masks40[sb] = mask;
+        out_masks[sb] = mask;
     }
-
     if (out_row_nz_count) {
         *out_row_nz_count = written;
     }
     return true;
 }
 
-inline constexpr uint8_t kFactorial4Count = 24u;        // 4! = 24 weights per word
-inline constexpr uint8_t kFactorial5Count = 120u;      // 5! = 120 weights per superblock
-inline constexpr uint32_t kBridge150PyramidSum = 150u; // 3! + 4! + 5! = 6 + 24 + 120
-inline constexpr uint64_t kZeroFactorial24Word = 0x3E3E3E3E3E3E3E3EULL; // 8 * 0x3E (62)
+} // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 1A
+// ============================================================================
+// ============================================================================
+// SECTION 1B: FACTORIAL S5 HORNER, KIRCHHOFF PREDICATE & SWAR ZERO-WORD
+// ============================================================================
+namespace zvd::gemv34 {
 
-static_assert(kFactorial4Count == 4u * 3u * 2u * 1u, "4! must equal 24");
-static_assert(kFactorial5Count == 5u * kFactorial4Count, "5! must equal 120");
-static_assert((3u * 2u * 1u) + kFactorial4Count + kFactorial5Count == kBridge150PyramidSum,
-              "Bridge 150 must equal 3! + 4! + 5!");
+constexpr std::size_t kFactorial4Count = 24u;
+constexpr std::size_t kFactorial5Count = 120u;
+constexpr std::size_t kBridge150PyramidSum = 150u;
+constexpr uint64_t kZeroFactorial24Word = 0x3E3E3E3E3E3E3E3EULL;
+
+constexpr bool kirchhoff_triplet_is_balanced(uint8_t code) ZVD_GEMV_NOEXCEPT {
+    return (code >= 26u) && (code <= 98u) && (((code - kZeroTripletByte) & 3u) == 0u);
+}
+
+constexpr bool is_zero_factorial24_word(uint64_t w64) ZVD_GEMV_NOEXCEPT {
+    return w64 == kZeroFactorial24Word;
+}
 
 constexpr uint8_t horner_factorial_s5_encode(
     uint8_t c4,
@@ -383,19 +390,29 @@ constexpr uint8_t horner_factorial_s5_encode(
     return static_cast<uint8_t>(acc); // 0..119 in S_5
 }
 
-constexpr uint32_t bridge150_factorial_hash(const int8_t* w120) ZVD_GEMV_NOEXCEPT {
+constexpr uint32_t bridge150_factorial_hash(
+    const int8_t* ZVD_GEMV_RESTRICT w120) ZVD_GEMV_NOEXCEPT {
     if (!w120) {
         return 0u;
     }
-    uint32_t acc = 0u;
-    for (std::size_t blk = 0u; blk < 5u; ++blk) {
-        int32_t blk_sum = 0;
-        const std::size_t base = blk * static_cast<std::size_t>(kFactorial4Count);
-        for (std::size_t j = 0u; j < static_cast<std::size_t>(kFactorial4Count); ++j) {
-            blk_sum += static_cast<int32_t>(clamp_pentary(w120[base + j]));
+    uint32_t acc = 0x811C9DC5u;
+    for (std::size_t blk = 0u; blk < 24u; ++blk) {
+        int blk_sum = 0;
+        for (std::size_t j = 0u; j < 5u; ++j) {
+            blk_sum += static_cast<int>(clamp_pentary(w120[blk * 5u + j]));
         }
-        const uint32_t digit = static_cast<uint32_t>((blk_sum % 5 + 5) % 5);
-        acc = acc * 5u + digit;
+        const unsigned u = static_cast<unsigned>(blk_sum + 50);
+        const uint32_t q = (u * kRecip5Q10) >> 10u;
+        const uint32_t digit = u - ((q << 2u) + q);
+
+        const uint8_t d4 = static_cast<uint8_t>(static_cast<int>(clamp_pentary(w120[blk * 5u + 0u])) + 2);
+        const uint8_t d3 = static_cast<uint8_t>(static_cast<int>(clamp_pentary(w120[blk * 5u + 1u])) + 2);
+        const uint8_t d2 = static_cast<uint8_t>(static_cast<int>(clamp_pentary(w120[blk * 5u + 2u])) + 2);
+        const uint8_t d1 = static_cast<uint8_t>(static_cast<int>(clamp_pentary(w120[blk * 5u + 3u])) + 2);
+        const uint8_t h_enc = horner_factorial_s5_encode(d4, d3, d2, d1);
+
+        acc ^= static_cast<uint32_t>(h_enc) | (digit << 8u);
+        acc = (acc * 16777619u) ^ (digit + static_cast<uint32_t>(blk * 13u));
     }
     return acc;
 }
@@ -416,99 +433,57 @@ inline bool pack_row_factorial_s5(
         return false;
     }
 
-    const std::size_t sb_count = calc_superblocks_per_row(cols);
-    std::size_t words_written = 0u;
+    const std::size_t word_count = (cols + kFactorial4Count - 1u) / kFactorial4Count;
+    for (std::size_t w_idx = 0u; w_idx < word_count; ++w_idx) {
+        const std::size_t base = w_idx * kFactorial4Count;
+        uint64_t word = 0ULL;
+        uint8_t hdr_mask = 0u;
 
-    for (std::size_t sb = 0u; sb < sb_count; ++sb) {
-        const std::size_t base_col = sb * kSuperblockElems120;
-        const std::size_t sb_elems =
-            (base_col + kSuperblockElems120 <= cols) ? kSuperblockElems120 : (cols - base_col);
-
-        uint8_t packed40[kSuperblockPackedBytes40]{};
-        for (std::size_t i = 0u; i < kSuperblockPackedBytes40; ++i) {
-            packed40[i] = kZeroTripletByte;
+        for (std::size_t lane = 0u; lane < 8u; ++lane) {
+            uint64_t lane_byte = static_cast<uint64_t>(kZeroTripletByte);
+            const std::size_t grp_off = base + lane * 3u;
+            if (grp_off < cols) {
+                const int8_t w0 = (grp_off < cols) ? weights[grp_off] : int8_t{0};
+                const int8_t w1 = (grp_off + 1u < cols) ? weights[grp_off + 1u] : int8_t{0};
+                const int8_t w2 = (grp_off + 2u < cols) ? weights[grp_off + 2u] : int8_t{0};
+                if (w0 != 0 || w1 != 0 || w2 != 0) {
+                    hdr_mask = static_cast<uint8_t>(hdr_mask | (1u << (lane & 7u)));
+                }
+                lane_byte = static_cast<uint64_t>(pack_triplet_base5(w0, w1, w2));
+            }
+            word |= (lane_byte << (lane * 8u));
         }
 
-        for (std::size_t t = 0u; t < kSuperblockPackedBytes40; ++t) {
-            const std::size_t c0 = base_col + t;
-            const std::size_t c1 = base_col + t + kSuperblockPackedBytes40;
-            const std::size_t c2 = base_col + t + 2u * kSuperblockPackedBytes40;
-
-            const int8_t w0 = (c0 < cols) ? clamp_pentary(weights[c0]) : int8_t{0};
-            const int8_t w1 = (c1 < cols) ? clamp_pentary(weights[c1]) : int8_t{0};
-            const int8_t w2 = (c2 < cols) ? clamp_pentary(weights[c2]) : int8_t{0};
-
-            if (w0 != 0 || w1 != 0 || w2 != 0) {
-                packed40[t] = pack_triplet_base5(w0, w1, w2);
-            }
-        }
-
-        uint8_t mask5 = 0u;
-        uint8_t pop5 = 0u;
-        const std::size_t active_parts = (sb_elems + kFactorial4Count - 1u) / kFactorial4Count;
-        const std::size_t max_parts = (active_parts < 5u) ? active_parts : 5u;
-
-        for (std::size_t p = 0u; p < max_parts; ++p) {
-            uint64_t word24 = 0ULL;
-            const std::size_t byte_off = p * 8u;
-            for (std::size_t b = 0u; b < 8u; ++b) {
-                word24 |= (static_cast<uint64_t>(packed40[byte_off + b]) << (b * 8u));
-            }
-            if (word24 != kZeroFactorial24Word) {
-                mask5 = static_cast<uint8_t>(mask5 | (1u << p));
-                ++pop5;
-                out_nz_words24[words_written++] = word24;
-            }
-        }
-
-        out_headers5[sb] = static_cast<uint8_t>((pop5 << 5u) | (mask5 & 0x1Fu));
+        const std::size_t h_base = w_idx * 5u;
+        const uint8_t c4 = static_cast<uint8_t>((h_base < cols) ? (static_cast<unsigned>(clamp_pentary(weights[h_base]) + 2) & 7u) : 2u);
+        const uint8_t c3 = static_cast<uint8_t>((h_base + 1u < cols) ? (static_cast<unsigned>(clamp_pentary(weights[h_base + 1u]) + 2) & 7u) : 2u);
+        const uint8_t c2 = static_cast<uint8_t>((h_base + 2u < cols) ? (static_cast<unsigned>(clamp_pentary(weights[h_base + 2u]) + 2) & 7u) : 2u);
+        const uint8_t c1 = static_cast<uint8_t>((h_base + 3u < cols) ? (static_cast<unsigned>(clamp_pentary(weights[h_base + 3u]) + 2) & 7u) : 2u);
+        out_headers5[w_idx] = static_cast<uint8_t>(horner_factorial_s5_encode(c4, c3, c2, c1) ^ hdr_mask);
+        out_nz_words24[w_idx] = word;
     }
 
     if (out_word_count) {
-        *out_word_count = words_written;
+        *out_word_count = word_count;
     }
     return true;
 }
 
-constexpr bool kirchhoff_triplet_is_balanced(uint8_t code) ZVD_GEMV_NOEXCEPT {
-    if (code > kPentaryMaxCode) {
-        return false;
-    }
-    const int delta_from_center = static_cast<int>(code) - static_cast<int>(kZeroTripletByte);
-    if ((delta_from_center & 3) != 0) {
-        return false;
-    }
-
-    const uint32_t recip = static_cast<uint32_t>(kRecip5Q10);
-    const uint32_t v0 = static_cast<uint32_t>(code);
-    const uint32_t q1 = (v0 * recip) >> 10u;
-    const uint32_t d2 = v0 - ((q1 << 2u) + q1);
-
-    const uint32_t q2 = (q1 * recip) >> 10u;
-    const uint32_t d1 = q1 - ((q2 << 2u) + q2);
-    const uint32_t d0 = q2;
-
-    const int w0 = static_cast<int>(d0) - static_cast<int>(kPentaryBias);
-    const int w1 = static_cast<int>(d1) - static_cast<int>(kPentaryBias);
-    const int w2 = static_cast<int>(d2) - static_cast<int>(kPentaryBias);
-
-    return (w0 + w1 + w2) == 0;
-}
-
-inline int32_t kirchhoff_node_flux_120d(const int8_t* w120) ZVD_GEMV_NOEXCEPT {
+constexpr int64_t kirchhoff_node_flux_120d(
+    const int8_t* ZVD_GEMV_RESTRICT w120) ZVD_GEMV_NOEXCEPT {
     if (!w120) {
-        return 0;
+        return 0LL;
     }
-    int32_t flux = 0;
+    int64_t flux = 0LL;
     for (std::size_t i = 0u; i < kSuperblockElems120; ++i) {
-        flux += static_cast<int32_t>(clamp_pentary(w120[i]));
+        flux += static_cast<int64_t>(clamp_pentary(w120[i]));
     }
     return flux;
 }
 
 } // namespace zvd::gemv34
 // ============================================================================
-// END OF SECTION 1
+// END OF SECTION 1B
 // ============================================================================
 // ============================================================================
 // SECTION 2: SCALAR REFERENCE KERNELS & SPARSE120 SCALAR
