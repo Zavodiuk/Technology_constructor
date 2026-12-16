@@ -511,27 +511,42 @@ inline bool gemv_dense_row_scalar(
         const uint8_t* w_ptr = packed_row + mb * kMacroBlockPackedBytes320;
         const int8_t* x_base = x + mb * kMacroBlockElems960;
 
-        for (std::size_t t = 0u; t < kMacroBlockPackedBytes320; ++t) {
-            const uint8_t code = w_ptr[t];
-            if (code > kPentaryMaxCode) {
-                return false;
-            }
-            if (code == kZeroTripletByte) {
+        for (std::size_t b8_off = 0u; b8_off < kMacroBlockPackedBytes320; b8_off += 8u) {
+            uint64_t w64 = 0ULL;
+            std::memcpy(&w64, w_ptr + b8_off, sizeof(uint64_t));
+            if (is_zero_factorial24_word(w64)) {
                 continue;
             }
 
-            int8_t w[3]{0, 0, 0};
-            if (!unpack_triplet_zerolut(code, w)) {
-                return false;
+            const std::size_t base_t = b8_off;
+            for (unsigned lane = 0u; lane < 8u; ++lane) {
+                const uint8_t code = static_cast<uint8_t>((w64 >> (lane * 8u)) & 0xFFu);
+                if (code > kPentaryMaxCode) {
+                    return false;
+                }
+                if (code == kZeroTripletByte) {
+                    continue;
+                }
+
+                const unsigned u = static_cast<unsigned>(code);
+                const unsigned q1 = (u * kRecip5Q10) >> 10u;
+                const unsigned d2 = u - ((q1 << 2u) + q1);
+                const unsigned d0 = (q1 * kRecip5Q10) >> 10u;
+                const unsigned d1 = q1 - ((d0 << 2u) + d0);
+
+                const int64_t w0 = static_cast<int64_t>(static_cast<int>(d0) - 2);
+                const int64_t w1 = static_cast<int64_t>(static_cast<int>(d1) - 2);
+                const int64_t w2 = static_cast<int64_t>(static_cast<int>(d2) - 2);
+
+                const std::size_t t = base_t + static_cast<std::size_t>(lane);
+                const std::size_t c0 = t;
+                const std::size_t c1 = t + kMacroBlockPackedBytes320;
+                const std::size_t c2 = t + 2u * kMacroBlockPackedBytes320;
+
+                acc += w0 * static_cast<int64_t>(x_base[c0]);
+                acc += w1 * static_cast<int64_t>(x_base[c1]);
+                acc += w2 * static_cast<int64_t>(x_base[c2]);
             }
-
-            const std::size_t c0 = t;
-            const std::size_t c1 = t + kMacroBlockPackedBytes320;
-            const std::size_t c2 = t + 2u * kMacroBlockPackedBytes320;
-
-            acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(x_base[c0]);
-            acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(x_base[c1]);
-            acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(x_base[c2]);
         }
     }
 
@@ -550,23 +565,28 @@ inline bool gemv_dense_row_scalar(
                 continue;
             }
 
-            int8_t w[3]{0, 0, 0};
-            if (!unpack_triplet_zerolut(code, w)) {
-                return false;
-            }
+            const unsigned u = static_cast<unsigned>(code);
+            const unsigned q1 = (u * kRecip5Q10) >> 10u;
+            const unsigned d2 = u - ((q1 << 2u) + q1);
+            const unsigned d0 = (q1 * kRecip5Q10) >> 10u;
+            const unsigned d1 = q1 - ((d0 << 2u) + d0);
+
+            const int64_t w0 = static_cast<int64_t>(static_cast<int>(d0) - 2);
+            const int64_t w1 = static_cast<int64_t>(static_cast<int>(d1) - 2);
+            const int64_t w2 = static_cast<int64_t>(static_cast<int>(d2) - 2);
 
             const std::size_t idx0 = k;
             const std::size_t idx1 = k + rem_triplets;
             const std::size_t idx2 = k + 2u * rem_triplets;
 
             if (idx0 < rem) {
-                acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(rem_x[idx0]);
+                acc += w0 * static_cast<int64_t>(rem_x[idx0]);
             }
             if (idx1 < rem) {
-                acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(rem_x[idx1]);
+                acc += w1 * static_cast<int64_t>(rem_x[idx1]);
             }
             if (idx2 < rem) {
-                acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(rem_x[idx2]);
+                acc += w2 * static_cast<int64_t>(rem_x[idx2]);
             }
         }
     }
@@ -635,42 +655,81 @@ inline bool gemv_sparse120_row_scalar(
         if (col_start >= cols) {
             break;
         }
+        const bool is_full_sb = (col_start + kSuperblockElems120 <= cols);
         const std::size_t valid_elems =
-            (col_start + kSuperblockElems120 <= cols) ? kSuperblockElems120 : (cols - col_start);
+            is_full_sb ? kSuperblockElems120 : (cols - col_start);
         const int8_t* x_sb = x + col_start;
         const uint64_t mask40 = masks40[sb] & 0x000000FFFFFFFFFFULL;
 
         uint64_t m = mask40;
-        while (m != 0ULL) {
-            const unsigned t = static_cast<unsigned>(std::countr_zero(m));
-            if (!nz_bytes) {
-                return false;
-            }
-            const uint8_t code = nz_bytes[nz_cursor++];
-            if (code > kPentaryMaxCode) {
-                return false;
-            }
+        if (is_full_sb) {
+            while (m != 0ULL) {
+                const unsigned t = static_cast<unsigned>(std::countr_zero(m));
+                if (!nz_bytes) {
+                    return false;
+                }
+                const uint8_t code = nz_bytes[nz_cursor++];
+                if (code > kPentaryMaxCode) {
+                    return false;
+                }
 
-            int8_t w[3]{0, 0, 0};
-            if (!unpack_triplet_zerolut(code, w)) {
-                return false;
-            }
+                const unsigned u = static_cast<unsigned>(code);
+                const unsigned q1 = (u * kRecip5Q10) >> 10u;
+                const unsigned d2 = u - ((q1 << 2u) + q1);
+                const unsigned d0 = (q1 * kRecip5Q10) >> 10u;
+                const unsigned d1 = q1 - ((d0 << 2u) + d0);
 
-            const std::size_t idx0 = static_cast<std::size_t>(t);
-            const std::size_t idx1 = idx0 + kSuperblockPackedBytes40;
-            const std::size_t idx2 = idx0 + 2u * kSuperblockPackedBytes40;
+                const int64_t w0 = static_cast<int64_t>(static_cast<int>(d0) - 2);
+                const int64_t w1 = static_cast<int64_t>(static_cast<int>(d1) - 2);
+                const int64_t w2 = static_cast<int64_t>(static_cast<int>(d2) - 2);
 
-            if (idx0 < valid_elems) {
-                acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(x_sb[idx0]);
-            }
-            if (idx1 < valid_elems) {
-                acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(x_sb[idx1]);
-            }
-            if (idx2 < valid_elems) {
-                acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(x_sb[idx2]);
-            }
+                const std::size_t idx0 = static_cast<std::size_t>(t);
+                const std::size_t idx1 = idx0 + kSuperblockPackedBytes40;
+                const std::size_t idx2 = idx0 + 2u * kSuperblockPackedBytes40;
 
-            m &= (m - 1ULL);
+                acc += w0 * static_cast<int64_t>(x_sb[idx0]);
+                acc += w1 * static_cast<int64_t>(x_sb[idx1]);
+                acc += w2 * static_cast<int64_t>(x_sb[idx2]);
+
+                m &= (m - 1ULL);
+            }
+        } else {
+            while (m != 0ULL) {
+                const unsigned t = static_cast<unsigned>(std::countr_zero(m));
+                if (!nz_bytes) {
+                    return false;
+                }
+                const uint8_t code = nz_bytes[nz_cursor++];
+                if (code > kPentaryMaxCode) {
+                    return false;
+                }
+
+                const unsigned u = static_cast<unsigned>(code);
+                const unsigned q1 = (u * kRecip5Q10) >> 10u;
+                const unsigned d2 = u - ((q1 << 2u) + q1);
+                const unsigned d0 = (q1 * kRecip5Q10) >> 10u;
+                const unsigned d1 = q1 - ((d0 << 2u) + d0);
+
+                const int64_t w0 = static_cast<int64_t>(static_cast<int>(d0) - 2);
+                const int64_t w1 = static_cast<int64_t>(static_cast<int>(d1) - 2);
+                const int64_t w2 = static_cast<int64_t>(static_cast<int>(d2) - 2);
+
+                const std::size_t idx0 = static_cast<std::size_t>(t);
+                const std::size_t idx1 = idx0 + kSuperblockPackedBytes40;
+                const std::size_t idx2 = idx0 + 2u * kSuperblockPackedBytes40;
+
+                if (idx0 < valid_elems) {
+                    acc += w0 * static_cast<int64_t>(x_sb[idx0]);
+                }
+                if (idx1 < valid_elems) {
+                    acc += w1 * static_cast<int64_t>(x_sb[idx1]);
+                }
+                if (idx2 < valid_elems) {
+                    acc += w2 * static_cast<int64_t>(x_sb[idx2]);
+                }
+
+                m &= (m - 1ULL);
+            }
         }
     }
 
@@ -729,9 +788,6 @@ inline bool gemv_sparse120_matrix_scalar(
 }
 
 } // namespace zvd::gemv34
-// ============================================================================
-// END OF SECTION 2
-// ============================================================================
 // ============================================================================
 // END OF SECTION 2
 // ============================================================================
