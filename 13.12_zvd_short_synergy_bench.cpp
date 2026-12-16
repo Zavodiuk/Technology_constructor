@@ -138,10 +138,13 @@ inline void warmup_cache_local(uint8_t* buf, std::size_t bytes, int duration_ms 
 namespace detail {
 
 inline __m256i norm_0_4_avx2(__m256i raw) noexcept {
-    const __m256i lo = _mm256_set1_epi8(-2);
-    const __m256i hi = _mm256_set1_epi8(2);
-    const __m256i clamped = _mm256_min_epi8(_mm256_max_epi8(raw, lo), hi);
-    return _mm256_add_epi8(clamped, hi);
+    const __m256i mask7 = _mm256_set1_epi8(0x07);
+    const __m256i gt4_cutoff = _mm256_set1_epi8(4);
+    const __m256i five = _mm256_set1_epi8(5);
+    const __m256i v = _mm256_and_si256(raw, mask7);
+    const __m256i gt4 = _mm256_cmpgt_epi8(v, gt4_cutoff);
+    const __m256i sub5 = _mm256_and_si256(gt4, five);
+    return _mm256_sub_epi8(v, sub5);
 }
 
 inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
@@ -213,13 +216,11 @@ inline std::size_t pack_base5_3in1_fast(const uint8_t* src, std::size_t len, uin
     std::size_t out = 0;
     std::size_t idx = 0;
 
-        auto b5 = [](uint8_t v) noexcept -> uint8_t {
-        const int8_t sv = static_cast<int8_t>(v);
-        const int cl = (sv < -2) ? -2 : ((sv > 2) ? 2 : static_cast<int>(sv));
-        return static_cast<uint8_t>(cl + 2);
+            auto b5 = [](uint8_t v) noexcept -> uint8_t {
+        const uint8_t m = static_cast<uint8_t>(v & 0x07u);
+        return static_cast<uint8_t>(m > 4u ? (m - 5u) : m);
     };
     
-
 #if defined(__AVX2__)
     const std::size_t blocks96 = triples / 32u;
     for (std::size_t b = 0u; b < blocks96; ++b) {
