@@ -8,6 +8,7 @@ on:
     paths:
       - '13.12_zvd_master_integration_suite_short.cpp'
       - '13.12_zvd_short_synergy_bench.cpp'
+      - '13.12_zvd_pentary_gemv_v34.hpp'
       - '13.12_zvd_datacenter_node_v28_lite.c'
       - '13.12_zvd_spherical_router_v32.hpp'
       - '13.12_zvd_nested_storage_codec_v32.hpp'
