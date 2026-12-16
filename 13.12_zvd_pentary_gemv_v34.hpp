@@ -2640,22 +2640,6 @@ inline bool gemv_triad_batch_120d(
 // ============================================================================
 namespace zvd::gemv34 {
 
-inline constexpr std::size_t kTriadMaxBatchSize = 1024u;
-inline constexpr std::size_t kTriadMaxNodes = kTriadMaxBatchSize * 4u;
-inline constexpr std::size_t kTriadStackSlotElems = 65536u;
-
-#if !defined(kCacheLineBytes)
-inline constexpr std::size_t kCacheLineBytes = 64u;
-#endif
-
-struct ZvdTriadBatchStats {
-    bool ok{false};
-    bool asil_d_veto{false};
-    std::size_t batch_size{0u};
-    std::size_t active_sectors{0u};
-    std::size_t total_expert_evals{0u};
-};
-
 #if ZVD_GEMV_HAS_AVX512BW
 
 inline bool gemm_dense_4rows_4vecs_avx512bw(
@@ -2892,41 +2876,12 @@ inline bool gemm_dense_4vecs_dispatch(
     }
 #endif
     for (std::size_t v = 0u; v < 4u; ++v) {
-        if (!gemv_dense_matrix(mat, x_vecs[v], y_vecs[v], backend, out_asil_d_veto)) {
+        if (!gemv_dense_matrix(mat, x_vecs[v], y_vecs[v], out_asil_d_veto, backend)) {
             return false;
         }
     }
     return true;
 }
-
-namespace detail {
-
-inline void route_triad_item_120d(
-    const int8_t* ZVD_GEMV_RESTRICT x,
-    std::size_t cols,
-    uint8_t sector_hint,
-    uint8_t domain,
-    bool top1_only,
-    uint8_t& out_top_sector,
-    uint8_t out_exp_ids[4],
-    uint8_t& out_count,
-    uint8_t out_w_q3[4]) ZVD_GEMV_NOEXCEPT {
-    uint8_t nb[3]{0u, 0u, 0u};
-    uint8_t shell = 0u;
-    uint8_t lock = 0u;
-    int32_t gl = 0;
-    route_120d_dispatch(x, cols, sector_hint, domain, out_top_sector, nb, shell, lock, gl);
-    (void)gl;
-
-    out_exp_ids[0] = out_top_sector;
-    out_exp_ids[1] = nb[0];
-    out_exp_ids[2] = nb[1];
-    out_exp_ids[3] = nb[2];
-    out_count = top1_only ? 1u : 4u;
-    fill_moe_weights_q3(shell, lock, out_w_q3);
-}
-
-} // namespace detail
 
 inline bool gemv_triad_batch_120d_tiled(
     const ZvdPentaryDenseMatrix* ZVD_GEMV_RESTRICT experts_120,
@@ -2989,14 +2944,13 @@ inline bool gemv_triad_batch_120d_tiled(
 
     std::size_t node_count = 0u;
     for (std::size_t b = 0u; b < batch_size; ++b) {
-        uint8_t top_sec = 0u;
+        ZvdSphericalCoord coord{};
         uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
         uint8_t w_q3[4]{0u, 0u, 0u, 0u};
         uint8_t cnt = 0u;
         detail::route_triad_item_120d(
-            x_batch + b * cols, cols, static_cast<uint8_t>(b & 0x7Fu), domain, top1_only,
-            top_sec, exp_ids, cnt, w_q3);
-        (void)top_sec;
+            x_batch + b * cols, cols, domain, top1_only,
+            coord, exp_ids, cnt, w_q3);
 
         const unsigned w_sum =
             static_cast<unsigned>(w_q3[0]) +
@@ -3075,7 +3029,7 @@ inline bool gemv_triad_batch_120d_tiled(
                 }
             } else {
                 for (std::size_t v = 0u; v < q_cnt; ++v) {
-                    if (!gemv_dense_matrix(expert_mat, x_q[v], y_q[v], backend, &local_veto)) {
+                    if (!gemv_dense_matrix(expert_mat, x_q[v], y_q[v], &local_veto, backend)) {
                         stats.asil_d_veto = local_veto;
                         if (out_stats) {
                             *out_stats = stats;
