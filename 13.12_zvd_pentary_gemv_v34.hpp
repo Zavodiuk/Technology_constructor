@@ -511,49 +511,9 @@ inline int32_t kirchhoff_node_flux_120d(const int8_t* w120) ZVD_GEMV_NOEXCEPT {
 // END OF SECTION 1
 // ============================================================================
 // ============================================================================
-// SECTION 2: SCALAR REFERENCE KERNELS (MULTIPLY-FREE HORNER-ZAVODYUK GEMV)
+// SECTION 2: SCALAR REFERENCE KERNELS & SPARSE120 SCALAR
 // ============================================================================
 namespace zvd::gemv34 {
-
-inline bool accumulate_triplet_horner_scalar(
-    uint8_t code,
-    int32_t x0,
-    int32_t x1,
-    int32_t x2,
-    int32_t& acc_1,
-    int32_t& acc_2) ZVD_GEMV_NOEXCEPT {
-    if (code == kZeroTripletByte) {
-        return true;
-    }
-    if (static_cast<std::size_t>(code) >= kPentaryCodeSpace) {
-        return false;
-    }
-
-    const uint32_t b = static_cast<uint32_t>(code);
-    const uint32_t q1 = (b * static_cast<uint32_t>(kRecip5Q10)) >> 10u;
-    const uint32_t d2 = b - ((q1 << 2u) + q1);
-
-    const uint32_t q2 = (q1 * static_cast<uint32_t>(kRecip5Q10)) >> 10u;
-    const uint32_t d1 = q1 - ((q2 << 2u) + q2);
-    const uint32_t d0 = q2;
-
-    auto apply_digit = [](uint32_t d, int32_t xv, int32_t& a1, int32_t& a2) ZVD_GEMV_NOEXCEPT {
-        if (d == 3u) {
-            a1 += xv;
-        } else if (d == 1u) {
-            a1 -= xv;
-        } else if (d == 4u) {
-            a2 += xv;
-        } else if (d == 0u) {
-            a2 -= xv;
-        }
-    };
-
-    apply_digit(d0, x0, acc_1, acc_2);
-    apply_digit(d1, x1, acc_1, acc_2);
-    apply_digit(d2, x2, acc_1, acc_2);
-    return true;
-}
 
 inline bool gemv_dense_row_scalar(
     const uint8_t* ZVD_GEMV_RESTRICT packed_row,
@@ -568,113 +528,75 @@ inline bool gemv_dense_row_scalar(
         return false;
     }
 
-    int32_t acc_1 = 0;
-    int32_t acc_2 = 0;
-    std::size_t p_off = 0u;
-    std::size_t c_off = 0u;
-    std::size_t rem = cols;
+    int64_t acc = 0;
+    const std::size_t macro_blocks = cols / kMacroBlockElems960;
+    const std::size_t macro_cols = macro_blocks * kMacroBlockElems960;
 
-    while (rem >= kMacroBlockElems960) {
-        const int8_t* x_base = x + c_off;
-        for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; ++k) {
-            const int32_t x0 = static_cast<int32_t>(x_base[k]);
-            const int32_t x1 = static_cast<int32_t>(x_base[k + kMacroBlockPackedBytes320]);
-            const int32_t x2 = static_cast<int32_t>(x_base[k + 2u * kMacroBlockPackedBytes320]);
-            if (!accumulate_triplet_horner_scalar(packed_row[p_off + k], x0, x1, x2, acc_1, acc_2)) {
+    for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
+        const uint8_t* w_ptr = packed_row + mb * kMacroBlockPackedBytes320;
+        const int8_t* x_base = x + mb * kMacroBlockElems960;
+
+        for (std::size_t t = 0u; t < kMacroBlockPackedBytes320; ++t) {
+            const uint8_t code = w_ptr[t];
+            if (code > kPentaryMaxCode) {
                 return false;
             }
-        }
-        p_off += kMacroBlockPackedBytes320;
-        c_off += kMacroBlockElems960;
-        rem -= kMacroBlockElems960;
-    }
+            if (code == kZeroTripletByte) {
+                continue;
+            }
 
-    while (rem >= kSuperblockElems120) {
-        const int8_t* x_base = x + c_off;
-        for (std::size_t k = 0u; k < kSuperblockPackedBytes40; ++k) {
-            const int32_t x0 = static_cast<int32_t>(x_base[k]);
-            const int32_t x1 = static_cast<int32_t>(x_base[k + kSuperblockStripeElems40]);
-            const int32_t x2 = static_cast<int32_t>(x_base[k + 2u * kSuperblockStripeElems40]);
-            if (!accumulate_triplet_horner_scalar(packed_row[p_off + k], x0, x1, x2, acc_1, acc_2)) {
+            int8_t w[3]{0, 0, 0};
+            if (!unpack_triplet_zerolut(code, w)) {
                 return false;
             }
+
+            const std::size_t c0 = t;
+            const std::size_t c1 = t + kMacroBlockPackedBytes320;
+            const std::size_t c2 = t + 2u * kMacroBlockPackedBytes320;
+
+            acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(x_base[c0]);
+            acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(x_base[c1]);
+            acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(x_base[c2]);
         }
-        p_off += kSuperblockPackedBytes40;
-        c_off += kSuperblockElems120;
-        rem -= kSuperblockElems120;
     }
 
+    const std::size_t rem = cols - macro_cols;
     if (rem > 0u) {
-        const int8_t* x_base = x + c_off;
-        for (std::size_t k = 0u; k < kSuperblockPackedBytes40; ++k) {
+        const uint8_t* rem_ptr = packed_row + macro_blocks * kMacroBlockPackedBytes320;
+        const int8_t* rem_x = x + macro_cols;
+        const std::size_t rem_triplets = (rem + 2u) / 3u;
+
+        for (std::size_t k = 0u; k < rem_triplets; ++k) {
+            const uint8_t code = rem_ptr[k];
+            if (code > kPentaryMaxCode) {
+                return false;
+            }
+            if (code == kZeroTripletByte) {
+                continue;
+            }
+
+            int8_t w[3]{0, 0, 0};
+            if (!unpack_triplet_zerolut(code, w)) {
+                return false;
+            }
+
             const std::size_t idx0 = k;
-            const std::size_t idx1 = k + kSuperblockStripeElems40;
-            const std::size_t idx2 = k + 2u * kSuperblockStripeElems40;
-            const int32_t x0 = (idx0 < rem) ? static_cast<int32_t>(x_base[idx0]) : 0;
-            const int32_t x1 = (idx1 < rem) ? static_cast<int32_t>(x_base[idx1]) : 0;
-            const int32_t x2 = (idx2 < rem) ? static_cast<int32_t>(x_base[idx2]) : 0;
-            if (!accumulate_triplet_horner_scalar(packed_row[p_off + k], x0, x1, x2, acc_1, acc_2)) {
-                return false;
+            const std::size_t idx1 = k + rem_triplets;
+            const std::size_t idx2 = k + 2u * rem_triplets;
+
+            if (idx0 < rem) {
+                acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(rem_x[idx0]);
+            }
+            if (idx1 < rem) {
+                acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(rem_x[idx1]);
+            }
+            if (idx2 < rem) {
+                acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(rem_x[idx2]);
             }
         }
     }
 
-    out_y = acc_1 + (acc_2 << 1);
-    return true;
-}
-
-inline bool gemv_sparse120_row_scalar(
-    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes,
-    const uint64_t* ZVD_GEMV_RESTRICT masks40,
-    std::size_t superblocks_count,
-    const int8_t* ZVD_GEMV_RESTRICT x,
-    std::size_t cols,
-    int32_t& out_y) ZVD_GEMV_NOEXCEPT {
-    out_y = 0;
-    if (cols == 0u || superblocks_count == 0u) {
-        return true;
-    }
-    if (!masks40 || !x) {
-        return false;
-    }
-
-    int32_t acc_1 = 0;
-    int32_t acc_2 = 0;
-    std::size_t nz_idx = 0u;
-
-    for (std::size_t sb = 0u; sb < superblocks_count; ++sb) {
-        uint64_t mask = masks40[sb] & kSparseMask40AllOnes;
-        if (mask == 0ULL) {
-            continue;
-        }
-        if (!nz_bytes) {
-            return false;
-        }
-
-        const std::size_t col_start = sb * kSuperblockElems120;
-        const std::size_t valid_elems =
-            (col_start + kSuperblockElems120 <= cols) ? kSuperblockElems120 : (cols - col_start);
-        const int8_t* x_base = x + col_start;
-
-        while (mask != 0ULL) {
-            const unsigned k = static_cast<unsigned>(std::countr_zero(mask));
-            mask &= (mask - 1ULL);
-
-            const std::size_t idx0 = static_cast<std::size_t>(k);
-            const std::size_t idx1 = idx0 + kSuperblockStripeElems40;
-            const std::size_t idx2 = idx0 + 2u * kSuperblockStripeElems40;
-
-            const int32_t x0 = (idx0 < valid_elems) ? static_cast<int32_t>(x_base[idx0]) : 0;
-            const int32_t x1 = (idx1 < valid_elems) ? static_cast<int32_t>(x_base[idx1]) : 0;
-            const int32_t x2 = (idx2 < valid_elems) ? static_cast<int32_t>(x_base[idx2]) : 0;
-
-            if (!accumulate_triplet_horner_scalar(nz_bytes[nz_idx++], x0, x1, x2, acc_1, acc_2)) {
-                return false;
-            }
-        }
-    }
-
-    out_y = acc_1 + (acc_2 << 1);
+    out_y = static_cast<int32_t>(acc);
     return true;
 }
 
@@ -694,14 +616,15 @@ inline bool gemv_dense_matrix_scalar(
     }
 
     bool ok = true;
+
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) reduction(&&:ok)
 #endif
     for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(mat.rows); ++r_idx) {
         const std::size_t r = static_cast<std::size_t>(r_idx);
-        const uint8_t* row_ptr = mat.packed_weights + r * mat.row_stride_packed;
         int32_t row_y = 0;
-        if (!gemv_dense_row_scalar(row_ptr, x, mat.cols, row_y)) {
+        if (!gemv_dense_row_scalar(
+                mat.packed_weights + r * mat.row_stride_packed, x, mat.cols, row_y)) {
             ok = false;
         } else {
             y[r] = row_y;
@@ -712,6 +635,72 @@ inline bool gemv_dense_matrix_scalar(
         *out_asil_d_veto = true;
     }
     return ok;
+}
+
+inline bool gemv_sparse120_row_scalar(
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes,
+    const uint64_t* ZVD_GEMV_RESTRICT masks40,
+    std::size_t sb_row,
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols,
+    int32_t& out_y) ZVD_GEMV_NOEXCEPT {
+    out_y = 0;
+    if (cols == 0u || sb_row == 0u) {
+        return true;
+    }
+    if (!masks40 || !x) {
+        return false;
+    }
+
+    int64_t acc = 0;
+    std::size_t nz_cursor = 0u;
+
+    for (std::size_t sb = 0u; sb < sb_row; ++sb) {
+        const std::size_t col_start = sb * kSuperblockElems120;
+        if (col_start >= cols) {
+            break;
+        }
+        const std::size_t valid_elems =
+            (col_start + kSuperblockElems120 <= cols) ? kSuperblockElems120 : (cols - col_start);
+        const int8_t* x_sb = x + col_start;
+        const uint64_t mask40 = masks40[sb] & 0x000000FFFFFFFFFFULL;
+
+        uint64_t m = mask40;
+        while (m != 0ULL) {
+            const unsigned t = static_cast<unsigned>(std::countr_zero(m));
+            if (!nz_bytes) {
+                return false;
+            }
+            const uint8_t code = nz_bytes[nz_cursor++];
+            if (code > kPentaryMaxCode) {
+                return false;
+            }
+
+            int8_t w[3]{0, 0, 0};
+            if (!unpack_triplet_zerolut(code, w)) {
+                return false;
+            }
+
+            const std::size_t idx0 = static_cast<std::size_t>(t);
+            const std::size_t idx1 = idx0 + kSuperblockPackedBytes40;
+            const std::size_t idx2 = idx0 + 2u * kSuperblockPackedBytes40;
+
+            if (idx0 < valid_elems) {
+                acc += static_cast<int64_t>(w[0]) * static_cast<int64_t>(x_sb[idx0]);
+            }
+            if (idx1 < valid_elems) {
+                acc += static_cast<int64_t>(w[1]) * static_cast<int64_t>(x_sb[idx1]);
+            }
+            if (idx2 < valid_elems) {
+                acc += static_cast<int64_t>(w[2]) * static_cast<int64_t>(x_sb[idx2]);
+            }
+
+            m &= (m - 1ULL);
+        }
+    }
+
+    out_y = static_cast<int32_t>(acc);
+    return true;
 }
 
 inline bool gemv_sparse120_matrix_scalar(
@@ -725,23 +714,33 @@ inline bool gemv_sparse120_matrix_scalar(
     if (mat.rows == 0u || mat.cols == 0u) {
         return true;
     }
-    const std::size_t sb_per_row =
-        (mat.superblocks_per_row > 0u) ? mat.superblocks_per_row : calc_superblocks_per_row(mat.cols);
-    if (!mat.nonzero_masks40 || !mat.row_nz_offsets || !x || !y) {
+    if (!mat.nonzero_masks40 || !mat.row_nz_offsets || !x || !y || mat.superblocks_per_row == 0u) {
         return false;
     }
 
     bool ok = true;
+
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) reduction(&&:ok)
 #endif
     for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(mat.rows); ++r_idx) {
         const std::size_t r = static_cast<std::size_t>(r_idx);
-        const uint64_t* row_masks = mat.nonzero_masks40 + r * sb_per_row;
-        const std::size_t nz_start = mat.row_nz_offsets[r];
-        const uint8_t* row_nz = (mat.packed_weights) ? (mat.packed_weights + nz_start) : nullptr;
+        const std::size_t nz_s = mat.row_nz_offsets[r];
+        const std::size_t nz_e = mat.row_nz_offsets[r + 1u];
+        if (nz_e > nz_s && !mat.packed_weights) {
+            ok = false;
+            continue;
+        }
+        const uint8_t* row_nz = (nz_e > nz_s) ? (mat.packed_weights + nz_s) : nullptr;
+
         int32_t row_y = 0;
-        if (!gemv_sparse120_row_scalar(row_nz, row_masks, sb_per_row, x, mat.cols, row_y)) {
+        if (!gemv_sparse120_row_scalar(
+                row_nz,
+                mat.nonzero_masks40 + r * mat.superblocks_per_row,
+                mat.superblocks_per_row,
+                x,
+                mat.cols,
+                row_y)) {
             ok = false;
         } else {
             y[r] = row_y;
@@ -755,6 +754,9 @@ inline bool gemv_sparse120_matrix_scalar(
 }
 
 } // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 2
+// ============================================================================
 // ============================================================================
 // END OF SECTION 2
 // ============================================================================
