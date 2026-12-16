@@ -244,10 +244,10 @@ bool check_lgz345_kirchhoff_cascade() {
     }
 
     for (unsigned code = 0u; code < 256u; ++code) {
-        const int8_t d0 = static_cast<int8_t>(code & 3u);
-        const int8_t d1 = static_cast<int8_t>((code >> 2) & 3u);
-        const int8_t d2 = static_cast<int8_t>((code >> 4) & 3u);
-        const int8_t d3 = static_cast<int8_t>((code >> 6) & 3u);
+        const int8_t d0 = static_cast<int8_t>((code >> 6) & 3u);
+        const int8_t d1 = static_cast<int8_t>((code >> 4) & 3u);
+        const int8_t d2 = static_cast<int8_t>((code >> 2) & 3u);
+        const int8_t d3 = static_cast<int8_t>(code & 3u);
         if (pack_quartet_base4(d0, d1, d2, d3) != static_cast<uint8_t>(code)) {
             return false;
         }
@@ -263,16 +263,16 @@ bool check_lgz345_kirchhoff_cascade() {
     for (std::size_t i = 0u; i < kLen; ++i) {
         const int mod3 = static_cast<int>(i % 3u) - 1;
         tri_in[i] = static_cast<int8_t>(mod3);
-        const uint8_t q4_code = pack_quartet_base4(
-            static_cast<int8_t>(i & 3u),
-            static_cast<int8_t>((i + 1u) & 3u),
-            static_cast<int8_t>((i + 2u) & 3u),
-            static_cast<int8_t>((i + 3u) & 3u));
+        const int8_t s0 = static_cast<int8_t>(i & 3u);
+        const int8_t s1 = static_cast<int8_t>((i + 1u) & 3u);
+        const int8_t s2 = static_cast<int8_t>((i + 2u) & 3u);
+        const int8_t s3 = static_cast<int8_t>((i + 3u) & 3u);
+        const uint8_t q4_code = pack_quartet_base4(s0, s1, s2, s3);
         const uint8_t expected_q4 = static_cast<uint8_t>(
-            (i & 3u) |
-            (((i + 1u) & 3u) << 2) |
-            (((i + 2u) & 3u) << 4) |
-            (((i + 3u) & 3u) << 6));
+            (static_cast<unsigned>(s0) << 6) |
+            (static_cast<unsigned>(s1) << 4) |
+            (static_cast<unsigned>(s2) << 2) |
+            static_cast<unsigned>(s3));
         if (q4_code != expected_q4) {
             return false;
         }
