@@ -202,9 +202,9 @@ inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
     acc16_hi = _mm256_add_epi16(acc16_hi, _mm256_mullo_epi16(vb1_16_hi, c5));
     acc16_hi = _mm256_add_epi16(acc16_hi, vb2_16_hi);
 
-    const __m256i ordered = _mm256_packus_epi16(acc16, acc16_hi);
+    const __m256i ordered = _mm256_permute4x64_epi64(
+        _mm256_packus_epi16(acc16, acc16_hi), _MM_SHUFFLE(3, 1, 2, 0));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst32), ordered);
-         
 }
 
 } // namespace detail
@@ -216,11 +216,11 @@ inline std::size_t pack_base5_3in1_fast(const uint8_t* src, std::size_t len, uin
     std::size_t out = 0;
     std::size_t idx = 0;
 
-            auto b5 = [](uint8_t v) noexcept -> uint8_t {
+    auto b5 = [](uint8_t v) noexcept -> uint8_t {
         const uint8_t m = static_cast<uint8_t>(v & 0x07u);
         return static_cast<uint8_t>(m > 4u ? (m - 5u) : m);
     };
-    
+
 #if defined(__AVX2__)
     const std::size_t blocks96 = triples / 32u;
     for (std::size_t b = 0u; b < blocks96; ++b) {
@@ -237,7 +237,6 @@ inline std::size_t pack_base5_3in1_fast(const uint8_t* src, std::size_t len, uin
         idx += 3;
     }
     return triples;
-    
 }
 
 inline void print_line_52(const std::string& s) {
