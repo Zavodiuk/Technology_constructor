@@ -1359,6 +1359,188 @@ inline bool gemv_dense_matrix_avx512bw(
     }
     return ok;
 }
+#if defined(__AVX512VBMI2__)
+
+namespace detail {
+
+inline void step_reg_64_maddubs_nobias_avx512(
+    __m512i b8,
+    __m512i ux0,
+    __m512i ux1,
+    __m512i ux2,
+    __m512i v_zero8,
+    __m512i v_six,
+    __m512i v_recip,
+    __m512i v_two,
+    __m512i& v_max_code,
+    __m512i& acc_ux_16,
+    __m512i& acc_wsum_64,
+    std::size_t& non_skipped_bytes) ZVD_GEMV_NOEXCEPT {
+    v_max_code = _mm512_max_epu8(v_max_code, b8);
+
+    __m512i w0 = _mm512_setzero_si512();
+    __m512i w1 = _mm512_setzero_si512();
+    __m512i w2 = _mm512_setzero_si512();
+    unpack_64bytes_base5_avx512(b8, v_recip, v_two, w0, w1, w2);
+
+    const __m512i p0 = _mm512_maddubs_epi16(ux0, w0);
+    const __m512i p1 = _mm512_maddubs_epi16(ux1, w1);
+    const __m512i p2 = _mm512_maddubs_epi16(ux2, w2);
+    const __m512i prod_sum = _mm512_adds_epi16(_mm512_adds_epi16(p0, p1), p2);
+    acc_ux_16 = _mm512_adds_epi16(acc_ux_16, prod_sum);
+
+    const __m512i w_sum = _mm512_add_epi8(_mm512_add_epi8(w0, w1), w2);
+    const __m512i w_shifted = _mm512_add_epi8(w_sum, v_six);
+    acc_wsum_64 = _mm512_add_epi64(acc_wsum_64, _mm512_sad_epu8(w_shifted, v_zero8));
+    non_skipped_bytes += 64u;
+}
+
+} // namespace detail
+
+inline bool gemv_sparse120_row_avx512vbmi2(
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes,
+    const uint64_t* ZVD_GEMV_RESTRICT masks40,
+    std::size_t sb_row,
+    std::size_t nz_start_idx,
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols,
+    int32_t& out_y) ZVD_GEMV_NOEXCEPT {
+    out_y = 0;
+    if (cols == 0u || sb_row == 0u) {
+        return true;
+    }
+    if (!masks40 || !x) {
+        return false;
+    }
+
+    const std::size_t full_sb = cols / kSuperblockElems120;
+    const std::size_t full_sb_aligned8 = (full_sb / 8u) * 8u;
+
+    const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
+    const __m512i v_zero8 = _mm512_setzero_si512();
+    const __m512i v_six = _mm512_set1_epi8(6);
+    const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
+    const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
+    const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
+    const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
+    constexpr __mmask64 kMask40 = 0x000000FFFFFFFFFFULL;
+
+    __m512i acc_ux_32 = _mm512_setzero_si512();
+    __m512i acc_wsum_64 = _mm512_setzero_si512();
+    __m512i v_max_code = _mm512_setzero_si512();
+    std::size_t non_skipped_bytes = 0u;
+    std::size_t nz_idx = nz_start_idx;
+
+    for (std::size_t grp = 0u; grp < full_sb_aligned8; grp += 8u) {
+        __m512i acc_ux_16 = _mm512_setzero_si512();
+
+        for (std::size_t j = 0u; j < 8u; ++j) {
+            const std::size_t sb = grp + j;
+            const uint64_t mask40 = masks40[sb] & 0x000000FFFFFFFFFFULL;
+            if (mask40 == 0ULL) {
+                continue;
+            }
+
+            const __mmask64 m64 = static_cast<__mmask64>(mask40);
+            const std::size_t pop = static_cast<std::size_t>(std::popcount(mask40));
+
+            const __m512i expanded = _mm512_maskz_expandloadu_epi8(m64, nz_bytes + nz_idx);
+            const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, m64, expanded);
+            nz_idx += pop;
+
+            const int8_t* x_sb = x + sb * kSuperblockElems120;
+            const __m512i ux0 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb), v_u128);
+            const __m512i ux1 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40), v_u128);
+            const __m512i ux2 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40), v_u128);
+
+            detail::step_reg_64_maddubs_nobias_avx512(
+                b8, ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
+                v_max_code, acc_ux_16, acc_wsum_64, non_skipped_bytes);
+        }
+
+        detail::flush_acc16_to_32_avx512(acc_ux_16, acc_ux_32);
+    }
+
+    if (_mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
+        return false;
+    }
+
+    const int32_t vec_y = detail::finalize_nobias_row_sum_avx512(
+        acc_ux_32, acc_wsum_64, non_skipped_bytes);
+
+    int32_t tail_y = 0;
+    if (full_sb_aligned8 < sb_row) {
+        const std::size_t tail_col_offset = full_sb_aligned8 * kSuperblockElems120;
+        const std::size_t tail_cols = (tail_col_offset < cols) ? (cols - tail_col_offset) : 0u;
+        if (!gemv_sparse120_row_scalar(
+                nz_bytes + nz_idx,
+                masks40 + full_sb_aligned8,
+                sb_row - full_sb_aligned8,
+                x + tail_col_offset,
+                tail_cols,
+                tail_y)) {
+            return false;
+        }
+    }
+
+    out_y = vec_y + tail_y;
+    return true;
+}
+
+inline bool gemv_sparse120_matrix_avx512vbmi2(
+    const ZvdPentarySparse120Matrix& mat,
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    int32_t* ZVD_GEMV_RESTRICT y,
+    bool* out_asil_d_veto = nullptr) ZVD_GEMV_NOEXCEPT {
+    if (out_asil_d_veto) {
+        *out_asil_d_veto = false;
+    }
+    if (mat.rows == 0u || mat.cols == 0u) {
+        return true;
+    }
+    if (!mat.nonzero_masks40 || !mat.row_nz_offsets || !x || !y || mat.superblocks_per_row == 0u) {
+        return false;
+    }
+
+    bool ok = true;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(&&:ok)
+#endif
+    for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(mat.rows); ++r_idx) {
+        const std::size_t r = static_cast<std::size_t>(r_idx);
+        const std::size_t nz_start = mat.row_nz_offsets[r];
+        const std::size_t nz_end = mat.row_nz_offsets[r + 1u];
+        if (nz_end > nz_start && !mat.packed_weights) {
+            ok = false;
+            continue;
+        }
+
+        int32_t row_y = 0;
+        if (!gemv_sparse120_row_avx512vbmi2(
+                mat.packed_weights,
+                mat.nonzero_masks40 + r * mat.superblocks_per_row,
+                mat.superblocks_per_row,
+                nz_start,
+                x,
+                mat.cols,
+                row_y)) {
+            ok = false;
+        } else {
+            y[r] = row_y;
+        }
+    }
+
+    if (!ok && out_asil_d_veto) {
+        *out_asil_d_veto = true;
+    }
+    return ok;
+}
+
+#endif // defined(__AVX512VBMI2__)
 
 #endif // ZVD_GEMV_HAS_AVX512BW
 
@@ -1488,7 +1670,12 @@ inline bool gemv_sparse120_matrix(
     const int8_t* ZVD_GEMV_RESTRICT x,
     int32_t* ZVD_GEMV_RESTRICT y,
     bool* out_asil_d_veto = nullptr) ZVD_GEMV_NOEXCEPT {
+    #if ZVD_GEMV_HAS_AVX512BW && defined(__AVX512VBMI2__)
+    return gemv_sparse120_matrix_avx512vbmi2(mat, x, y, out_asil_d_veto);
+#else
     return gemv_sparse120_matrix_scalar(mat, x, y, out_asil_d_veto);
+#endif
+    
 }
 
 namespace detail {
