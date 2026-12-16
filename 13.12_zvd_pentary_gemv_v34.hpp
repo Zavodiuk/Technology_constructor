@@ -1,4 +1,3 @@
-// ===
 // ============================================================================
 // SECTION 0: HEADER, GUARDS, SIMD/OPENMP DETECTORS, CONSTANTS & STRUCTS
 // ============================================================================
@@ -77,18 +76,40 @@
 #define ZVD_NO_MAIN 1
 #endif
 
-#if !defined(ZVD_DATACENTER_NODE_V28_INCLUDED) && !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
-#if defined(__has_include)
+#if defined(ZVD_DATACENTER_NODE_V28_INCLUDED) || defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
+#if !defined(ZVD_HAS_DATACENTER_CORE)
+#define ZVD_HAS_DATACENTER_CORE 1
+#endif
+#if !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
+#define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
+#endif
+#elif defined(__has_include)
 #if __has_include("13.12_zvd_datacenter_node_v28_lite.c")
 #include "13.12_zvd_datacenter_node_v28_lite.c"
+#if !defined(ZVD_HAS_DATACENTER_CORE)
+#define ZVD_HAS_DATACENTER_CORE 1
+#endif
+#if !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
+#define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
 #endif
 #endif
 #endif
 
+#if defined(ZVD_SPHERICAL_ROUTER_V32_INCLUDED)
 #if !defined(ZVD_HAS_SPHERICAL_ROUTER)
-#if defined(__has_include)
+#define ZVD_HAS_SPHERICAL_ROUTER 1
+#endif
+#if !defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
+#define ZVD_HAS_SPHERICAL_ROUTER_V32 1
+#endif
+#elif !defined(ZVD_HAS_SPHERICAL_ROUTER) && defined(__has_include)
 #if __has_include("13.12_zvd_spherical_router_v32.hpp")
 #include "13.12_zvd_spherical_router_v32.hpp"
+#if !defined(ZVD_HAS_SPHERICAL_ROUTER)
+#define ZVD_HAS_SPHERICAL_ROUTER 1
+#endif
+#if !defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
+#define ZVD_HAS_SPHERICAL_ROUTER_V32 1
 #endif
 #endif
 #endif
