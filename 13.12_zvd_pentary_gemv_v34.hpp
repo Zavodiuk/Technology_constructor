@@ -792,7 +792,7 @@ inline bool gemv_sparse120_matrix_scalar(
 // END OF SECTION 2
 // ============================================================================
 // ============================================================================
-// SECTION 3: AVX2 VECTOR KERNEL (8-BIT VPMADDUBSW & 4-ROW BLOCKING)
+// SECTION 3A: AVX2 ZERO-BIAS UNPACK & VECTOR SUM HELPERS
 // ============================================================================
 namespace zvd::gemv34 {
 
@@ -818,23 +818,18 @@ inline __m256i mod5_u8_no_shift_avx2(__m256i b8, __m256i q8) ZVD_GEMV_NOEXCEPT {
     return _mm256_sub_epi8(b8, mul5_q);
 }
 
-inline void unpack_32bytes_base5_avx2(
+inline void unpack_32bytes_base5_u8_avx2(
     __m256i b8,
     __m256i v_recip,
-    __m256i v_two,
-    __m256i& out_w0,
-    __m256i& out_w1,
-    __m256i& out_w2) ZVD_GEMV_NOEXCEPT {
+    __m256i& out_d0,
+    __m256i& out_d1,
+    __m256i& out_d2) ZVD_GEMV_NOEXCEPT {
     const __m256i q1 = div5_u8_to_u8_avx2(b8, v_recip);
-    const __m256i d2 = mod5_u8_no_shift_avx2(b8, q1);
+    out_d2 = mod5_u8_no_shift_avx2(b8, q1);
 
     const __m256i q2 = div5_u8_to_u8_avx2(q1, v_recip);
-    const __m256i d1 = mod5_u8_no_shift_avx2(q1, q2);
-    const __m256i d0 = q2;
-
-    out_w0 = _mm256_sub_epi8(d0, v_two);
-    out_w1 = _mm256_sub_epi8(d1, v_two);
-    out_w2 = _mm256_sub_epi8(d2, v_two);
+    out_d1 = mod5_u8_no_shift_avx2(q1, q2);
+    out_d0 = q2;
 }
 
 inline int32_t hsum_epi32_256(__m256i v) ZVD_GEMV_NOEXCEPT {
@@ -848,32 +843,49 @@ inline int32_t hsum_epi32_256(__m256i v) ZVD_GEMV_NOEXCEPT {
     return _mm_cvtsi128_si32(s32);
 }
 
-inline void flush_acc16_pair_to_32_avx2(
-    __m256i acc_ux_16,
-    __m256i acc_bias_16,
-    __m256i& acc_ux_32,
-    __m256i& acc_bias_32) ZVD_GEMV_NOEXCEPT {
-    const __m256i lo_ux = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(acc_ux_16));
-    const __m256i hi_ux = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc_ux_16, 1));
-    acc_ux_32 = _mm256_add_epi32(acc_ux_32, _mm256_add_epi32(lo_ux, hi_ux));
-
-    const __m256i lo_b = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(acc_bias_16));
-    const __m256i hi_b = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc_bias_16, 1));
-    acc_bias_32 = _mm256_add_epi32(acc_bias_32, _mm256_add_epi32(lo_b, hi_b));
+inline void flush_acc16_to_32_avx2(
+    __m256i acc_dx_16,
+    __m256i& acc_dx_32) ZVD_GEMV_NOEXCEPT {
+    const __m256i lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(acc_dx_16));
+    const __m256i hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc_dx_16, 1));
+    acc_dx_32 = _mm256_add_epi32(acc_dx_32, _mm256_add_epi32(lo, hi));
 }
 
-inline void step_row_32_maddubs_avx2(
+inline int64_t sum_int8_vec_avx2_i64(
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols) ZVD_GEMV_NOEXCEPT {
+    if (!x || cols == 0u) {
+        return 0LL;
+    }
+    int64_t acc = 0LL;
+    std::size_t i = 0u;
+    const __m256i v_u128 = _mm256_set1_epi8(static_cast<char>(0x80u));
+    const __m256i v_zero8 = _mm256_setzero_si256();
+    __m256i v_sum32 = _mm256_setzero_si256();
+
+    for (; i + 32u <= cols; i += 32u) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+        const __m256i shifted = _mm256_xor_si256(raw, v_u128);
+        v_sum32 = _mm256_add_epi32(v_sum32, _mm256_sad_epu8(shifted, v_zero8));
+    }
+    if (i > 0u) {
+        acc += static_cast<int64_t>(hsum_epi32_256(v_sum32)) - (128LL * static_cast<int64_t>(i));
+    }
+    for (; i < cols; ++i) {
+        acc += static_cast<int64_t>(x[i]);
+    }
+    return acc;
+}
+
+inline void step_row_32_nobias_avx2(
     const uint8_t* w_ptr,
-    __m256i ux0,
-    __m256i ux1,
-    __m256i ux2,
+    __m256i x0,
+    __m256i x1,
+    __m256i x2,
     __m256i v_zero62,
-    __m256i v_u128,
     __m256i v_recip,
-    __m256i v_two,
     __m256i& v_max_code,
-    __m256i& acc_ux_16,
-    __m256i& acc_bias_16) ZVD_GEMV_NOEXCEPT {
+    __m256i& acc_dx_16) ZVD_GEMV_NOEXCEPT {
     const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr));
     if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(b8, v_zero62)) == -1) {
         return;
@@ -881,31 +893,32 @@ inline void step_row_32_maddubs_avx2(
 
     v_max_code = _mm256_max_epu8(v_max_code, b8);
 
-    __m256i w0 = _mm256_setzero_si256();
-    __m256i w1 = _mm256_setzero_si256();
-    __m256i w2 = _mm256_setzero_si256();
-    unpack_32bytes_base5_avx2(b8, v_recip, v_two, w0, w1, w2);
+    __m256i d0 = _mm256_setzero_si256();
+    __m256i d1 = _mm256_setzero_si256();
+    __m256i d2 = _mm256_setzero_si256();
+    unpack_32bytes_base5_u8_avx2(b8, v_recip, d0, d1, d2);
 
-    const __m256i p0 = _mm256_maddubs_epi16(ux0, w0);
-    const __m256i p1 = _mm256_maddubs_epi16(ux1, w1);
-    const __m256i p2 = _mm256_maddubs_epi16(ux2, w2);
+    const __m256i p0 = _mm256_maddubs_epi16(d0, x0);
+    const __m256i p1 = _mm256_maddubs_epi16(d1, x1);
+    const __m256i p2 = _mm256_maddubs_epi16(d2, x2);
     const __m256i prod_sum = _mm256_adds_epi16(_mm256_adds_epi16(p0, p1), p2);
-    acc_ux_16 = _mm256_adds_epi16(acc_ux_16, prod_sum);
-
-    const __m256i w_sum = _mm256_add_epi8(_mm256_add_epi8(w0, w1), w2);
-    const __m256i bias_16 = _mm256_maddubs_epi16(v_u128, w_sum);
-    acc_bias_16 = _mm256_adds_epi16(acc_bias_16, bias_16);
-}
-
-inline int32_t finalize_row_sum_avx2(
-    __m256i acc_ux_32,
-    __m256i acc_bias_32) ZVD_GEMV_NOEXCEPT {
-    const int32_t sum_ux = hsum_epi32_256(acc_ux_32);
-    const int32_t sum_bias = hsum_epi32_256(acc_bias_32);
-    return sum_ux - sum_bias;
+    acc_dx_16 = _mm256_adds_epi16(acc_dx_16, prod_sum);
 }
 
 } // namespace detail
+
+#endif // ZVD_GEMV_HAS_AVX2
+
+} // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 3A
+// ============================================================================
+// ============================================================================
+// SECTION 3B: AVX2 ZERO-BIAS DENSE ROW, 4-ROW & MATRIX KERNELS
+// ============================================================================
+namespace zvd::gemv34 {
+
+#if ZVD_GEMV_HAS_AVX2
 
 inline bool gemv_dense_row_avx2(
     const uint8_t* ZVD_GEMV_RESTRICT packed_row,
@@ -928,38 +941,30 @@ inline bool gemv_dense_row_avx2(
 
     if (macro_blocks > 0u) {
         const __m256i v_zero62 = _mm256_set1_epi8(static_cast<char>(kZeroTripletByte));
-        const __m256i v_u128 = _mm256_set1_epi8(static_cast<char>(0x80u));
         const __m256i v_recip = _mm256_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-        const __m256i v_two = _mm256_set1_epi8(static_cast<char>(kPentaryBias));
         const __m256i v_max_valid = _mm256_set1_epi8(static_cast<char>(kPentaryMaxCode));
 
-        __m256i acc_ux_32 = _mm256_setzero_si256();
-        __m256i acc_bias_32 = _mm256_setzero_si256();
+        __m256i acc_dx_32 = _mm256_setzero_si256();
         __m256i v_max_code = _mm256_setzero_si256();
 
         for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
             const uint8_t* w_ptr = packed_row + mb * kMacroBlockPackedBytes320;
             const int8_t* x_base = x + mb * kMacroBlockElems960;
 
-            __m256i acc_ux_16 = _mm256_setzero_si256();
-            __m256i acc_bias_16 = _mm256_setzero_si256();
+            __m256i acc_dx_16 = _mm256_setzero_si256();
 
             for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 32u) {
-                const __m256i ux0 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k)), v_u128);
-                const __m256i ux1 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k + kMacroBlockPackedBytes320)),
-                    v_u128);
-                const __m256i ux2 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k + 2u * kMacroBlockPackedBytes320)),
-                    v_u128);
+                const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k));
+                const __m256i x1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(x_base + k + kMacroBlockPackedBytes320));
+                const __m256i x2 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(x_base + k + 2u * kMacroBlockPackedBytes320));
 
-                detail::step_row_32_maddubs_avx2(
-                    w_ptr + k, ux0, ux1, ux2, v_zero62, v_u128, v_recip, v_two,
-                    v_max_code, acc_ux_16, acc_bias_16);
+                detail::step_row_32_nobias_avx2(
+                    w_ptr + k, x0, x1, x2, v_zero62, v_recip, v_max_code, acc_dx_16);
             }
 
-            detail::flush_acc16_pair_to_32_avx2(acc_ux_16, acc_bias_16, acc_ux_32, acc_bias_32);
+            detail::flush_acc16_to_32_avx2(acc_dx_16, acc_dx_32);
         }
 
         const __m256i max_gt = _mm256_subs_epu8(v_max_code, v_max_valid);
@@ -967,7 +972,9 @@ inline bool gemv_dense_row_avx2(
             return false;
         }
 
-        net_total = detail::finalize_row_sum_avx2(acc_ux_32, acc_bias_32);
+        const int64_t sum_dx = static_cast<int64_t>(detail::hsum_epi32_256(acc_dx_32));
+        const int64_t sum_x = detail::sum_int8_vec_avx2_i64(x, macro_cols);
+        net_total = static_cast<int32_t>(sum_dx - 2LL * sum_x);
     }
 
     const std::size_t rem_cols = cols - macro_cols;
@@ -1014,15 +1021,10 @@ inline bool gemv_dense_4rows_avx2(
 
     if (macro_blocks > 0u) {
         const __m256i v_zero62 = _mm256_set1_epi8(static_cast<char>(kZeroTripletByte));
-        const __m256i v_u128 = _mm256_set1_epi8(static_cast<char>(0x80u));
         const __m256i v_recip = _mm256_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-        const __m256i v_two = _mm256_set1_epi8(static_cast<char>(kPentaryBias));
         const __m256i v_max_valid = _mm256_set1_epi8(static_cast<char>(kPentaryMaxCode));
 
-        __m256i acc_ux_32[4]{
-            _mm256_setzero_si256(), _mm256_setzero_si256(),
-            _mm256_setzero_si256(), _mm256_setzero_si256()};
-        __m256i acc_bias_32[4]{
+        __m256i acc_dx_32[4]{
             _mm256_setzero_si256(), _mm256_setzero_si256(),
             _mm256_setzero_si256(), _mm256_setzero_si256()};
         __m256i v_max_code = _mm256_setzero_si256();
@@ -1033,34 +1035,26 @@ inline bool gemv_dense_4rows_avx2(
             const int8_t* x_base = x + mb * kMacroBlockElems960;
             const std::size_t mb_off = mb * kMacroBlockPackedBytes320;
 
-            __m256i acc_ux_16[4]{
-                _mm256_setzero_si256(), _mm256_setzero_si256(),
-                _mm256_setzero_si256(), _mm256_setzero_si256()};
-            __m256i acc_bias_16[4]{
+            __m256i acc_dx_16[4]{
                 _mm256_setzero_si256(), _mm256_setzero_si256(),
                 _mm256_setzero_si256(), _mm256_setzero_si256()};
 
             for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 32u) {
-                const __m256i ux0 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k)), v_u128);
-                const __m256i ux1 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k + kMacroBlockPackedBytes320)),
-                    v_u128);
-                const __m256i ux2 = _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k + 2u * kMacroBlockPackedBytes320)),
-                    v_u128);
+                const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_base + k));
+                const __m256i x1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(x_base + k + kMacroBlockPackedBytes320));
+                const __m256i x2 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(x_base + k + 2u * kMacroBlockPackedBytes320));
 
                 for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                    detail::step_row_32_maddubs_avx2(
-                        r_ptrs[lane] + mb_off + k, ux0, ux1, ux2,
-                        v_zero62, v_u128, v_recip, v_two,
-                        v_max_code, acc_ux_16[lane], acc_bias_16[lane]);
+                    detail::step_row_32_nobias_avx2(
+                        r_ptrs[lane] + mb_off + k, x0, x1, x2,
+                        v_zero62, v_recip, v_max_code, acc_dx_16[lane]);
                 }
             }
 
             for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                detail::flush_acc16_pair_to_32_avx2(
-                    acc_ux_16[lane], acc_bias_16[lane], acc_ux_32[lane], acc_bias_32[lane]);
+                detail::flush_acc16_to_32_avx2(acc_dx_16[lane], acc_dx_32[lane]);
             }
         }
 
@@ -1069,8 +1063,10 @@ inline bool gemv_dense_4rows_avx2(
             return false;
         }
 
+        const int64_t sum_x = detail::sum_int8_vec_avx2_i64(x, macro_cols);
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            net[lane] = detail::finalize_row_sum_avx2(acc_ux_32[lane], acc_bias_32[lane]);
+            const int64_t sum_dx = static_cast<int64_t>(detail::hsum_epi32_256(acc_dx_32[lane]));
+            net[lane] = static_cast<int32_t>(sum_dx - 2LL * sum_x);
         }
     }
 
@@ -1161,7 +1157,7 @@ inline bool gemv_dense_matrix_avx2(
 
 } // namespace zvd::gemv34
 // ============================================================================
-// END OF SECTION 3
+// END OF SECTION 3B
 // ============================================================================
 // ============================================================================
 // SECTION 4A: AVX-512BW BASE PRIMITIVES & UNPACKERS
