@@ -2704,17 +2704,18 @@ inline void route_triad_item_120d(
         out_experts, out_count, out_weights_q3);
 }
 
-template <typename ExpertMatrixT, typename ValidateFn, typename RouteItemFn, typename EvalExpertFn>
+template <typename ExpertMatrixT, typename ValidateFn, typename RouteItemFn, typename EvalSectorFn>
 inline bool gemv_triad_batch_impl(
     const ExpertMatrixT* ZVD_GEMV_RESTRICT experts_120,
     const int8_t* ZVD_GEMV_RESTRICT x_batch,
     std::size_t batch_size,
     int32_t* ZVD_GEMV_RESTRICT y_batch,
     int32_t* ZVD_GEMV_RESTRICT scratch_4x_batch_rows,
+    bool fan_345_resonant,
     ZvdTriadBatchStats* out_stats,
     ValidateFn&& validate_experts,
     RouteItemFn&& route_item,
-    EvalExpertFn&& eval_expert) ZVD_GEMV_NOEXCEPT {
+    EvalSectorFn&& eval_sector) ZVD_GEMV_NOEXCEPT {
     ZvdTriadBatchStats stats{};
     stats.batch_size = batch_size;
     if (batch_size == 0u) {
@@ -2756,7 +2757,8 @@ inline bool gemv_triad_batch_impl(
         req_active_count[b] = cnt;
         for (std::size_t slot = 0u; slot < 4u; ++slot) req_weights_q3[b][slot] = w_q3[slot];
         for (std::size_t slot = 0u; slot < static_cast<std::size_t>(cnt); ++slot) {
-            const std::size_t sec = static_cast<std::size_t>(exp_ids[slot]) % kSphereSectors120;
+            const std::size_t raw_sec = static_cast<std::size_t>(exp_ids[slot]) % kSphereSectors120;
+            const std::size_t sec = fan_345_resonant ? (raw_sec % 12u) : raw_sec;
             node_req_idx[node_count] = static_cast<uint16_t>(b);
             node_slot_idx[node_count] = static_cast<uint8_t>(slot);
             next_in_sector[node_count] = sector_head[sec];
@@ -2790,17 +2792,28 @@ inline bool gemv_triad_batch_impl(
         if (cur < 0) continue;
         const ExpertMatrixT& expert_mat = experts_120[s];
         while (cur >= 0) {
-            const std::size_t nid = static_cast<std::size_t>(cur);
-            const std::size_t b = static_cast<std::size_t>(node_req_idx[nid]);
-            const std::size_t slot = static_cast<std::size_t>(node_slot_idx[nid]);
-            int32_t* dst_y = all_top1 ? (y_batch + b * rows) : (quartet_buf + (b * 4u + slot) * rows);
+            const int8_t* x_q[8]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            int32_t* y_q[8]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            std::size_t q_cnt = 0u;
+            while (cur >= 0 && q_cnt < 8u) {
+                const std::size_t nid = static_cast<std::size_t>(cur);
+                const std::size_t b = static_cast<std::size_t>(node_req_idx[nid]);
+                const std::size_t slot = static_cast<std::size_t>(node_slot_idx[nid]);
+                x_q[q_cnt] = x_batch + b * cols;
+                y_q[q_cnt] = all_top1 ? (y_batch + b * rows) : (quartet_buf + (b * 4u + slot) * rows);
+                ++q_cnt;
+                cur = next_in_sector[nid];
+            }
+            for (std::size_t pad = q_cnt; pad < 8u; ++pad) {
+                x_q[pad] = x_q[0];
+                y_q[pad] = nullptr;
+            }
             bool local_veto = false;
-            if (!eval_expert(expert_mat, x_batch + b * cols, dst_y, local_veto)) {
+            if (!eval_sector(expert_mat, x_q, y_q, q_cnt, local_veto)) {
                 ok = false;
                 if (local_veto) any_veto = true;
                 break;
             }
-            cur = next_in_sector[nid];
         }
     }
 
@@ -2850,7 +2863,7 @@ inline bool gemv_triad_batch_120d(
     ZvdGemvBackend backend = ZvdGemvBackend::Auto,
     ZvdTriadBatchStats* out_stats = nullptr) ZVD_GEMV_NOEXCEPT {
     return detail::gemv_triad_batch_impl(
-        experts_120, x_batch, batch_size, y_batch, scratch_4x_batch_rows, out_stats,
+        experts_120, x_batch, batch_size, y_batch, scratch_4x_batch_rows, false, out_stats,
         [](const ZvdPentaryDenseMatrix* ex, std::size_t rows, std::size_t cols) ZVD_GEMV_NOEXCEPT {
             for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
                 if (!ex[s].packed_weights || ex[s].rows != rows ||
@@ -2865,9 +2878,12 @@ inline bool gemv_triad_batch_120d(
             detail::route_triad_item_120d(xv, c, domain, top1_only, coord, exp_ids, cnt, w_q3);
         },
         [backend](
-            const ZvdPentaryDenseMatrix& m, const int8_t* xv,
-            int32_t* dst_y, bool& veto) ZVD_GEMV_NOEXCEPT {
-            return gemv_dense_matrix(m, xv, dst_y, &veto, backend);
+            const ZvdPentaryDenseMatrix& m, const int8_t* const x_q[8],
+            int32_t* const y_q[8], std::size_t q_cnt, bool& veto) ZVD_GEMV_NOEXCEPT {
+            for (std::size_t v = 0u; v < q_cnt; ++v) {
+                if (!gemv_dense_matrix(m, x_q[v], y_q[v], &veto, backend)) return false;
+            }
+            return true;
         });
 }
 
@@ -2880,9 +2896,10 @@ inline bool gemv_triad_sparse120_batch_fan345(
     int32_t* ZVD_GEMV_RESTRICT scratch_4x_batch_rows = nullptr,
     bool top1_only = true,
     uint8_t domain = 0u,
-    ZvdTriadBatchStats* out_stats = nullptr) ZVD_GEMV_NOEXCEPT {
+    ZvdTriadBatchStats* out_stats = nullptr,
+    bool fan_345_resonant = true) ZVD_GEMV_NOEXCEPT {
     return detail::gemv_triad_batch_impl(
-        experts_120, x_batch, batch_size, y_batch, scratch_4x_batch_rows, out_stats,
+        experts_120, x_batch, batch_size, y_batch, scratch_4x_batch_rows, fan_345_resonant, out_stats,
         [](const ZvdPentarySparse120Matrix* ex, std::size_t rows, std::size_t cols) ZVD_GEMV_NOEXCEPT {
             for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
                 if (!ex[s].nonzero_masks40 || !ex[s].row_nz_offsets ||
@@ -2902,9 +2919,16 @@ inline bool gemv_triad_sparse120_batch_fan345(
                 detail::route_triad_item_120d(xv, c, domain, top1_only, coord, exp_ids, cnt, w_q3);
             }
         },
-        [](const ZvdPentarySparse120Matrix& m, const int8_t* xv,
-           int32_t* dst_y, bool& veto) ZVD_GEMV_NOEXCEPT {
-            return gemv_sparse120_matrix(m, xv, dst_y, &veto);
+        [](const ZvdPentarySparse120Matrix& m, const int8_t* const x_q[8],
+           int32_t* const y_q[8], std::size_t q_cnt, bool& veto) ZVD_GEMV_NOEXCEPT {
+#if ZVD_GEMV_HAS_AVX512BW
+            return gemm_sparse120_8vecs_avx512bw(m, x_q, y_q, &veto, q_cnt);
+#else
+            for (std::size_t v = 0u; v < q_cnt; ++v) {
+                if (!gemv_sparse120_matrix_scalar(m, x_q[v], y_q[v], &veto)) return false;
+            }
+            return true;
+#endif
         });
 }
 
