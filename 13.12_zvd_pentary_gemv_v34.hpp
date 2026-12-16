@@ -843,7 +843,7 @@ inline void step_row_32_maddubs_avx2(
     __m256i& acc_bias_16) ZVD_GEMV_NOEXCEPT {
     const __m256i b8_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr));
     const uint32_t nz_mask32 =
-        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpneq_epi8(b8_raw, v_zero62)));
+        ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(b8_raw, v_zero62))); 
     if (nz_mask32 == 0u) {
         return;
     }
