@@ -268,11 +268,21 @@ bool check_lgz345_kirchhoff_cascade() {
             static_cast<int8_t>((i + 1u) & 3u),
             static_cast<int8_t>((i + 2u) & 3u),
             static_cast<int8_t>((i + 3u) & 3u));
-        q_energy[i] = lgz_quartic_energy_u32(q4_code, static_cast<int32_t>(i) - 60);
+        const uint8_t expected_q4 = static_cast<uint8_t>(
+            (i & 3u) |
+            (((i + 1u) & 3u) << 2) |
+            (((i + 2u) & 3u) << 4) |
+            (((i + 3u) & 3u) << 6));
+        if (q4_code != expected_q4) {
+            return false;
+        }
+        q_energy[i] = lgz_quartic_energy_u32(static_cast<int32_t>(i) - 60, 4);
     }
 
-    if (!lgz_ternary_arbitrate_i8(tri_in, q_energy, kLen, tri_out)) {
-        return false;
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        const int32_t z = static_cast<int32_t>(tri_in[i]) *
+                          static_cast<int32_t>((q_energy[i] & 0x0Fu) + 1u);
+        tri_out[i] = lgz_ternary_arbitrate_i8(z, 1, 4);
     }
 
     for (std::size_t i = 0u; i < kLen; ++i) {
@@ -348,11 +358,9 @@ bool run_bench_triad_120d() {
                 y_ref.data() + b * kR,
                 nullptr,
                 true,
-                static_cast<uint8_t>(b & 0x7Fu),
+                0u,
                 ZvdGemvBackend::Auto,
-                nullptr,
-                nullptr,
-                0u)) {
+                nullptr)) {
             return false;
         }
     }
