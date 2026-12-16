@@ -3116,10 +3116,10 @@ inline void unpack_64bytes_base5_u8_avx512(
     const __m512i d0_odd = _mm512_srli_epi16(_mm512_mullo_epi16(q01_odd, v_recip), 10);
     out_d0 = _mm512_or_si512(d0_even, _mm512_slli_epi16(d0_odd, 8));
 
-    const __m512i d0_x5 = _mm512_mullo_epi8(out_d0, _mm512_set1_epi8(5));
+    const __m512i d0_x5 = _mm512_add_epi8(_mm512_slli_epi16(out_d0, 2), out_d0);
     out_d1 = _mm512_sub_epi8(q01, d0_x5);
 
-    const __m512i q01_x5 = _mm512_mullo_epi8(q01, _mm512_set1_epi8(5));
+    const __m512i q01_x5 = _mm512_add_epi8(_mm512_slli_epi16(q01, 2), q01);
     out_d2 = _mm512_sub_epi8(b8, q01_x5);
     (void)v_two;
 }
