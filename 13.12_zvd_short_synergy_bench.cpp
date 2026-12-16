@@ -1711,33 +1711,3 @@ int main() {
     }
     return 1;
 }
-int main() {
-    using namespace zvd::short_bench;
-
-#ifdef _OPENMP
-    const int hw_max = omp_get_max_threads();
-#else
-    const int hw_max = 1;
-#endif
-    const int run_threads = (hw_max > 0) ? hw_max : 1;
-
-    warmup_silicon_global(600);
-
-    const bool s2_ok = run_section2_compression_and_stack(run_threads);
-    const bool s3_ok = run_section3_memory_bus_synergy(run_threads);
-    const bool s33_ok = run_section3_3_pentary_gemv_v34(run_threads);
-    const bool exact_all = s2_ok && s3_ok && s33_ok;
-    
-    print_sep_52('=');
-    char summary[96];
-    std::snprintf(summary, sizeof(summary), "ExactMatchAll=%s | sink=%.0f",
-                  exact_all ? "YES" : "NO",
-                  static_cast<double>(g_sink));
-    print_line_52(summary);
-
-    if (exact_all) {
-        std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
-        return 0;
-    }
-    return 1;
-}
