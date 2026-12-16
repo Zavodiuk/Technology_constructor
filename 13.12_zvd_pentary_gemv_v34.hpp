@@ -2377,6 +2377,265 @@ inline int zvd_pentary_gemv_sparse120_c(
 // END OF SECTION 5
 // ============================================================================
 // ============================================================================
+// SECTION 5B: TRIAD 120D L1/L2 CACHE-LOCAL BATCH KERNEL (HORNER S5 + KIRCHHOFF)
+// ============================================================================
+namespace zvd::gemv34 {
+
+inline constexpr std::size_t kTriadMaxBatchSize = 1024u;
+inline constexpr std::size_t kTriadMaxNodes = kTriadMaxBatchSize * 4u;
+inline constexpr std::size_t kTriadStackSlotElems = 4096u;
+
+struct alignas(kCacheLineBytes) ZvdTriadBatchStats {
+    std::size_t batch_size{0u};
+    std::size_t active_sectors{0u};
+    std::size_t total_expert_evals{0u};
+    bool ok{false};
+    bool asil_d_veto{false};
+};
+
+namespace detail {
+
+inline void route_triad_item_120d(
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols,
+    uint8_t domain,
+    bool top1_only,
+    ZvdSphericalCoord& out_coord,
+    uint8_t out_experts[4],
+    uint8_t& out_count,
+    uint8_t out_weights_q3[4]) ZVD_GEMV_NOEXCEPT {
+#if defined(ZVD_HAS_SPHERICAL_ROUTER)
+    if (x && cols >= kDim120) {
+        out_coord = ::zvd_spherical_route_120d_fast(
+            x, 0ULL, 0u, 0, static_cast<::ZvdSphereDomain>(domain));
+        uint8_t nb[3]{0u, 0u, 0u};
+        ::ZvdSphericalDetail::zvd_c120_neighbors(out_coord.sector_id, nb);
+        out_experts[0] = out_coord.sector_id;
+        out_experts[1] = nb[0];
+        out_experts[2] = nb[1];
+        out_experts[3] = nb[2];
+        fill_moe_weights_q3(out_coord.resonance_lock, top1_only, out_count, out_weights_q3);
+        return;
+    }
+#endif
+    const uint8_t s5_seed = (x && cols >= 4u)
+        ? horner_factorial_s5_encode(
+              static_cast<uint8_t>(static_cast<int>(clamp_pentary(x[0])) + kPentaryBias),
+              static_cast<uint8_t>(static_cast<int>(clamp_pentary(x[1])) + kPentaryBias),
+              static_cast<uint8_t>(static_cast<int>(clamp_pentary(x[2])) + kPentaryBias),
+              static_cast<uint8_t>(static_cast<int>(clamp_pentary(x[3])) + kPentaryBias))
+        : 0u;
+    const uint32_t b150 = (x && cols >= kDim120) ? bridge150_factorial_hash(x) : 0u;
+
+    out_coord = route_120d_fallback(x, cols, domain);
+    const uint8_t mixed_sector = static_cast<uint8_t>(
+        (static_cast<uint32_t>(out_coord.sector_id) + static_cast<uint32_t>(s5_seed) + b150) %
+        static_cast<uint32_t>(kSphereSectors120));
+    out_coord.sector_id = mixed_sector;
+
+    compute_geodesic_quartet_120(
+        mixed_sector,
+        out_coord.resonance_lock,
+        top1_only,
+        out_experts,
+        out_count,
+        out_weights_q3);
+}
+
+} // namespace detail
+
+inline bool gemv_triad_batch_120d(
+    const ZvdPentaryDenseMatrix* ZVD_GEMV_RESTRICT experts_120,
+    const int8_t* ZVD_GEMV_RESTRICT x_batch,
+    std::size_t batch_size,
+    int32_t* ZVD_GEMV_RESTRICT y_batch,
+    int32_t* ZVD_GEMV_RESTRICT scratch_4x_batch_rows = nullptr,
+    bool top1_only = true,
+    uint8_t domain = 0u,
+    ZvdGemvBackend backend = ZvdGemvBackend::Auto,
+    ZvdTriadBatchStats* out_stats = nullptr) ZVD_GEMV_NOEXCEPT {
+    ZvdTriadBatchStats stats{};
+    stats.batch_size = batch_size;
+
+    if (batch_size == 0u) {
+        stats.ok = true;
+        if (out_stats) *out_stats = stats;
+        return true;
+    }
+    if (!experts_120 || !x_batch || !y_batch || batch_size > kTriadMaxBatchSize) {
+        if (out_stats) *out_stats = stats;
+        return false;
+    }
+
+    const std::size_t rows = experts_120[0].rows;
+    const std::size_t cols = experts_120[0].cols;
+    if (rows == 0u || cols == 0u) {
+        if (out_stats) *out_stats = stats;
+        return false;
+    }
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        if (!experts_120[s].packed_weights ||
+            experts_120[s].rows != rows ||
+            experts_120[s].cols != cols ||
+            experts_120[s].row_stride_packed == 0u) {
+            if (out_stats) *out_stats = stats;
+            return false;
+        }
+    }
+
+    alignas(kCacheLineBytes) int16_t sector_head[kSphereSectors120];
+    alignas(kCacheLineBytes) int16_t next_in_sector[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint16_t node_req_idx[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint8_t node_slot_idx[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint8_t req_active_count[kTriadMaxBatchSize];
+    alignas(kCacheLineBytes) uint8_t req_weights_q3[kTriadMaxBatchSize][4];
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        sector_head[s] = -1;
+    }
+
+    std::size_t node_count = 0u;
+    for (std::size_t b = 0u; b < batch_size; ++b) {
+        ZvdSphericalCoord coord{};
+        uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
+        uint8_t w_q3[4]{0u, 0u, 0u, 0u};
+        uint8_t cnt = 0u;
+
+        detail::route_triad_item_120d(
+            x_batch + b * cols, cols, domain, top1_only,
+            coord, exp_ids, cnt, w_q3);
+
+        // Kirchhoff Q3 flux conservation check: w0 + w1 + w2 + w3 == 8
+        const unsigned w_sum =
+            static_cast<unsigned>(w_q3[0]) +
+            static_cast<unsigned>(w_q3[1]) +
+            static_cast<unsigned>(w_q3[2]) +
+            static_cast<unsigned>(w_q3[3]);
+        if (cnt == 0u || cnt > 4u || w_sum != 8u) {
+            stats.asil_d_veto = true;
+            if (out_stats) *out_stats = stats;
+            return false;
+        }
+
+        req_active_count[b] = cnt;
+        for (std::size_t slot = 0u; slot < 4u; ++slot) {
+            req_weights_q3[b][slot] = w_q3[slot];
+        }
+
+        for (std::size_t slot = 0u; slot < static_cast<std::size_t>(cnt); ++slot) {
+            const std::size_t sec =
+                static_cast<std::size_t>(exp_ids[slot]) % kSphereSectors120;
+            const int16_t nid = static_cast<int16_t>(node_count);
+            node_req_idx[node_count] = static_cast<uint16_t>(b);
+            node_slot_idx[node_count] = static_cast<uint8_t>(slot);
+            next_in_sector[node_count] = sector_head[sec];
+            sector_head[sec] = nid;
+            ++node_count;
+        }
+    }
+
+    const bool all_top1 = (node_count == batch_size);
+    alignas(kCacheLineBytes) int32_t stack_scratch[kTriadStackSlotElems]{};
+    int32_t* quartet_buf = scratch_4x_batch_rows;
+    if (!all_top1 && !quartet_buf) {
+        if (batch_size * 4u * rows > kTriadStackSlotElems) {
+            if (out_stats) *out_stats = stats;
+            return false;
+        }
+        quartet_buf = stack_scratch;
+    }
+
+    std::size_t active_sec_cnt = 0u;
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        if (sector_head[s] >= 0) {
+            ++active_sec_cnt;
+        }
+    }
+
+    bool ok = true;
+    bool any_veto = false;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) reduction(&&:ok) reduction(||:any_veto)
+#endif
+    for (std::ptrdiff_t s_idx = 0; s_idx < static_cast<std::ptrdiff_t>(kSphereSectors120); ++s_idx) {
+        const std::size_t s = static_cast<std::size_t>(s_idx);
+        int16_t cur = sector_head[s];
+        if (cur < 0) {
+            continue;
+        }
+
+        const ZvdPentaryDenseMatrix& expert_mat = experts_120[s];
+        while (cur >= 0) {
+            const std::size_t nid = static_cast<std::size_t>(cur);
+            const std::size_t b = static_cast<std::size_t>(node_req_idx[nid]);
+            const std::size_t slot = static_cast<std::size_t>(node_slot_idx[nid]);
+            const int8_t* x_vec = x_batch + b * cols;
+
+            int32_t* dst_y = all_top1
+                ? (y_batch + b * rows)
+                : (quartet_buf + (b * 4u + slot) * rows);
+
+            bool local_veto = false;
+            if (!gemv_dense_matrix(expert_mat, x_vec, dst_y, &local_veto, backend)) {
+                ok = false;
+                if (local_veto) {
+                    any_veto = true;
+                }
+                break;
+            }
+            cur = next_in_sector[nid];
+        }
+    }
+
+    if (ok && !all_top1) {
+        for (std::size_t b = 0u; b < batch_size; ++b) {
+            int32_t* dst_y = y_batch + b * rows;
+            if (req_active_count[b] == 1u) {
+                const int32_t* src0 = quartet_buf + (b * 4u) * rows;
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    dst_y[r] = src0[r];
+                }
+                continue;
+            }
+
+            const int64_t w0 = static_cast<int64_t>(req_weights_q3[b][0]);
+            const int64_t w1 = static_cast<int64_t>(req_weights_q3[b][1]);
+            const int64_t w2 = static_cast<int64_t>(req_weights_q3[b][2]);
+            const int64_t w3 = static_cast<int64_t>(req_weights_q3[b][3]);
+
+            const int32_t* y0 = quartet_buf + (b * 4u + 0u) * rows;
+            const int32_t* y1 = quartet_buf + (b * 4u + 1u) * rows;
+            const int32_t* y2 = quartet_buf + (b * 4u + 2u) * rows;
+            const int32_t* y3 = quartet_buf + (b * 4u + 3u) * rows;
+
+            for (std::size_t r = 0u; r < rows; ++r) {
+                const int64_t acc =
+                    w0 * static_cast<int64_t>(y0[r]) +
+                    w1 * static_cast<int64_t>(y1[r]) +
+                    w2 * static_cast<int64_t>(y2[r]) +
+                    w3 * static_cast<int64_t>(y3[r]);
+                dst_y[r] = detail::round_shr3_i32(acc);
+            }
+        }
+    }
+
+    stats.active_sectors = active_sec_cnt;
+    stats.total_expert_evals = node_count;
+    stats.ok = ok;
+    stats.asil_d_veto = any_veto;
+    if (out_stats) {
+        *out_stats = stats;
+    }
+    return ok;
+}
+
+} // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 5B
+// ============================================================================
+// ============================================================================
 // SECTION 6: LUKASIEWICZ-GODEL-ZAVODIUK 5TH-DEGREE CONVOLUTION (LGZ-5)
 // ============================================================================
 namespace zvd::gemv34 {
