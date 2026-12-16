@@ -37,8 +37,9 @@
 #include <immintrin.h>
 #include <omp.h>
 #include <zstd.h>
-
 #include "13.12_zvd_master_integration_suite_v30.cpp"
+#include "13.12_zvd_pentary_gemv_v34.hpp"
+
 // SECTION 1: WARMUP, 52-CHAR FORMATTER & BASE-5 3-IN-1 PACKER
 namespace zvd::short_bench {
 
