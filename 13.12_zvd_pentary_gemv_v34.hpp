@@ -1526,7 +1526,7 @@ inline bool gemv_dense_matrix_avx512bw(
 } // namespace zvd::gemv34
 // ============================================================================
 // END OF SECTION 4B
-// ============================================================================
+//=================
 // ============================================================================
 // SECTION 4C: AVX-512BW FACTORIAL S5 SPARSE120 KERNELS (4-ROW BLOCKING)
 // ============================================================================
@@ -1541,6 +1541,18 @@ inline __m512i expand_superblock40_factorial_s5_reg(
     const uint8_t* ZVD_GEMV_RESTRICT nz_ptr,
     std::size_t& out_consumed) ZVD_GEMV_NOEXCEPT {
     out_consumed = 0u;
+    const uint64_t m40 = mask40 & 0x000000FFFFFFFFFFULL;
+
+#if defined(__AVX512VBMI2__)
+    const __mmask64 m64 = static_cast<__mmask64>(m40);
+    const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
+    if (m40 == 0ULL || !nz_ptr) {
+        return v_zero62;
+    }
+    out_consumed = static_cast<std::size_t>(std::popcount(m40));
+    const __m512i expanded = _mm512_maskz_expandloadu_epi8(m64, nz_ptr);
+    return _mm512_mask_mov_epi8(v_zero62, m64, expanded);
+#else
     uint64_t words[5]{
         kZeroFactorial24Word,
         kZeroFactorial24Word,
@@ -1548,7 +1560,6 @@ inline __m512i expand_superblock40_factorial_s5_reg(
         kZeroFactorial24Word,
         kZeroFactorial24Word};
 
-    const uint64_t m40 = mask40 & 0x000000FFFFFFFFFFULL;
     if (m40 == 0ULL || !nz_ptr) {
         return _mm512_set_epi64(
             static_cast<long long>(kZeroFactorial24Word),
@@ -1588,6 +1599,7 @@ inline __m512i expand_superblock40_factorial_s5_reg(
         static_cast<long long>(words[2]),
         static_cast<long long>(words[1]),
         static_cast<long long>(words[0]));
+#endif
 }
 
 } // namespace detail
