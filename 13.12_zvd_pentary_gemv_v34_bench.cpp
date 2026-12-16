@@ -322,6 +322,9 @@ bool bench_4080_1t_4t_p080() {
 }
 
 } // namespace
+#if defined(ZVD_HAS_DATACENTER_CORE)
+std::atomic<bool> g_zvd_global_shutdown{false};
+#endif
 
 int main() {
     p52("=== ZVD-120D PENTARY GEMV V34.0 CI ===");
