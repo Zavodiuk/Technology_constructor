@@ -1816,11 +1816,15 @@ inline constexpr std::size_t kLgzPentaryDeg = 5u;
 inline constexpr uint16_t kPentaryQuintetSpace = 3125u;      // 5^5
 inline constexpr uint16_t kPentaryQuintetMaxCode = 3124u;    // 5^5 - 1
 inline constexpr uint16_t kPentaryQuintetZeroCenter = 1562u; // (5^5 - 1) / 2
+inline constexpr uint32_t kRecip5Q16 = 13108u;               // ceil(65536 / 5)
 
 static_assert(kPentaryQuintetSpace == 5u * 5u * 5u * 5u * 5u,
               "Quintet code space must equal 5^5 = 3125");
 static_assert(kPentaryQuintetZeroCenter == (kPentaryQuintetSpace - 1u) / 2u,
               "Godel zero center for 5^5 must equal 1562");
+static_assert(static_cast<uint64_t>(kPentaryQuintetMaxCode) * static_cast<uint64_t>(kRecip5Q16) <
+                  (1ULL << 32),
+              "Quintet Q16 multiply must stay within uint32_t");
 static_assert(static_cast<uint32_t>(kPentaryQuintetMaxCode) * static_cast<uint32_t>(kRecip5Q10) <
                   (1ULL << 32),
               "Quintet Q10 Horner division must stay within uint32_t");
@@ -1858,19 +1862,19 @@ inline bool unpack_quintet_zerolut(uint16_t q, int8_t out_w[5]) ZVD_GEMV_NOEXCEP
         return true;
     }
 
-    const uint32_t recip = static_cast<uint32_t>(kRecip5Q10);
+    const uint32_t recip10 = static_cast<uint32_t>(kRecip5Q10);
 
     const uint32_t v0 = static_cast<uint32_t>(q);
-    const uint32_t q1 = (v0 * recip) >> 10u;
+    const uint32_t q1 = (v0 * kRecip5Q16) >> 16u;
     const uint32_t d4 = v0 - ((q1 << 2u) + q1);
 
-    const uint32_t q2 = (q1 * recip) >> 10u;
+    const uint32_t q2 = (q1 * recip10) >> 10u;
     const uint32_t d3 = q1 - ((q2 << 2u) + q2);
 
-    const uint32_t q3 = (q2 * recip) >> 10u;
+    const uint32_t q3 = (q2 * recip10) >> 10u;
     const uint32_t d2 = q2 - ((q3 << 2u) + q3);
 
-    const uint32_t q4 = (q3 * recip) >> 10u;
+    const uint32_t q4 = (q3 * recip10) >> 10u;
     const uint32_t d1 = q3 - ((q4 << 2u) + q4);
     const uint32_t d0 = q4;
 
@@ -1993,5 +1997,3 @@ inline bool lgz_convolve5_120d_to_pentary(
 // ============================================================================
 // END OF SECTION 6
 // ============================================================================
-
-
