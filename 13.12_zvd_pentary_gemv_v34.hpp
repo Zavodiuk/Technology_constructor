@@ -1615,7 +1615,7 @@ inline bool gemv_dense_matrix_avx512bw(
 // END OF SECTION 4B
 // ============================================================================
 // ============================================================================
-// SECTION 4C: AVX-512BW FACTORIAL S5 SPARSE120 KERNELS (4-ROW BLOCKING)
+// SECTION 4C.1: AVX-512BW FACTORIAL S5 SPARSE120 SINGLE-VEC KERNELS
 // ============================================================================
 namespace zvd::gemv34 {
 
@@ -1953,10 +1953,7 @@ inline bool gemv_sparse120_matrix_avx512bw(
         const uint64_t* m2 = m1 + mat.superblocks_per_row;
         const uint64_t* m3 = m2 + mat.superblocks_per_row;
 
-        int32_t y0 = 0;
-        int32_t y1 = 0;
-        int32_t y2 = 0;
-        int32_t y3 = 0;
+        int32_t y0 = 0, y1 = 0, y2 = 0, y3 = 0;
         if (!gemv_sparse120_4rows_avx512bw(
                 mat.packed_weights, mat.packed_weights, mat.packed_weights, mat.packed_weights,
                 m0, m1, m2, m3,
@@ -2005,7 +2002,221 @@ inline bool gemv_sparse120_matrix_avx512bw(
 
 } // namespace zvd::gemv34
 // ============================================================================
-// END OF SECTION 4C
+// END OF SECTION 4C.1
+// ============================================================================
+// ============================================================================
+// SECTION 4C.2: AVX-512BW SPARSE120 8-VEC ZERO-BIAS BATCH KERNEL
+// ============================================================================
+namespace zvd::gemv34 {
+
+#if ZVD_GEMV_HAS_AVX512BW
+
+inline bool gemm_sparse120_8vecs_avx512bw(
+    const ZvdPentarySparse120Matrix& mat,
+    const int8_t* const x_vecs[8],
+    int32_t* const y_vecs[8],
+    bool* out_asil_d_veto = nullptr,
+    std::size_t active_vecs = 8u) ZVD_GEMV_NOEXCEPT {
+    if (out_asil_d_veto) {
+        *out_asil_d_veto = false;
+    }
+    if (mat.rows == 0u || mat.cols == 0u || active_vecs == 0u) {
+        return true;
+    }
+    if (!mat.nonzero_masks40 || !mat.row_nz_offsets || !x_vecs || !y_vecs ||
+        mat.superblocks_per_row == 0u || active_vecs > 8u) {
+        return false;
+    }
+    for (std::size_t v = 0u; v < 8u; ++v) {
+        if (!x_vecs[v] || (v < active_vecs && !y_vecs[v])) {
+            return false;
+        }
+    }
+
+    const std::size_t full_sb = mat.cols / kSuperblockElems120;
+    const std::size_t quad_rows = mat.rows / 4u;
+    const std::size_t rem_rows = mat.rows - quad_rows * 4u;
+
+    const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
+    const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
+    const __m512i v_zero = _mm512_setzero_si512();
+    constexpr __mmask64 kMask40 = 0x000000FFFFFFFFFFULL;
+
+    bool ok = true;
+
+    for (std::size_t q_idx = 0u; q_idx < quad_rows; ++q_idx) {
+        const std::size_t r0 = q_idx * 4u;
+        const std::size_t nz_start[4]{
+            mat.row_nz_offsets[r0], mat.row_nz_offsets[r0 + 1u],
+            mat.row_nz_offsets[r0 + 2u], mat.row_nz_offsets[r0 + 3u]};
+        const std::size_t nz_end[4]{
+            mat.row_nz_offsets[r0 + 1u], mat.row_nz_offsets[r0 + 2u],
+            mat.row_nz_offsets[r0 + 3u], mat.row_nz_offsets[r0 + 4u]};
+
+        const bool need_nz =
+            (nz_end[0] > nz_start[0]) || (nz_end[1] > nz_start[1]) ||
+            (nz_end[2] > nz_start[2]) || (nz_end[3] > nz_start[3]);
+        if (need_nz && !mat.packed_weights) {
+            ok = false;
+            break;
+        }
+
+        const uint64_t* m_ptrs[4]{
+            mat.nonzero_masks40 + r0 * mat.superblocks_per_row,
+            mat.nonzero_masks40 + (r0 + 1u) * mat.superblocks_per_row,
+            mat.nonzero_masks40 + (r0 + 2u) * mat.superblocks_per_row,
+            mat.nonzero_masks40 + (r0 + 3u) * mat.superblocks_per_row};
+
+        __m512i acc_dx_32[4][8]{};
+        int64_t row_sum_x[4][8]{};
+        std::size_t nz_idx[4]{nz_start[0], nz_start[1], nz_start[2], nz_start[3]};
+        __m512i v_max_code = v_zero;
+        bool quad_ok = true;
+
+        for (std::size_t sb = 0u; sb < full_sb && quad_ok; ++sb) {
+            __m512i acc_dx_16[4][8]{};
+            int64_t sb_sum_x[8]{0LL, 0LL, 0LL, 0LL, 0LL, 0LL, 0LL, 0LL};
+            bool sb_sum_ready = false;
+
+            const uint64_t m_lane[4]{
+                m_ptrs[0][sb] & kMask40, m_ptrs[1][sb] & kMask40,
+                m_ptrs[2][sb] & kMask40, m_ptrs[3][sb] & kMask40};
+
+            if (!(m_lane[0] | m_lane[1] | m_lane[2] | m_lane[3])) {
+                continue;
+            }
+
+            const std::size_t sb_off = sb * kSuperblockElems120;
+            __m512i xv_p0[8], xv_p1[8], xv_p2[8];
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
+                const int8_t* x_sb = x_vecs[v] + sb_off;
+                xv_p0[v] = _mm512_maskz_loadu_epi8(kMask40, x_sb);
+                xv_p1[v] = _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40);
+                xv_p2[v] = _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40);
+            }
+
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                const uint64_t mask40 = m_lane[lane];
+                if (mask40 == 0ULL) continue;
+                if (!mat.packed_weights) {
+                    quad_ok = false;
+                    break;
+                }
+
+                std::size_t consumed = 0u;
+                const __m512i b8 = detail::expand_superblock40_factorial_s5_reg(
+                    mask40, mat.packed_weights + nz_idx[lane], consumed);
+                nz_idx[lane] += consumed;
+                v_max_code = _mm512_max_epu8(v_max_code, b8);
+
+                __m512i d0 = v_zero, d1 = v_zero, d2 = v_zero;
+                detail::unpack_64bytes_base5_u8_avx512(b8, v_recip, d0, d1, d2);
+
+                if (!sb_sum_ready) {
+                    for (std::size_t v = 0u; v < active_vecs; ++v) {
+                        sb_sum_x[v] = detail::sum_int8_vec_avx512_i64(
+                            x_vecs[v] + sb_off, kSuperblockElems120);
+                    }
+                    sb_sum_ready = true;
+                }
+
+                for (std::size_t v = 0u; v < active_vecs; ++v) {
+                    const __m512i p0 = _mm512_maddubs_epi16(d0, xv_p0[v]);
+                    const __m512i p1 = _mm512_maddubs_epi16(d1, xv_p1[v]);
+                    const __m512i p2 = _mm512_maddubs_epi16(d2, xv_p2[v]);
+                    const __m512i prod = _mm512_add_epi16(_mm512_add_epi16(p0, p1), p2);
+                    acc_dx_16[lane][v] = _mm512_add_epi16(acc_dx_16[lane][v], prod);
+                    row_sum_x[lane][v] += sb_sum_x[v];
+                }
+            }
+
+            if (!quad_ok) break;
+
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                for (std::size_t v = 0u; v < active_vecs; ++v) {
+                    detail::flush_acc16_to_32_avx512(acc_dx_16[lane][v], acc_dx_32[lane][v]);
+                }
+            }
+        }
+
+        if (!quad_ok || _mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
+            ok = false;
+            break;
+        }
+
+        int32_t net[4][8]{};
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
+                const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32[lane][v]));
+                net[lane][v] = static_cast<int32_t>(sum_dx - 2LL * row_sum_x[lane][v]);
+            }
+        }
+
+        if (full_sb < mat.superblocks_per_row) {
+            const std::size_t tail_col_offset = full_sb * kSuperblockElems120;
+            const std::size_t tail_cols =
+                (tail_col_offset < mat.cols) ? (mat.cols - tail_col_offset) : 0u;
+            for (std::size_t lane = 0u; lane < 4u && quad_ok; ++lane) {
+                for (std::size_t v = 0u; v < active_vecs; ++v) {
+                    int32_t tail_y = 0;
+                    if (!gemv_sparse120_row_scalar(
+                            mat.packed_weights ? (mat.packed_weights + nz_idx[lane]) : nullptr,
+                            m_ptrs[lane] + full_sb, mat.superblocks_per_row - full_sb,
+                            x_vecs[v] + tail_col_offset, tail_cols, tail_y)) {
+                        quad_ok = false;
+                        break;
+                    }
+                    y_vecs[v][r0 + lane] = net[lane][v] + tail_y;
+                }
+            }
+            if (!quad_ok) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
+                y_vecs[v][r0 + lane] = net[lane][v];
+            }
+        }
+    }
+
+    if (ok && rem_rows > 0u) {
+        const std::size_t tail_start = quad_rows * 4u;
+        for (std::size_t r = tail_start; r < mat.rows && ok; ++r) {
+            const std::size_t nz_s = mat.row_nz_offsets[r];
+            const std::size_t nz_e = mat.row_nz_offsets[r + 1u];
+            if (nz_e > nz_s && !mat.packed_weights) {
+                ok = false;
+                break;
+            }
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
+                int32_t row_y = 0;
+                if (!gemv_sparse120_row_avx512bw(
+                        mat.packed_weights,
+                        mat.nonzero_masks40 + r * mat.superblocks_per_row,
+                        mat.superblocks_per_row, nz_s, x_vecs[v], mat.cols, row_y)) {
+                    ok = false;
+                    break;
+                }
+                y_vecs[v][r] = row_y;
+            }
+        }
+    }
+
+    if (!ok && out_asil_d_veto) {
+        *out_asil_d_veto = true;
+    }
+    return ok;
+}
+
+#endif // ZVD_GEMV_HAS_AVX512BW
+
+} // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 4C.2
 // ============================================================================
 // ============================================================================
 // SECTION 5A: BACKEND DISPATCH, MOE-120 ROUTER & C-ABI
