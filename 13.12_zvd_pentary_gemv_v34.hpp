@@ -3175,34 +3175,6 @@ namespace zvd::gemv34 {
 
 namespace detail {
 
-inline void unpack_64bytes_base5_u8_avx512(
-    __m512i b8,
-    __m512i v_recip,
-    __m512i& out_d0,
-    __m512i& out_d1,
-    __m512i& out_d2) ZVD_GEMV_NOEXCEPT {
-    // b8 = d0 * 25 + d1 * 5 + d2, where d0, d1, d2 in [0..4] for codes 0..124.
-    const __m512i even_b = _mm512_and_si512(b8, _mm512_set1_epi16(0x00FF));
-    const __m512i odd_b = _mm512_srli_epi16(b8, 8);
-
-    const __m512i q_even = _mm512_srli_epi16(_mm512_mullo_epi16(even_b, v_recip), 10);
-    const __m512i q_odd = _mm512_srli_epi16(_mm512_mullo_epi16(odd_b, v_recip), 10);
-    const __m512i q01 = _mm512_or_si512(q_even, _mm512_slli_epi16(q_odd, 8));
-
-    const __m512i q01_even = _mm512_and_si512(q01, _mm512_set1_epi16(0x00FF));
-    const __m512i q01_odd = _mm512_srli_epi16(q01, 8);
-
-    const __m512i d0_even = _mm512_srli_epi16(_mm512_mullo_epi16(q01_even, v_recip), 10);
-    const __m512i d0_odd = _mm512_srli_epi16(_mm512_mullo_epi16(q01_odd, v_recip), 10);
-    out_d0 = _mm512_or_si512(d0_even, _mm512_slli_epi16(d0_odd, 8));
-
-    const __m512i d0_x5 = _mm512_add_epi8(_mm512_slli_epi16(out_d0, 2), out_d0);
-    out_d1 = _mm512_sub_epi8(q01, d0_x5);
-
-    const __m512i q01_x5 = _mm512_add_epi8(_mm512_slli_epi16(q01, 2), q01);
-    out_d2 = _mm512_sub_epi8(b8, q01_x5);
-}
-
 inline int64_t sum_int8_vec_i64(const int8_t* ZVD_GEMV_RESTRICT x, std::size_t cols) ZVD_GEMV_NOEXCEPT {
     if (!x || cols == 0u) {
         return 0LL;
