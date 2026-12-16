@@ -1185,6 +1185,350 @@ inline bool run_section3_memory_bus_synergy(int max_threads) {
 }
 
 } // namespace zvd::short_bench
+// ============================================================================
+// SECTION 3.3: PENTARY GEMV V34, MOE-120D, LGZ-5 & 8160x8160 BENCHMARK
+// ============================================================================
+namespace zvd::short_bench {
+
+namespace detail33 {
+
+inline uint64_t next_xorshift64(uint64_t& state) noexcept {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+}
+
+inline bool verify_codec_and_lgz5() noexcept {
+    using namespace zvd::gemv34;
+
+    if (pack_triplet_base5(0, 0, 0) != kZeroTripletByte) {
+        return false;
+    }
+    for (unsigned code = 0u; code < kPentaryCodeSpace; ++code) {
+        int8_t w[3]{0, 0, 0};
+        if (!unpack_triplet_zerolut(static_cast<uint8_t>(code), w)) {
+            return false;
+        }
+        if (pack_triplet_base5(w[0], w[1], w[2]) != static_cast<uint8_t>(code)) {
+            return false;
+        }
+    }
+    int8_t veto_triplet[3]{0, 0, 0};
+    if (unpack_triplet_zerolut(125u, veto_triplet)) {
+        return false;
+    }
+
+    if (pack_quintet_base5(0, 0, 0, 0, 0) != kPentaryQuintetZeroCenter) {
+        return false;
+    }
+    static constexpr int8_t kPentaryVals[5] = {-2, -1, 0, 1, 2};
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    for (unsigned i = 0u; i < 625u; ++i) {
+        const int8_t w0 = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+        const int8_t w1 = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+        const int8_t w2 = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+        const int8_t w3 = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+        const int8_t w4 = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+        const uint16_t q = pack_quintet_base5(w0, w1, w2, w3, w4);
+        int8_t u[5]{0, 0, 0, 0, 0};
+        if (!unpack_quintet_zerolut(q, u)) {
+            return false;
+        }
+        if (u[0] != w0 || u[1] != w1 || u[2] != w2 || u[3] != w3 || u[4] != w4) {
+            return false;
+        }
+    }
+    int8_t veto_quintet[5]{0, 0, 0, 0, 0};
+    if (unpack_quintet_zerolut(kPentaryQuintetSpace, veto_quintet)) {
+        return false;
+    }
+
+    if (lgz_quintic_resonance_i32(0, 4) != 0) {
+        return false;
+    }
+    const int32_t res_pos = lgz_quintic_resonance_i32(7, 4);
+    const int32_t res_neg = lgz_quintic_resonance_i32(-7, 4);
+    return (res_pos > 7) && (res_neg == -res_pos);
+}
+
+inline bool verify_256x1020_moe120_and_conv5() {
+    using namespace zvd::gemv34;
+
+    constexpr std::size_t kRows = 256u;
+    constexpr std::size_t kCols = 1020u; // 960 + 40 + 20
+    const std::size_t stride = calc_dense_row_stride_bytes(kCols);
+    const std::size_t sb_row = calc_superblocks_per_row(kCols);
+
+    static constexpr int8_t kPentaryVals[5] = {-2, -1, 0, 1, 2};
+    uint64_t rng = 0x517CC1B727220A95ULL;
+
+    std::vector<int8_t> weights(kRows * kCols, 0);
+    std::vector<int8_t> x(kCols, 0);
+    for (std::size_t i = 0u; i < weights.size(); ++i) {
+        weights[i] = kPentaryVals[static_cast<std::size_t>(next_xorshift64(rng) % 5u)];
+    }
+    for (std::size_t i = 0u; i < kCols; ++i) {
+        x[i] = static_cast<int8_t>(static_cast<int>(next_xorshift64(rng) % 15u) - 7);
+    }
+
+    std::vector<uint8_t> dense_buf(kRows * stride, kZeroTripletByte);
+    std::vector<uint64_t> masks40(kRows * sb_row, 0ULL);
+    std::vector<std::size_t> nz_offsets(kRows + 1u, 0u);
+    std::vector<uint8_t> nz_buf(kRows * kSuperblockPackedBytes40 * sb_row, 0u);
+    std::size_t total_nz = 0u;
+
+    for (std::size_t r = 0u; r < kRows; ++r) {
+        if (!pack_row_planar_dense(
+                weights.data() + r * kCols, kCols, dense_buf.data() + r * stride, stride)) {
+            return false;
+        }
+        std::size_t row_nz = 0u;
+        if (!pack_row_sparse120(
+                weights.data() + r * kCols, kCols,
+                masks40.data() + r * sb_row, sb_row,
+                nz_buf.data() + total_nz, nz_buf.size() - total_nz, &row_nz)) {
+            return false;
+        }
+        total_nz += row_nz;
+        nz_offsets[r + 1u] = total_nz;
+    }
+
+    ZvdPentaryDenseMatrix dmat{dense_buf.data(), kRows, kCols, stride};
+    ZvdPentarySparse120Matrix smat{
+        nz_buf.data(), masks40.data(), nz_offsets.data(), kRows, kCols, sb_row};
+
+    std::vector<int32_t> y_scalar(kRows, 0);
+    std::vector<int32_t> y_sparse(kRows, 0);
+    if (!gemv_dense_matrix_scalar(dmat, x.data(), y_scalar.data())) return false;
+    if (!gemv_sparse120_matrix(smat, x.data(), y_sparse.data())) return false;
+    if (std::memcmp(y_scalar.data(), y_sparse.data(), kRows * sizeof(int32_t)) != 0) {
+        return false;
+    }
+
+#if ZVD_GEMV_HAS_AVX2
+    std::vector<int32_t> y_avx2(kRows, 0);
+    if (!gemv_dense_matrix_avx2(dmat, x.data(), y_avx2.data())) return false;
+    if (std::memcmp(y_scalar.data(), y_avx2.data(), kRows * sizeof(int32_t)) != 0) {
+        return false;
+    }
+#endif
+
+#if ZVD_GEMV_HAS_AVX512BW
+    std::vector<int32_t> y_avx512(kRows, 0);
+    if (!gemv_dense_matrix_avx512bw(dmat, x.data(), y_avx512.data())) return false;
+    if (std::memcmp(y_scalar.data(), y_avx512.data(), kRows * sizeof(int32_t)) != 0) {
+        return false;
+    }
+#endif
+
+    std::vector<int8_t> x_next(kRows, 0);
+    if (!lgz_convolve5_120d_to_pentary(y_scalar.data(), kRows, x_next.data(), 8, 4)) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < kRows; ++i) {
+        if (x_next[i] < -2 || x_next[i] > 2) return false;
+    }
+
+    constexpr std::size_t kExpRows = 64u;
+    constexpr std::size_t kExpCols = 240u;
+    const std::size_t exp_stride = calc_dense_row_stride_bytes(kExpCols);
+    std::vector<uint8_t> exp_pool(kSphereSectors120 * kExpRows * exp_stride, kZeroTripletByte);
+    std::vector<ZvdPentaryDenseMatrix> experts(kSphereSectors120);
+    std::vector<int8_t> row_w(kExpCols, 1);
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        uint8_t* ep = exp_pool.data() + s * kExpRows * exp_stride;
+        for (std::size_t r = 0u; r < kExpRows; ++r) {
+            row_w[0] = static_cast<int8_t>(static_cast<int>((s + r) % 5u) - 2);
+            if (!pack_row_planar_dense(row_w.data(), kExpCols, ep + r * exp_stride, exp_stride)) {
+                return false;
+            }
+        }
+        experts[s] = ZvdPentaryDenseMatrix{ep, kExpRows, kExpCols, exp_stride};
+    }
+
+    std::vector<int8_t> x_moe(kExpCols, 0);
+    for (std::size_t i = 0u; i < kExpCols; ++i) {
+        x_moe[i] = static_cast<int8_t>(static_cast<int>(i % 5u) - 2);
+    }
+
+    std::vector<int32_t> y_top1(kExpRows, 0);
+    std::vector<int32_t> y_top4(kExpRows, 0);
+    ZvdPentaryMoeResult res1{};
+    ZvdPentaryMoeResult res4{};
+
+    if (!gemv_moe120_dense(experts.data(), x_moe.data(), kExpCols, y_top1.data(),
+                           nullptr, true, 1u, ZvdGemvBackend::Auto, &res1)) {
+        return false;
+    }
+    if (!gemv_moe120_dense(experts.data(), x_moe.data(), kExpCols, y_top4.data(),
+                           nullptr, false, 1u, ZvdGemvBackend::Auto, &res4)) {
+        return false;
+    }
+
+    return res1.ok && res4.ok &&
+           (res1.active_count == 1u) &&
+           ((res4.active_count == 1u) || (res4.active_count == 4u)) &&
+           (res4.coord.sector_id < kSphereSectors120);
+}
+
+} // namespace detail33
+
+inline bool run_section3_3_pentary_gemv_v34(int max_threads) {
+    using namespace zvd::gemv34;
+
+    print_sep_52('=');
+    print_line_52("3.3 PENTARY GEMV V34 & LGZ-5 (1T / 4T)");
+    print_sep_52('-');
+
+    if (!detail33::verify_codec_and_lgz5()) {
+        print_line_52("ERR: ZEROLUT / QUINTET5 / LGZ-5");
+        return false;
+    }
+    print_line_52("Codec 125/3125 & Veto & LGZ-5: OK");
+
+    if (!detail33::verify_256x1020_moe120_and_conv5()) {
+        print_line_52("ERR: 256x1020 / MOE120 / CONV5");
+        return false;
+    }
+    print_line_52("256x1020 ExactMatch=YES | MoE120 OK");
+
+    constexpr std::size_t kRows = 8160u;
+    constexpr std::size_t kCols = 8160u;
+    constexpr int kReps = 32;
+    const std::size_t stride = calc_dense_row_stride_bytes(kCols);
+    const std::size_t sb_row = calc_superblocks_per_row(kCols);
+
+    std::vector<int8_t> row_raw(kCols, 0);
+    std::vector<uint8_t> dense_packed(kRows * stride, kZeroTripletByte);
+    std::vector<uint64_t> masks40(kRows * sb_row, 0ULL);
+    std::vector<std::size_t> nz_offsets(kRows + 1u, 0u);
+    std::vector<uint8_t> nz_buf(kRows * kSuperblockPackedBytes40 * sb_row, 0u);
+    std::size_t total_nz = 0u;
+    double pack_sec = 0.0;
+
+    {
+        uint64_t rng = 0xA5A5A5A55A5A5A5AULL;
+        static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
+        const auto tp0 = std::chrono::steady_clock::now();
+        for (std::size_t r = 0u; r < kRows; ++r) {
+            for (std::size_t c = 0u; c < kCols; ++c) {
+                const unsigned u = static_cast<unsigned>(detail33::next_xorshift64(rng) % 100u);
+                row_raw[c] = (u < 80u) ? 0 : kNonZero[u & 3u];
+            }
+            if (!pack_row_planar_dense(
+                    row_raw.data(), kCols, dense_packed.data() + r * stride, stride)) {
+                print_line_52("ERR: pack_row_planar_dense");
+                return false;
+            }
+            std::size_t row_nz = 0u;
+            if (!pack_row_sparse120(
+                    row_raw.data(), kCols,
+                    masks40.data() + r * sb_row, sb_row,
+                    nz_buf.data() + total_nz, nz_buf.size() - total_nz, &row_nz)) {
+                print_line_52("ERR: pack_row_sparse120");
+                return false;
+            }
+            total_nz += row_nz;
+            nz_offsets[r + 1u] = total_nz;
+        }
+        const auto tp1 = std::chrono::steady_clock::now();
+        pack_sec = std::chrono::duration<double>(tp1 - tp0).count();
+    }
+
+    std::vector<int8_t> x(kCols, 1);
+    std::vector<int32_t> y(kRows, 0);
+    ZvdPentaryDenseMatrix dmat{dense_packed.data(), kRows, kCols, stride};
+    ZvdPentarySparse120Matrix smat{
+        nz_buf.data(), masks40.data(), nz_offsets.data(), kRows, kCols, sb_row};
+
+    warmup_cache_local(dense_packed.data(), dense_packed.size());
+    warmup_cache_local(reinterpret_cast<uint8_t*>(x.data()), x.size());
+
+    const int avail_threads = (max_threads > 0) ? max_threads : 1;
+    const int t4 = (avail_threads < 4) ? avail_threads : 4;
+
+    auto measure_dense = [&](int threads) -> double {
+#if defined(_OPENMP)
+        omp_set_num_threads(threads);
+#else
+        (void)threads;
+#endif
+        if (!gemv_dense_matrix(dmat, x.data(), y.data())) {
+            return -1.0;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < kReps; ++rep) {
+            if (!gemv_dense_matrix(dmat, x.data(), y.data())) {
+                return -1.0;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(kReps);
+    };
+
+    const double sec_1t = measure_dense(1);
+    const double sec_4t = measure_dense(t4);
+    if (sec_1t <= 0.0 || sec_4t <= 0.0) {
+        print_line_52("ERR: dense gemv bench failed");
+        return false;
+    }
+
+#if defined(_OPENMP)
+    omp_set_num_threads(t4);
+#endif
+    if (!gemv_sparse120_matrix(smat, x.data(), y.data())) {
+        print_line_52("ERR: sparse120 gemv failed");
+        return false;
+    }
+    const auto ts0 = std::chrono::steady_clock::now();
+    for (int rep = 0; rep < kReps; ++rep) {
+        if (!gemv_sparse120_matrix(smat, x.data(), y.data())) {
+            print_line_52("ERR: sparse120 rep failed");
+            return false;
+        }
+    }
+    const auto ts1 = std::chrono::steady_clock::now();
+    const double sec_sp = std::chrono::duration<double>(ts1 - ts0).count() / static_cast<double>(kReps);
+
+    constexpr double kMib = 1024.0 * 1024.0;
+    const double int8_bytes = static_cast<double>(kRows) * static_cast<double>(kCols);
+    const double dense_bytes = static_cast<double>(kRows) * static_cast<double>(stride);
+    const double sparse_bytes = static_cast<double>(total_nz + masks40.size() * 8u);
+    const double ops_g = (2.0 * int8_bytes) / 1e9;
+
+    const double pack_mib_s = (pack_sec > 0.0) ? ((int8_bytes / kMib) / pack_sec) : 0.0;
+    const double gops_1t = ops_g / sec_1t;
+    const double gops_4t = ops_g / sec_4t;
+    const double mib_1t = (dense_bytes / kMib) / sec_1t;
+    const double mib_4t = (dense_bytes / kMib) / sec_4t;
+    const double gops_sp = (sec_sp > 0.0) ? (ops_g / sec_sp) : 0.0;
+    const double ratio_int8 = int8_bytes / ((sparse_bytes > 0.0) ? sparse_bytes : 1.0);
+
+    char line[128];
+    std::snprintf(line, sizeof(line), "Pack(8160^2): %.0f MiB/s", pack_mib_s);
+    print_line_52(line);
+
+    std::snprintf(line, sizeof(line), "[%s] 1T/4T: %.1f / %.1f GOPS",
+                  active_gemv_backend_name(), gops_1t, gops_4t);
+    print_line_52(line);
+
+    std::snprintf(line, sizeof(line), "Dense 3.0x BW 1T/4T: %.0f / %.0f MiB/s",
+                  mib_1t, mib_4t);
+    print_line_52(line);
+
+    std::snprintf(line, sizeof(line), "Sparse p0=0.8: %.2fx INT8 | %.1f GOPS",
+                  ratio_int8, gops_sp);
+    print_line_52(line);
+
+    return (y[0] != 0) || (y[1] != 0);
+}
+
+} // namespace zvd::short_bench
+// ============================================================================
+// END OF SECTION 3.3
+// ============================================================================
 
 int main() {
     using namespace zvd::short_bench;
@@ -1200,8 +1544,9 @@ int main() {
 
     const bool s2_ok = run_section2_compression_and_stack(run_threads);
     const bool s3_ok = s2_ok && run_section3_memory_bus_synergy(run_threads);
-    const bool exact_all = s2_ok && s3_ok;
-
+    const bool s33_ok = s3_ok && run_section3_3_pentary_gemv_v34(run_threads);
+    const bool exact_all = s2_ok && s3_ok && s33_ok;
+    
     print_sep_52('=');
     char summary[96];
     std::snprintf(summary, sizeof(summary), "ExactMatchAll=%s | sink=%.0f",
