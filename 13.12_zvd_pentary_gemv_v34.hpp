@@ -1800,9 +1800,198 @@ inline int zvd_pentary_gemv_sparse120_c(
 
 } // extern "C"
 
-#endif // ZVD_PENTARY_GEMV_V34_INCLUDED
 // ============================================================================
 // END OF SECTION 5
+// ============================================================================
+// ============================================================================
+// SECTION 6: LUKASIEWICZ-GODEL-ZAVODIUK 5TH-DEGREE CONVOLUTION (LGZ-5)
+// ============================================================================
+namespace zvd::gemv34 {
+
+inline constexpr std::size_t kLgzBinaryDeg = 2u;
+inline constexpr std::size_t kLgzTernaryDeg = 3u;
+inline constexpr std::size_t kLgzQuaternaryDeg = 4u;
+inline constexpr std::size_t kLgzPentaryDeg = 5u;
+
+inline constexpr uint16_t kPentaryQuintetSpace = 3125u;      // 5^5
+inline constexpr uint16_t kPentaryQuintetMaxCode = 3124u;    // 5^5 - 1
+inline constexpr uint16_t kPentaryQuintetZeroCenter = 1562u; // (5^5 - 1) / 2
+
+static_assert(kPentaryQuintetSpace == 5u * 5u * 5u * 5u * 5u,
+              "Quintet code space must equal 5^5 = 3125");
+static_assert(kPentaryQuintetZeroCenter == (kPentaryQuintetSpace - 1u) / 2u,
+              "Godel zero center for 5^5 must equal 1562");
+static_assert(static_cast<uint32_t>(kPentaryQuintetMaxCode) * static_cast<uint32_t>(kRecip5Q10) <
+                  (1ULL << 32),
+              "Quintet Q10 Horner division must stay within uint32_t");
+
+constexpr uint16_t pack_quintet_base5(
+    int8_t w0,
+    int8_t w1,
+    int8_t w2,
+    int8_t w3,
+    int8_t w4) ZVD_GEMV_NOEXCEPT {
+    const unsigned d0 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w0)) + kPentaryBias);
+    const unsigned d1 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w1)) + kPentaryBias);
+    const unsigned d2 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w2)) + kPentaryBias);
+    const unsigned d3 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w3)) + kPentaryBias);
+    const unsigned d4 = static_cast<unsigned>(static_cast<int>(clamp_pentary(w4)) + kPentaryBias);
+
+    unsigned acc = d0;
+    acc = (acc << 2u) + acc + d1; // *5 + d1
+    acc = (acc << 2u) + acc + d2; // *5 + d2
+    acc = (acc << 2u) + acc + d3; // *5 + d3
+    acc = (acc << 2u) + acc + d4; // *5 + d4
+    return static_cast<uint16_t>(acc);
+}
+
+inline bool unpack_quintet_zerolut(uint16_t q, int8_t out_w[5]) ZVD_GEMV_NOEXCEPT {
+    if (!out_w || static_cast<std::size_t>(q) >= static_cast<std::size_t>(kPentaryQuintetSpace)) {
+        return false;
+    }
+    if (q == kPentaryQuintetZeroCenter) {
+        out_w[0] = 0;
+        out_w[1] = 0;
+        out_w[2] = 0;
+        out_w[3] = 0;
+        out_w[4] = 0;
+        return true;
+    }
+
+    const uint32_t recip = static_cast<uint32_t>(kRecip5Q10);
+
+    const uint32_t v0 = static_cast<uint32_t>(q);
+    const uint32_t q1 = (v0 * recip) >> 10u;
+    const uint32_t d4 = v0 - ((q1 << 2u) + q1);
+
+    const uint32_t q2 = (q1 * recip) >> 10u;
+    const uint32_t d3 = q1 - ((q2 << 2u) + q2);
+
+    const uint32_t q3 = (q2 * recip) >> 10u;
+    const uint32_t d2 = q2 - ((q3 << 2u) + q3);
+
+    const uint32_t q4 = (q3 * recip) >> 10u;
+    const uint32_t d1 = q3 - ((q4 << 2u) + q4);
+    const uint32_t d0 = q4;
+
+    out_w[0] = static_cast<int8_t>(static_cast<int>(d0) - kPentaryBias);
+    out_w[1] = static_cast<int8_t>(static_cast<int>(d1) - kPentaryBias);
+    out_w[2] = static_cast<int8_t>(static_cast<int>(d2) - kPentaryBias);
+    out_w[3] = static_cast<int8_t>(static_cast<int>(d3) - kPentaryBias);
+    out_w[4] = static_cast<int8_t>(static_cast<int>(d4) - kPentaryBias);
+    return true;
+}
+
+namespace detail {
+
+inline int32_t sat_i64_to_i32(int64_t val) ZVD_GEMV_NOEXCEPT {
+    constexpr int64_t kMin32 = -2147483648LL;
+    constexpr int64_t kMax32 = 2147483647LL;
+    if (val < kMin32) return static_cast<int32_t>(kMin32);
+    if (val > kMax32) return static_cast<int32_t>(kMax32);
+    return static_cast<int32_t>(val);
+}
+
+inline int64_t arith_shr_i64(int64_t val, int shift) ZVD_GEMV_NOEXCEPT {
+    if (shift <= 0) return val;
+    if (shift >= 62) {
+        return (val < 0) ? -1LL : 0LL;
+    }
+    if (val >= 0) {
+        return val >> shift;
+    }
+    const uint64_t mag = static_cast<uint64_t>(-(val + 1)) + 1ULL;
+    const uint64_t q = mag >> shift;
+    return -static_cast<int64_t>(q);
+}
+
+} // namespace detail
+
+inline int32_t lgz_quintic_resonance_i32(int32_t z, int32_t norm_shift = 4) ZVD_GEMV_NOEXCEPT {
+    if (z == 0) {
+        return 0;
+    }
+    const int s1 = (norm_shift < 1) ? 1 : ((norm_shift > 12) ? 12 : norm_shift);
+    const int s2 = s1 * 2;
+
+    if (z >= 16384) {
+        return 2147483647;
+    }
+    if (z <= -16384) {
+        return -2147483647 - 1;
+    }
+
+    const int64_t x = static_cast<int64_t>(z);
+    const int64_t x2 = x * x;           // <= 2.68e8 (fits in int64_t)
+    const int64_t x3 = x2 * x;          // <= 4.39e12 (fits in int64_t)
+    const int64_t x3_scaled = detail::arith_shr_i64(x3, s1);
+    const int64_t x5_scaled = detail::arith_shr_i64(x3, s2) * x2;
+    const int64_t sum = x + x3_scaled + x5_scaled;
+    return detail::sat_i64_to_i32(sum);
+}
+
+inline bool lgz_convolve5_120d_to_pentary(
+    const int32_t* ZVD_GEMV_RESTRICT y_in,
+    std::size_t len,
+    int8_t* ZVD_GEMV_RESTRICT x_next_out,
+    int32_t quant_threshold = 1,
+    int32_t norm_shift = 4) ZVD_GEMV_NOEXCEPT {
+    if (len == 0u) {
+        return true;
+    }
+    if (!y_in || !x_next_out) {
+        return false;
+    }
+
+    const int32_t thr = (quant_threshold < 1) ? 1 : quant_threshold;
+    const int64_t thr64 = static_cast<int64_t>(thr);
+
+    // 5-point symmetric kernel [1, 2, 2, 2, 1] / 8 across 120D superblock boundary
+    for (std::size_t i = 0u; i < len; ++i) {
+        const std::size_t sb_start = (i / kSuperblockElems120) * kSuperblockElems120;
+        const std::size_t sb_end_plus1 =
+            (sb_start + kSuperblockElems120 < len) ? (sb_start + kSuperblockElems120) : len;
+
+        auto sample_sb = [&](std::ptrdiff_t pos) ZVD_GEMV_NOEXCEPT -> int64_t {
+            const std::ptrdiff_t lo = static_cast<std::ptrdiff_t>(sb_start);
+            const std::ptrdiff_t hi = static_cast<std::ptrdiff_t>(sb_end_plus1) - 1;
+            const std::ptrdiff_t clamped = (pos < lo) ? lo : ((pos > hi) ? hi : pos);
+            return static_cast<int64_t>(y_in[static_cast<std::size_t>(clamped)]);
+        };
+
+        const std::ptrdiff_t idx = static_cast<std::ptrdiff_t>(i);
+        const int64_t conv5 =
+            sample_sb(idx - 2) +
+            2LL * sample_sb(idx - 1) +
+            2LL * sample_sb(idx) +
+            2LL * sample_sb(idx + 1) +
+            sample_sb(idx + 2);
+
+        const int32_t conv_norm = detail::sat_i64_to_i32(detail::arith_shr_i64(conv5 + 4LL, 3));
+        const int32_t phi5 = lgz_quintic_resonance_i32(conv_norm, norm_shift);
+        const int64_t val = static_cast<int64_t>(phi5);
+
+        int w = 0;
+        if (val >= 2LL * thr64) {
+            w = 2;
+        } else if (val >= thr64) {
+            w = 1;
+        } else if (val <= -2LL * thr64) {
+            w = -2;
+        } else if (val <= -thr64) {
+            w = -1;
+        }
+        x_next_out[i] = static_cast<int8_t>(w);
+    }
+
+    return true;
+}
+
+} // namespace zvd::gemv34
+
+#endif // ZVD_PENTARY_GEMV_V34_INCLUDED
+// ============================================================================
+// END OF SECTION 6
 // ============================================================================
 
 
