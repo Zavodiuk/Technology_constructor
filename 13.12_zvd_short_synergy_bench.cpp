@@ -134,107 +134,26 @@ inline void warmup_cache_local(uint8_t* buf, std::size_t bytes, int duration_ms 
     g_sink = g_sink + static_cast<double>(acc & 0xFFFFULL);
 }
 
-#if defined(__AVX2__)
-namespace detail {
-
-inline __m256i norm_0_4_avx2(__m256i raw) noexcept {
-    const __m256i mask7 = _mm256_set1_epi8(0x07);
-    const __m256i gt4_cutoff = _mm256_set1_epi8(4);
-    const __m256i five = _mm256_set1_epi8(5);
-    const __m256i v = _mm256_and_si256(raw, mask7);
-    const __m256i gt4 = _mm256_cmpgt_epi8(v, gt4_cutoff);
-    const __m256i sub5 = _mm256_and_si256(gt4, five);
-    return _mm256_sub_epi8(v, sub5);
-}
-
-inline void pack_96_to_32_avx2(const uint8_t* src96, uint8_t* dst32) noexcept {
-    // Load 96 bytes as three 32-byte vectors: [0..31], [32..63], [64..95]
-    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src96));
-    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src96 + 32));
-    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src96 + 64));
-
-    const __m256i n0 = norm_0_4_avx2(v0);
-    const __m256i n1 = norm_0_4_avx2(v1);
-    const __m256i n2 = norm_0_4_avx2(v2);
-
-    alignas(32) uint8_t b0_arr[32];
-    alignas(32) uint8_t b1_arr[32];
-    alignas(32) uint8_t b2_arr[32];
-    alignas(32) uint8_t tmp0[32];
-    alignas(32) uint8_t tmp1[32];
-    alignas(32) uint8_t tmp2[32];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp0), n0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp1), n1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp2), n2);
-
-    alignas(32) uint8_t all96[96];
-    std::memcpy(all96, tmp0, 32);
-    std::memcpy(all96 + 32, tmp1, 32);
-    std::memcpy(all96 + 64, tmp2, 32);
-
-    for (int k = 0; k < 32; ++k) {
-        b0_arr[k] = all96[static_cast<std::size_t>(k) * 3u];
-        b1_arr[k] = all96[static_cast<std::size_t>(k) * 3u + 1u];
-        b2_arr[k] = all96[static_cast<std::size_t>(k) * 3u + 2u];
-    }
-
-    const __m256i vb0_8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b0_arr));
-    const __m256i vb1_8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b1_arr));
-    const __m256i vb2_8 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b2_arr));
-
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i vb0_16 = _mm256_unpacklo_epi8(vb0_8, zero);
-    const __m256i vb1_16 = _mm256_unpacklo_epi8(vb1_8, zero);
-    const __m256i vb2_16 = _mm256_unpacklo_epi8(vb2_8, zero);
-
-    const __m256i c25 = _mm256_set1_epi16(25);
-    const __m256i c5 = _mm256_set1_epi16(5);
-
-    __m256i acc16 = _mm256_mullo_epi16(vb0_16, c25);
-    acc16 = _mm256_add_epi16(acc16, _mm256_mullo_epi16(vb1_16, c5));
-    acc16 = _mm256_add_epi16(acc16, vb2_16);
-
-    const __m256i vb0_16_hi = _mm256_unpackhi_epi8(vb0_8, zero);
-    const __m256i vb1_16_hi = _mm256_unpackhi_epi8(vb1_8, zero);
-    const __m256i vb2_16_hi = _mm256_unpackhi_epi8(vb2_8, zero);
-
-    __m256i acc16_hi = _mm256_mullo_epi16(vb0_16_hi, c25);
-    acc16_hi = _mm256_add_epi16(acc16_hi, _mm256_mullo_epi16(vb1_16_hi, c5));
-    acc16_hi = _mm256_add_epi16(acc16_hi, vb2_16_hi);
-
-    const __m256i ordered = _mm256_permute4x64_epi64(
-        _mm256_packus_epi16(acc16, acc16_hi), _MM_SHUFFLE(3, 1, 2, 0));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst32), ordered);
-}
-
-} // namespace detail
-#endif
-
 inline std::size_t pack_base5_3in1_fast(const uint8_t* src, std::size_t len, uint8_t* dst) {
-    if (!src || !dst || len < 3) return 0;
-    const std::size_t triples = len / 3;
-    std::size_t out = 0;
-    std::size_t idx = 0;
+    if (!src || !dst || len < 3u) return 0u;
+    const std::size_t triples = len / 3u;
+    std::size_t out = 0u;
+    std::size_t idx = 0u;
 
     auto b5 = [](uint8_t v) noexcept -> uint8_t {
         const uint8_t m = static_cast<uint8_t>(v & 0x07u);
         return static_cast<uint8_t>(m > 4u ? (m - 5u) : m);
     };
 
-#if defined(__AVX2__)
-    const std::size_t blocks96 = triples / 32u;
-    for (std::size_t b = 0u; b < blocks96; ++b) {
-        detail::pack_96_to_32_avx2(src + idx, dst + out);
-        idx += 96u;
-        out += 32u;
+    for (; out + 4u <= triples; out += 4u, idx += 12u) {
+        dst[out + 0u] = static_cast<uint8_t>(b5(src[idx + 0u]) * 25u + b5(src[idx + 1u]) * 5u + b5(src[idx + 2u]));
+        dst[out + 1u] = static_cast<uint8_t>(b5(src[idx + 3u]) * 25u + b5(src[idx + 4u]) * 5u + b5(src[idx + 5u]));
+        dst[out + 2u] = static_cast<uint8_t>(b5(src[idx + 6u]) * 25u + b5(src[idx + 7u]) * 5u + b5(src[idx + 8u]));
+        dst[out + 3u] = static_cast<uint8_t>(b5(src[idx + 9u]) * 25u + b5(src[idx + 10u]) * 5u + b5(src[idx + 11u]));
     }
-#endif
     while (out < triples) {
-        const uint8_t d0 = b5(src[idx]);
-        const uint8_t d1 = b5(src[idx + 1]);
-        const uint8_t d2 = b5(src[idx + 2]);
-        dst[out++] = static_cast<uint8_t>(d0 * 25U + d1 * 5U + d2);
-        idx += 3;
+        dst[out++] = static_cast<uint8_t>(b5(src[idx]) * 25u + b5(src[idx + 1u]) * 5u + b5(src[idx + 2u]));
+        idx += 3u;
     }
     return triples;
 }
