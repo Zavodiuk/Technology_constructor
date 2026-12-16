@@ -1501,12 +1501,40 @@ inline bool gemv_dense_matrix_avx512bw(
     }
     return ok;
 }
-#if defined(__AVX512VBMI2__)
-
 namespace detail {
 
-inline void step_reg_64_maddubs_nobias_avx512(
-    __m512i b8,
+inline std::size_t expand_superblock40_factorial_s5(
+    uint64_t mask40,
+    const uint8_t* ZVD_GEMV_RESTRICT nz_ptr,
+    uint8_t* ZVD_GEMV_RESTRICT dst64) ZVD_GEMV_NOEXCEPT {
+    for (std::size_t i = 0u; i < 64u; ++i) {
+        dst64[i] = kZeroTripletByte;
+    }
+
+    const uint64_t m40 = mask40 & 0x000000FFFFFFFFFFULL;
+    if (m40 == 0ULL) {
+        return 0u;
+    }
+
+    std::size_t consumed = 0u;
+    for (std::size_t p = 0u; p < 5u; ++p) {
+        uint8_t m8 = static_cast<uint8_t>((m40 >> (p * 8u)) & 0xFFu);
+        if (m8 == 0u) {
+            continue;
+        }
+        const std::size_t base_off = p * 8u;
+        while (m8 != 0u) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(m8));
+            dst64[base_off + static_cast<std::size_t>(bit)] = nz_ptr[consumed++];
+            m8 = static_cast<uint8_t>(m8 & static_cast<uint8_t>(m8 - 1u));
+        }
+    }
+
+    return consumed;
+}
+
+inline void step_sparse_sb64_maddubs_nobias_avx512(
+    const uint8_t* sb64_ptr,
     __m512i ux0,
     __m512i ux1,
     __m512i ux2,
@@ -1518,6 +1546,7 @@ inline void step_reg_64_maddubs_nobias_avx512(
     __m512i& acc_ux_16,
     __m512i& acc_wsum_64,
     std::size_t& non_skipped_bytes) ZVD_GEMV_NOEXCEPT {
+    const __m512i b8 = _mm512_load_si512(reinterpret_cast<const __m512i*>(sb64_ptr));
     v_max_code = _mm512_max_epu8(v_max_code, b8);
 
     __m512i w0 = _mm512_setzero_si512();
@@ -1539,7 +1568,7 @@ inline void step_reg_64_maddubs_nobias_avx512(
 
 } // namespace detail
 
-inline bool gemv_sparse120_row_avx512vbmi2(
+inline bool gemv_sparse120_row_avx512bw(
     const uint8_t* ZVD_GEMV_RESTRICT nz_bytes,
     const uint64_t* ZVD_GEMV_RESTRICT masks40,
     std::size_t sb_row,
@@ -1558,7 +1587,6 @@ inline bool gemv_sparse120_row_avx512vbmi2(
     const std::size_t full_sb = cols / kSuperblockElems120;
     const std::size_t full_sb_aligned8 = (full_sb / 8u) * 8u;
 
-    const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
     const __m512i v_zero8 = _mm512_setzero_si512();
     const __m512i v_six = _mm512_set1_epi8(6);
     const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
@@ -1573,22 +1601,24 @@ inline bool gemv_sparse120_row_avx512vbmi2(
     std::size_t non_skipped_bytes = 0u;
     std::size_t nz_idx = nz_start_idx;
 
+    alignas(64) uint8_t sb_buf[64];
+
     for (std::size_t grp = 0u; grp < full_sb_aligned8; grp += 8u) {
         __m512i acc_ux_16 = _mm512_setzero_si512();
 
         for (std::size_t j = 0u; j < 8u; ++j) {
             const std::size_t sb = grp + j;
-            const uint64_t mask40 = masks40[sb] & 0x000000FFFFFFFFFFULL;
+            const uint64_t mask40 = masks40[sb] & kMask40;
             if (mask40 == 0ULL) {
                 continue;
             }
+            if (!nz_bytes) {
+                return false;
+            }
 
-            const __mmask64 m64 = static_cast<__mmask64>(mask40);
-            const std::size_t pop = static_cast<std::size_t>(std::popcount(mask40));
-
-            const __m512i expanded = _mm512_maskz_expandloadu_epi8(m64, nz_bytes + nz_idx);
-            const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, m64, expanded);
-            nz_idx += pop;
+            const std::size_t consumed = detail::expand_superblock40_factorial_s5(
+                mask40, nz_bytes + nz_idx, sb_buf);
+            nz_idx += consumed;
 
             const int8_t* x_sb = x + sb * kSuperblockElems120;
             const __m512i ux0 = _mm512_xor_si512(
@@ -1598,8 +1628,8 @@ inline bool gemv_sparse120_row_avx512vbmi2(
             const __m512i ux2 = _mm512_xor_si512(
                 _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40), v_u128);
 
-            detail::step_reg_64_maddubs_nobias_avx512(
-                b8, ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
+            detail::step_sparse_sb64_maddubs_nobias_avx512(
+                sb_buf, ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
                 v_max_code, acc_ux_16, acc_wsum_64, non_skipped_bytes);
         }
 
@@ -1618,7 +1648,7 @@ inline bool gemv_sparse120_row_avx512vbmi2(
         const std::size_t tail_col_offset = full_sb_aligned8 * kSuperblockElems120;
         const std::size_t tail_cols = (tail_col_offset < cols) ? (cols - tail_col_offset) : 0u;
         if (!gemv_sparse120_row_scalar(
-                nz_bytes + nz_idx,
+                nz_bytes ? (nz_bytes + nz_idx) : nullptr,
                 masks40 + full_sb_aligned8,
                 sb_row - full_sb_aligned8,
                 x + tail_col_offset,
@@ -1632,7 +1662,136 @@ inline bool gemv_sparse120_row_avx512vbmi2(
     return true;
 }
 
-inline bool gemv_sparse120_matrix_avx512vbmi2(
+inline bool gemv_sparse120_4rows_avx512bw(
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes0,
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes1,
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes2,
+    const uint8_t* ZVD_GEMV_RESTRICT nz_bytes3,
+    const uint64_t* ZVD_GEMV_RESTRICT masks0,
+    const uint64_t* ZVD_GEMV_RESTRICT masks1,
+    const uint64_t* ZVD_GEMV_RESTRICT masks2,
+    const uint64_t* ZVD_GEMV_RESTRICT masks3,
+    std::size_t sb_row,
+    const std::size_t nz_start[4],
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols,
+    int32_t& out_y0,
+    int32_t& out_y1,
+    int32_t& out_y2,
+    int32_t& out_y3) ZVD_GEMV_NOEXCEPT {
+    out_y0 = 0;
+    out_y1 = 0;
+    out_y2 = 0;
+    out_y3 = 0;
+    if (cols == 0u || sb_row == 0u) {
+        return true;
+    }
+    if (!masks0 || !masks1 || !masks2 || !masks3 || !nz_start || !x) {
+        return false;
+    }
+
+    const std::size_t full_sb = cols / kSuperblockElems120;
+    const std::size_t full_sb_aligned8 = (full_sb / 8u) * 8u;
+
+    const __m512i v_zero8 = _mm512_setzero_si512();
+    const __m512i v_six = _mm512_set1_epi8(6);
+    const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
+    const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
+    const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
+    const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
+    constexpr __mmask64 kMask40 = 0x000000FFFFFFFFFFULL;
+
+    __m512i acc_ux_32[4]{
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
+        _mm512_setzero_si512(), _mm512_setzero_si512()};
+    __m512i acc_wsum_64[4]{
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
+        _mm512_setzero_si512(), _mm512_setzero_si512()};
+    std::size_t non_skipped[4]{0u, 0u, 0u, 0u};
+    std::size_t nz_idx[4]{nz_start[0], nz_start[1], nz_start[2], nz_start[3]};
+    __m512i v_max_code = _mm512_setzero_si512();
+
+    const uint8_t* nz_ptrs[4]{nz_bytes0, nz_bytes1, nz_bytes2, nz_bytes3};
+    const uint64_t* m_ptrs[4]{masks0, masks1, masks2, masks3};
+
+    alignas(64) uint8_t sb_buf[4][64];
+
+    for (std::size_t grp = 0u; grp < full_sb_aligned8; grp += 8u) {
+        __m512i acc_ux_16[4]{
+            _mm512_setzero_si512(), _mm512_setzero_si512(),
+            _mm512_setzero_si512(), _mm512_setzero_si512()};
+
+        for (std::size_t j = 0u; j < 8u; ++j) {
+            const std::size_t sb = grp + j;
+            const int8_t* x_sb = x + sb * kSuperblockElems120;
+            const __m512i ux0 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb), v_u128);
+            const __m512i ux1 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb + kSuperblockPackedBytes40), v_u128);
+            const __m512i ux2 = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi8(kMask40, x_sb + 2u * kSuperblockPackedBytes40), v_u128);
+
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                const uint64_t mask40 = m_ptrs[lane][sb] & kMask40;
+                if (mask40 == 0ULL) {
+                    continue;
+                }
+                if (!nz_ptrs[lane]) {
+                    return false;
+                }
+
+                const std::size_t consumed = detail::expand_superblock40_factorial_s5(
+                    mask40, nz_ptrs[lane] + nz_idx[lane], sb_buf[lane]);
+                nz_idx[lane] += consumed;
+
+                detail::step_sparse_sb64_maddubs_nobias_avx512(
+                    sb_buf[lane], ux0, ux1, ux2, v_zero8, v_six, v_recip, v_two,
+                    v_max_code, acc_ux_16[lane], acc_wsum_64[lane], non_skipped[lane]);
+            }
+        }
+
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            detail::flush_acc16_to_32_avx512(acc_ux_16[lane], acc_ux_32[lane]);
+        }
+    }
+
+    if (_mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
+        return false;
+    }
+
+    int32_t vec_y[4]{0, 0, 0, 0};
+    for (std::size_t lane = 0u; lane < 4u; ++lane) {
+        vec_y[lane] = detail::finalize_nobias_row_sum_avx512(
+            acc_ux_32[lane], acc_wsum_64[lane], non_skipped[lane]);
+    }
+
+    int32_t* outs[4]{&out_y0, &out_y1, &out_y2, &out_y3};
+    if (full_sb_aligned8 < sb_row) {
+        const std::size_t tail_col_offset = full_sb_aligned8 * kSuperblockElems120;
+        const std::size_t tail_cols = (tail_col_offset < cols) ? (cols - tail_col_offset) : 0u;
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            int32_t tail_y = 0;
+            if (!gemv_sparse120_row_scalar(
+                    nz_ptrs[lane] ? (nz_ptrs[lane] + nz_idx[lane]) : nullptr,
+                    m_ptrs[lane] + full_sb_aligned8,
+                    sb_row - full_sb_aligned8,
+                    x + tail_col_offset,
+                    tail_cols,
+                    tail_y)) {
+                return false;
+            }
+            *outs[lane] = vec_y[lane] + tail_y;
+        }
+        return true;
+    }
+
+    for (std::size_t lane = 0u; lane < 4u; ++lane) {
+        *outs[lane] = vec_y[lane];
+    }
+    return true;
+}
+
+inline bool gemv_sparse120_matrix_avx512bw(
     const ZvdPentarySparse120Matrix& mat,
     const int8_t* ZVD_GEMV_RESTRICT x,
     int32_t* ZVD_GEMV_RESTRICT y,
@@ -1647,31 +1806,75 @@ inline bool gemv_sparse120_matrix_avx512vbmi2(
         return false;
     }
 
+    const std::size_t quad_rows = mat.rows / 4u;
+    const std::size_t rem_rows = mat.rows - quad_rows * 4u;
     bool ok = true;
 
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) reduction(&&:ok)
 #endif
-    for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(mat.rows); ++r_idx) {
-        const std::size_t r = static_cast<std::size_t>(r_idx);
-        const std::size_t nz_start = mat.row_nz_offsets[r];
-        const std::size_t nz_end = mat.row_nz_offsets[r + 1u];
-        if (nz_end > nz_start && !mat.packed_weights) {
+    for (std::ptrdiff_t q_idx = 0; q_idx < static_cast<std::ptrdiff_t>(quad_rows); ++q_idx) {
+        const std::size_t r0 = static_cast<std::size_t>(q_idx) * 4u;
+        const std::size_t nz_s0 = mat.row_nz_offsets[r0];
+        const std::size_t nz_e0 = mat.row_nz_offsets[r0 + 1u];
+        const std::size_t nz_s1 = mat.row_nz_offsets[r0 + 1u];
+        const std::size_t nz_e1 = mat.row_nz_offsets[r0 + 2u];
+        const std::size_t nz_s2 = mat.row_nz_offsets[r0 + 2u];
+        const std::size_t nz_e2 = mat.row_nz_offsets[r0 + 3u];
+        const std::size_t nz_s3 = mat.row_nz_offsets[r0 + 3u];
+        const std::size_t nz_e3 = mat.row_nz_offsets[r0 + 4u];
+
+        const bool need_nz =
+            (nz_e0 > nz_s0) || (nz_e1 > nz_s1) || (nz_e2 > nz_s2) || (nz_e3 > nz_s3);
+        if (need_nz && !mat.packed_weights) {
             ok = false;
             continue;
         }
 
-        int32_t row_y = 0;
-        if (!gemv_sparse120_row_avx512vbmi2(
-                mat.packed_weights,
-                mat.nonzero_masks40 + r * mat.superblocks_per_row,
-                mat.superblocks_per_row,
-                nz_start,
-                x,
-                mat.cols,
-                row_y)) {
+        const std::size_t nz_start[4]{nz_s0, nz_s1, nz_s2, nz_s3};
+        const uint64_t* m0 = mat.nonzero_masks40 + r0 * mat.superblocks_per_row;
+        const uint64_t* m1 = m0 + mat.superblocks_per_row;
+        const uint64_t* m2 = m1 + mat.superblocks_per_row;
+        const uint64_t* m3 = m2 + mat.superblocks_per_row;
+
+        int32_t y0 = 0;
+        int32_t y1 = 0;
+        int32_t y2 = 0;
+        int32_t y3 = 0;
+        if (!gemv_sparse120_4rows_avx512bw(
+                mat.packed_weights, mat.packed_weights, mat.packed_weights, mat.packed_weights,
+                m0, m1, m2, m3,
+                mat.superblocks_per_row, nz_start, x, mat.cols, y0, y1, y2, y3)) {
             ok = false;
         } else {
+            y[r0] = y0;
+            y[r0 + 1u] = y1;
+            y[r0 + 2u] = y2;
+            y[r0 + 3u] = y3;
+        }
+    }
+
+    if (ok && rem_rows > 0u) {
+        const std::size_t tail_start = quad_rows * 4u;
+        for (std::size_t r = tail_start; r < mat.rows; ++r) {
+            const std::size_t nz_s = mat.row_nz_offsets[r];
+            const std::size_t nz_e = mat.row_nz_offsets[r + 1u];
+            if (nz_e > nz_s && !mat.packed_weights) {
+                ok = false;
+                break;
+            }
+            int32_t row_y = 0;
+            if (!gemv_sparse120_row_avx512bw(
+                    mat.packed_weights,
+                    mat.nonzero_masks40 + r * mat.superblocks_per_row,
+                    mat.superblocks_per_row,
+                    nz_s,
+                    x,
+                    mat.cols,
+                    row_y)) {
+                ok = false;
+                break;
+            }
             y[r] = row_y;
         }
     }
