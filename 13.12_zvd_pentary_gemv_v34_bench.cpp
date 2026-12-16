@@ -226,6 +226,187 @@ bool check_moe120_and_theatre() {
     return r1.ok && r4.ok && (r1.active_count == 1u) && (r4.coord.sector_id < 120u);
 }
 
+bool check_lgz345_kirchhoff_cascade() {
+    using namespace zvd::gemv34;
+
+    for (unsigned code = 0u; code < 81u; ++code) {
+        int8_t q3[4]{0, 0, 0, 0};
+        if (!unpack_quartet_base3_zerolut(static_cast<uint8_t>(code), q3)) {
+            return false;
+        }
+        if (pack_quartet_base3(q3[0], q3[1], q3[2], q3[3]) != static_cast<uint8_t>(code)) {
+            return false;
+        }
+    }
+    int8_t veto_q3[4]{0, 0, 0, 0};
+    if (unpack_quartet_base3_zerolut(81u, veto_q3)) {
+        return false;
+    }
+
+    for (unsigned code = 0u; code < 256u; ++code) {
+        const int8_t d0 = static_cast<int8_t>(code & 3u);
+        const int8_t d1 = static_cast<int8_t>((code >> 2) & 3u);
+        const int8_t d2 = static_cast<int8_t>((code >> 4) & 3u);
+        const int8_t d3 = static_cast<int8_t>((code >> 6) & 3u);
+        if (pack_quartet_base4(d0, d1, d2, d3) != static_cast<uint8_t>(code)) {
+            return false;
+        }
+    }
+
+    constexpr std::size_t kLen = 120u;
+    int8_t tri_in[kLen]{};
+    int8_t tri_out[kLen]{};
+    uint32_t q_energy[kLen]{};
+    int32_t y_in[kLen]{};
+    int8_t x_next_out[kLen]{};
+
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        const int mod3 = static_cast<int>(i % 3u) - 1;
+        tri_in[i] = static_cast<int8_t>(mod3);
+        const uint8_t q4_code = pack_quartet_base4(
+            static_cast<int8_t>(i & 3u),
+            static_cast<int8_t>((i + 1u) & 3u),
+            static_cast<int8_t>((i + 2u) & 3u),
+            static_cast<int8_t>((i + 3u) & 3u));
+        q_energy[i] = lgz_quartic_energy_u32(q4_code, static_cast<int32_t>(i) - 60);
+    }
+
+    if (!lgz_ternary_arbitrate_i8(tri_in, q_energy, kLen, tri_out)) {
+        return false;
+    }
+
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        y_in[i] = 100;
+    }
+    if (!kirchhoff_convolve5_120d_to_pentary(y_in, kLen, x_next_out)) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        if (x_next_out[i] != 0) {
+            return false;
+        }
+    }
+
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        const int32_t wave = static_cast<int32_t>(i % 7u) - 3;
+        y_in[i] = wave * 32 + static_cast<int32_t>(tri_out[i]) * 16;
+    }
+    if (!kirchhoff_convolve5_120d_to_pentary(y_in, kLen, x_next_out)) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < kLen; ++i) {
+        if (x_next_out[i] < -2 || x_next_out[i] > 2) {
+            return false;
+        }
+    }
+
+    p52("[T4] LGZ-3/4/5 & Kirchhoff DC-Zero: PASS");
+    return true;
+}
+bool run_bench_triad_120d() {
+    using namespace zvd::gemv34;
+    constexpr std::size_t kR = 256u;
+    constexpr std::size_t kC = 960u;
+    constexpr std::size_t kBatch = 256u;
+    const std::size_t stride = calc_dense_row_stride_bytes(kC);
+
+    std::vector<uint8_t> pool(kSphereSectors120 * kR * stride, kZeroTripletByte);
+    std::vector<ZvdPentaryDenseMatrix> experts(kSphereSectors120);
+    std::vector<int8_t> rw(kC, 0);
+    static constexpr int8_t kW[5] = {-2, -1, 0, 1, 2};
+    uint64_t st = 0x9E3779B97F4A7C15ULL;
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        uint8_t* ep = pool.data() + s * kR * stride;
+        for (std::size_t r = 0u; r < kR; ++r) {
+            for (std::size_t c = 0u; c < kC; ++c) {
+                rw[c] = kW[static_cast<std::size_t>(rng_next(st) % 5u)];
+            }
+            if (!pack_row_planar_dense(rw.data(), kC, ep + r * stride, stride)) {
+                return false;
+            }
+        }
+        experts[s] = ZvdPentaryDenseMatrix{ep, kR, kC, stride};
+    }
+
+    std::vector<int8_t> x_batch(kBatch * kC, 0);
+    for (std::size_t i = 0u; i < x_batch.size(); ++i) {
+        x_batch[i] = kW[static_cast<std::size_t>(rng_next(st) % 5u)];
+    }
+
+    std::vector<int32_t> y_ref(kBatch * kR, 0);
+    std::vector<int32_t> y_tiled(kBatch * kR, 0);
+
+#if defined(_OPENMP)
+    omp_set_num_threads(4);
+#endif
+    for (std::size_t b = 0u; b < kBatch; ++b) {
+        if (!gemv_moe120_dense(
+                experts.data(),
+                x_batch.data() + b * kC,
+                kC,
+                y_ref.data() + b * kR,
+                nullptr,
+                true,
+                static_cast<uint8_t>(b & 0x7Fu),
+                ZvdGemvBackend::Auto,
+                nullptr,
+                nullptr,
+                0u)) {
+            return false;
+        }
+    }
+
+    ZvdTriadBatchStats t_stats{};
+    if (!gemv_triad_batch_120d_tiled(
+            experts.data(),
+            x_batch.data(),
+            kBatch,
+            y_tiled.data(),
+            nullptr,
+            true,
+            0u,
+            ZvdGemvBackend::Auto,
+            &t_stats)) {
+        return false;
+    }
+
+    const bool exact = (std::memcmp(y_ref.data(), y_tiled.data(), y_ref.size() * sizeof(int32_t)) == 0);
+    if (!exact) {
+        return false;
+    }
+
+    constexpr int kWarm = 3;
+    constexpr int kReps = 20;
+    for (int i = 0; i < kWarm; ++i) {
+        if (!gemv_triad_batch_120d_tiled(
+                experts.data(), x_batch.data(), kBatch, y_tiled.data(),
+                nullptr, true, 0u, ZvdGemvBackend::Auto, nullptr)) {
+            return false;
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kReps; ++i) {
+        if (!gemv_triad_batch_120d_tiled(
+                experts.data(), x_batch.data(), kBatch, y_tiled.data(),
+                nullptr, true, 0u, ZvdGemvBackend::Auto, nullptr)) {
+            return false;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double sec_per_rep = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(kReps);
+    const double gops = (sec_per_rep > 0.0)
+        ? ((2.0 * static_cast<double>(kBatch) * static_cast<double>(kR) * static_cast<double>(kC)) /
+           (sec_per_rep * 1e9))
+        : 0.0;
+
+    char line[64];
+    std::snprintf(line, sizeof(line), "[T5] Triad120 4x4T (4T): %.1f GOPS | Exact=YES", gops);
+    p52(line);
+    return true;
+}
+
 bool run_bench_4080() {
     using namespace zvd::gemv34;
     constexpr std::size_t kR = 4080u;
@@ -332,6 +513,8 @@ int main() {
     const bool ok = check_zerolut_and_veto() &&
                     check_256x1020_exact() &&
                     check_moe120_and_theatre() &&
+                    check_lgz345_kirchhoff_cascade() &&
+                    run_bench_triad_120d() &&
                     run_bench_4080();
     if (!ok) {
         p52("CI_STATUS: CI_FAIL");
