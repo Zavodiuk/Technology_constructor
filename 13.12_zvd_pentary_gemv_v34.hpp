@@ -3096,12 +3096,10 @@ namespace detail {
 inline void unpack_64bytes_base5_u8_avx512(
     __m512i b8,
     __m512i v_recip,
-    __m512i v_two,
     __m512i& out_d0,
     __m512i& out_d1,
     __m512i& out_d2) ZVD_GEMV_NOEXCEPT {
-    // b8 = d0 * 25 + d1 * 5 + d2, where d0, d1, d2 in [0..4] (codes 0..124).
-    // q01 = floor(b8 / 5) via (b8 * 205) >> 10 for u8 in [0..124]; d2 = b8 - 5 * q01.
+    // b8 = d0 * 25 + d1 * 5 + d2, where d0, d1, d2 in [0..4] for codes 0..124.
     const __m512i even_b = _mm512_and_si512(b8, _mm512_set1_epi16(0x00FF));
     const __m512i odd_b = _mm512_srli_epi16(b8, 8);
 
@@ -3121,7 +3119,6 @@ inline void unpack_64bytes_base5_u8_avx512(
 
     const __m512i q01_x5 = _mm512_add_epi8(_mm512_slli_epi16(q01, 2), q01);
     out_d2 = _mm512_sub_epi8(b8, q01_x5);
-    (void)v_two;
 }
 
 inline int64_t sum_int8_vec_i64(const int8_t* ZVD_GEMV_RESTRICT x, std::size_t cols) ZVD_GEMV_NOEXCEPT {
@@ -3159,16 +3156,17 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
     const int8_t* const ZVD_GEMV_RESTRICT x_vecs[8],
     const int64_t sum_x[8],
     std::size_t cols,
+    std::size_t active_vecs,
     int32_t out_y[4][8]) ZVD_GEMV_NOEXCEPT {
     for (std::size_t r = 0u; r < 4u; ++r) {
         for (std::size_t v = 0u; v < 8u; ++v) {
             out_y[r][v] = 0;
         }
     }
-    if (cols == 0u) {
+    if (cols == 0u || active_vecs == 0u) {
         return true;
     }
-    if (!row0 || !row1 || !row2 || !row3 || !x_vecs || !sum_x) {
+    if (!row0 || !row1 || !row2 || !row3 || !x_vecs || !sum_x || active_vecs > 8u) {
         return false;
     }
     for (std::size_t v = 0u; v < 8u; ++v) {
@@ -3180,31 +3178,27 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
     const std::size_t macro_blocks = cols / kMacroBlockElems960;
     const std::size_t macro_cols = macro_blocks * kMacroBlockElems960;
     const std::size_t macro_packed_bytes = macro_blocks * kMacroBlockPackedBytes320;
-
     int32_t net[4][8]{};
 
     if (macro_blocks > 0u) {
         const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
         const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
-        const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
         const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
+        const __m512i v_zero = _mm512_setzero_si512();
 
         __m512i acc_dx_32[4][8]{};
-        __m512i v_max_code = _mm512_setzero_si512();
-
+        __m512i v_max_code = v_zero;
         const uint8_t* r_ptrs[4]{row0, row1, row2, row3};
 
         for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
             const std::size_t x_mb_off = mb * kMacroBlockElems960;
             const std::size_t w_mb_off = mb * kMacroBlockPackedBytes320;
-
             __m512i acc_dx_16[4][8]{};
 
             for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 64u) {
                 __m512i xv_p0[8];
                 __m512i xv_p1[8];
                 __m512i xv_p2[8];
-
                 for (std::size_t v = 0u; v < 8u; ++v) {
                     const int8_t* xb = x_vecs[v] + x_mb_off + k;
                     xv_p0[v] = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xb));
@@ -3222,20 +3216,20 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
                         continue;
                     }
 
-                    const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, nz_mask, b8_raw);
-                    v_max_code = _mm512_max_epu8(v_max_code, b8);
+                    v_max_code = _mm512_max_epu8(v_max_code, b8_raw);
+                    const __m512i b8 = _mm512_mask_mov_epi8(v_zero, nz_mask, b8_raw);
 
-                    __m512i d0 = _mm512_setzero_si512();
-                    __m512i d1 = _mm512_setzero_si512();
-                    __m512i d2 = _mm512_setzero_si512();
-                    detail::unpack_64bytes_base5_u8_avx512(b8, v_recip, v_two, d0, d1, d2);
+                    __m512i d0 = v_zero;
+                    __m512i d1 = v_zero;
+                    __m512i d2 = v_zero;
+                    detail::unpack_64bytes_base5_u8_avx512(b8, v_recip, d0, d1, d2);
 
                     for (std::size_t v = 0u; v < 8u; ++v) {
                         const __m512i p0 = _mm512_maddubs_epi16(d0, xv_p0[v]);
                         const __m512i p1 = _mm512_maddubs_epi16(d1, xv_p1[v]);
                         const __m512i p2 = _mm512_maddubs_epi16(d2, xv_p2[v]);
-                        const __m512i prod = _mm512_adds_epi16(_mm512_adds_epi16(p0, p1), p2);
-                        acc_dx_16[lane][v] = _mm512_adds_epi16(acc_dx_16[lane][v], prod);
+                        const __m512i prod = _mm512_add_epi16(_mm512_add_epi16(p0, p1), p2);
+                        acc_dx_16[lane][v] = _mm512_add_epi16(acc_dx_16[lane][v], prod);
                     }
                 }
             }
@@ -3252,10 +3246,9 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
         }
 
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            for (std::size_t v = 0u; v < 8u; ++v) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
                 const int64_t sum_dx = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_dx_32[lane][v]));
-                const int64_t bias_x = 2LL * sum_x[v];
-                net[lane][v] = static_cast<int32_t>(sum_dx - bias_x);
+                net[lane][v] = static_cast<int32_t>(sum_dx - 2LL * sum_x[v]);
             }
         }
     }
@@ -3264,7 +3257,7 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
     if (rem_cols > 0u) {
         const uint8_t* r_ptrs[4]{row0, row1, row2, row3};
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            for (std::size_t v = 0u; v < 8u; ++v) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
                 int32_t tail_y = 0;
                 if (!gemv_dense_row_scalar(
                         r_ptrs[lane] + macro_packed_bytes, x_vecs[v] + macro_cols, rem_cols, tail_y)) {
@@ -3277,7 +3270,7 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
     }
 
     for (std::size_t lane = 0u; lane < 4u; ++lane) {
-        for (std::size_t v = 0u; v < 8u; ++v) {
+        for (std::size_t v = 0u; v < active_vecs; ++v) {
             out_y[lane][v] = net[lane][v];
         }
     }
@@ -3288,14 +3281,15 @@ inline bool gemm_dense_8vecs_nobias_avx512bw(
     const ZvdPentaryDenseMatrix& mat,
     const int8_t* const x_vecs[8],
     int32_t* const y_vecs[8],
-    bool* out_asil_d_veto = nullptr) ZVD_GEMV_NOEXCEPT {
+    bool* out_asil_d_veto = nullptr,
+    std::size_t active_vecs = 8u) ZVD_GEMV_NOEXCEPT {
     if (out_asil_d_veto) {
         *out_asil_d_veto = false;
     }
-    if (mat.rows == 0u || mat.cols == 0u) {
+    if (mat.rows == 0u || mat.cols == 0u || active_vecs == 0u) {
         return true;
     }
-    if (!mat.packed_weights || !x_vecs || !y_vecs || mat.row_stride_packed == 0u) {
+    if (!mat.packed_weights || !x_vecs || !y_vecs || mat.row_stride_packed == 0u || active_vecs > 8u) {
         return false;
     }
     for (std::size_t v = 0u; v < 8u; ++v) {
@@ -3306,7 +3300,7 @@ inline bool gemm_dense_8vecs_nobias_avx512bw(
 
     const std::size_t macro_cols = (mat.cols / kMacroBlockElems960) * kMacroBlockElems960;
     int64_t sum_x[8]{0LL, 0LL, 0LL, 0LL, 0LL, 0LL, 0LL, 0LL};
-    for (std::size_t v = 0u; v < 8u; ++v) {
+    for (std::size_t v = 0u; v < active_vecs; ++v) {
         sum_x[v] = detail::sum_int8_vec_i64(x_vecs[v], macro_cols);
     }
 
@@ -3323,12 +3317,12 @@ inline bool gemm_dense_8vecs_nobias_avx512bw(
 
         int32_t tile_y[4][8]{};
         if (!gemm_dense_4rows_8vecs_nobias_avx512bw(
-                p0, p1, p2, p3, x_vecs, sum_x, mat.cols, tile_y)) {
+                p0, p1, p2, p3, x_vecs, sum_x, mat.cols, active_vecs, tile_y)) {
             ok = false;
             break;
         }
         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-            for (std::size_t v = 0u; v < 8u; ++v) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
                 y_vecs[v][r0 + lane] = tile_y[lane][v];
             }
         }
@@ -3338,7 +3332,7 @@ inline bool gemm_dense_8vecs_nobias_avx512bw(
         const std::size_t tail_start = quad_rows * 4u;
         for (std::size_t r = tail_start; r < mat.rows; ++r) {
             const uint8_t* row_ptr = mat.packed_weights + r * mat.row_stride_packed;
-            for (std::size_t v = 0u; v < 8u; ++v) {
+            for (std::size_t v = 0u; v < active_vecs; ++v) {
                 int32_t row_y = 0;
                 if (!gemv_dense_row_avx512bw(row_ptr, x_vecs[v], mat.cols, row_y)) {
                     ok = false;
@@ -3370,7 +3364,8 @@ inline bool gemv_triad_batch_120d_fan345(
     bool fan_345_resonant = true,
     uint8_t domain = 0u,
     ZvdGemvBackend backend = ZvdGemvBackend::Auto,
-    ZvdTriadBatchStats* out_stats = nullptr) ZVD_GEMV_NOEXCEPT {
+    ZvdTriadBatchStats* out_stats = nullptr,
+    const uint8_t* ZVD_GEMV_RESTRICT pre_routed_sectors = nullptr) ZVD_GEMV_NOEXCEPT {
     ZvdTriadBatchStats stats{};
     stats.batch_size = batch_size;
 
@@ -3422,13 +3417,20 @@ inline bool gemv_triad_batch_120d_fan345(
 
     std::size_t node_count = 0u;
     for (std::size_t b = 0u; b < batch_size; ++b) {
-        ZvdSphericalCoord coord{};
         uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
         uint8_t w_q3[4]{0u, 0u, 0u, 0u};
         uint8_t cnt = 0u;
-        detail::route_triad_item_120d(
-            x_batch + b * cols, cols, domain, top1_only,
-            coord, exp_ids, cnt, w_q3);
+
+        if (pre_routed_sectors != nullptr && top1_only) {
+            exp_ids[0] = static_cast<uint8_t>(pre_routed_sectors[b] % kSphereSectors120);
+            cnt = 1u;
+            w_q3[0] = 8u;
+        } else {
+            ZvdSphericalCoord coord{};
+            detail::route_triad_item_120d(
+                x_batch + b * cols, cols, domain, top1_only,
+                coord, exp_ids, cnt, w_q3);
+        }
 
         const unsigned w_sum =
             static_cast<unsigned>(w_q3[0]) +
@@ -3487,6 +3489,9 @@ inline bool gemv_triad_batch_120d_fan345(
         }
         active_sec_cnt += 1u;
         const ZvdPentaryDenseMatrix& expert_mat = experts_120[s];
+        alignas(kCacheLineBytes) int32_t dummy_y[kTriadMaxBatchSize < 256u ? 256u : 1u]{};
+        (void)dummy_y;
+
         int16_t cur = sector_head[s];
         while (cur >= 0) {
             const int8_t* x_q[8]{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -3506,8 +3511,14 @@ inline bool gemv_triad_batch_120d_fan345(
 
             bool local_veto = false;
 #if ZVD_GEMV_HAS_AVX512BW
-            if (q_cnt == 8u && resolve_gemv_backend(backend) == ZvdGemvBackend::Avx512Bw) {
-                if (!gemm_dense_8vecs_nobias_avx512bw(expert_mat, x_q, y_q, &local_veto)) {
+            if (resolve_gemv_backend(backend) == ZvdGemvBackend::Avx512Bw) {
+                alignas(kCacheLineBytes) int32_t pad_y[8][256]{};
+                for (std::size_t pad = q_cnt; pad < 8u; ++pad) {
+                    x_q[pad] = x_q[0];
+                    y_q[pad] = (rows <= 256u) ? pad_y[pad] : y_q[0];
+                }
+                if (!gemm_dense_8vecs_nobias_avx512bw(
+                        expert_mat, x_q, y_q, &local_veto, q_cnt)) {
 #if defined(_OPENMP)
 #pragma omp critical(zvd_fan345_err)
 #endif
