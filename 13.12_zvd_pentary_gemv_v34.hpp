@@ -1885,8 +1885,6 @@ inline bool gemv_sparse120_matrix_avx512bw(
     return ok;
 }
 
-#endif // defined(__AVX512VBMI2__)
-
 #endif // ZVD_GEMV_HAS_AVX512BW
 
 } // namespace zvd::gemv34
