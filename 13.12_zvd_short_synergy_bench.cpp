@@ -1528,7 +1528,189 @@ inline bool run_section3_3_pentary_gemv_v34(int max_threads) {
 // ============================================================================
 // END OF SECTION 3.3
 // ============================================================================
+// ============================================================================
+// SECTION 3.4: END-TO-END 4-MODULE TRIAD PIPELINE
+// ============================================================================
+namespace zvd::short_bench {
 
+inline bool run_section3_4_end_to_end_triad(int max_threads) {
+    using namespace zvd::gemv34;
+
+    constexpr std::size_t kBatch = 256u;
+    constexpr std::size_t kPktBytes = 1002u;
+    constexpr std::size_t kRows = 256u;
+    constexpr std::size_t kCols = 960u;
+
+    const int t4 = (max_threads > 0) ? ((max_threads < 4) ? max_threads : 4) : 1;
+#ifdef _OPENMP
+    omp_set_num_threads(t4);
+#else
+    (void)t4;
+#endif
+
+    const std::size_t stride = calc_dense_row_stride_bytes(kCols);
+    std::vector<uint8_t> pool(kSphereSectors120 * kRows * stride, kZeroTripletByte);
+    std::vector<ZvdPentaryDenseMatrix> experts(kSphereSectors120);
+    std::vector<int8_t> rw(kCols, 0);
+
+    static constexpr int8_t kW[5] = {-2, -1, 0, 1, 2};
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto next_u64 = [&rng]() noexcept -> uint64_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        uint8_t* ep = pool.data() + s * kRows * stride;
+        for (std::size_t r = 0u; r < kRows; ++r) {
+            for (std::size_t c = 0u; c < kCols; ++c) {
+                rw[c] = kW[static_cast<std::size_t>(next_u64() % 5u)];
+            }
+            if (!pack_row_planar_dense(rw.data(), kCols, ep + r * stride, stride)) {
+                return false;
+            }
+        }
+        experts[s] = ZvdPentaryDenseMatrix{ep, kRows, kCols, stride};
+    }
+
+    std::vector<uint8_t> pkt_stream(kBatch * kPktBytes, 0u);
+    for (std::size_t i = 0u; i < pkt_stream.size(); ++i) {
+        pkt_stream[i] = static_cast<uint8_t>(next_u64() & 0xFFu);
+    }
+
+    std::vector<ZVD_Monolith334> monos(kBatch);
+    std::vector<uint64_t> hashes(kBatch, 0ULL);
+    std::vector<ZvdSphericalCoord> coords(kBatch);
+    std::vector<int8_t> x_batch(kBatch * kCols, 0);
+    std::vector<int32_t> y_ref(kBatch * kRows, 0);
+    std::vector<int32_t> y_triad(kBatch * kRows, 0);
+
+    auto run_e2e_once = [&]() noexcept -> bool {
+        zvd_fabric_process_batch_mt(
+            pkt_stream.data(), nullptr, kPktBytes, kBatch, monos.data(), hashes.data());
+        zvd_spherical_route_batch_mt(
+            monos.data(), hashes.data(), kBatch, coords.data(), ZvdSphereDomain::AUTO);
+
+        for (std::size_t b = 0u; b < kBatch; ++b) {
+            const auto* mono_bytes = reinterpret_cast<const uint8_t*>(&monos[b]);
+            int8_t* xb = x_batch.data() + b * kCols;
+            for (std::size_t c = 0u; c < kCols; ++c) {
+                const uint8_t m_byte = (c < sizeof(ZVD_Monolith334))
+                    ? mono_bytes[c]
+                    : pkt_stream[b * kPktBytes + (c % kPktBytes)];
+                const int centered = static_cast<int>(m_byte & 0x0Fu) - 7;
+                xb[c] = static_cast<int8_t>(centered);
+            }
+            if (kCols > sizeof(ZVD_Monolith334)) {
+                xb[sizeof(ZVD_Monolith334)] = static_cast<int8_t>(coords[b].sector_id);
+            }
+        }
+
+        ZvdTriadBatchStats stats{};
+        return gemv_triad_batch_120d_fan345(
+            experts.data(),
+            x_batch.data(),
+            kBatch,
+            y_triad.data(),
+            nullptr,
+            true,
+            true,
+            0u,
+            ZvdGemvBackend::Auto,
+            &stats);
+    };
+
+    if (!run_e2e_once()) {
+        return false;
+    }
+
+    for (std::size_t b = 0u; b < kBatch; ++b) {
+        ZvdSphericalCoord c_ref{};
+        uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
+        uint8_t w_q3[4]{0u, 0u, 0u, 0u};
+        uint8_t cnt = 0u;
+        detail::route_triad_item_120d(
+            x_batch.data() + b * kCols, kCols, 0u, true, c_ref, exp_ids, cnt, w_q3);
+        const std::size_t sec_b =
+            (static_cast<std::size_t>(exp_ids[0]) % kSphereSectors120) % 12u;
+        if (!gemv_dense_matrix(
+                experts[sec_b],
+                x_batch.data() + b * kCols,
+                y_ref.data() + b * kRows)) {
+            return false;
+        }
+    }
+
+    if (std::memcmp(y_ref.data(), y_triad.data(), y_ref.size() * sizeof(int32_t)) != 0) {
+        return false;
+    }
+
+    constexpr int kWarm = 3;
+    constexpr int kReps = 20;
+    for (int i = 0; i < kWarm; ++i) {
+        if (!run_e2e_once()) {
+            return false;
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kReps; ++i) {
+        if (!run_e2e_once()) {
+            return false;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    g_sink = g_sink + static_cast<double>(y_triad[0] & 0xFF);
+
+    const double sec_per_rep =
+        std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(kReps);
+    const double e2e_gops = (sec_per_rep > 0.0)
+        ? ((2.0 * static_cast<double>(kBatch) * static_cast<double>(kRows) * static_cast<double>(kCols)) /
+           (sec_per_rep * 1e9))
+        : 0.0;
+
+    char line[96];
+    std::snprintf(line, sizeof(line), "[E2E TRIAD] 4-Mod Pipeline (4T): %.1f GOPS | OK", e2e_gops);
+    print_line_52(line);
+    return true;
+}
+
+} // namespace zvd::short_bench
+
+int main() {
+    using namespace zvd::short_bench;
+
+#ifdef _OPENMP
+    const int hw_max = omp_get_max_threads();
+#else
+    const int hw_max = 1;
+#endif
+    const int run_threads = (hw_max > 0) ? hw_max : 1;
+
+    warmup_silicon_global(600);
+
+    const bool s2_ok = run_section2_compression_and_stack(run_threads);
+    const bool s3_ok = run_section3_memory_bus_synergy(run_threads);
+    const bool s33_ok = run_section3_3_pentary_gemv_v34(run_threads);
+    const bool s34_ok = run_section3_4_end_to_end_triad(run_threads);
+    const bool exact_all = s2_ok && s3_ok && s33_ok && s34_ok;
+
+    print_sep_52('=');
+    char summary[96];
+    std::snprintf(summary, sizeof(summary), "ExactMatchAll=%s | sink=%.0f",
+                  exact_all ? "YES" : "NO",
+                  static_cast<double>(g_sink));
+    print_line_52(summary);
+
+    if (exact_all) {
+        std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
+        return 0;
+    }
+    return 1;
+}
 int main() {
     using namespace zvd::short_bench;
 
