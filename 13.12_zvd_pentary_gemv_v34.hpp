@@ -1,3 +1,4 @@
+// ===
 // ============================================================================
 // SECTION 0: HEADER, GUARDS, SIMD/OPENMP DETECTORS, CONSTANTS & STRUCTS
 // ============================================================================
@@ -42,7 +43,7 @@
 #include <new>
 #include <string_view>
 
-#if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX512BW__)
+#if defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__))
 #include <immintrin.h>
 #endif
 
@@ -50,7 +51,7 @@
 #include <omp.h>
 #endif
 
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 #define ZVD_GEMV_HAS_AVX512BW 1
 #else
 #define ZVD_GEMV_HAS_AVX512BW 0
@@ -172,8 +173,6 @@ struct alignas(kCacheLineBytes) ZvdPentarySparse120Matrix {
 };
 
 } // namespace zvd::gemv34
-
-#endif // ZVD_PENTARY_GEMV_V34_INCLUDED
 // ============================================================================
 // END OF SECTION 0
 // ============================================================================
@@ -975,7 +974,7 @@ inline bool gemv_dense_matrix_avx512bw(
 } // namespace zvd::gemv34
 // ============================================================================
 // END OF SECTION 4
-// ============================================================================
+// ==========================================================================
 // ============================================================================
 // SECTION 5: BACKEND DISPATCH, 120-EXPERT GEODESIC MOE & EXTERN "C" API
 // ============================================================================
@@ -1015,7 +1014,7 @@ inline ZvdGemvBackend resolve_gemv_backend(ZvdGemvBackend requested = ZvdGemvBac
     }
     if (requested == ZvdGemvBackend::Avx512Bw) {
 #if ZVD_GEMV_HAS_AVX512BW
-        return ZVD_GEMV_Backend::Avx512Bw;
+        return ZvdGemvBackend::Avx512Bw;
 #elif ZVD_GEMV_HAS_AVX2
         return ZvdGemvBackend::Avx2;
 #else
@@ -1197,12 +1196,12 @@ inline void route_120d_dispatch(
     if (x && x_len >= kDim120) {
         out_coord = ::zvd_spherical_route_120d_fast(
             x, 0ULL, 0u, 0, static_cast<::ZvdSphereDomain>(domain));
-        int nb[3]{0, 0, 0};
-        ::ZvdSphericalDetail::zvd_c120_neighbors(static_cast<int>(out_coord.sector_id), nb);
+        uint8_t nb[3]{0u, 0u, 0u};
+        ::ZvdSphericalDetail::zvd_c120_neighbors(out_coord.sector_id, nb);
         out_experts[0] = out_coord.sector_id;
-        out_experts[1] = static_cast<uint8_t>(nb[0]);
-        out_experts[2] = static_cast<uint8_t>(nb[1]);
-        out_experts[3] = static_cast<uint8_t>(nb[2]);
+        out_experts[1] = nb[0];
+        out_experts[2] = nb[1];
+        out_experts[3] = nb[2];
         fill_moe_weights_q3(out_coord.resonance_lock, top1_only, out_count, out_weights_q3);
         return;
     }
@@ -1423,4 +1422,5 @@ inline int zvd_pentary_gemv_sparse120_c(
 // ============================================================================
 // END OF SECTION 5
 // ============================================================================
+
 
