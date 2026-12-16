@@ -1544,8 +1544,8 @@ int main() {
     warmup_silicon_global(600);
 
     const bool s2_ok = run_section2_compression_and_stack(run_threads);
-    const bool s3_ok = s2_ok && run_section3_memory_bus_synergy(run_threads);
-    const bool s33_ok = s3_ok && run_section3_3_pentary_gemv_v34(run_threads);
+    const bool s3_ok = run_section3_memory_bus_synergy(run_threads);
+    const bool s33_ok = run_section3_3_pentary_gemv_v34(run_threads);
     const bool exact_all = s2_ok && s3_ok && s33_ok;
     
     print_sep_52('=');
