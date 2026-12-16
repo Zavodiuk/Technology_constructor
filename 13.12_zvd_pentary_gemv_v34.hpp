@@ -2636,6 +2636,501 @@ inline bool gemv_triad_batch_120d(
 // END OF SECTION 5B
 // ============================================================================
 // ============================================================================
+// SECTION 5C: TRIAD 4x4 ZMM REGISTER-TILED MULTI-VECTOR KERNEL (300-500+ GOPS)
+// ============================================================================
+namespace zvd::gemv34 {
+
+inline constexpr std::size_t kTriadMaxBatchSize = 1024u;
+inline constexpr std::size_t kTriadMaxNodes = kTriadMaxBatchSize * 4u;
+inline constexpr std::size_t kTriadStackSlotElems = 65536u;
+
+#if !defined(kCacheLineBytes)
+inline constexpr std::size_t kCacheLineBytes = 64u;
+#endif
+
+struct ZvdTriadBatchStats {
+    bool ok{false};
+    bool asil_d_veto{false};
+    std::size_t batch_size{0u};
+    std::size_t active_sectors{0u};
+    std::size_t total_expert_evals{0u};
+};
+
+#if ZVD_GEMV_HAS_AVX512BW
+
+inline bool gemm_dense_4rows_4vecs_avx512bw(
+    const uint8_t* ZVD_GEMV_RESTRICT row0,
+    const uint8_t* ZVD_GEMV_RESTRICT row1,
+    const uint8_t* ZVD_GEMV_RESTRICT row2,
+    const uint8_t* ZVD_GEMV_RESTRICT row3,
+    const int8_t* ZVD_GEMV_RESTRICT x0,
+    const int8_t* ZVD_GEMV_RESTRICT x1,
+    const int8_t* ZVD_GEMV_RESTRICT x2,
+    const int8_t* ZVD_GEMV_RESTRICT x3,
+    std::size_t cols,
+    int32_t out_y[4][4]) ZVD_GEMV_NOEXCEPT {
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        for (std::size_t v = 0u; v < 4u; ++v) {
+            out_y[r][v] = 0;
+        }
+    }
+    if (cols == 0u) {
+        return true;
+    }
+    if (!row0 || !row1 || !row2 || !row3 || !x0 || !x1 || !x2 || !x3) {
+        return false;
+    }
+
+    const std::size_t macro_blocks = cols / kMacroBlockElems960;
+    const std::size_t macro_cols = macro_blocks * kMacroBlockElems960;
+    const std::size_t macro_packed_bytes = macro_blocks * kMacroBlockPackedBytes320;
+
+    int32_t net[4][4]{};
+
+    if (macro_blocks > 0u) {
+        const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kZeroTripletByte));
+        const __m512i v_zero8 = _mm512_setzero_si512();
+        const __m512i v_six = _mm512_set1_epi8(6);
+        const __m512i v_u128 = _mm512_set1_epi8(static_cast<char>(0x80u));
+        const __m512i v_recip = _mm512_set1_epi16(static_cast<int16_t>(kRecip5Q10));
+        const __m512i v_two = _mm512_set1_epi8(static_cast<char>(kPentaryBias));
+        const __m512i v_max_valid = _mm512_set1_epi8(static_cast<char>(kPentaryMaxCode));
+
+        __m512i acc_ux_32[4][4]{};
+        __m512i acc_wsum_64[4]{
+            _mm512_setzero_si512(), _mm512_setzero_si512(),
+            _mm512_setzero_si512(), _mm512_setzero_si512()};
+        std::size_t non_skipped[4]{0u, 0u, 0u, 0u};
+        __m512i v_max_code = _mm512_setzero_si512();
+
+        const uint8_t* r_ptrs[4]{row0, row1, row2, row3};
+        const int8_t* x_ptrs[4]{x0, x1, x2, x3};
+
+        for (std::size_t mb = 0u; mb < macro_blocks; ++mb) {
+            const std::size_t x_mb_off = mb * kMacroBlockElems960;
+            const std::size_t w_mb_off = mb * kMacroBlockPackedBytes320;
+
+            __m512i acc_ux_16[4][4]{};
+
+            for (std::size_t k = 0u; k < kMacroBlockPackedBytes320; k += 64u) {
+                __m512i ux_p0[4];
+                __m512i ux_p1[4];
+                __m512i ux_p2[4];
+
+                for (std::size_t v = 0u; v < 4u; ++v) {
+                    const int8_t* xb = x_ptrs[v] + x_mb_off + k;
+                    ux_p0[v] = _mm512_xor_si512(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xb)), v_u128);
+                    ux_p1[v] = _mm512_xor_si512(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xb + kMacroBlockPackedBytes320)),
+                        v_u128);
+                    ux_p2[v] = _mm512_xor_si512(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xb + 2u * kMacroBlockPackedBytes320)),
+                        v_u128);
+                }
+
+                for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                    const __m512i b8_raw = _mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(r_ptrs[lane] + w_mb_off + k));
+                    const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(b8_raw, v_zero62);
+                    if (nz_mask == 0ULL) {
+                        continue;
+                    }
+
+                    const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, nz_mask, b8_raw);
+                    v_max_code = _mm512_max_epu8(v_max_code, b8);
+
+                    __m512i w0 = _mm512_setzero_si512();
+                    __m512i w1 = _mm512_setzero_si512();
+                    __m512i w2 = _mm512_setzero_si512();
+                    detail::unpack_64bytes_base5_avx512(b8, v_recip, v_two, w0, w1, w2);
+
+                    const __m512i w_sum = _mm512_add_epi8(_mm512_add_epi8(w0, w1), w2);
+                    const __m512i w_shifted = _mm512_add_epi8(w_sum, v_six);
+                    acc_wsum_64[lane] = _mm512_add_epi64(
+                        acc_wsum_64[lane], _mm512_sad_epu8(w_shifted, v_zero8));
+                    non_skipped[lane] += 64u;
+
+                    for (std::size_t v = 0u; v < 4u; ++v) {
+                        const __m512i p0 = _mm512_maddubs_epi16(ux_p0[v], w0);
+                        const __m512i p1 = _mm512_maddubs_epi16(ux_p1[v], w1);
+                        const __m512i p2 = _mm512_maddubs_epi16(ux_p2[v], w2);
+                        const __m512i prod = _mm512_adds_epi16(_mm512_adds_epi16(p0, p1), p2);
+                        acc_ux_16[lane][v] = _mm512_adds_epi16(acc_ux_16[lane][v], prod);
+                    }
+                }
+            }
+
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                for (std::size_t v = 0u; v < 4u; ++v) {
+                    detail::flush_acc16_to_32_avx512(acc_ux_16[lane][v], acc_ux_32[lane][v]);
+                }
+            }
+        }
+
+        if (_mm512_cmpgt_epu8_mask(v_max_code, v_max_valid) != 0ULL) {
+            return false;
+        }
+
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            const int64_t sad_total = static_cast<int64_t>(_mm512_reduce_add_epi64(acc_wsum_64[lane]));
+            const int64_t sum_w = sad_total - 6LL * static_cast<int64_t>(non_skipped[lane]);
+            const int64_t bias_total = sum_w << 7;
+            for (std::size_t v = 0u; v < 4u; ++v) {
+                const int64_t sum_ux = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_ux_32[lane][v]));
+                net[lane][v] = static_cast<int32_t>(sum_ux - bias_total);
+            }
+        }
+    }
+
+    const std::size_t rem_cols = cols - macro_cols;
+    if (rem_cols > 0u) {
+        const uint8_t* r_ptrs[4]{row0, row1, row2, row3};
+        const int8_t* x_ptrs[4]{x0, x1, x2, x3};
+        for (std::size_t lane = 0u; lane < 4u; ++lane) {
+            for (std::size_t v = 0u; v < 4u; ++v) {
+                int32_t tail_y = 0;
+                if (!gemv_dense_row_scalar(
+                        r_ptrs[lane] + macro_packed_bytes, x_ptrs[v] + macro_cols, rem_cols, tail_y)) {
+                    return false;
+                }
+                out_y[lane][v] = net[lane][v] + tail_y;
+            }
+        }
+        return true;
+    }
+
+    for (std::size_t lane = 0u; lane < 4u; ++lane) {
+        for (std::size_t v = 0u; v < 4u; ++v) {
+            out_y[lane][v] = net[lane][v];
+        }
+    }
+    return true;
+}
+
+inline bool gemm_dense_4vecs_avx512bw(
+    const ZvdPentaryDenseMatrix& mat,
+    const int8_t* const x_vecs[4],
+    int32_t* const y_vecs[4],
+    bool* out_asil_d_veto = nullptr) ZVD_GEMV_NOEXCEPT {
+    if (out_asil_d_veto) {
+        *out_asil_d_veto = false;
+    }
+    if (mat.rows == 0u || mat.cols == 0u) {
+        return true;
+    }
+    if (!mat.packed_weights || !x_vecs || !y_vecs || mat.row_stride_packed == 0u ||
+        !x_vecs[0] || !x_vecs[1] || !x_vecs[2] || !x_vecs[3] ||
+        !y_vecs[0] || !y_vecs[1] || !y_vecs[2] || !y_vecs[3]) {
+        return false;
+    }
+
+    const std::size_t quad_rows = mat.rows / 4u;
+    const std::size_t rem_rows = mat.rows - quad_rows * 4u;
+    bool ok = true;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(&&:ok)
+#endif
+    for (std::ptrdiff_t q_idx = 0; q_idx < static_cast<std::ptrdiff_t>(quad_rows); ++q_idx) {
+        const std::size_t r0 = static_cast<std::size_t>(q_idx) * 4u;
+        const uint8_t* p0 = mat.packed_weights + r0 * mat.row_stride_packed;
+        const uint8_t* p1 = p0 + mat.row_stride_packed;
+        const uint8_t* p2 = p1 + mat.row_stride_packed;
+        const uint8_t* p3 = p2 + mat.row_stride_packed;
+
+        int32_t tile_y[4][4]{};
+        if (!gemm_dense_4rows_4vecs_avx512bw(
+                p0, p1, p2, p3,
+                x_vecs[0], x_vecs[1], x_vecs[2], x_vecs[3],
+                mat.cols, tile_y)) {
+            ok = false;
+        } else {
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                for (std::size_t v = 0u; v < 4u; ++v) {
+                    y_vecs[v][r0 + lane] = tile_y[lane][v];
+                }
+            }
+        }
+    }
+
+    if (ok && rem_rows > 0u) {
+        const std::size_t tail_start = quad_rows * 4u;
+        for (std::size_t r = tail_start; r < mat.rows; ++r) {
+            const uint8_t* row_ptr = mat.packed_weights + r * mat.row_stride_packed;
+            for (std::size_t v = 0u; v < 4u; ++v) {
+                int32_t row_y = 0;
+                if (!gemv_dense_row_avx512bw(row_ptr, x_vecs[v], mat.cols, row_y)) {
+                    ok = false;
+                    break;
+                }
+                y_vecs[v][r] = row_y;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+    }
+
+    if (!ok && out_asil_d_veto) {
+        *out_asil_d_veto = true;
+    }
+    return ok;
+}
+
+#endif // ZVD_GEMV_HAS_AVX512BW
+
+inline bool gemm_dense_4vecs_dispatch(
+    const ZvdPentaryDenseMatrix& mat,
+    const int8_t* const x_vecs[4],
+    int32_t* const y_vecs[4],
+    bool* out_asil_d_veto = nullptr,
+    ZvdGemvBackend backend = ZvdGemvBackend::Auto) ZVD_GEMV_NOEXCEPT {
+#if ZVD_GEMV_HAS_AVX512BW
+    if (resolve_gemv_backend(backend) == ZvdGemvBackend::Avx512Bw) {
+        return gemm_dense_4vecs_avx512bw(mat, x_vecs, y_vecs, out_asil_d_veto);
+    }
+#endif
+    for (std::size_t v = 0u; v < 4u; ++v) {
+        if (!gemv_dense_matrix(mat, x_vecs[v], y_vecs[v], backend, out_asil_d_veto)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace detail {
+
+inline void route_triad_item_120d(
+    const int8_t* ZVD_GEMV_RESTRICT x,
+    std::size_t cols,
+    uint8_t sector_hint,
+    uint8_t domain,
+    bool top1_only,
+    uint8_t& out_top_sector,
+    uint8_t out_exp_ids[4],
+    uint8_t& out_count,
+    uint8_t out_w_q3[4]) ZVD_GEMV_NOEXCEPT {
+    uint8_t nb[3]{0u, 0u, 0u};
+    uint8_t shell = 0u;
+    uint8_t lock = 0u;
+    int32_t gl = 0;
+    route_120d_dispatch(x, cols, sector_hint, domain, out_top_sector, nb, shell, lock, gl);
+    (void)gl;
+
+    out_exp_ids[0] = out_top_sector;
+    out_exp_ids[1] = nb[0];
+    out_exp_ids[2] = nb[1];
+    out_exp_ids[3] = nb[2];
+    out_count = top1_only ? 1u : 4u;
+    fill_moe_weights_q3(shell, lock, out_w_q3);
+}
+
+} // namespace detail
+
+inline bool gemv_triad_batch_120d_tiled(
+    const ZvdPentaryDenseMatrix* ZVD_GEMV_RESTRICT experts_120,
+    const int8_t* ZVD_GEMV_RESTRICT x_batch,
+    std::size_t batch_size,
+    int32_t* ZVD_GEMV_RESTRICT y_batch,
+    int32_t* ZVD_GEMV_RESTRICT scratch_4x_batch_rows = nullptr,
+    bool top1_only = true,
+    uint8_t domain = 0u,
+    ZvdGemvBackend backend = ZvdGemvBackend::Auto,
+    ZvdTriadBatchStats* out_stats = nullptr) ZVD_GEMV_NOEXCEPT {
+    ZvdTriadBatchStats stats{};
+    stats.batch_size = batch_size;
+
+    if (batch_size == 0u) {
+        stats.ok = true;
+        if (out_stats) {
+            *out_stats = stats;
+        }
+        return true;
+    }
+    if (!experts_120 || !x_batch || !y_batch || batch_size > kTriadMaxBatchSize) {
+        if (out_stats) {
+            *out_stats = stats;
+        }
+        return false;
+    }
+
+    const std::size_t rows = experts_120[0].rows;
+    const std::size_t cols = experts_120[0].cols;
+    if (rows == 0u || cols == 0u) {
+        if (out_stats) {
+            *out_stats = stats;
+        }
+        return false;
+    }
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        if (!experts_120[s].packed_weights ||
+            experts_120[s].rows != rows ||
+            experts_120[s].cols != cols ||
+            experts_120[s].row_stride_packed == 0u) {
+            if (out_stats) {
+                *out_stats = stats;
+            }
+            return false;
+        }
+    }
+
+    alignas(kCacheLineBytes) int16_t sector_head[kSphereSectors120];
+    alignas(kCacheLineBytes) int16_t next_in_sector[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint16_t node_req_idx[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint8_t node_slot_idx[kTriadMaxNodes];
+    alignas(kCacheLineBytes) uint8_t req_active_count[kTriadMaxBatchSize];
+    alignas(kCacheLineBytes) uint8_t req_weights_q3[kTriadMaxBatchSize][4];
+
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        sector_head[s] = -1;
+    }
+
+    std::size_t node_count = 0u;
+    for (std::size_t b = 0u; b < batch_size; ++b) {
+        uint8_t top_sec = 0u;
+        uint8_t exp_ids[4]{0u, 0u, 0u, 0u};
+        uint8_t w_q3[4]{0u, 0u, 0u, 0u};
+        uint8_t cnt = 0u;
+        detail::route_triad_item_120d(
+            x_batch + b * cols, cols, static_cast<uint8_t>(b & 0x7Fu), domain, top1_only,
+            top_sec, exp_ids, cnt, w_q3);
+        (void)top_sec;
+
+        const unsigned w_sum =
+            static_cast<unsigned>(w_q3[0]) +
+            static_cast<unsigned>(w_q3[1]) +
+            static_cast<unsigned>(w_q3[2]) +
+            static_cast<unsigned>(w_q3[3]);
+        if (cnt == 0u || cnt > 4u || w_sum != 8u) {
+            stats.asil_d_veto = true;
+            if (out_stats) {
+                *out_stats = stats;
+            }
+            return false;
+        }
+
+        req_active_count[b] = cnt;
+        for (std::size_t slot = 0u; slot < 4u; ++slot) {
+            req_weights_q3[b][slot] = w_q3[slot];
+        }
+
+        for (std::size_t slot = 0u; slot < static_cast<std::size_t>(cnt); ++slot) {
+            const std::size_t sec = static_cast<std::size_t>(exp_ids[slot]) % kSphereSectors120;
+            const int16_t nid = static_cast<int16_t>(node_count);
+            node_req_idx[node_count] = static_cast<uint16_t>(b);
+            node_slot_idx[node_count] = static_cast<uint8_t>(slot);
+            next_in_sector[node_count] = sector_head[sec];
+            sector_head[sec] = nid;
+            ++node_count;
+        }
+    }
+
+    const bool all_top1 = (node_count == batch_size);
+    alignas(kCacheLineBytes) int32_t stack_scratch[kTriadStackSlotElems]{};
+    int32_t* quartet_buf = scratch_4x_batch_rows;
+    if (!all_top1 && !quartet_buf) {
+        if (batch_size * 4u * rows > kTriadStackSlotElems) {
+            if (out_stats) {
+                *out_stats = stats;
+            }
+            return false;
+        }
+        quartet_buf = stack_scratch;
+    }
+
+    std::size_t active_sec_cnt = 0u;
+    for (std::size_t s = 0u; s < kSphereSectors120; ++s) {
+        if (sector_head[s] < 0) {
+            continue;
+        }
+        ++active_sec_cnt;
+        const ZvdPentaryDenseMatrix& expert_mat = experts_120[s];
+        int16_t cur = sector_head[s];
+        while (cur >= 0) {
+            const int8_t* x_q[4]{nullptr, nullptr, nullptr, nullptr};
+            int32_t* y_q[4]{nullptr, nullptr, nullptr, nullptr};
+            std::size_t q_cnt = 0u;
+            while (cur >= 0 && q_cnt < 4u) {
+                const std::size_t nid = static_cast<std::size_t>(cur);
+                const std::size_t b = static_cast<std::size_t>(node_req_idx[nid]);
+                const std::size_t slot = static_cast<std::size_t>(node_slot_idx[nid]);
+                x_q[q_cnt] = x_batch + b * cols;
+                y_q[q_cnt] = all_top1
+                    ? (y_batch + b * rows)
+                    : (quartet_buf + (b * 4u + slot) * rows);
+                ++q_cnt;
+                cur = next_in_sector[nid];
+            }
+
+            bool local_veto = false;
+            if (q_cnt == 4u) {
+                if (!gemm_dense_4vecs_dispatch(expert_mat, x_q, y_q, &local_veto, backend)) {
+                    stats.asil_d_veto = local_veto;
+                    if (out_stats) {
+                        *out_stats = stats;
+                    }
+                    return false;
+                }
+            } else {
+                for (std::size_t v = 0u; v < q_cnt; ++v) {
+                    if (!gemv_dense_matrix(expert_mat, x_q[v], y_q[v], backend, &local_veto)) {
+                        stats.asil_d_veto = local_veto;
+                        if (out_stats) {
+                            *out_stats = stats;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!all_top1) {
+        for (std::size_t b = 0u; b < batch_size; ++b) {
+            int32_t* dst_y = y_batch + b * rows;
+            if (req_active_count[b] == 1u) {
+                const int32_t* src0 = quartet_buf + (b * 4u) * rows;
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    dst_y[r] = src0[r];
+                }
+                continue;
+            }
+            const int64_t w0 = static_cast<int64_t>(req_weights_q3[b][0]);
+            const int64_t w1 = static_cast<int64_t>(req_weights_q3[b][1]);
+            const int64_t w2 = static_cast<int64_t>(req_weights_q3[b][2]);
+            const int64_t w3 = static_cast<int64_t>(req_weights_q3[b][3]);
+            const int32_t* y0 = quartet_buf + (b * 4u + 0u) * rows;
+            const int32_t* y1 = quartet_buf + (b * 4u + 1u) * rows;
+            const int32_t* y2 = quartet_buf + (b * 4u + 2u) * rows;
+            const int32_t* y3 = quartet_buf + (b * 4u + 3u) * rows;
+            for (std::size_t r = 0u; r < rows; ++r) {
+                const int64_t acc =
+                    w0 * static_cast<int64_t>(y0[r]) +
+                    w1 * static_cast<int64_t>(y1[r]) +
+                    w2 * static_cast<int64_t>(y2[r]) +
+                    w3 * static_cast<int64_t>(y3[r]);
+                dst_y[r] = detail::round_shr3_i32(acc);
+            }
+        }
+    }
+
+    stats.active_sectors = active_sec_cnt;
+    stats.total_expert_evals = node_count;
+    stats.ok = true;
+    stats.asil_d_veto = false;
+    if (out_stats) {
+        *out_stats = stats;
+    }
+    return true;
+}
+
+} // namespace zvd::gemv34
+// ============================================================================
+// END OF SECTION 5C
+// ============================================================================
+// ============================================================================
 // SECTION 6: LUKASIEWICZ-GODEL-ZAVODIUK 5TH-DEGREE CONVOLUTION (LGZ-5)
 // ============================================================================
 namespace zvd::gemv34 {
