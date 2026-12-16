@@ -2015,12 +2015,12 @@ inline bool gemv_sparse120_matrix(
     const int8_t* ZVD_GEMV_RESTRICT x,
     int32_t* ZVD_GEMV_RESTRICT y,
     bool* out_asil_d_veto = nullptr) ZVD_GEMV_NOEXCEPT {
-    #if ZVD_GEMV_HAS_AVX512BW && defined(__AVX512VBMI2__)
-    return gemv_sparse120_matrix_avx512vbmi2(mat, x, y, out_asil_d_veto);
+    #if ZVD_GEMV_HAS_AVX512BW
+    return gemv_sparse120_matrix_avx512bw(mat, x, y, out_asil_d_veto);
 #else
     return gemv_sparse120_matrix_scalar(mat, x, y, out_asil_d_veto);
 #endif
-    
+       
 }
 
 namespace detail {
