@@ -3217,7 +3217,7 @@ inline bool gemm_dense_4rows_8vecs_nobias_avx512bw(
                     }
 
                     v_max_code = _mm512_max_epu8(v_max_code, b8_raw);
-                    const __m512i b8 = _mm512_mask_mov_epi8(v_zero, nz_mask, b8_raw);
+                    const __m512i b8 = _mm512_mask_mov_epi8(v_zero62, nz_mask, b8_raw);
 
                     __m512i d0 = v_zero;
                     __m512i d1 = v_zero;
