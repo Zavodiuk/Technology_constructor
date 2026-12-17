@@ -995,7 +995,7 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 
     double weight_ratio_vs_int8 = 1.0;
 
-    // 1. Mandatory cache and internal weight-table warmup BEFORE starting timers
+    // 1. Warm up caches and internal weight tables before timing
     detail::set_omp_threads_safe(1);
     bool ok1 = zvd_accel_120d_eval_batch(
         x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
@@ -1003,7 +1003,7 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     bool ok_mt = zvd_accel_120d_eval_batch(
         x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &weight_ratio_vs_int8);
 
-    // 2. Single-thread (1T) median measurement over 25 runs
+    // 2. Measure 1T performance using the median of 25 runs
     std::vector<double> times_1t;
     times_1t.reserve(kRepeats);
     detail::set_omp_threads_safe(1);
@@ -1017,7 +1017,7 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     std::sort(times_1t.begin(), times_1t.end());
     const double ms1 = times_1t[kRepeats / 2];
 
-    // 3. Multi-thread (MT) median measurement over 25 runs
+    // 3. Measure MT performance using the median of 25 runs
     std::vector<double> times_mt;
     times_mt.reserve(kRepeats);
     detail::set_omp_threads_safe(mt);
@@ -1034,10 +1034,10 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     const bool exact_match = ok1 && ok_mt &&
         (std::memcmp(y1.data(), y_mt.data(), y1.size() * sizeof(int32_t)) == 0);
 
-    // Dual honest metrics (following Stanford/NVIDIA EIE reporting convention):
-    // 1) Dense-Equivalent (Effective GOPS)
+    // Two honest throughput metrics:
+    // 1) Dense-equivalent (Effective GOPS)
     const uint64_t dense_ops = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
-    // 2) Executed Non-Zero GOPS (physically executed MACs on non-zero inputs)
+    // 2) Executed non-zero MAC operations (Executed GOPS)
     const uint64_t exec_ops = nnz_x * kRows * 2u;
 
     char line[96];
@@ -1064,5 +1064,3 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 }
 
 } // namespace zvd::short_bench
-
-
