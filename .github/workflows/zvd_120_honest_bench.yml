@@ -1,4 +1,4 @@
-name: ZVD-120D Honest HPC Benchmark (1T / 4T)
+name: ZVD-120D Honest HPC Benchmark (1T / nT)
 
 on:
   push:
@@ -11,17 +11,29 @@ on:
       - '13.12_zvd_spherical_router_v32.hpp'
       - '13.12_zvd_nested_storage_codec_v32.hpp'
       - '.github/workflows/zvd_120_honest_bench.yml'
+  # Ручной запуск в Actions с выбором между облаком GitHub и локальным self-hosted раннером (ноутбук)
   workflow_dispatch:
+    inputs:
+      runner_target:
+        description: 'Target runner: cloud (ubuntu-latest) or local machine (self-hosted)'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
 
 jobs:
   honest-bench-x64:
-    runs-on: ubuntu-latest
+    # Облачный раннер по умолчанию на push/dispatch или self-hosted при ручном выборе
+    runs-on: ${{ github.event.inputs.runner_target || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Определение топологии CPU, доступных ядер/потоков и аппаратных флагов (AVX2 / AVX-512)
       - name: Show CPU & Compiler Info
         run: |
           lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
@@ -34,9 +46,11 @@ jobs:
               13.12_zvd_120_honest_bench.cpp \
               -o zvd_120_honest_bench
 
-      - name: Run Honest 1T / 4T Benchmark
+      # Запуск без жёсткого лимита потоков: бинарник сам использует все доступные потоки OpenMP / hardware_concurrency()
+      - name: Run Honest Benchmark (1T / Auto-Threads)
         env:
           OMP_PROC_BIND: close
           OMP_PLACES: cores
         run: |
-          ./zvd_120_honest_bench 4
+          ./zvd_120_honest_bench
+          
