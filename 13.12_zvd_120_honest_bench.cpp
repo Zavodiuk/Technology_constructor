@@ -955,7 +955,7 @@ inline bool run_section3_128mib_bus(int run_threads) {
 
 } // namespace zvd::short_bench
 // ============================================================================
-// SECTION 3.3: ZVD-120D ACCELERATOR & END-TO-END TRIAD
+// SECTION 3.3: ZVD-120D ACCELERATOR (EFFECTIVE + EXECUTED GOPS & BASELINE)
 // ============================================================================
 namespace zvd::short_bench {
 
@@ -963,13 +963,14 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     const int mt = std::max(1, run_threads);
 
     print_sep_52('=');
-    print_line_52("3.3 ZVD-120D ACCELERATOR & END-TO-END TRIAD");
+    print_line_52("3.3 ZVD-120D ACCELERATOR (HONEST DUAL-METRIC)");
     print_sep_52('-');
 
 #if ZVD_HAS_120_ACCELERATOR
     const std::size_t kBatch = static_cast<std::size_t>(mt) * 256u;
     constexpr std::size_t kCols = 960u;
     constexpr std::size_t kRows = 256u;
+    constexpr int kRepeats = 25;
 
     std::vector<int8_t> x_batch(kBatch * kCols, 0);
     std::vector<int32_t> y1(kBatch * kRows, 0);
@@ -977,46 +978,79 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 
     static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
     uint64_t rng = 0xA5A5A5A55A5A5A5AULL;
+    uint64_t nnz_x = 0u;
     for (std::size_t i = 0u; i < x_batch.size(); ++i) {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
         const unsigned bucket = static_cast<unsigned>(rng % 10u);
-        x_batch[i] = (bucket < 8u)
+        const int8_t val = (bucket < 8u)
             ? int8_t{0}
             : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
+        x_batch[i] = val;
+        if (val != 0) {
+            ++nnz_x;
+        }
     }
-
-    warmup_cache_local(reinterpret_cast<const uint8_t*>(x_batch.data()), x_batch.size(), 150);
 
     double weight_ratio_vs_int8 = 1.0;
 
+    // 1. Mandatory cache and internal weight-table warmup BEFORE starting timers
     detail::set_omp_threads_safe(1);
-    const auto t1_0 = std::chrono::steady_clock::now();
-    const bool ok1 = zvd_accel_120d_eval_batch(
+    bool ok1 = zvd_accel_120d_eval_batch(
         x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
-    const auto t1_1 = std::chrono::steady_clock::now();
-
     detail::set_omp_threads_safe(mt);
-    const auto t_mt_0 = std::chrono::steady_clock::now();
-    const bool ok_mt = zvd_accel_120d_eval_batch(
+    bool ok_mt = zvd_accel_120d_eval_batch(
         x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &weight_ratio_vs_int8);
-    const auto t_mt_1 = std::chrono::steady_clock::now();
+
+    // 2. Single-thread (1T) median measurement over 25 runs
+    std::vector<double> times_1t;
+    times_1t.reserve(kRepeats);
+    detail::set_omp_threads_safe(1);
+    for (int r = 0; r < kRepeats; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ok1 = ok1 && zvd_accel_120d_eval_batch(
+            x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
+        const auto t1 = std::chrono::steady_clock::now();
+        times_1t.push_back(detail::elapsed_ms(t0, t1));
+    }
+    std::sort(times_1t.begin(), times_1t.end());
+    const double ms1 = times_1t[kRepeats / 2];
+
+    // 3. Multi-thread (MT) median measurement over 25 runs
+    std::vector<double> times_mt;
+    times_mt.reserve(kRepeats);
+    detail::set_omp_threads_safe(mt);
+    for (int r = 0; r < kRepeats; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ok_mt = ok_mt && zvd_accel_120d_eval_batch(
+            x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &weight_ratio_vs_int8);
+        const auto t1 = std::chrono::steady_clock::now();
+        times_mt.push_back(detail::elapsed_ms(t0, t1));
+    }
+    std::sort(times_mt.begin(), times_mt.end());
+    const double ms_mt = times_mt[kRepeats / 2];
 
     const bool exact_match = ok1 && ok_mt &&
         (std::memcmp(y1.data(), y_mt.data(), y1.size() * sizeof(int32_t)) == 0);
 
-    const uint64_t ops = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
-    const double ms1 = detail::elapsed_ms(t1_0, t1_1);
-    const double ms_mt = detail::elapsed_ms(t_mt_0, t_mt_1);
+    // Dual honest metrics (following Stanford/NVIDIA EIE reporting convention):
+    // 1) Dense-Equivalent (Effective GOPS)
+    const uint64_t dense_ops = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
+    // 2) Executed Non-Zero GOPS (physically executed MACs on non-zero inputs)
+    const uint64_t exec_ops = nnz_x * kRows * 2u;
 
     char line[96];
     std::snprintf(line, sizeof(line), "Accel120 Pack Ratio: %.2fx vs INT8 (%s)",
                   weight_ratio_vs_int8, exact_match ? "EXACT" : "ERR");
     print_bold_52(line);
 
-    std::snprintf(line, sizeof(line), "Accel120 1T/%dT: %.2f / %.2f GOPS",
-                  mt, detail::calc_gops(ops, ms1), detail::calc_gops(ops, ms_mt));
+    std::snprintf(line, sizeof(line), "Effective (Dense-Eq) 1T/%dT: %.2f / %.2f GOPS",
+                  mt, detail::calc_gops(dense_ops, ms1), detail::calc_gops(dense_ops, ms_mt));
+    print_bold_52(line);
+
+    std::snprintf(line, sizeof(line), "Executed (Non-Zero)  1T/%dT: %.2f / %.2f GOPS",
+                  mt, detail::calc_gops(exec_ops, ms1), detail::calc_gops(exec_ops, ms_mt));
     print_bold_52(line);
 
     const double sv = g_sink;
@@ -1031,38 +1065,4 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 
 } // namespace zvd::short_bench
 
-#include <thread>
 
-int main(int argc, char** argv) {
-    int run_threads = 0;
-#if defined(_OPENMP)
-    run_threads = omp_get_max_threads();
-#endif
-    if (run_threads <= 0) {
-        const unsigned int hw = std::thread::hardware_concurrency();
-        run_threads = (hw > 0u) ? static_cast<int>(hw) : 4;
-    }
-    if (argc > 1) {
-        const int parsed = std::atoi(argv[1]);
-        if (parsed > 0) {
-            run_threads = parsed;
-        }
-    }
-
-    zvd::short_bench::warmup_silicon_global(600);
-
-    const bool s2_ok = zvd::short_bench::run_section2_compression_and_stack(run_threads);
-    const bool s3_bus_ok = zvd::short_bench::run_section3_128mib_bus(run_threads);
-    const bool s3_acc_ok = zvd::short_bench::run_section3_3_accelerator_and_triad(run_threads);
-
-    zvd::short_bench::print_sep_52('=');
-    const bool all_ok = s2_ok && s3_bus_ok && s3_acc_ok;
-    zvd::short_bench::print_bold_52(all_ok ? "BENCHMARK RESULT: PASS" : "BENCHMARK RESULT: FAIL");
-    zvd::short_bench::print_sep_52('=');
-
-    if (all_ok) {
-        std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
-        return 0;
-    }
-    return 1;
-}
