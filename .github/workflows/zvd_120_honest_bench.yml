@@ -1,0 +1,42 @@
+name: ZVD-120D Honest HPC Benchmark (1T / 4T)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_120_honest_bench.cpp'
+      - '13.12_zvd_120_accelerator.hpp'
+      - '13.12_zvd_master_integration_suite_short.cpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '.github/workflows/zvd_120_honest_bench.yml'
+  workflow_dispatch:
+
+jobs:
+  honest-bench-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show CPU & Compiler Info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
+          g++ --version
+
+      - name: Compile ZVD-120D Honest Benchmark (C++20, AVX-512 / AVX2, OpenMP)
+        run: |
+          g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp \
+              -Wall -Wextra -Werror -pedantic \
+              13.12_zvd_120_honest_bench.cpp \
+              -o zvd_120_honest_bench
+
+      - name: Run Honest 1T / 4T Benchmark
+        env:
+          OMP_PROC_BIND: close
+          OMP_PLACES: cores
+        run: |
+          ./zvd_120_honest_bench 4
