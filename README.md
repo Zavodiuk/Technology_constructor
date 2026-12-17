@@ -61,12 +61,11 @@ ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or sta
 | **PHOTO_8X8 Resilient Vault** (`FEC3X=ON` 3x Majority, `BMP_24`) | `1.00 bit/cell` (vulnerable to glare/warping) | **`7.27 GB/s`** enc / **`4.15 GB/s`** dec (`428.7 us` / `750.8 us`), Moire `32x32` corners | **`3x`** bitwise majority error correction + **`2.29x`** 5-ary triangle geometry | **`SECURITY_VETO_VERIFIED=1`** (Post-Quantum alternating `3-4-5` lattice + `ZvdQrSponge256` AEAD, 1° angle veto) |
 ### 2.3 Honest Bare-Metal & Real LLM Weights Benchmark (`zvd_120_honest_bench.yml` — 100% EXACT)
 
-[![ZVD-120D Honest HPC Benchmark](https://github.com)](https://github.com)
-
 **Clickable Verification Links:**
-* **[Live CI Logs & Runs (`zvd_120_honest_bench.yml`)](https://github.com)**
-* **[Honest Benchmark Source Code (`13.12_zvd_120_honest_bench.cpp`)](https://github.com)**
-* **[Pentary Accelerator Core (`13.12_zvd_120_accelerator.hpp`)](https://github.com)**
+* **[Live CI Logs & Runs (`zvd_120_honest_bench.yml`)](.github/workflows/zvd_120_honest_bench.yml)**
+* **[Honest Benchmark Source Code (`13.12_zvd_120_honest_bench.cpp`)](13.12_zvd_120_honest_bench.cpp)**
+* **[Pentary Accelerator Core (`13.12_zvd_120_accelerator.hpp`)](13.12_zvd_120_accelerator.hpp)**
+* 
 
 **What was tested:**
 1. **Strict Bare-Metal Stress Test (`Intel Xeon 6975P-C`, 2 physical cores / 4 threads, AVX-512):** pure memory bus throughput (128 MiB RAM Bus) and `Accel120` compute speed with silicon thermal warmup and zero duplicate loops.
