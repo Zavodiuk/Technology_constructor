@@ -1064,3 +1064,38 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 }
 
 } // namespace zvd::short_bench
+#include <thread>
+
+int main(int argc, char** argv) {
+    int run_threads = 0;
+#if defined(_OPENMP)
+    run_threads = omp_get_max_threads();
+#endif
+    if (run_threads <= 0) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        run_threads = (hw > 0u) ? static_cast<int>(hw) : 4;
+    }
+    if (argc > 1) {
+        const int parsed = std::atoi(argv[1]);
+        if (parsed > 0) {
+            run_threads = parsed;
+        }
+    }
+
+    zvd::short_bench::warmup_silicon_global(600);
+
+    const bool s2_ok = zvd::short_bench::run_section2_compression_and_stack(run_threads);
+    const bool s3_bus_ok = zvd::short_bench::run_section3_128mib_bus(run_threads);
+    const bool s3_acc_ok = zvd::short_bench::run_section3_3_accelerator_and_triad(run_threads);
+
+    zvd::short_bench::print_sep_52('=');
+    const bool all_ok = s2_ok && s3_bus_ok && s3_acc_ok;
+    zvd::short_bench::print_bold_52(all_ok ? "BENCHMARK RESULT: PASS" : "BENCHMARK RESULT: FAIL");
+    zvd::short_bench::print_sep_52('=');
+
+    if (all_ok) {
+        std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
+        return 0;
+    }
+    return 1;
+}
