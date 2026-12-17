@@ -312,17 +312,25 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
 
 } // namespace zvd::accel120
 // ============================================================================
-// SECTION 3: LGZ-4 SIMD KERNEL & BENCHMARK ENTRYPOINT
+// SECTION 3: BRANCHLESS ZERO-BIAS SIMD KERNEL (kBatchTile = 64)
 // ============================================================================
 #include <bit>
 #include <mutex>
 
 namespace zvd::accel120 {
 
-inline constexpr std::size_t kBatchTile = 32u;
-inline constexpr std::size_t kMaxInt16SafeNz = 128u;
+inline constexpr std::size_t kBatchTile = 64u;
+// Safe upper bound for arbitrary int8_t inputs: 64 * max(|d|=4) * 127 = 32512 < 32767.
+inline constexpr std::size_t kMaxInt16SafeNz = 64u;
 
 namespace detail {
+
+// Unsigned shifted weight d = w + 2 for quadrant codes q in {0, 1, 2, 3}:
+//   q=0 (w=-2) -> d=0
+//   q=1 (w=-1) -> d=1
+//   q=2 (w=+1) -> d=3
+//   q=3 (w=+2) -> d=4
+inline constexpr int16_t kQuadToUnsignedD[4]{0, 1, 3, 4};
 
 // Transposes [lane_count x cols] -> [cols x kBatchTile] in int16_t once per batch slice.
 inline void transpose_batch_slice_i16(const int8_t* x_batch,
@@ -342,69 +350,32 @@ inline void transpose_batch_slice_i16(const int8_t* x_batch,
 }
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
-inline void accum_i16_x32_avx512(__m512i& vacc,
-                                 const int16_t* x_col,
-                                 uint8_t q_code) noexcept {
-    const __m512i vx = _mm512_loadu_si512(reinterpret_cast<const void*>(x_col));
-    switch (q_code & 0x03u) {
-        case 0u: // w = -2
-            vacc = _mm512_sub_epi16(vacc, _mm512_slli_epi16(vx, 1));
-            break;
-        case 1u: // w = -1
-            vacc = _mm512_sub_epi16(vacc, vx);
-            break;
-        case 2u: // w = +1
-            vacc = _mm512_add_epi16(vacc, vx);
-            break;
-        case 3u: // w = +2
-        default:
-            vacc = _mm512_add_epi16(vacc, _mm512_slli_epi16(vx, 1));
-            break;
-    }
-}
-
-inline void flush_i16_x32_to_i32_avx512(__m512i& vacc512,
-                                      int32_t* row_acc32) noexcept {
-    const __m256i lo16 = _mm512_castsi512_si256(vacc512);
-    const __m256i hi16 = _mm512_extracti64x4_epi64(vacc512, 1);
+inline void flush_i16_x32_branchless_avx512(__m512i& vacc512,
+                                            __m512i& vsum_x512,
+                                            int32_t* dst_i32_32) noexcept {
+    const __m512i vtrue = _mm512_sub_epi16(vacc512, _mm512_slli_epi16(vsum_x512, 1));
+    const __m256i lo16 = _mm512_castsi512_si256(vtrue);
+    const __m256i hi16 = _mm512_extracti64x4_epi64(vtrue, 1);
 
     const __m512i lo32 = _mm512_cvtepi16_epi32(lo16);
     const __m512i hi32 = _mm512_cvtepi16_epi32(hi16);
 
-    const __m512i cur_lo = _mm512_load_si512(reinterpret_cast<const void*>(row_acc32));
-    const __m512i cur_hi = _mm512_load_si512(reinterpret_cast<const void*>(row_acc32 + 16u));
+    const __m512i cur_lo = _mm512_load_si512(reinterpret_cast<const void*>(dst_i32_32));
+    const __m512i cur_hi = _mm512_load_si512(reinterpret_cast<const void*>(dst_i32_32 + 16u));
 
-    _mm512_store_si512(reinterpret_cast<void*>(row_acc32), _mm512_add_epi32(cur_lo, lo32));
-    _mm512_store_si512(reinterpret_cast<void*>(row_acc32 + 16u), _mm512_add_epi32(cur_hi, hi32));
+    _mm512_store_si512(reinterpret_cast<void*>(dst_i32_32), _mm512_add_epi32(cur_lo, lo32));
+    _mm512_store_si512(reinterpret_cast<void*>(dst_i32_32 + 16u), _mm512_add_epi32(cur_hi, hi32));
 
     vacc512 = _mm512_setzero_si512();
+    vsum_x512 = _mm512_setzero_si512();
 }
 #elif defined(__AVX2__)
-inline void accum_i16_x16_avx2(__m256i& vacc,
-                               const int16_t* x_half16,
-                               uint8_t q_code) noexcept {
-    const __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_half16));
-    switch (q_code & 0x03u) {
-        case 0u: // w = -2
-            vacc = _mm256_sub_epi16(vacc, _mm256_slli_epi16(vx, 1));
-            break;
-        case 1u: // w = -1
-            vacc = _mm256_sub_epi16(vacc, vx);
-            break;
-        case 2u: // w = +1
-            vacc = _mm256_add_epi16(vacc, vx);
-            break;
-        case 3u: // w = +2
-        default:
-            vacc = _mm256_add_epi16(vacc, _mm256_slli_epi16(vx, 1));
-            break;
-    }
-}
-
-inline void flush_i16_x16_to_i32_avx2(__m256i& vacc256,
-                                      int32_t* dst_i32_16) noexcept {
-    const __m128i lo16 = _mm256_castsi256_si128(vacc256);
-    const __m128i hi16 = _mm256_extracti128_si256(vacc256, 1);
+inline void flush_i16_x16_branchless_avx2(__m256i& vacc256,
+                                          __m256i& vsum_x256,
+                                          int32_t* dst_i32_16) noexcept {
+    const __m256i vtrue = _mm256_sub_epi16(vacc256, _mm256_slli_epi16(vsum_x256, 1));
+    const __m128i lo16 = _mm256_castsi256_si128(vtrue);
+    const __m128i hi16 = _mm256_extracti128_si256(vtrue, 1);
 
     const __m256i lo32 = _mm256_cvtepi16_epi32(lo16);
     const __m256i hi32 = _mm256_cvtepi16_epi32(hi16);
@@ -412,14 +383,16 @@ inline void flush_i16_x16_to_i32_avx2(__m256i& vacc256,
     const __m256i cur_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst_i32_16));
     const __m256i cur_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst_i32_16 + 8u));
 
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_i32_16), _mm256_add_epi32(cur_lo, lo32));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_i32_16 + 8u), _mm256_add_epi32(cur_hi, hi32));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst_i32_16), _mm256_add_epi32(cur_lo, lo32));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst_i32_16 + 8u), _mm256_add_epi32(cur_hi, hi32));
 
     vacc256 = _mm256_setzero_si256();
+    vsum_x256 = _mm256_setzero_si256();
 }
 #endif
 
-// Evaluates a single L1d tile over a pre-transposed batch slice [b_begin, b_end).
+// Evaluates a single L1d tile over a pre-transposed batch slice [b_begin, b_end)
+// using branchless zero-bias arithmetic over 64-wide batch slices.
 inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                                        const ZvdLgz4Tile& tile,
                                        const int16_t* x_t,
@@ -443,10 +416,19 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
         std::size_t nz_since_flush = 0u;
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
-        __m512i vacc512 = _mm512_setzero_si512();
+        __m512i vacc0 = _mm512_setzero_si512();
+        __m512i vacc1 = _mm512_setzero_si512();
+        __m512i vsum0 = _mm512_setzero_si512();
+        __m512i vsum1 = _mm512_setzero_si512();
 #elif defined(__AVX2__)
-        __m256i vacc_lo = _mm256_setzero_si256();
-        __m256i vacc_hi = _mm256_setzero_si256();
+        __m256i vacc0 = _mm256_setzero_si256();
+        __m256i vacc1 = _mm256_setzero_si256();
+        __m256i vacc2 = _mm256_setzero_si256();
+        __m256i vacc3 = _mm256_setzero_si256();
+        __m256i vsum0 = _mm256_setzero_si256();
+        __m256i vsum1 = _mm256_setzero_si256();
+        __m256i vsum2 = _mm256_setzero_si256();
+        __m256i vsum3 = _mm256_setzero_si256();
 #endif
 
         for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
@@ -471,31 +453,53 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                 ++nz_idx;
                 ++nz_since_flush;
 
+                const int16_t d_val = kQuadToUnsignedD[q_code];
                 const int16_t* x_col = x_t + col * kBatchTile;
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
                 if (lane_count == kBatchTile) {
-                    accum_i16_x32_avx512(vacc512, x_col, q_code);
+                    const __m512i vd = _mm512_set1_epi16(d_val);
+                    const __m512i vx0 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_col));
+                    const __m512i vx1 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_col + 32u));
+                    vsum0 = _mm512_add_epi16(vsum0, vx0);
+                    vsum1 = _mm512_add_epi16(vsum1, vx1);
+                    vacc0 = _mm512_add_epi16(vacc0, _mm512_mullo_epi16(vx0, vd));
+                    vacc1 = _mm512_add_epi16(vacc1, _mm512_mullo_epi16(vx1, vd));
+
                     if (nz_since_flush >= kMaxInt16SafeNz) {
-                        flush_i16_x32_to_i32_avx512(vacc512, row_acc32);
+                        flush_i16_x32_branchless_avx512(vacc0, vsum0, row_acc32);
+                        flush_i16_x32_branchless_avx512(vacc1, vsum1, row_acc32 + 32u);
                         nz_since_flush = 0u;
                     }
                     continue;
                 }
 #elif defined(__AVX2__)
                 if (lane_count == kBatchTile) {
-                    accum_i16_x16_avx2(vacc_lo, x_col, q_code);
-                    accum_i16_x16_avx2(vacc_hi, x_col + 16u, q_code);
+                    const __m256i vd = _mm256_set1_epi16(d_val);
+                    const __m256i vx0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col));
+                    const __m256i vx1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 16u));
+                    const __m256i vx2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 32u));
+                    const __m256i vx3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 48u));
+                    vsum0 = _mm256_add_epi16(vsum0, vx0);
+                    vsum1 = _mm256_add_epi16(vsum1, vx1);
+                    vsum2 = _mm256_add_epi16(vsum2, vx2);
+                    vsum3 = _mm256_add_epi16(vsum3, vx3);
+                    vacc0 = _mm256_add_epi16(vacc0, _mm256_mullo_epi16(vx0, vd));
+                    vacc1 = _mm256_add_epi16(vacc1, _mm256_mullo_epi16(vx1, vd));
+                    vacc2 = _mm256_add_epi16(vacc2, _mm256_mullo_epi16(vx2, vd));
+                    vacc3 = _mm256_add_epi16(vacc3, _mm256_mullo_epi16(vx3, vd));
+
                     if (nz_since_flush >= kMaxInt16SafeNz) {
-                        flush_i16_x16_to_i32_avx2(vacc_lo, row_acc32);
-                        flush_i16_x16_to_i32_avx2(vacc_hi, row_acc32 + 16u);
+                        flush_i16_x16_branchless_avx2(vacc0, vsum0, row_acc32);
+                        flush_i16_x16_branchless_avx2(vacc1, vsum1, row_acc32 + 16u);
+                        flush_i16_x16_branchless_avx2(vacc2, vsum2, row_acc32 + 32u);
+                        flush_i16_x16_branchless_avx2(vacc3, vsum3, row_acc32 + 48u);
                         nz_since_flush = 0u;
                     }
                     continue;
                 }
 #endif
-                static constexpr int32_t kScalarW[4]{-2, -1, 1, 2};
-                const int32_t w32 = kScalarW[q_code & 0x03u];
+                const int32_t w32 = static_cast<int32_t>(d_val) - 2;
                 for (std::size_t k = 0u; k < lane_count; ++k) {
                     row_acc32[k] += w32 * static_cast<int32_t>(x_col[k]);
                 }
@@ -504,12 +508,15 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
         if (lane_count == kBatchTile && nz_since_flush > 0u) {
-            flush_i16_x32_to_i32_avx512(vacc512, row_acc32);
+            flush_i16_x32_branchless_avx512(vacc0, vsum0, row_acc32);
+            flush_i16_x32_branchless_avx512(vacc1, vsum1, row_acc32 + 32u);
         }
 #elif defined(__AVX2__)
         if (lane_count == kBatchTile && nz_since_flush > 0u) {
-            flush_i16_x16_to_i32_avx2(vacc_lo, row_acc32);
-            flush_i16_x16_to_i32_avx2(vacc_hi, row_acc32 + 16u);
+            flush_i16_x16_branchless_avx2(vacc0, vsum0, row_acc32);
+            flush_i16_x16_branchless_avx2(vacc1, vsum1, row_acc32 + 16u);
+            flush_i16_x16_branchless_avx2(vacc2, vsum2, row_acc32 + 32u);
+            flush_i16_x16_branchless_avx2(vacc3, vsum3, row_acc32 + 48u);
         }
 #endif
 
@@ -520,6 +527,11 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 }
 
 } // namespace detail
+} // namespace zvd::accel120
+// ============================================================================
+// SECTION 4: BATCH DRIVER & BENCHMARK ENTRYPOINT
+// ============================================================================
+namespace zvd::accel120 {
 
 inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                             const int8_t* x_batch,
