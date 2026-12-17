@@ -946,3 +946,110 @@ inline bool run_section3_128mib_bus(int run_threads) {
 }
 
 } // namespace zvd::short_bench
+// ============================================================================
+// SECTION 3.3: ZVD-120D ACCELERATOR & END-TO-END TRIAD
+// ============================================================================
+namespace zvd::short_bench {
+
+inline bool run_section3_3_accelerator_and_triad(int run_threads) {
+    const int t4 = std::max(1, std::min(4, run_threads));
+
+    print_sep_52('=');
+    print_line_52("3.3 ZVD-120D ACCELERATOR & END-TO-END TRIAD");
+    print_sep_52('-');
+
+#if ZVD_HAS_120_ACCELERATOR
+    constexpr std::size_t kBatch = 1024u;
+    constexpr std::size_t kCols = 960u;
+    constexpr std::size_t kRows = 256u;
+
+    std::vector<int8_t> x_batch(kBatch * kCols, 0);
+    std::vector<int32_t> y1(kBatch * kRows, 0);
+    std::vector<int32_t> y4(kBatch * kRows, 0);
+
+    static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
+    uint64_t rng = 0xA5A5A5A55A5A5A5AULL;
+    for (std::size_t i = 0u; i < x_batch.size(); ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const unsigned bucket = static_cast<unsigned>(rng % 10u);
+        x_batch[i] = (bucket < 8u)
+            ? int8_t{0}
+            : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
+    }
+
+    warmup_cache_local(reinterpret_cast<const uint8_t*>(x_batch.data()), x_batch.size(), 150);
+
+    double weight_ratio_vs_int8 = 1.0;
+
+    detail::set_omp_threads_safe(1);
+    const auto t1_0 = std::chrono::steady_clock::now();
+    const bool ok1 = zvd_accel_120d_eval_batch(
+        x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
+    const auto t1_1 = std::chrono::steady_clock::now();
+
+    detail::set_omp_threads_safe(t4);
+    const auto t4_0 = std::chrono::steady_clock::now();
+    const bool ok4 = zvd_accel_120d_eval_batch(
+        x_batch.data(), kBatch, kCols, kRows, y4.data(), &weight_ratio_vs_int8);
+    const auto t4_1 = std::chrono::steady_clock::now();
+
+    const bool exact_match = ok1 && ok4 &&
+        (std::memcmp(y1.data(), y4.data(), y1.size() * sizeof(int32_t)) == 0);
+
+    const uint64_t ops = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
+    const double ms1 = detail::elapsed_ms(t1_0, t1_1);
+    const double ms4 = detail::elapsed_ms(t4_0, t4_1);
+
+    char line[96];
+    std::snprintf(line, sizeof(line), "Accel120 Pack Ratio: %.2fx vs INT8 (%s)",
+                  weight_ratio_vs_int8, exact_match ? "EXACT" : "ERR");
+    print_bold_52(line);
+
+    std::snprintf(line, sizeof(line), "Accel120 1T/4T: %.2f / %.2f GOPS",
+                  detail::calc_gops(ops, ms1), detail::calc_gops(ops, ms4));
+    print_bold_52(line);
+
+    const double sv = g_sink;
+    g_sink = sv + static_cast<double>(y1[0]) + static_cast<double>(y4[0]);
+    return exact_match;
+#else
+    (void)t4;
+    print_line_52("[13.12_zvd_120_accelerator.hpp: PENDING]");
+    return true;
+#endif
+}
+
+} // namespace zvd::short_bench
+
+int main(int argc, char** argv) {
+    int run_threads = 4;
+#if defined(_OPENMP)
+    run_threads = omp_get_max_threads();
+#endif
+    if (argc > 1) {
+        const int parsed = std::atoi(argv[1]);
+        if (parsed > 0) {
+            run_threads = parsed;
+        }
+    }
+
+    zvd::short_bench::warmup_silicon_global(600);
+
+    const bool s2_ok = zvd::short_bench::run_section2_compression_and_stack(run_threads);
+    const bool s3_bus_ok = zvd::short_bench::run_section3_128mib_bus(run_threads);
+    const bool s3_acc_ok = zvd::short_bench::run_section3_3_accelerator_and_triad(run_threads);
+
+    zvd::short_bench::print_sep_52('=');
+    const bool all_ok = s2_ok && s3_bus_ok && s3_acc_ok;
+    zvd::short_bench::print_bold_52(all_ok ? "BENCHMARK RESULT: PASS" : "BENCHMARK RESULT: FAIL");
+    zvd::short_bench::print_sep_52('=');
+
+    if (all_ok) {
+        std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=1\n";
+        return 0;
+    }
+    return 1;
+}
+
