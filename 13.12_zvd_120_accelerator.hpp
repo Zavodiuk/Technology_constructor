@@ -793,13 +793,14 @@ inline void transpose_batch_slice_i16(const int8_t* x_batch,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 3.2: BRANCHLESS ZERO-BIAS SIMD KERNEL - AVX-512 VNNI / BW EVAL
+// SECTION 3.2: BRANCHLESS ZERO-BIAS SIMD KERNEL - 4X-UNROLL AVX-512BW + KIRCHHOFF
 // ============================================================================
 namespace zvd::accel120::detail {
 
 // Evaluates a single L1d tile over a pre-transposed uint8_t (+128 bias) batch slice
-// using AVX-512 VNNI (_mm512_dpbusd_epi32) or AVX-512BW (maddubs + madd)
-// with Kirchhoff -128 * row_kirchhoff_sum correction.
+// using Variant A: 4x-unrolled AVX-512BW (cvtepu8_epi16 + mullo_epi16),
+// flush every 63 non-zero elements into 4x int32 ZMM accumulators,
+// and Kirchhoff -128 * k_sum correction.
 inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                                        const ZvdLgz4Tile& tile,
                                        const uint8_t* x_t,
@@ -831,15 +832,53 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
         if (lane_count == kBatchTile) {
-            __m512i vacc[4]{
+            static constexpr std::size_t kSafeNzBeforeFlush = kMaxInt16SafePairs; // 63 * 510 <= 32767
+
+            __m512i vacc32[4]{
                 _mm512_setzero_si512(),
                 _mm512_setzero_si512(),
                 _mm512_setzero_si512(),
                 _mm512_setzero_si512(),
             };
-#if !defined(__AVX512VNNI__)
-            const __m512i v_ones16 = _mm512_set1_epi16(1);
-#endif
+
+            __m512i acc_lo[4]{
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+            };
+            __m512i acc_hi[4]{
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+            };
+            std::size_t nz_since_flush = 0u;
+
+            auto flush_i16_to_i32 = [&]() noexcept {
+                const __m512i sum_lo = _mm512_add_epi16(
+                    _mm512_add_epi16(acc_lo[0], acc_lo[1]),
+                    _mm512_add_epi16(acc_lo[2], acc_lo[3]));
+                const __m512i sum_hi = _mm512_add_epi16(
+                    _mm512_add_epi16(acc_hi[0], acc_hi[1]),
+                    _mm512_add_epi16(acc_hi[2], acc_hi[3]));
+
+                vacc32[0] = _mm512_add_epi32(
+                    vacc32[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(sum_lo)));
+                vacc32[1] = _mm512_add_epi32(
+                    vacc32[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(sum_lo, 1)));
+
+                vacc32[2] = _mm512_add_epi32(
+                    vacc32[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(sum_hi)));
+                vacc32[3] = _mm512_add_epi32(
+                    vacc32[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(sum_hi, 1)));
+
+                for (std::size_t i = 0u; i < 4u; ++i) {
+                    acc_lo[i] = _mm512_setzero_si512();
+                    acc_hi[i] = _mm512_setzero_si512();
+                }
+                nz_since_flush = 0u;
+            };
 
             for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
                 uint64_t mask = mask_row[w_idx];
@@ -847,18 +886,41 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
                 while (mask != 0ULL) {
                     std::size_t cols_grp[4]{cols, cols, cols, cols};
-                    int8_t w_grp[4]{0, 0, 0, 0};
+                    int16_t w_grp[4]{0, 0, 0, 0};
                     std::size_t n_grp = 0u;
 
-                    while (n_grp < 4u && mask != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                        mask &= (mask - 1ULL);
-                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                        const uint8_t q_code = fetch_q_code(nz_idx++);
-                        if (col < cols) {
-                            cols_grp[n_grp] = col;
-                            w_grp[n_grp] = static_cast<int8_t>(quad_to_signed_weight(q_code));
-                            ++n_grp;
+                    if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
+                        std::popcount(mask) >= 4) {
+                        const uint8_t qb = q_ptr[nz_idx >> 2u];
+                        const uint8_t q_codes[4]{
+                            static_cast<uint8_t>(qb & 0x03u),
+                            static_cast<uint8_t>((qb >> 2u) & 0x03u),
+                            static_cast<uint8_t>((qb >> 4u) & 0x03u),
+                            static_cast<uint8_t>((qb >> 6u) & 0x03u),
+                        };
+                        nz_idx += 4u;
+
+                        for (std::size_t m = 0u; m < 4u; ++m) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                            if (col < cols) {
+                                cols_grp[n_grp] = col;
+                                w_grp[n_grp] = quad_to_signed_weight(q_codes[m]);
+                                ++n_grp;
+                            }
+                        }
+                    } else {
+                        while (n_grp < 4u && mask != 0ULL) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                            const uint8_t q_code = fetch_q_code(nz_idx++);
+                            if (col < cols) {
+                                cols_grp[n_grp] = col;
+                                w_grp[n_grp] = quad_to_signed_weight(q_code);
+                                ++n_grp;
+                            }
                         }
                     }
 
@@ -866,56 +928,36 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                         continue;
                     }
 
-                    const uint32_t w_pack32 =
-                        (static_cast<uint32_t>(static_cast<uint8_t>(w_grp[0])) << 0u) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(w_grp[1])) << 8u) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(w_grp[2])) << 16u) |
-                        (static_cast<uint32_t>(static_cast<uint8_t>(w_grp[3])) << 24u);
-                    const __m512i vw = _mm512_set1_epi32(static_cast<int32_t>(w_pack32));
-
-                    const uint8_t* p0 = x_t + cols_grp[0] * kBatchTile;
-                    const uint8_t* p1 = (n_grp > 1u) ? (x_t + cols_grp[1] * kBatchTile) : p0;
-                    const uint8_t* p2 = (n_grp > 2u) ? (x_t + cols_grp[2] * kBatchTile) : p0;
-                    const uint8_t* p3 = (n_grp > 3u) ? (x_t + cols_grp[3] * kBatchTile) : p0;
-
-                    const __m512i r0 = _mm512_loadu_si512(reinterpret_cast<const void*>(p0));
-                    const __m512i r1 = _mm512_loadu_si512(reinterpret_cast<const void*>(p1));
-                    const __m512i r2 = _mm512_loadu_si512(reinterpret_cast<const void*>(p2));
-                    const __m512i r3 = _mm512_loadu_si512(reinterpret_cast<const void*>(p3));
-
-                    const __m512i u01_lo = _mm512_unpacklo_epi8(r0, r1);
-                    const __m512i u01_hi = _mm512_unpackhi_epi8(r0, r1);
-                    const __m512i u23_lo = _mm512_unpacklo_epi8(r2, r3);
-                    const __m512i u23_hi = _mm512_unpackhi_epi8(r2, r3);
-
-                    const __m512i vx[4]{
-                        _mm512_unpacklo_epi16(u01_lo, u23_lo),
-                        _mm512_unpackhi_epi16(u01_lo, u23_lo),
-                        _mm512_unpacklo_epi16(u01_hi, u23_hi),
-                        _mm512_unpackhi_epi16(u01_hi, u23_hi),
-                    };
-
-#if defined(__AVX512VNNI__)
-                    for (std::size_t chunk = 0u; chunk < 4u; ++chunk) {
-                        vacc[chunk] = _mm512_dpbusd_epi32(vacc[chunk], vx[chunk], vw);
+                    if (nz_since_flush + n_grp > kSafeNzBeforeFlush) {
+                        flush_i16_to_i32();
                     }
-#else
-                    for (std::size_t chunk = 0u; chunk < 4u; ++chunk) {
-                        const __m512i prod16 = _mm512_maddubs_epi16(vx[chunk], vw);
-                        const __m512i prod32 = _mm512_madd_epi16(prod16, v_ones16);
-                        vacc[chunk] = _mm512_add_epi32(vacc[chunk], prod32);
+
+                    for (std::size_t m = 0u; m < n_grp; ++m) {
+                        const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
+                        const __m512i xu8 = _mm512_load_si512(reinterpret_cast<const void*>(col_ptr));
+                        const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
+                        const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
+                        const __m512i vw = _mm512_set1_epi16(w_grp[m]);
+
+                        acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
+                        acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
                     }
-#endif
+
+                    nz_since_flush += n_grp;
                 }
+            }
+
+            if (nz_since_flush > 0u) {
+                flush_i16_to_i32();
             }
 
             const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
                 ? tile.row_kirchhoff_sums[lr]
                 : 0;
             const __m512i v_corr = _mm512_set1_epi32(128 * k_sum);
-            for (std::size_t chunk = 0u; chunk < 4u; ++chunk) {
-                vacc[chunk] = _mm512_sub_epi32(vacc[chunk], v_corr);
-                _mm512_store_si512(reinterpret_cast<void*>(row_acc32 + chunk * 16u), vacc[chunk]);
+            for (std::size_t i = 0u; i < 4u; ++i) {
+                vacc32[i] = _mm512_sub_epi32(vacc32[i], v_corr);
+                _mm512_store_si512(reinterpret_cast<void*>(row_acc32 + i * 16u), vacc32[i]);
             }
 
             for (std::size_t k = 0u; k < kBatchTile; ++k) {
