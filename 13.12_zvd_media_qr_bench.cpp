@@ -400,7 +400,7 @@ inline std::vector<MediaStreamSample> build_media_streams(
 
 // === END OF SECTION 1.2 ===
 // ============================================================================
-// SECTION 2.1: REAL FILE LOADER & CODEC TIMING KERNELS
+// SECTION 2.1: REAL FILE LOADER & WARM CODEC TIMING KERNELS
 // ============================================================================
 namespace zvd::media_bench::detail {
 
@@ -445,6 +445,58 @@ inline bool try_load_file_capped(const char* path,
     return true;
 }
 
+inline double bench_int8_media_baseline_ms(const uint8_t* src,
+                                           std::size_t len,
+                                           int threads,
+                                           uint64_t& out_roundtrip_ops) {
+    out_roundtrip_ops = 0u;
+    if (!src || len == 0u) {
+        return 0.0;
+    }
+
+    set_omp_threads_safe(threads);
+    std::vector<uint8_t> tmp(len, 0u);
+    std::memset(tmp.data(), 0x5Au, len);
+
+    auto run_once = [&]() noexcept -> int64_t {
+        std::memcpy(tmp.data(), src, len);
+        int64_t sum = 0;
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(len);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(+:sum)
+#endif
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            const std::size_t u = static_cast<std::size_t>(i);
+            const int8_t a = static_cast<int8_t>(src[u]);
+            const int8_t b = static_cast<int8_t>(tmp[u]);
+            sum += static_cast<int64_t>(a) + static_cast<int64_t>(b);
+        }
+        return sum;
+    };
+
+    // 1 warmup pass
+    const int64_t warmup_sum = run_once();
+    double sink_acc = static_cast<double>(warmup_sum & 0xFF);
+
+    constexpr int kIters = 5;
+    double best_ms = 1e30;
+    for (int it = 0; it < kIters; ++it) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t s = run_once();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = elapsed_ms(t0, t1);
+        if (ms < best_ms) {
+            best_ms = ms;
+        }
+        sink_acc += static_cast<double>(s & 0xFF);
+    }
+
+    const double sv = g_sink;
+    g_sink = sv + sink_acc;
+    out_roundtrip_ops = static_cast<uint64_t>(len) * 2u;
+    return (best_ms < 1e29) ? best_ms : 0.0;
+}
+
 inline bool bench_zvd3_media_ms(const uint8_t* src,
                                 std::size_t len,
                                 int threads,
@@ -458,23 +510,53 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
 
     set_omp_threads_safe(threads);
     auto ws = std::make_unique<MacroCellWorkspace>();
+    std::memset(ws.get(), 0, sizeof(MacroCellWorkspace));
+
     std::vector<uint8_t> dec(len + 4096u, 0u);
+    std::memset(dec.data(), 0, dec.size());
+
     std::size_t dec_len = 0u;
     bool bp = false;
 
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool enc_ok = zvd_nested_encode_macro_cell(
+    // 1 warmup roundtrip
+    bool ok = zvd_nested_encode_macro_cell(
         src, len, kBenchKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
-    const bool dec_ok = enc_ok
-        ? zvd_nested_decode_macro_cell(*ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp)
-        : false;
-    const auto t1 = std::chrono::steady_clock::now();
+    if (ok) {
+        ok = zvd_nested_decode_macro_cell(
+            *ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp);
+    }
+    if (!ok || !bp || dec_len != len || std::memcmp(src, dec.data(), len) != 0) {
+        return false;
+    }
 
-    out_ms = elapsed_ms(t0, t1);
+    constexpr int kIters = 5;
+    double best_ms = 1e30;
+    for (int it = 0; it < kIters; ++it) {
+        dec_len = 0u;
+        bp = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool enc_ok = zvd_nested_encode_macro_cell(
+            src, len, kBenchKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
+        const bool dec_ok = enc_ok
+            ? zvd_nested_decode_macro_cell(*ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp)
+            : false;
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (!enc_ok || !dec_ok || !bp || dec_len != len ||
+            std::memcmp(src, dec.data(), len) != 0) {
+            return false;
+        }
+
+        const double ms = elapsed_ms(t0, t1);
+        if (ms < best_ms) {
+            best_ms = ms;
+        }
+    }
+
+    out_ms = (best_ms < 1e29) ? best_ms : 0.0;
     const std::size_t used = (ws->payload_used > 0u) ? ws->payload_used : len;
     out_ratio = static_cast<double>(len) / static_cast<double>(used);
-    return (enc_ok && dec_ok && bp && dec_len == len &&
-            std::memcmp(src, dec.data(), len) == 0);
+    return true;
 }
 
 inline bool bench_zvdm_media_ms(const uint8_t* src,
@@ -494,26 +576,57 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
                             num_blocks * (sizeof(ZVD_OpticDatacenterHeader) + 65536u) + 4096u;
     std::vector<uint8_t> packed(cap, 0u);
     std::vector<uint8_t> unpacked(len, 0u);
+    std::memset(packed.data(), 0, packed.size());
+    std::memset(unpacked.data(), 0, unpacked.size());
+
     std::size_t packed_sz = 0u;
     std::size_t unpacked_sz = 0u;
     bool bp = false;
     ZVD_Monolith334 root_mono{};
 
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool p_ok = zvd_optic_stream_pack(
+    // 1 warmup roundtrip
+    bool ok = zvd_optic_stream_pack(
         101u, 202u, src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
-    const bool u_ok = p_ok
-        ? zvd_optic_stream_unpack(packed.data(), packed_sz, 101u, 202u, kBenchKey,
-                                  unpacked.data(), unpacked.size(), &unpacked_sz, &bp)
-        : false;
-    const auto t1 = std::chrono::steady_clock::now();
+    if (ok) {
+        ok = zvd_optic_stream_unpack(
+            packed.data(), packed_sz, 101u, 202u, kBenchKey,
+            unpacked.data(), unpacked.size(), &unpacked_sz, &bp);
+    }
+    if (!ok || !bp || unpacked_sz != len || std::memcmp(src, unpacked.data(), len) != 0) {
+        return false;
+    }
 
-    out_ms = elapsed_ms(t0, t1);
+    constexpr int kIters = 5;
+    double best_ms = 1e30;
+    for (int it = 0; it < kIters; ++it) {
+        packed_sz = 0u;
+        unpacked_sz = 0u;
+        bp = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool p_ok = zvd_optic_stream_pack(
+            101u, 202u, src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
+        const bool u_ok = p_ok
+            ? zvd_optic_stream_unpack(packed.data(), packed_sz, 101u, 202u, kBenchKey,
+                                      unpacked.data(), unpacked.size(), &unpacked_sz, &bp)
+            : false;
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (!p_ok || !u_ok || !bp || unpacked_sz != len ||
+            std::memcmp(src, unpacked.data(), len) != 0) {
+            return false;
+        }
+
+        const double ms = elapsed_ms(t0, t1);
+        if (ms < best_ms) {
+            best_ms = ms;
+        }
+    }
+
+    out_ms = (best_ms < 1e29) ? best_ms : 0.0;
     out_ratio = (packed_sz > 0u)
         ? (static_cast<double>(len) / static_cast<double>(packed_sz))
         : 1.0;
-    return (p_ok && u_ok && bp && unpacked_sz == len &&
-            std::memcmp(src, unpacked.data(), len) == 0);
+    return true;
 }
 
 } // namespace zvd::media_bench::detail
@@ -596,6 +709,12 @@ inline bool run_section2_media_streams(int max_threads,
 
         warmup_cache_local(st.data.data(), st.data.size(), 100);
 
+        uint64_t i8_ops_1 = 0u, i8_ops_mt = 0u;
+        const double i8_1_ms = detail::bench_int8_media_baseline_ms(
+            st.data.data(), st.data.size(), 1, i8_ops_1);
+        const double i8_mt_ms = detail::bench_int8_media_baseline_ms(
+            st.data.data(), st.data.size(), mt, i8_ops_mt);
+
         double c1_ms = 0.0, c_mt_ms = 0.0, c_ratio1 = 1.0, c_ratio_mt = 1.0;
         const bool c1_ok = detail::bench_zvd3_media_ms(
             st.data.data(), st.data.size(), 1, c1_ms, c_ratio1);
@@ -612,27 +731,36 @@ inline bool run_section2_media_streams(int max_threads,
         (void)c_ratio1;
         (void)s_ratio1;
 
-        const uint64_t ops = static_cast<uint64_t>(st.data.size()) *
-                             static_cast<uint64_t>(st.ops_per_byte);
+        const std::size_t roundtrip_bytes = st.data.size() * 2u;
+        const uint64_t pipeline_ops = static_cast<uint64_t>(roundtrip_bytes) *
+                                      static_cast<uint64_t>(st.ops_per_byte);
 
         std::snprintf(line, sizeof(line), "[%s %s] ZVD3 %.2fx | ZVDM %.2fx",
                       st.label.c_str(), st.src_tag.c_str(), c_ratio_mt, s_ratio_mt);
         print_bold_52(line);
 
+        std::snprintf(line, sizeof(line), " INT8 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
+                      mt,
+                      detail::calc_mib_s(roundtrip_bytes, i8_1_ms),
+                      detail::calc_mib_s(roundtrip_bytes, i8_mt_ms),
+                      detail::calc_gops(i8_ops_1, i8_1_ms),
+                      detail::calc_gops(i8_ops_mt, i8_mt_ms));
+        print_bold_52(line);
+
         std::snprintf(line, sizeof(line), " ZVD3 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
                       mt,
-                      detail::calc_mib_s(st.data.size(), c1_ms),
-                      detail::calc_mib_s(st.data.size(), c_mt_ms),
-                      detail::calc_gops(ops, c1_ms),
-                      detail::calc_gops(ops, c_mt_ms));
+                      detail::calc_mib_s(roundtrip_bytes, c1_ms),
+                      detail::calc_mib_s(roundtrip_bytes, c_mt_ms),
+                      detail::calc_gops(pipeline_ops, c1_ms),
+                      detail::calc_gops(pipeline_ops, c_mt_ms));
         print_bold_52(line);
 
         std::snprintf(line, sizeof(line), " ZVDM 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
                       mt,
-                      detail::calc_mib_s(st.data.size(), s1_ms),
-                      detail::calc_mib_s(st.data.size(), s_mt_ms),
-                      detail::calc_gops(ops, s1_ms),
-                      detail::calc_gops(ops, s_mt_ms));
+                      detail::calc_mib_s(roundtrip_bytes, s1_ms),
+                      detail::calc_mib_s(roundtrip_bytes, s_mt_ms),
+                      detail::calc_gops(pipeline_ops, s1_ms),
+                      detail::calc_gops(pipeline_ops, s_mt_ms));
         print_bold_52(line);
 
         sink_acc += static_cast<double>(st.data.front()) + c_ratio_mt + s_ratio_mt;
