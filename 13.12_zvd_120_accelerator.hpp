@@ -1121,7 +1121,7 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 4.1: BATCH DRIVER - PRE-TRANSPOSE & COLLAPSE(2) EVALUATOR
+// SECTION 4.1: BATCH DRIVER - GEMV FAST-PATH & VNNI COLLAPSE(2) EVALUATOR
 // ============================================================================
 namespace zvd::accel120 {
 
@@ -1137,20 +1137,136 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
             return false;
         }
 
-        std::memset(y_batch, 0, batch_size * mat.rows * sizeof(int32_t));
-
         const std::size_t cols = mat.cols;
+        const std::size_t rows = mat.rows;
+        const std::size_t words_per_row = (cols + 63u) / 64u;
         const std::size_t num_row_tiles = mat.tiles.size();
-        const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
-        const std::size_t total_xt_elems = num_batch_tiles * cols * kBatchTile;
 
-        constexpr std::size_t kStackCapElems = 65536u;
-        alignas(64) int16_t x_t_stack[kStackCapElems];
-        std::vector<int16_t> x_t_heap;
-        int16_t* x_t_all = x_t_stack;
-        if (total_xt_elems > kStackCapElems) {
-            x_t_heap.resize(total_xt_elems);
+        // Dedicated fast-path for single-vector GEMV (no transpose, no OpenMP pool).
+        if (batch_size == 1u) {
+            for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
+                const ZvdLgz4Tile& tile = mat.tiles[t_idx];
+                for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
+                    const std::size_t global_r = tile.row_begin + lr;
+                    const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
+                    const std::size_t q_start = tile.row_quad_offsets[lr];
+                    const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+                    const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
+                    const std::size_t q_avail = q_end - q_start;
+
+                    int32_t acc = 0;
+                    std::size_t nz_idx = 0u;
+
+                    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                        uint64_t mask = mask_row[w_idx];
+                        const std::size_t col_base = w_idx * 64u;
+
+                        while (mask != 0ULL) {
+                            std::size_t grp = 0u;
+                            while (grp < 4u && mask != 0ULL) {
+                                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                                mask &= (mask - 1ULL);
+                                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                                const std::size_t byte_pos = nz_idx >> 2u;
+                                const uint8_t q_code = (byte_pos < q_avail)
+                                    ? static_cast<uint8_t>((q_ptr[byte_pos] >> ((nz_idx & 3u) << 1u)) & 0x03u)
+                                    : 0u;
+                                ++nz_idx;
+                                if (col < cols) {
+                                    const int32_t w32 = static_cast<int32_t>(detail::quad_to_signed_weight(q_code));
+                                    acc += w32 * static_cast<int32_t>(x_batch[col]);
+                                }
+                                ++grp;
+                            }
+                        }
+                    }
+                    y_batch[global_r] = acc;
+                }
+            }
+            return true;
+        }
+
+        // Small-batch GEMV without transpose or OpenMP barrier overhead (2 <= batch_size < 16).
+        if (batch_size < 16u) {
+            std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
+            for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
+                const ZvdLgz4Tile& tile = mat.tiles[t_idx];
+                for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
+                    const std::size_t global_r = tile.row_begin + lr;
+                    const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
+                    const std::size_t q_start = tile.row_quad_offsets[lr];
+                    const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+                    const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
+                    const std::size_t q_avail = q_end - q_start;
+
+                    int32_t acc[16]{};
+                    std::size_t nz_idx = 0u;
+
+                    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                        uint64_t mask = mask_row[w_idx];
+                        const std::size_t col_base = w_idx * 64u;
+
+                        while (mask != 0ULL) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                            const std::size_t byte_pos = nz_idx >> 2u;
+                            const uint8_t q_code = (byte_pos < q_avail)
+                                ? static_cast<uint8_t>((q_ptr[byte_pos] >> ((nz_idx & 3u) << 1u)) & 0x03u)
+                                : 0u;
+                            ++nz_idx;
+                            if (col >= cols) continue;
+
+                            const int32_t w32 = static_cast<int32_t>(detail::quad_to_signed_weight(q_code));
+                            for (std::size_t b = 0u; b < batch_size; ++b) {
+                                acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
+                            }
+                        }
+                    }
+
+                    for (std::size_t b = 0u; b < batch_size; ++b) {
+                        y_batch[b * rows + global_r] = acc[b];
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Kept for safety with `+=` accumulation inside eval_tile_transposed_slice.
+        std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
+
+        const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
+        const std::size_t total_xt_bytes = num_batch_tiles * cols * kBatchTile;
+
+        constexpr std::size_t kStackCapBytes = 131072u;
+        alignas(64) uint8_t x_t_stack[kStackCapBytes];
+        std::vector<uint8_t> x_t_heap;
+        uint8_t* x_t_all = x_t_stack;
+        if (total_xt_bytes > kStackCapBytes) {
+            x_t_heap.resize(total_xt_bytes);
             x_t_all = x_t_heap.data();
+        }
+
+        if (num_batch_tiles == 1u) {
+            const std::size_t lane_count = std::min<std::size_t>(batch_size, kBatchTile);
+            detail::transpose_batch_slice_u8_vnni(x_batch, 0u, lane_count, cols, x_t_all);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+            for (std::ptrdiff_t t_i = 0;
+                 t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
+                 ++t_i) {
+                const std::size_t t_idx = static_cast<std::size_t>(t_i);
+                detail::eval_tile_transposed_slice(
+                    mat,
+                    mat.tiles[t_idx],
+                    x_t_all,
+                    0u,
+                    lane_count,
+                    y_batch);
+            }
+            return true;
         }
 
 #if defined(_OPENMP)
@@ -1167,9 +1283,10 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                 const std::size_t b_begin = bt * kBatchTile;
                 const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
                 const std::size_t lane_count = b_end - b_begin;
-                int16_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
+                uint8_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
 
-                detail::transpose_batch_slice_i16(x_batch, b_begin, lane_count, cols, x_t_slice);
+                detail::transpose_batch_slice_u8_vnni(
+                    x_batch, b_begin, lane_count, cols, x_t_slice);
             }
 
 #if defined(_OPENMP)
@@ -1183,7 +1300,7 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                     const std::size_t b_begin = bt * kBatchTile;
                     const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
                     const std::size_t lane_count = b_end - b_begin;
-                    const int16_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
+                    const uint8_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
 
                     detail::eval_tile_transposed_slice(
                         mat,
