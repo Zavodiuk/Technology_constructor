@@ -2635,6 +2635,7 @@ inline bool unpack_single_micro_tetra(
 // === END OF SECTION 6.2.2 ===
 // =====================================================================
 // SECTION 7.1: PARALLEL / SERIAL MACRO-CELL ENCODER (.ZVD3, BALL B^3)
+// Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
 // =====================================================================
 
 inline bool zvd_nested_encode_macro_cell(
@@ -2671,10 +2672,11 @@ inline bool zvd_nested_encode_macro_cell(
             uint64_t kw = 0ULL;
             size_t c = 0u;
             while (c < 8u && master_key[k_idx + c] != '\0') {
-                kw |= (static_cast<uint64_t>(static_cast<uint8_t>(master_key[k_idx + c])) << (c * 8u));
                 ++c;
             }
-            key_seed = ZvdNestedCodecDetail::horner_step_s5(key_seed, kw ^ static_cast<uint64_t>(k_idx));
+            std::memcpy(&kw, master_key + k_idx, c);
+            key_seed = ZvdNestedCodecDetail::horner_step_s5(
+                key_seed, kw ^ static_cast<uint64_t>(k_idx));
             k_idx += c;
         }
     }
@@ -2852,13 +2854,15 @@ inline bool zvd_nested_encode_macro_cell(
         static_cast<size_t>(ZVD_MICRO_LEN_TABLE_BYTES) +
         (static_cast<size_t>(ZVD_MICRO_SLOTS_COUNT) * active_slot_bytes) +
         256u;
-    const size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
+    const size_t raw_cube_stride = micros_per_cube * kPerMicroMaxWire;
+    const size_t kCubeScratchStride = (raw_cube_stride + 63u) & ~static_cast<size_t>(63u);
 
     if (active_cubes * kCubeScratchStride > out_cell.payload_arena.size()) {
         return false;
     }
 
-    out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
+    out_cell.ball_active_shells = static_cast<uint8_t>(
+        ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes));
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
 
@@ -2904,13 +2908,24 @@ inline bool zvd_nested_encode_macro_cell(
         const size_t raw_sec = static_cast<size_t>(out_cell.router_sector_id) + (c * 23u);
         const size_t q120 = (raw_sec * 2185u) >> 18u;
         const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
+        const uint32_t h345_cube = ZvdNestedCodecDetail::egypt_345_hypot_u32(
+            static_cast<uint32_t>(c_sec),
+            static_cast<uint32_t>(out_cell.router_shell_id)
+        );
 
         uint16_t cube_sphere_phase16 = 0u;
 #if defined(ZVD_HAS_SPHERICAL_ROUTER) || defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
         const ZvdSphericalDetail::SphereNodeQ15 c_node = ZvdSphericalDetail::zvd_c120_node_q15(c_sec);
-        const uint8_t c_mod = static_cast<uint8_t>((((static_cast<int>(c_node.x) + static_cast<int>(c_node.y) + static_cast<int>(c_node.z)) >> 8) & 0xFF));
+        const uint8_t c_mod = static_cast<uint8_t>(
+            (((static_cast<int>(c_node.x) + static_cast<int>(c_node.y) + static_cast<int>(c_node.z)) >> 8) & 0xFF));
+        const uint8_t cube_mix = static_cast<uint8_t>(c_mod ^ static_cast<uint8_t>(h345_cube & 0xFFu));
         for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
-            local_cube.data[k] ^= static_cast<uint8_t>((c_mod + static_cast<uint8_t>(k)) & 0xFFu);
+            local_cube.data[k] ^= static_cast<uint8_t>((cube_mix + static_cast<uint8_t>(k)) & 0xFFu);
+        }
+#else
+        const uint8_t cube_mix = static_cast<uint8_t>(h345_cube & 0xFFu);
+        for (size_t k = 0u; k < ZVD_CUBE_ANCHOR_BYTES; ++k) {
+            local_cube.data[k] ^= static_cast<uint8_t>((cube_mix + static_cast<uint8_t>(k)) & 0xFFu);
         }
 #endif
         cube_sphere_phase16 = static_cast<uint16_t>(
@@ -2939,7 +2954,7 @@ inline bool zvd_nested_encode_macro_cell(
             const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
 
             alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
-            uint16_t lens[ZVD_MICRO_SLOTS_COUNT];
+            uint16_t lens[ZVD_MICRO_SLOTS_COUNT]{};
             uint16_t mask = 0u;
 
             const size_t m_base_off = m * per_micro_cap;
@@ -2947,29 +2962,30 @@ inline bool zvd_nested_encode_macro_cell(
             if (m_rem > per_micro_cap) m_rem = per_micro_cap;
 
             if (m_rem == per_micro_cap) {
-                mask = static_cast<uint16_t>((1u << ZVD_MICRO_SLOTS_COUNT) - 1u);
-                const uint8_t* src_ptr = data + m_base_off;
-                for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-                    std::memcpy(slices[s], src_ptr, slot_b);
-                    lens[s] = static_cast<uint16_t>(slot_b);
-                    src_ptr += slot_b;
+                mask = ZVD_MICRO_FULL_SLOT_MASK;
+                if (slot_b == ZVD_STELLA8_SLOT_BYTES) {
+                    std::memcpy(slices[0], data + m_base_off, per_micro_cap);
+                    for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
+                        lens[s] = static_cast<uint16_t>(ZVD_STELLA8_SLOT_BYTES);
+                    }
+                } else {
+                    const uint8_t* src_ptr = data + m_base_off;
+                    for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
+                        std::memcpy(slices[s], src_ptr, slot_b);
+                        lens[s] = static_cast<uint16_t>(slot_b);
+                        src_ptr += slot_b;
+                    }
                 }
             } else {
                 size_t m_pos = 0u;
                 for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
                     if (m_pos < m_rem) {
                         const size_t avail = m_rem - m_pos;
-                        if (avail >= slot_b) {
-                            std::memcpy(slices[s], data + m_base_off + m_pos, slot_b);
-                            lens[s] = static_cast<uint16_t>(slot_b);
-                            mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
-                            m_pos += slot_b;
-                        } else {
-                            std::memcpy(slices[s], data + m_base_off + m_pos, avail);
-                            lens[s] = static_cast<uint16_t>(avail);
-                            mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
-                            m_pos += avail;
-                        }
+                        const size_t copy_len = (avail >= slot_b) ? slot_b : avail;
+                        std::memcpy(slices[s], data + m_base_off + m_pos, copy_len);
+                        lens[s] = static_cast<uint16_t>(copy_len);
+                        mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << s));
+                        m_pos += copy_len;
                     } else {
                         lens[s] = 0u;
                     }
