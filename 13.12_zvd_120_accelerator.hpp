@@ -793,33 +793,75 @@ inline void transpose_batch_slice_i16(const int8_t* x_batch,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 3.2: BRANCHLESS ZERO-BIAS SIMD KERNEL - 4X-UNROLL AVX-512BW + KIRCHHOFF
+// SECTION 3.2: BRANCHLESS ZERO-BIAS SIMD KERNEL - 4X-UNROLL + L1D Y_TILE FLUSH
 // ============================================================================
 namespace zvd::accel120::detail {
 
 // Evaluates a single L1d tile over a pre-transposed uint8_t (+128 bias) batch slice
-// using Variant A: 4x-unrolled AVX-512BW (cvtepu8_epi16 + mullo_epi16),
-// flush every 63 non-zero elements into 4x int32 ZMM accumulators,
-// and Kirchhoff -128 * k_sum correction.
+// using Variant A (4x-unrolled AVX-512BW + Kirchhoff -128 * k_sum correction),
+// zero-row skip (q_start == q_end), L1d y_tile[64][64], and 16x16 vectorized flush.
 inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                                        const ZvdLgz4Tile& tile,
                                        const uint8_t* x_t,
                                        std::size_t b_begin,
                                        std::size_t lane_count,
                                        int32_t* y_batch) noexcept {
+    static_assert(kBatchTile == 64u, "kBatchTile must equal 64");
+
     const std::size_t cols = mat.cols;
     const std::size_t rows = mat.rows;
     const std::size_t words_per_row = (cols + 63u) / 64u;
 
+    if (tile.row_count > kBatchTile) {
+        for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
+            const std::size_t global_r = tile.row_begin + lr;
+            const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
+            const std::size_t q_start = tile.row_quad_offsets[lr];
+            const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+            if (q_start == q_end) continue;
+            const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
+            const std::size_t q_avail = q_end - q_start;
+
+            std::size_t nz_idx = 0u;
+            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                uint64_t mask = mask_row[w_idx];
+                const std::size_t col_base = w_idx * 64u;
+                while (mask != 0ULL) {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                    mask &= (mask - 1ULL);
+                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                    const std::size_t byte_pos = nz_idx >> 2u;
+                    const uint8_t q_code = (byte_pos < q_avail)
+                        ? static_cast<uint8_t>((q_ptr[byte_pos] >> ((nz_idx & 3u) << 1u)) & 0x03u)
+                        : 0u;
+                    ++nz_idx;
+                    if (col >= cols) continue;
+                    const int32_t w32 = static_cast<int32_t>(quad_to_signed_weight(q_code));
+                    const uint8_t* x_col = x_t + col * kBatchTile;
+                    for (std::size_t k = 0u; k < lane_count; ++k) {
+                        y_batch[(b_begin + k) * rows + global_r] +=
+                            w32 * (static_cast<int32_t>(x_col[k]) - 128);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    alignas(64) int32_t y_tile[kBatchTile][kBatchTile]{};
+
     for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
-        const std::size_t global_r = tile.row_begin + lr;
         const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
         const std::size_t q_start = tile.row_quad_offsets[lr];
         const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+
+        // Zero-energy vacuum-62 row skip: y_tile[lr] is already zero-initialized.
+        if (q_start == q_end) {
+            continue;
+        }
+
         const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
         const std::size_t q_avail = q_end - q_start;
-
-        alignas(64) int32_t row_acc32[kBatchTile]{};
         std::size_t nz_idx = 0u;
 
         auto fetch_q_code = [&](std::size_t idx) noexcept -> uint8_t {
@@ -935,7 +977,6 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                     for (std::size_t m = 0u; m < n_grp; ++m) {
                         const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
                         const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
-                        
                         const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
                         const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
                         const __m512i vw = _mm512_set1_epi16(w_grp[m]);
@@ -958,17 +999,14 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
             const __m512i v_corr = _mm512_set1_epi32(128 * k_sum);
             for (std::size_t i = 0u; i < 4u; ++i) {
                 vacc32[i] = _mm512_sub_epi32(vacc32[i], v_corr);
-                _mm512_store_si512(reinterpret_cast<void*>(row_acc32 + i * 16u), vacc32[i]);
-            }
-
-            for (std::size_t k = 0u; k < kBatchTile; ++k) {
-                y_batch[(b_begin + k) * rows + global_r] += row_acc32[k];
+                _mm512_store_si512(reinterpret_cast<void*>(y_tile[lr] + i * 16u), vacc32[i]);
             }
             continue;
         }
 #endif
 
         // Portable fallback with exact uint8_t (+128 bias) -> int32_t accumulation.
+        alignas(64) int32_t row_acc32[kBatchTile]{};
         for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
             uint64_t mask = mask_row[w_idx];
             const std::size_t col_base = w_idx * 64u;
@@ -993,7 +1031,80 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
         }
 
         for (std::size_t k = 0u; k < lane_count; ++k) {
-            y_batch[(b_begin + k) * rows + global_r] += row_acc32[k];
+            y_tile[lr][k] = row_acc32[k];
+        }
+    }
+
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+    if (lane_count == kBatchTile && tile.row_count == kBatchTile) {
+        const __m512i idx_01 = _mm512_setr_epi32(
+            0,  1,  2,  3,  16, 17, 18, 19,  4,  5,  6,  7,  20, 21, 22, 23);
+        const __m512i idx_23 = _mm512_setr_epi32(
+            8,  9, 10, 11,  24, 25, 26, 27, 12, 13, 14, 15,  28, 29, 30, 31);
+        const __m512i idx_lo8 = _mm512_setr_epi32(
+            0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22, 23);
+        const __m512i idx_hi8 = _mm512_setr_epi32(
+            8,  9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+
+        for (std::size_t rb = 0u; rb < kBatchTile; rb += 16u) {
+            for (std::size_t cb = 0u; cb < kBatchTile; cb += 16u) {
+                __m512i u[16];
+
+                for (std::size_t p = 0u; p < 8u; ++p) {
+                    const __m512i r0 = _mm512_load_si512(
+                        reinterpret_cast<const void*>(y_tile[rb + 2u * p + 0u] + cb));
+                    const __m512i r1 = _mm512_load_si512(
+                        reinterpret_cast<const void*>(y_tile[rb + 2u * p + 1u] + cb));
+                    const __m512i t_lo = _mm512_unpacklo_epi32(r0, r1);
+                    const __m512i t_hi = _mm512_unpackhi_epi32(r0, r1);
+                    u[2u * p + 0u] = t_lo;
+                    u[2u * p + 1u] = t_hi;
+                }
+
+                __m512i u64[16];
+                for (std::size_t q = 0u; q < 4u; ++q) {
+                    const __m512i a0 = u[4u * q + 0u];
+                    const __m512i a1 = u[4u * q + 1u];
+                    const __m512i a2 = u[4u * q + 2u];
+                    const __m512i a3 = u[4u * q + 3u];
+
+                    u64[4u * q + 0u] = _mm512_unpacklo_epi64(a0, a2);
+                    u64[4u * q + 1u] = _mm512_unpackhi_epi64(a0, a2);
+                    u64[4u * q + 2u] = _mm512_unpacklo_epi64(a1, a3);
+                    u64[4u * q + 3u] = _mm512_unpackhi_epi64(a1, a3);
+                }
+
+                for (std::size_t g = 0u; g < 4u; ++g) {
+                    const __m512i p_01 = _mm512_permutex2var_epi32(u64[g], idx_01, u64[g + 4u]);
+                    const __m512i q_01 = _mm512_permutex2var_epi32(u64[g + 8u], idx_01, u64[g + 12u]);
+                    const __m512i p_23 = _mm512_permutex2var_epi32(u64[g], idx_23, u64[g + 4u]);
+                    const __m512i q_23 = _mm512_permutex2var_epi32(u64[g + 8u], idx_23, u64[g + 12u]);
+
+                    const __m512i cols_out[4]{
+                        _mm512_permutex2var_epi32(p_01, idx_lo8, q_01),
+                        _mm512_permutex2var_epi32(p_01, idx_hi8, q_01),
+                        _mm512_permutex2var_epi32(p_23, idx_lo8, q_23),
+                        _mm512_permutex2var_epi32(p_23, idx_hi8, q_23),
+                    };
+
+                    const std::size_t col_bases[4]{g, g + 4u, g + 8u, g + 12u};
+                    for (std::size_t c_i = 0u; c_i < 4u; ++c_i) {
+                        int32_t* dst = y_batch + (b_begin + cb + col_bases[c_i]) * rows + tile.row_begin + rb;
+                        const __m512i cur = _mm512_loadu_si512(reinterpret_cast<const void*>(dst));
+                        _mm512_storeu_si512(reinterpret_cast<void*>(dst), _mm512_add_epi32(cur, cols_out[c_i]));
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+
+    // Exact scalar flush for partial row_count or lane_count tiles.
+    for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
+        const std::size_t global_r = tile.row_begin + lr;
+        for (std::size_t k = 0u; k < lane_count; ++k) {
+            y_batch[(b_begin + k) * rows + global_r] += y_tile[lr][k];
         }
     }
 }
