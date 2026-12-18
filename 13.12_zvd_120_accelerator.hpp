@@ -1118,7 +1118,7 @@ inline void eval_row_pair_avx512_2row(const ZvdLgz4Matrix& mat,
                                       const uint8_t* x_t,
                                       int32_t* dst_a64,
                                       int32_t* dst_b64) noexcept {
-    static constexpr std::size_t kSafeNzBeforeFlush = kMaxInt16SafePairs;
+    static constexpr std::size_t kSafeNzBeforeFlush = 2u * kMaxInt16SafePairs; // 126
 
     const std::size_t lr_b = lr_a + 1u;
     const std::size_t cols = mat.cols;
@@ -1149,26 +1149,28 @@ inline void eval_row_pair_avx512_2row(const ZvdLgz4Matrix& mat,
         _mm512_setzero_si512(), _mm512_setzero_si512(),
     };
 
-    __m512i acc_a_lo = _mm512_setzero_si512();
-    __m512i acc_a_hi = _mm512_setzero_si512();
-    __m512i acc_b_lo = _mm512_setzero_si512();
-    __m512i acc_b_hi = _mm512_setzero_si512();
+    __m512i acc_a_lo[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
+    __m512i acc_a_hi[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
+    __m512i acc_b_lo[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
+    __m512i acc_b_hi[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
 
     auto flush_pair = [&]() noexcept {
-        vacc_a[0] = _mm512_add_epi32(vacc_a[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_lo)));
-        vacc_a[1] = _mm512_add_epi32(vacc_a[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_lo, 1)));
-        vacc_a[2] = _mm512_add_epi32(vacc_a[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_hi)));
-        vacc_a[3] = _mm512_add_epi32(vacc_a[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_hi, 1)));
+        for (std::size_t bank = 0u; bank < 2u; ++bank) {
+            vacc_a[0] = _mm512_add_epi32(vacc_a[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_lo[bank])));
+            vacc_a[1] = _mm512_add_epi32(vacc_a[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_lo[bank], 1)));
+            vacc_a[2] = _mm512_add_epi32(vacc_a[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_hi[bank])));
+            vacc_a[3] = _mm512_add_epi32(vacc_a[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_hi[bank], 1)));
 
-        vacc_b[0] = _mm512_add_epi32(vacc_b[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_lo)));
-        vacc_b[1] = _mm512_add_epi32(vacc_b[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_lo, 1)));
-        vacc_b[2] = _mm512_add_epi32(vacc_b[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_hi)));
-        vacc_b[3] = _mm512_add_epi32(vacc_b[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_hi, 1)));
+            vacc_b[0] = _mm512_add_epi32(vacc_b[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_lo[bank])));
+            vacc_b[1] = _mm512_add_epi32(vacc_b[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_lo[bank], 1)));
+            vacc_b[2] = _mm512_add_epi32(vacc_b[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_hi[bank])));
+            vacc_b[3] = _mm512_add_epi32(vacc_b[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_hi[bank], 1)));
 
-        acc_a_lo = _mm512_setzero_si512();
-        acc_a_hi = _mm512_setzero_si512();
-        acc_b_lo = _mm512_setzero_si512();
-        acc_b_hi = _mm512_setzero_si512();
+            acc_a_lo[bank] = _mm512_setzero_si512();
+            acc_a_hi[bank] = _mm512_setzero_si512();
+            acc_b_lo[bank] = _mm512_setzero_si512();
+            acc_b_hi[bank] = _mm512_setzero_si512();
+        }
         nz_since_flush = 0u;
     };
 
@@ -1182,44 +1184,60 @@ inline void eval_row_pair_avx512_2row(const ZvdLgz4Matrix& mat,
 
         const std::size_t col_base = w_idx * 64u;
         while (union_mask != 0ULL) {
-            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(union_mask));
-            const uint64_t bit_mask = (1ULL << bit_pos);
-            union_mask &= (union_mask - 1ULL);
+            std::size_t cols_pair[2]{cols, cols};
+            int16_t wa_pair[2]{0, 0};
+            int16_t wb_pair[2]{0, 0};
+            std::size_t n_pair = 0u;
 
-            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-            const bool in_a = (mask_a & bit_mask) != 0ULL;
-            const bool in_b = (mask_b & bit_mask) != 0ULL;
+            while (n_pair < 2u && union_mask != 0ULL) {
+                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(union_mask));
+                const uint64_t bit_mask = (1ULL << bit_pos);
+                union_mask &= (union_mask - 1ULL);
 
-            const int16_t w_a = in_a
-                ? quad_to_signed_weight(fetch_quad_at(q_ptr_a, q_avail_a, nz_idx_a++))
-                : 0;
-            const int16_t w_b = in_b
-                ? quad_to_signed_weight(fetch_quad_at(q_ptr_b, q_avail_b, nz_idx_b++))
-                : 0;
+                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                const bool in_a = (mask_a & bit_mask) != 0ULL;
+                const bool in_b = (mask_b & bit_mask) != 0ULL;
 
-            if (col >= cols) {
+                const int16_t w_a = in_a
+                    ? quad_to_signed_weight(fetch_quad_at(q_ptr_a, q_avail_a, nz_idx_a++))
+                    : 0;
+                const int16_t w_b = in_b
+                    ? quad_to_signed_weight(fetch_quad_at(q_ptr_b, q_avail_b, nz_idx_b++))
+                    : 0;
+
+                if (col < cols) {
+                    cols_pair[n_pair] = col;
+                    wa_pair[n_pair] = w_a;
+                    wb_pair[n_pair] = w_b;
+                    ++n_pair;
+                }
+            }
+
+            if (n_pair == 0u) {
                 continue;
             }
-            if (nz_since_flush + 1u > kSafeNzBeforeFlush) {
+            if (nz_since_flush + n_pair > kSafeNzBeforeFlush) {
                 flush_pair();
             }
 
-            const uint8_t* col_ptr = x_t + col * kBatchTile;
-            const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
-            const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
-            const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
+            for (std::size_t bank = 0u; bank < n_pair; ++bank) {
+                const uint8_t* col_ptr = x_t + cols_pair[bank] * kBatchTile;
+                const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
+                const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
+                const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
 
-            if (w_a != 0) {
-                const __m512i vw_a = _mm512_set1_epi16(w_a);
-                acc_a_lo = _mm512_add_epi16(acc_a_lo, _mm512_mullo_epi16(x_lo16, vw_a));
-                acc_a_hi = _mm512_add_epi16(acc_a_hi, _mm512_mullo_epi16(x_hi16, vw_a));
+                if (wa_pair[bank] != 0) {
+                    const __m512i vw_a = _mm512_set1_epi16(wa_pair[bank]);
+                    acc_a_lo[bank] = _mm512_add_epi16(acc_a_lo[bank], _mm512_mullo_epi16(x_lo16, vw_a));
+                    acc_a_hi[bank] = _mm512_add_epi16(acc_a_hi[bank], _mm512_mullo_epi16(x_hi16, vw_a));
+                }
+                if (wb_pair[bank] != 0) {
+                    const __m512i vw_b = _mm512_set1_epi16(wb_pair[bank]);
+                    acc_b_lo[bank] = _mm512_add_epi16(acc_b_lo[bank], _mm512_mullo_epi16(x_lo16, vw_b));
+                    acc_b_hi[bank] = _mm512_add_epi16(acc_b_hi[bank], _mm512_mullo_epi16(x_hi16, vw_b));
+                }
             }
-            if (w_b != 0) {
-                const __m512i vw_b = _mm512_set1_epi16(w_b);
-                acc_b_lo = _mm512_add_epi16(acc_b_lo, _mm512_mullo_epi16(x_lo16, vw_b));
-                acc_b_hi = _mm512_add_epi16(acc_b_hi, _mm512_mullo_epi16(x_hi16, vw_b));
-            }
-            ++nz_since_flush;
+            nz_since_flush += n_pair;
         }
     }
 
