@@ -961,7 +961,7 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW & PAIR EVALUATORS
+// SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW EVALUATORS (MUL-FREE)
 // ============================================================================
 namespace zvd::accel120::detail {
 namespace {
@@ -977,6 +977,30 @@ inline uint8_t fetch_quad_at(const uint8_t* q_ptr,
 }
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
+inline void accumulate_quad_avx512_16(const __m512i x16,
+                                    uint8_t q_code,
+                                    __m512i& acc) noexcept {
+    switch (static_cast<unsigned>(q_code & 0x03u)) {
+        case 0u: {
+            const __m512i x2 = _mm512_slli_epi16(x16, 1);
+            acc = _mm512_sub_epi16(acc, x2);
+            break;
+        }
+        case 1u:
+            acc = _mm512_sub_epi16(acc, x16);
+            break;
+        case 2u:
+            acc = _mm512_add_epi16(acc, x16);
+            break;
+        case 3u:
+        default: {
+            const __m512i x2 = _mm512_slli_epi16(x16, 1);
+            acc = _mm512_add_epi16(acc, x2);
+            break;
+        }
+    }
+}
+
 inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                                const ZvdLgz4Tile& tile,
                                std::size_t lr,
@@ -1038,7 +1062,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
 
         while (mask != 0ULL) {
             std::size_t cols_grp[4]{cols, cols, cols, cols};
-            int16_t w_grp[4]{0, 0, 0, 0};
+            uint8_t q_grp[4]{2u, 2u, 2u, 2u};
             std::size_t n_grp = 0u;
 
             if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
@@ -1058,7 +1082,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                     const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
                     if (col < cols) {
                         cols_grp[n_grp] = col;
-                        w_grp[n_grp] = quad_to_signed_weight(q_codes[m]);
+                        q_grp[n_grp] = q_codes[m];
                         ++n_grp;
                     }
                 }
@@ -1070,7 +1094,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                     const uint8_t q_code = fetch_quad_at(q_ptr, q_avail, nz_idx++);
                     if (col < cols) {
                         cols_grp[n_grp] = col;
-                        w_grp[n_grp] = quad_to_signed_weight(q_code);
+                        q_grp[n_grp] = q_code;
                         ++n_grp;
                     }
                 }
@@ -1088,10 +1112,9 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                 const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
                 const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
                 const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
-                const __m512i vw = _mm512_set1_epi16(w_grp[m]);
 
-                acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
-                acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
+                accumulate_quad_avx512_16(x_lo16, q_grp[m], acc_lo[m]);
+                accumulate_quad_avx512_16(x_hi16, q_grp[m], acc_hi[m]);
             }
             nz_since_flush += n_grp;
         }
@@ -1110,154 +1133,31 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
         _mm512_store_si512(reinterpret_cast<void*>(dst_row64 + i * 16u), vacc32[i]);
     }
 }
-
-inline void eval_row_pair_avx512_2row(const ZvdLgz4Matrix& mat,
-                                      const ZvdLgz4Tile& tile,
-                                      std::size_t lr_a,
-                                      std::size_t words_per_row,
-                                      const uint8_t* x_t,
-                                      int32_t* dst_a64,
-                                      int32_t* dst_b64) noexcept {
-    static constexpr std::size_t kSafeNzBeforeFlush = 2u * kMaxInt16SafePairs; // 126
-
-    const std::size_t lr_b = lr_a + 1u;
-    const std::size_t cols = mat.cols;
-
-    const uint64_t* mask_row_a = tile.nz_masks.data() + lr_a * words_per_row;
-    const uint64_t* mask_row_b = tile.nz_masks.data() + lr_b * words_per_row;
-
-    const std::size_t q_start_a = tile.row_quad_offsets[lr_a];
-    const std::size_t q_end_a = tile.row_quad_offsets[lr_a + 1u];
-    const std::size_t q_start_b = tile.row_quad_offsets[lr_b];
-    const std::size_t q_end_b = tile.row_quad_offsets[lr_b + 1u];
-
-    const uint8_t* q_ptr_a = tile.quad_bytes.data() + q_start_a;
-    const uint8_t* q_ptr_b = tile.quad_bytes.data() + q_start_b;
-    const std::size_t q_avail_a = q_end_a - q_start_a;
-    const std::size_t q_avail_b = q_end_b - q_start_b;
-
-    std::size_t nz_idx_a = 0u;
-    std::size_t nz_idx_b = 0u;
-    std::size_t nz_since_flush = 0u;
-
-    __m512i vacc_a[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-    __m512i vacc_b[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-
-    __m512i acc_a_lo[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
-    __m512i acc_a_hi[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
-    __m512i acc_b_lo[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
-    __m512i acc_b_hi[2]{_mm512_setzero_si512(), _mm512_setzero_si512()};
-
-    auto flush_pair = [&]() noexcept {
-        for (std::size_t bank = 0u; bank < 2u; ++bank) {
-            vacc_a[0] = _mm512_add_epi32(vacc_a[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_lo[bank])));
-            vacc_a[1] = _mm512_add_epi32(vacc_a[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_lo[bank], 1)));
-            vacc_a[2] = _mm512_add_epi32(vacc_a[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_a_hi[bank])));
-            vacc_a[3] = _mm512_add_epi32(vacc_a[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_a_hi[bank], 1)));
-
-            vacc_b[0] = _mm512_add_epi32(vacc_b[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_lo[bank])));
-            vacc_b[1] = _mm512_add_epi32(vacc_b[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_lo[bank], 1)));
-            vacc_b[2] = _mm512_add_epi32(vacc_b[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(acc_b_hi[bank])));
-            vacc_b[3] = _mm512_add_epi32(vacc_b[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(acc_b_hi[bank], 1)));
-
-            acc_a_lo[bank] = _mm512_setzero_si512();
-            acc_a_hi[bank] = _mm512_setzero_si512();
-            acc_b_lo[bank] = _mm512_setzero_si512();
-            acc_b_hi[bank] = _mm512_setzero_si512();
+#elif defined(__AVX2__)
+inline void accumulate_quad_avx2_16(const __m256i x16,
+                                  uint8_t q_code,
+                                  __m256i& acc) noexcept {
+    switch (static_cast<unsigned>(q_code & 0x03u)) {
+        case 0u: {
+            const __m256i x2 = _mm256_slli_epi16(x16, 1);
+            acc = _mm256_sub_epi16(acc, x2);
+            break;
         }
-        nz_since_flush = 0u;
-    };
-
-    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        const uint64_t mask_a = mask_row_a[w_idx];
-        const uint64_t mask_b = mask_row_b[w_idx];
-        uint64_t union_mask = mask_a | mask_b;
-        if (union_mask == 0ULL) {
-            continue;
+        case 1u:
+            acc = _mm256_sub_epi16(acc, x16);
+            break;
+        case 2u:
+            acc = _mm256_add_epi16(acc, x16);
+            break;
+        case 3u:
+        default: {
+            const __m256i x2 = _mm256_slli_epi16(x16, 1);
+            acc = _mm256_add_epi16(acc, x2);
+            break;
         }
-
-        const std::size_t col_base = w_idx * 64u;
-        while (union_mask != 0ULL) {
-            std::size_t cols_pair[2]{cols, cols};
-            int16_t wa_pair[2]{0, 0};
-            int16_t wb_pair[2]{0, 0};
-            std::size_t n_pair = 0u;
-
-            while (n_pair < 2u && union_mask != 0ULL) {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(union_mask));
-                const uint64_t bit_mask = (1ULL << bit_pos);
-                union_mask &= (union_mask - 1ULL);
-
-                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                const bool in_a = (mask_a & bit_mask) != 0ULL;
-                const bool in_b = (mask_b & bit_mask) != 0ULL;
-
-                const int16_t w_a = in_a
-                    ? quad_to_signed_weight(fetch_quad_at(q_ptr_a, q_avail_a, nz_idx_a++))
-                    : 0;
-                const int16_t w_b = in_b
-                    ? quad_to_signed_weight(fetch_quad_at(q_ptr_b, q_avail_b, nz_idx_b++))
-                    : 0;
-
-                if (col < cols) {
-                    cols_pair[n_pair] = col;
-                    wa_pair[n_pair] = w_a;
-                    wb_pair[n_pair] = w_b;
-                    ++n_pair;
-                }
-            }
-
-            if (n_pair == 0u) {
-                continue;
-            }
-            if (nz_since_flush + n_pair > kSafeNzBeforeFlush) {
-                flush_pair();
-            }
-
-            for (std::size_t bank = 0u; bank < n_pair; ++bank) {
-                const uint8_t* col_ptr = x_t + cols_pair[bank] * kBatchTile;
-                const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
-                const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
-                const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
-
-                if (wa_pair[bank] != 0) {
-                    const __m512i vw_a = _mm512_set1_epi16(wa_pair[bank]);
-                    acc_a_lo[bank] = _mm512_add_epi16(acc_a_lo[bank], _mm512_mullo_epi16(x_lo16, vw_a));
-                    acc_a_hi[bank] = _mm512_add_epi16(acc_a_hi[bank], _mm512_mullo_epi16(x_hi16, vw_a));
-                }
-                if (wb_pair[bank] != 0) {
-                    const __m512i vw_b = _mm512_set1_epi16(wb_pair[bank]);
-                    acc_b_lo[bank] = _mm512_add_epi16(acc_b_lo[bank], _mm512_mullo_epi16(x_lo16, vw_b));
-                    acc_b_hi[bank] = _mm512_add_epi16(acc_b_hi[bank], _mm512_mullo_epi16(x_hi16, vw_b));
-                }
-            }
-            nz_since_flush += n_pair;
-        }
-    }
-
-    if (nz_since_flush > 0u) {
-        flush_pair();
-    }
-
-    const int32_t k_sum_a = (lr_a < tile.row_kirchhoff_sums.size()) ? tile.row_kirchhoff_sums[lr_a] : 0;
-    const int32_t k_sum_b = (lr_b < tile.row_kirchhoff_sums.size()) ? tile.row_kirchhoff_sums[lr_b] : 0;
-    const __m512i v_corr_a = _mm512_set1_epi32(128 * k_sum_a);
-    const __m512i v_corr_b = _mm512_set1_epi32(128 * k_sum_b);
-
-    for (std::size_t i = 0u; i < 4u; ++i) {
-        vacc_a[i] = _mm512_sub_epi32(vacc_a[i], v_corr_a);
-        vacc_b[i] = _mm512_sub_epi32(vacc_b[i], v_corr_b);
-        _mm512_store_si512(reinterpret_cast<void*>(dst_a64 + i * 16u), vacc_a[i]);
-        _mm512_store_si512(reinterpret_cast<void*>(dst_b64 + i * 16u), vacc_b[i]);
     }
 }
-#elif defined(__AVX2__)
+
 inline void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
                              const ZvdLgz4Tile& tile,
                              std::size_t lr,
@@ -1313,13 +1213,12 @@ inline void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
                 flush_avx2();
             }
 
-            const __m256i vw = _mm256_set1_epi16(quad_to_signed_weight(q_code));
             const uint8_t* col_ptr = x_t + col * kBatchTile;
             for (std::size_t q = 0u; q < 4u; ++q) {
                 const __m128i x16 = _mm_loadu_si128(
                     reinterpret_cast<const __m128i*>(col_ptr + q * 16u));
                 const __m256i x_ext = _mm256_cvtepu8_epi16(x16);
-                acc16[q] = _mm256_add_epi16(acc16[q], _mm256_mullo_epi16(x_ext, vw));
+                accumulate_quad_avx2_16(x_ext, q_code, acc16[q]);
             }
             ++nz_since_flush;
         }
@@ -1399,22 +1298,11 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
     std::size_t lr = 0u;
 #if defined(__AVX512BW__) && defined(__AVX512F__)
     if (lane_count == kBatchTile) {
-        for (; lr + 1u < tile.row_count; lr += 2u) {
-            const std::size_t q_start_a = tile.row_quad_offsets[lr];
-            const std::size_t q_end_a = tile.row_quad_offsets[lr + 1u];
-            const std::size_t q_start_b = tile.row_quad_offsets[lr + 1u];
-            const std::size_t q_end_b = tile.row_quad_offsets[lr + 2u];
-            if (q_start_a == q_end_a && q_start_b == q_end_b) {
-                continue;
+        for (; lr < tile.row_count; ++lr) {
+            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
+                continue; // Vacuum-62 zero-row skip
             }
-            eval_row_pair_avx512_2row(
-                mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
-        }
-        if (lr < tile.row_count) {
-            if (tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
-                eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-            }
-            ++lr;
+            eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
         }
     }
 #elif defined(__AVX2__)
