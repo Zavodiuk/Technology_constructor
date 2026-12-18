@@ -961,7 +961,7 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW EVALUATORS (MUL-FREE)
+// SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW EVALUATORS (4X MULLO)
 // ============================================================================
 namespace zvd::accel120::detail {
 namespace {
@@ -977,30 +977,6 @@ inline uint8_t fetch_quad_at(const uint8_t* q_ptr,
 }
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
-inline void accumulate_quad_avx512_16(const __m512i x16,
-                                    uint8_t q_code,
-                                    __m512i& acc) noexcept {
-    switch (static_cast<unsigned>(q_code & 0x03u)) {
-        case 0u: {
-            const __m512i x2 = _mm512_slli_epi16(x16, 1);
-            acc = _mm512_sub_epi16(acc, x2);
-            break;
-        }
-        case 1u:
-            acc = _mm512_sub_epi16(acc, x16);
-            break;
-        case 2u:
-            acc = _mm512_add_epi16(acc, x16);
-            break;
-        case 3u:
-        default: {
-            const __m512i x2 = _mm512_slli_epi16(x16, 1);
-            acc = _mm512_add_epi16(acc, x2);
-            break;
-        }
-    }
-}
-
 inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                                const ZvdLgz4Tile& tile,
                                std::size_t lr,
@@ -1062,7 +1038,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
 
         while (mask != 0ULL) {
             std::size_t cols_grp[4]{cols, cols, cols, cols};
-            uint8_t q_grp[4]{2u, 2u, 2u, 2u};
+            int16_t w_grp[4]{0, 0, 0, 0};
             std::size_t n_grp = 0u;
 
             if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
@@ -1082,7 +1058,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                     const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
                     if (col < cols) {
                         cols_grp[n_grp] = col;
-                        q_grp[n_grp] = q_codes[m];
+                        w_grp[n_grp] = quad_to_signed_weight(q_codes[m]);
                         ++n_grp;
                     }
                 }
@@ -1094,7 +1070,7 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                     const uint8_t q_code = fetch_quad_at(q_ptr, q_avail, nz_idx++);
                     if (col < cols) {
                         cols_grp[n_grp] = col;
-                        q_grp[n_grp] = q_code;
+                        w_grp[n_grp] = quad_to_signed_weight(q_code);
                         ++n_grp;
                     }
                 }
@@ -1112,9 +1088,10 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                 const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
                 const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
                 const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
+                const __m512i vw = _mm512_set1_epi16(w_grp[m]);
 
-                accumulate_quad_avx512_16(x_lo16, q_grp[m], acc_lo[m]);
-                accumulate_quad_avx512_16(x_hi16, q_grp[m], acc_hi[m]);
+                acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
+                acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
             }
             nz_since_flush += n_grp;
         }
@@ -1134,30 +1111,6 @@ inline void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
     }
 }
 #elif defined(__AVX2__)
-inline void accumulate_quad_avx2_16(const __m256i x16,
-                                  uint8_t q_code,
-                                  __m256i& acc) noexcept {
-    switch (static_cast<unsigned>(q_code & 0x03u)) {
-        case 0u: {
-            const __m256i x2 = _mm256_slli_epi16(x16, 1);
-            acc = _mm256_sub_epi16(acc, x2);
-            break;
-        }
-        case 1u:
-            acc = _mm256_sub_epi16(acc, x16);
-            break;
-        case 2u:
-            acc = _mm256_add_epi16(acc, x16);
-            break;
-        case 3u:
-        default: {
-            const __m256i x2 = _mm256_slli_epi16(x16, 1);
-            acc = _mm256_add_epi16(acc, x2);
-            break;
-        }
-    }
-}
-
 inline void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
                              const ZvdLgz4Tile& tile,
                              std::size_t lr,
@@ -1213,12 +1166,13 @@ inline void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
                 flush_avx2();
             }
 
+            const __m256i vw = _mm256_set1_epi16(quad_to_signed_weight(q_code));
             const uint8_t* col_ptr = x_t + col * kBatchTile;
             for (std::size_t q = 0u; q < 4u; ++q) {
                 const __m128i x16 = _mm_loadu_si128(
                     reinterpret_cast<const __m128i*>(col_ptr + q * 16u));
                 const __m256i x_ext = _mm256_cvtepu8_epi16(x16);
-                accumulate_quad_avx2_16(x_ext, q_code, acc16[q]);
+                acc16[q] = _mm256_add_epi16(acc16[q], _mm256_mullo_epi16(x_ext, vw));
             }
             ++nz_since_flush;
         }
