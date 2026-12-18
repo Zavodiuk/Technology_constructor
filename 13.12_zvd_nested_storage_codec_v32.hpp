@@ -1220,7 +1220,7 @@ inline void pyth_345_transform_buffer(
 
 // === END OF SECTION 4 ===
 // =====================================================================
-// SECTION 5.1: HORNER-ZAVODYUK POLYNOMIAL, LGZ 3-4-5 & WAVE64 CRYPT
+// SECTION 5.1.A: HORNER-ZAVODYUK POLYNOMIAL & COUPLED SLOT KEY DERIVATION
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -1245,52 +1245,57 @@ inline void write_hex_u64(char* dst, uint64_t val) noexcept {
     }
 }
 
+template <uint64_t Mult, unsigned RotShift, uint64_t ConstAdd>
+inline uint64_t hz_single_round(uint64_t s, uint64_t mix) noexcept {
+    const uint64_t term =
+        (3ULL * s) + (4ULL * mix) + (5ULL * (s ^ mix)) + ConstAdd;
+    s = rotl64_s5((s * Mult) + term, RotShift);
+    return s ^ (s >> 27u);
+}
+
 } // namespace
 
-inline uint64_t horner_zavodyuk_step(uint64_t state, uint64_t mix, unsigned degree) noexcept {
-    const unsigned d = (degree < 2u) ? 2u : ((degree > 5u) ? 5u : degree);
-
-    uint64_t mult = 150ULL;
-    unsigned rot_bits = 56u;
-    uint64_t bridge = 0ULL;
-
-    if (d == 2u) {
-        mult = 5ULL;
-        rot_bits = 2u;
-    } else if (d == 3u) {
-        mult = 28ULL;
-        rot_bits = 6u;
-    } else if (d == 4u) {
-        mult = 257ULL;
-        rot_bits = 24u;
+template <unsigned Deg>
+inline uint64_t horner_zavodyuk_step_t(uint64_t s, uint64_t mix) noexcept {
+    static_assert(Deg >= 2u && Deg <= 5u, "Deg must be in [2..5]");
+    if constexpr (Deg == 2u) {
+        s = hz_single_round<5ULL, 3u, 152ULL>(s, mix);
+        s = hz_single_round<5ULL, 4u, 152ULL>(s, mix);
+    } else if constexpr (Deg == 3u) {
+        s = hz_single_round<28ULL, 7u, 152ULL>(s, mix);
+        s = hz_single_round<28ULL, 8u, 152ULL>(s, mix);
+        s = hz_single_round<28ULL, 9u, 152ULL>(s, mix);
+    } else if constexpr (Deg == 4u) {
+        s = hz_single_round<257ULL, 25u, 152ULL>(s, mix);
+        s = hz_single_round<257ULL, 26u, 152ULL>(s, mix);
+        s = hz_single_round<257ULL, 27u, 152ULL>(s, mix);
+        s = hz_single_round<257ULL, 28u, 152ULL>(s, mix);
     } else {
-        mult = 150ULL;
-        rot_bits = 56u;
-        bridge = 152ULL;
-    }
-
-    static constexpr uint64_t kFactSum =
-        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
-
-    uint64_t s = state;
-    for (unsigned k = 1u; k <= d; ++k) {
-        const uint64_t term =
-            (3ULL * s) +
-            (4ULL * mix) +
-            (5ULL * (s ^ mix)) +
-            kFactSum +
-            (bridge * static_cast<uint64_t>(k));
-        s = rotl64_s5((s * mult) + term, rot_bits + k);
-        s ^= (s >> 27u);
+        s = hz_single_round<150ULL, 57u, 304ULL>(s, mix);
+        s = hz_single_round<150ULL, 58u, 456ULL>(s, mix);
+        s = hz_single_round<150ULL, 59u, 608ULL>(s, mix);
+        s = hz_single_round<150ULL, 60u, 760ULL>(s, mix);
+        s = hz_single_round<150ULL, 61u, 912ULL>(s, mix);
     }
     return s;
 }
 
+inline uint64_t horner_zavodyuk_step(uint64_t state, uint64_t mix, unsigned degree) noexcept {
+    const unsigned d = (degree < 2u) ? 2u : ((degree > 5u) ? 5u : degree);
+    switch (d) {
+        case 2u:
+            return horner_zavodyuk_step_t<2u>(state, mix);
+        case 3u:
+            return horner_zavodyuk_step_t<3u>(state, mix);
+        case 4u:
+            return horner_zavodyuk_step_t<4u>(state, mix);
+        default:
+            return horner_zavodyuk_step_t<5u>(state, mix);
+    }
+}
+
 inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
-    return horner_zavodyuk_step(state, mix, 5u);
+    return horner_zavodyuk_step_t<5u>(state, mix);
 }
 
 inline void derive_coupled_slot_state64(
@@ -1318,17 +1323,20 @@ inline void derive_coupled_slot_state64(
     if (verts_p5) {
         uint64_t v_pack = 0ULL;
         for (size_t i = 0u; i < 4u; ++i) {
-            const uint64_t u = static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[i]) + 2));
+            const uint64_t u = static_cast<uint64_t>(
+                static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[i]) + 2));
             v_pack |= (u << (i * 8u));
         }
         for (size_t e = 0u; e < 6u; ++e) {
             const uint8_t a = TETRA_EDGE_PAIRS[e][0];
             const uint8_t b = TETRA_EDGE_PAIRS[e][1];
             const uint64_t edge_mix =
-                (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[a]) + 2)) << 0u) |
-                (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[b]) + 2)) << 8u) |
+                (static_cast<uint64_t>(
+                     static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[a]) + 2)) << 0u) |
+                (static_cast<uint64_t>(
+                     static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[b]) + 2)) << 8u) |
                 (static_cast<uint64_t>(e) << 16u);
-            h0 = horner_zavodyuk_step(h0, edge_mix, 4u);
+            h0 = horner_zavodyuk_step_t<4u>(h0, edge_mix);
         }
         h1 ^= (v_pack << 40u);
     }
@@ -1342,15 +1350,94 @@ inline void derive_coupled_slot_state64(
                 ++chunk;
             }
             std::memcpy(&word, master_key + pos, chunk);
-            h0 = horner_zavodyuk_step(h0, word ^ static_cast<uint64_t>(pos), 5u);
-            h1 = horner_zavodyuk_step(h1, rotl64_s5(word, 11u), 5u);
+            h0 = horner_zavodyuk_step_t<5u>(h0, word ^ static_cast<uint64_t>(pos));
+            h1 = horner_zavodyuk_step_t<5u>(h1, rotl64_s5(word, 11u));
             pos += chunk;
         }
     }
 
-    out_k0 = horner_zavodyuk_step(h0, h1 ^ 0x9E3779B97F4A7C15ULL, 5u);
-    out_k1 = horner_zavodyuk_step(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL, 5u);
+    out_k0 = horner_zavodyuk_step_t<5u>(h0, h1 ^ 0x9E3779B97F4A7C15ULL);
+    out_k1 = horner_zavodyuk_step_t<5u>(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL);
 }
+
+// === END OF SECTION 5.1.A ===
+// =====================================================================
+// SECTION 5.1.B: WAVE64 HUYGENS-LEHMER ARX CRYPT (64-BYTE 8X-UNROLL)
+// =====================================================================
+
+namespace ZvdNestedCodecDetail {
+
+template <unsigned Deg, bool Forward, uint32_t PhaseOffset>
+inline void wave64_step_word_const(uint8_t* ptr,
+                                   uint64_t& wave1,
+                                   uint64_t& wave2) noexcept {
+    uint64_t w = 0ULL;
+    std::memcpy(&w, ptr, sizeof(w));
+    const uint64_t lgz =
+        (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+    const uint32_t rot =
+        static_cast<uint32_t>((lgz + (wave1 & 31ULL) + PhaseOffset) & 63ULL);
+
+    uint64_t w_plain = w;
+    if constexpr (Forward) {
+        const uint64_t w_out = rotl64_s5((w + wave1) ^ lgz, rot) ^ wave2;
+        std::memcpy(ptr, &w_out, sizeof(w_out));
+    } else {
+        w_plain = (rotr64_s5(w ^ wave2, rot) ^ lgz) - wave1;
+        std::memcpy(ptr, &w_plain, sizeof(w_plain));
+    }
+
+    wave1 = horner_zavodyuk_step_t<Deg>(wave1, w_plain ^ lgz);
+    wave2 = rotl64_s5(wave2 ^ w_plain, 24u) +
+            ((3ULL * w_plain) + (4ULL * wave1) + 150ULL);
+}
+
+template <unsigned Deg, bool Forward>
+inline void wave64_crypt_blocks_t(uint8_t* buf,
+                                  size_t blocks,
+                                  uint64_t& wave1,
+                                  uint64_t& wave2) noexcept {
+    size_t i = 0u;
+    for (; i + 8u <= blocks; i += 8u) {
+        uint8_t* base = buf + (i << 3u);
+        wave64_step_word_const<Deg, Forward, 0u>(base + 0u,  wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 6u>(base + 8u,  wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 12u>(base + 16u, wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 18u>(base + 24u, wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 0u>(base + 32u,  wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 6u>(base + 40u,  wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 12u>(base + 48u, wave1, wave2);
+        wave64_step_word_const<Deg, Forward, 18u>(base + 56u, wave1, wave2);
+    }
+
+    for (; i < blocks; ++i) {
+        uint8_t* ptr = buf + (i << 3u);
+        const unsigned phase = static_cast<unsigned>((i & 3u) * 6u);
+        switch (phase) {
+            case 0u:
+                wave64_step_word_const<Deg, Forward, 0u>(ptr, wave1, wave2);
+                break;
+            case 6u:
+                wave64_step_word_const<Deg, Forward, 6u>(ptr, wave1, wave2);
+                break;
+            case 12u:
+                wave64_step_word_const<Deg, Forward, 12u>(ptr, wave1, wave2);
+                break;
+            default:
+                wave64_step_word_const<Deg, Forward, 18u>(ptr, wave1, wave2);
+                break;
+        }
+    }
+}
+
+template <unsigned Deg>
+inline uint64_t wave64_tail_key_t(uint64_t wave1, uint64_t wave2) noexcept {
+    const uint64_t tail_lgz =
+        (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+    return horner_zavodyuk_step_t<Deg>(wave1 ^ tail_lgz, wave2);
+}
+
+} // namespace ZvdNestedCodecDetail
 
 inline void wave64_huygens_lehmer_crypt_buffer(
     uint8_t* buf,
@@ -1362,52 +1449,70 @@ inline void wave64_huygens_lehmer_crypt_buffer(
 ) noexcept {
     if (!buf || len == 0u) return;
 
-    const unsigned deg = 2u + (static_cast<unsigned>(k0 ^ static_cast<uint64_t>(geo_id)) & 3u);
+    const unsigned deg =
+        2u + (static_cast<unsigned>(k0 ^ static_cast<uint64_t>(geo_id)) & 3u);
     const size_t blocks = len >> 3u;
     const size_t tail = len & 7u;
 
-    uint64_t wave1 = horner_zavodyuk_step(
+    uint64_t wave1 = ZvdNestedCodecDetail::horner_zavodyuk_step(
         k0 ^ static_cast<uint64_t>(geo_id),
         k1 ^ static_cast<uint64_t>(len),
         deg
     );
-    uint64_t wave2 = horner_zavodyuk_step(
+    uint64_t wave2 = ZvdNestedCodecDetail::horner_zavodyuk_step(
         k1 ^ static_cast<uint64_t>(geo_id),
         k0 + static_cast<uint64_t>(len),
         deg
     );
 
     if (forward) {
-        for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w_in = 0ULL;
-            std::memcpy(&w_in, buf + (i << 3u), sizeof(w_in));
-
-            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
-            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
-            const uint64_t w_out = rotl64_s5((w_in + wave1) ^ lgz, rot) ^ wave2;
-
-            std::memcpy(buf + (i << 3u), &w_out, sizeof(w_out));
-            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
-            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
+        switch (deg) {
+            case 2u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<2u, true>(buf, blocks, wave1, wave2);
+                break;
+            case 3u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<3u, true>(buf, blocks, wave1, wave2);
+                break;
+            case 4u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<4u, true>(buf, blocks, wave1, wave2);
+                break;
+            default:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<5u, true>(buf, blocks, wave1, wave2);
+                break;
         }
     } else {
-        for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w_out = 0ULL;
-            std::memcpy(&w_out, buf + (i << 3u), sizeof(w_out));
-
-            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
-            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
-            const uint64_t w_in = (rotr64_s5(w_out ^ wave2, rot) ^ lgz) - wave1;
-
-            std::memcpy(buf + (i << 3u), &w_in, sizeof(w_in));
-            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
-            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
+        switch (deg) {
+            case 2u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<2u, false>(buf, blocks, wave1, wave2);
+                break;
+            case 3u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<3u, false>(buf, blocks, wave1, wave2);
+                break;
+            case 4u:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<4u, false>(buf, blocks, wave1, wave2);
+                break;
+            default:
+                ZvdNestedCodecDetail::wave64_crypt_blocks_t<5u, false>(buf, blocks, wave1, wave2);
+                break;
         }
     }
 
     if (tail > 0u) {
-        const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
-        const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
+        uint64_t tail_key = 0ULL;
+        switch (deg) {
+            case 2u:
+                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<2u>(wave1, wave2);
+                break;
+            case 3u:
+                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<3u>(wave1, wave2);
+                break;
+            case 4u:
+                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<4u>(wave1, wave2);
+                break;
+            default:
+                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<5u>(wave1, wave2);
+                break;
+        }
         const size_t base = blocks << 3u;
         for (size_t r = 0u; r < tail; ++r) {
             const uint8_t k_byte = static_cast<uint8_t>((tail_key >> (r << 3u)) & 0xFFu);
@@ -1418,8 +1523,7 @@ inline void wave64_huygens_lehmer_crypt_buffer(
     }
 }
 
-// === END OF SECTION 5.1 ===
-
+// === END OF SECTION 5.1.B ===
 // =====================================================================
 // SECTION 5.2: SLOT KEYS, ICOSA/CUBE ANCHORS & INTEGRITY HASH
 // =====================================================================
