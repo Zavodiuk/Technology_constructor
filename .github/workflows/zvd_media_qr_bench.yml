@@ -10,7 +10,6 @@ on:
       - '13.12_zvd_spherical_router_v32.hpp'
       - '13.12_zvd_datacenter_node_v28_lite.c'
       - '.github/workflows/zvd_media_qr_bench.yml'
-  # Manual dispatch with runner selection between GitHub cloud and a self-hosted runner
   workflow_dispatch:
     inputs:
       runner_target:
@@ -24,7 +23,6 @@ on:
 
 jobs:
   media-qr-bench-x64:
-    # Default to the cloud runner on push/dispatch or use the selected self-hosted runner
     runs-on: ${{ github.event.inputs.runner_target || 'ubuntu-latest' }}
     timeout-minutes: 15
 
@@ -32,13 +30,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Inspect CPU topology, available cores/threads, and compiler version
       - name: Show CPU & Compiler Info
         run: |
           lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
           g++ --version
 
-      # Compile the QR Vault media benchmark in strict C++20 mode with OpenMP
+      - name: Generate Real ZIP & Video Payloads (64 MiB)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+
+          # 1. Real uncompressed YUV420p video (~66.3 MiB, 48 frames @ 1280x720)
+          ffmpeg -loglevel error -y -f lavfi \
+            -i "testsrc2=size=1280x720:rate=24,noise=alls=14:allf=t" \
+            -frames:v 48 -pix_fmt yuv420p /tmp/zvd_real_raw.yuv
+
+          # 2. Real high-bitrate H.264 MP4 video stream (~35-45 MiB, 150 frames)
+          ffmpeg -loglevel error -y -f lavfi \
+            -i "testsrc2=size=1280x720:rate=30,noise=alls=22:allf=t" \
+            -frames:v 150 -c:v libx264 -preset ultrafast -crf 8 \
+            /tmp/zvd_real_video.mp4
+
+          # 3. Real DEFLATE ZIP archive (~48 MiB) packing repo sources + mixed telemetry
+          python3 - << 'PY'
+          import glob, os, zipfile
+
+          with zipfile.ZipFile('/tmp/zvd_real_test.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for path in sorted(glob.glob('13.12_*')):
+                  if os.path.isfile(path):
+                      zf.write(path)
+              # Add 48 MiB of incompressible pseudo-random blocks so compressed ZIP reaches ~48 MiB
+              for idx in range(48):
+                  zf.writestr(f'payload_chunk_{idx:02d}.bin', os.urandom(1024 * 1024))
+          PY
+
+          ls -lh /tmp/zvd_real_*
+
       - name: Compile ZVD-120D Media & Optical QR Vault Benchmark
         run: |
           g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp \
@@ -46,10 +74,10 @@ jobs:
               13.12_zvd_media_qr_bench.cpp \
               -o zvd_media_qr_bench -lm -lpthread
 
-      # Run without a hardcoded thread cap, pinned to physical cores
       - name: Run Media & Optical QR Vault Benchmark
         env:
           OMP_PROC_BIND: close
           OMP_PLACES: cores
         run: |
           ./zvd_media_qr_bench
+          
