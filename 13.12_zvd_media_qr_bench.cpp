@@ -511,42 +511,57 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
     set_omp_threads_safe(threads);
     auto ws = std::make_unique<MacroCellWorkspace>();
     std::memset(ws->payload_arena.data(), 0, ws->payload_arena.size());
-    
-    std::vector<uint8_t> dec(len + 4096u, 0u);
+
+    const std::size_t chunk_cap = std::max<std::size_t>(1u, kMediaStreamBytes);
+    std::vector<uint8_t> dec(chunk_cap + 4096u, 0u);
     std::memset(dec.data(), 0, dec.size());
 
-    std::size_t dec_len = 0u;
-    bool bp = false;
+    auto run_chunked_roundtrip = [&](std::size_t& total_compressed_bytes) -> bool {
+        total_compressed_bytes = 0u;
+        std::size_t offset = 0u;
+        while (offset < len) {
+            const std::size_t chunk_len = std::min(chunk_cap, len - offset);
+            std::size_t dec_len = 0u;
+            bool bp = false;
 
-    // 1 warmup roundtrip
-    bool ok = zvd_nested_encode_macro_cell(
-        src, len, kBenchKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
-    if (ok) {
-        ok = zvd_nested_decode_macro_cell(
-            *ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp);
-    }
-    if (!ok || !bp || dec_len != len || std::memcmp(src, dec.data(), len) != 0) {
+            const bool enc_ok = zvd_nested_encode_macro_cell(
+                src + offset, chunk_len, kBenchKey,
+                ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
+            if (!enc_ok) {
+                return false;
+            }
+
+            const bool dec_ok = zvd_nested_decode_macro_cell(
+                *ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp);
+            if (!dec_ok || !bp || dec_len != chunk_len ||
+                std::memcmp(src + offset, dec.data(), chunk_len) != 0) {
+                return false;
+            }
+
+            const std::size_t used = (ws->payload_used > 0u) ? ws->payload_used : chunk_len;
+            total_compressed_bytes += used;
+            offset += chunk_len;
+        }
+        return true;
+    };
+
+    // 1 warmup pass
+    std::size_t total_compressed_bytes = 0u;
+    if (!run_chunked_roundtrip(total_compressed_bytes)) {
         return false;
     }
 
-    constexpr int kIters = 5;
+    constexpr int kIters = 3;
     double best_ms = 1e30;
     for (int it = 0; it < kIters; ++it) {
-        dec_len = 0u;
-        bp = false;
+        std::size_t iter_compressed_bytes = 0u;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool enc_ok = zvd_nested_encode_macro_cell(
-            src, len, kBenchKey, ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
-        const bool dec_ok = enc_ok
-            ? zvd_nested_decode_macro_cell(*ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp)
-            : false;
+        const bool ok = run_chunked_roundtrip(iter_compressed_bytes);
         const auto t1 = std::chrono::steady_clock::now();
-
-        if (!enc_ok || !dec_ok || !bp || dec_len != len ||
-            std::memcmp(src, dec.data(), len) != 0) {
+        if (!ok) {
             return false;
         }
-
+        total_compressed_bytes = iter_compressed_bytes;
         const double ms = elapsed_ms(t0, t1);
         if (ms < best_ms) {
             best_ms = ms;
@@ -554,8 +569,9 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
     }
 
     out_ms = (best_ms < 1e29) ? best_ms : 0.0;
-    const std::size_t used = (ws->payload_used > 0u) ? ws->payload_used : len;
-    out_ratio = static_cast<double>(len) / static_cast<double>(used);
+    out_ratio = (total_compressed_bytes > 0u)
+        ? (static_cast<double>(len) / static_cast<double>(total_compressed_bytes))
+        : 1.0;
     return true;
 }
 
@@ -596,7 +612,7 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
         return false;
     }
 
-    constexpr int kIters = 5;
+    constexpr int kIters = 3;
     double best_ms = 1e30;
     for (int it = 0; it < kIters; ++it) {
         packed_sz = 0u;
@@ -640,6 +656,7 @@ namespace zvd::media_bench {
 inline bool run_section2_media_streams(int max_threads,
                                        const char* custom_video_path = nullptr) {
     const int mt = std::max(1, max_threads);
+    constexpr std::size_t kRealFileCapBytes = 64u * 1024u * 1024u; // 64 MiB
     bool ok = true;
     char line[128];
 
@@ -663,7 +680,7 @@ inline bool run_section2_media_streams(int max_threads,
     // 1. ZIP archive: real file if present, otherwise synthetic ZIP_ARCHIVE
     {
         std::vector<uint8_t> file_buf;
-        if (detail::try_load_file_capped("/tmp/zvd_real_test.zip", kMediaStreamBytes, file_buf)) {
+        if (detail::try_load_file_capped("/tmp/zvd_real_test.zip", kRealFileCapBytes, file_buf)) {
             entries.push_back(StreamEntry{"ZIP_TEST", "[REAL]", 24u, std::move(file_buf)});
         } else if (!syn_streams.empty()) {
             entries.push_back(StreamEntry{
@@ -676,9 +693,9 @@ inline bool run_section2_media_streams(int max_threads,
     {
         std::vector<uint8_t> file_buf;
         if (custom_video_path != nullptr &&
-            detail::try_load_file_capped(custom_video_path, kMediaStreamBytes, file_buf)) {
+            detail::try_load_file_capped(custom_video_path, kRealFileCapBytes, file_buf)) {
             entries.push_back(StreamEntry{"VIDEO_USER", "[REAL]", 32u, std::move(file_buf)});
-        } else if (detail::try_load_file_capped("/tmp/zvd_real_video.mp4", kMediaStreamBytes, file_buf)) {
+        } else if (detail::try_load_file_capped("/tmp/zvd_real_video.mp4", kRealFileCapBytes, file_buf)) {
             entries.push_back(StreamEntry{"VIDEO_MP4", "[REAL]", 32u, std::move(file_buf)});
         } else if (syn_streams.size() > 1u) {
             entries.push_back(StreamEntry{
@@ -690,7 +707,7 @@ inline bool run_section2_media_streams(int max_threads,
     // 3. Video delta / raw YUV: real file if present, otherwise synthetic VIDEO_DELTA_P
     {
         std::vector<uint8_t> file_buf;
-        if (detail::try_load_file_capped("/tmp/zvd_real_raw.yuv", kMediaStreamBytes, file_buf)) {
+        if (detail::try_load_file_capped("/tmp/zvd_real_raw.yuv", kRealFileCapBytes, file_buf)) {
             entries.push_back(StreamEntry{"VIDEO_YUV", "[REAL]", 36u, std::move(file_buf)});
         } else if (syn_streams.size() > 2u) {
             entries.push_back(StreamEntry{
@@ -735,8 +752,12 @@ inline bool run_section2_media_streams(int max_threads,
         const uint64_t pipeline_ops = static_cast<uint64_t>(roundtrip_bytes) *
                                       static_cast<uint64_t>(st.ops_per_byte);
 
-        std::snprintf(line, sizeof(line), "[%s %s] ZVD3 %.2fx | ZVDM %.2fx",
-                      st.label.c_str(), st.src_tag.c_str(), c_ratio_mt, s_ratio_mt);
+        std::snprintf(line, sizeof(line), "[%s %s %.1fM] ZVD3 %.2fx | ZVDM %.2fx",
+                      st.label.c_str(),
+                      st.src_tag.c_str(),
+                      static_cast<double>(st.data.size()) / (1024.0 * 1024.0),
+                      c_ratio_mt,
+                      s_ratio_mt);
         print_bold_52(line);
 
         std::snprintf(line, sizeof(line), " INT8 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
