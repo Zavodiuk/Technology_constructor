@@ -1993,8 +1993,6 @@ inline MicroTetraAnalysis analyze_micro_tetra(
     return res;
 }
 
-} // namespace ZvdNestedCodecDetail
-
 // === END OF SECTION 6.1.A ===
 // =====================================================================
 // SECTION 6.1.B: SIMD PLANE-SPLIT & COUPLED MICRO TAG32
