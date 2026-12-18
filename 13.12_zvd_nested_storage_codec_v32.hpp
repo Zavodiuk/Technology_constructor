@@ -1364,8 +1364,6 @@ inline void derive_coupled_slot_state64(
 // SECTION 5.1.B: WAVE64 HUYGENS-LEHMER ARX CRYPT (64-BYTE 8X-UNROLL)
 // =====================================================================
 
-namespace ZvdNestedCodecDetail {
-
 template <unsigned Deg, bool Forward, uint32_t PhaseOffset>
 inline void wave64_step_word_const(uint8_t* ptr,
                                    uint64_t& wave1,
