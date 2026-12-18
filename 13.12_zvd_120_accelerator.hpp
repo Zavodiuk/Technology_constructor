@@ -825,7 +825,7 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 4: BATCH DRIVER & BENCHMARK ENTRYPOINT
+// SECTION 4.1: BATCH DRIVER - PRE-TRANSPOSE & COLLAPSE(2) EVALUATOR
 // ============================================================================
 namespace zvd::accel120 {
 
@@ -846,36 +846,53 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
         const std::size_t cols = mat.cols;
         const std::size_t num_row_tiles = mat.tiles.size();
         const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
+        const std::size_t total_xt_elems = num_batch_tiles * cols * kBatchTile;
+
+        constexpr std::size_t kStackCapElems = 65536u;
+        alignas(64) int16_t x_t_stack[kStackCapElems];
+        std::vector<int16_t> x_t_heap;
+        int16_t* x_t_all = x_t_stack;
+        if (total_xt_elems > kStackCapElems) {
+            x_t_heap.resize(total_xt_elems);
+            x_t_all = x_t_heap.data();
+        }
 
 #if defined(_OPENMP)
 #pragma omp parallel
 #endif
         {
-            alignas(64) int16_t x_t_stack[1024u * kBatchTile];
-            std::vector<int16_t> x_t_heap;
-            int16_t* x_t = x_t_stack;
-            if (cols > 1024u) {
-                x_t_heap.assign(cols * kBatchTile, int16_t{0});
-                x_t = x_t_heap.data();
-            }
-
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
             for (std::ptrdiff_t b_tile_idx = 0;
                  b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
                  ++b_tile_idx) {
-                const std::size_t b_begin = static_cast<std::size_t>(b_tile_idx) * kBatchTile;
+                const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
+                const std::size_t b_begin = bt * kBatchTile;
                 const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
                 const std::size_t lane_count = b_end - b_begin;
+                int16_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
 
-                detail::transpose_batch_slice_i16(x_batch, b_begin, lane_count, cols, x_t);
+                detail::transpose_batch_slice_i16(x_batch, b_begin, lane_count, cols, x_t_slice);
+            }
 
+#if defined(_OPENMP)
+#pragma omp for collapse(2) schedule(static)
+#endif
+            for (std::ptrdiff_t b_tile_idx = 0;
+                 b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
+                 ++b_tile_idx) {
                 for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
+                    const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
+                    const std::size_t b_begin = bt * kBatchTile;
+                    const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
+                    const std::size_t lane_count = b_end - b_begin;
+                    const int16_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
+
                     detail::eval_tile_transposed_slice(
                         mat,
                         mat.tiles[t_idx],
-                        x_t,
+                        x_t_slice,
                         b_begin,
                         lane_count,
                         y_batch);
@@ -888,6 +905,14 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
         return false;
     }
 }
+
+} // namespace zvd::accel120
+
+// === END OF SECTION 4.1 ===
+// ============================================================================
+// SECTION 4.2: BATCH DRIVER - BENCHMARK ENTRYPOINT & NAMESPACE ALIASES
+// ============================================================================
+namespace zvd::accel120 {
 
 inline bool zvd_accel_120d_eval_batch(
     const int8_t* x_batch,
@@ -958,3 +983,5 @@ inline bool zvd_accel_120d_eval_batch(
     return zvd::accel120::zvd_accel_120d_eval_batch(
         x_batch, batch_size, cols, rows, y_batch, out_ratio_vs_int8);
 }
+
+// === END OF SECTION 4.2 ===
