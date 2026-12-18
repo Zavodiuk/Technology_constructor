@@ -291,6 +291,8 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
 // ============================================================================
 // SECTION 2.2: ZERO-LUT BASE-5 & MONOLITH-334 PACKERS (AVX-512 62-FILTER)
 // ============================================================================
+#include <atomic>
+
 namespace zvd::accel120 {
 
 // Packs a native base-5 3-in-1 stream (stride_b5 packed bytes per row; each byte
@@ -316,11 +318,21 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
             return false;
         }
 
-        const std::size_t words_per_row = (cols + 63u) / 64u;
+        const std::size_t words_per_row = (cols + 63u) >> 6u;
         const std::size_t num_tiles = (rows + kTileRows - 1u) / kTileRows;
-        out_mat.tiles.reserve(num_tiles);
+        out_mat.tiles.resize(num_tiles);
 
-        for (std::size_t t_idx = 0u; t_idx < num_tiles; ++t_idx) {
+        std::atomic<bool> veto_triggered{false};
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(num_tiles >= 2u)
+#endif
+        for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_tiles); ++t_i) {
+            if (veto_triggered.load(std::memory_order_relaxed)) {
+                continue;
+            }
+
+            const std::size_t t_idx = static_cast<std::size_t>(t_i);
             const std::size_t r_begin = t_idx * kTileRows;
             const std::size_t r_count = std::min<std::size_t>(kTileRows, rows - r_begin);
 
@@ -330,6 +342,9 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
             tile.nz_masks.assign(r_count * words_per_row, 0ULL);
             tile.row_quad_offsets.assign(r_count + 1u, 0u);
             tile.row_kirchhoff_sums.assign(r_count, 0);
+            tile.quad_bytes.reserve((r_count * words_per_row) << 1u);
+
+            bool tile_veto = false;
 
             for (std::size_t lr = 0u; lr < r_count; ++lr) {
                 tile.row_quad_offsets[lr] = tile.quad_bytes.size();
@@ -343,39 +358,71 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                 std::size_t c = 0u;
 
 #if defined(__AVX512BW__)
-                const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(125));
+                const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
                 const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kPentaryZeroTriplet));
+                const __m512i v_mask_ff = _mm512_set1_epi16(0x00FF);
+                const __m512i v_mul_205 = _mm512_set1_epi16(205);
+                const __m512i v_mul_5 = _mm512_set1_epi16(5);
 
                 for (; b_idx + 64u <= needed_bytes_per_row && c + 192u <= cols;
                      b_idx += 64u, c += 192u) {
                     const __m512i v64 = _mm512_loadu_si512(
                         reinterpret_cast<const void*>(b5_row + b_idx));
                     if (_mm512_cmpge_epu8_mask(v64, v_veto) != 0ULL) {
-                        return false;
+                        tile_veto = true;
+                        break;
                     }
 
                     uint64_t active_mask = _mm512_cmpneq_epu8_mask(v64, v_zero62);
+                    if (active_mask == 0ULL) {
+                        continue; // Vacuum-62 64-byte quantum skip.
+                    }
+
+                    const __m512i u_lo = _mm512_and_si512(v64, v_mask_ff);
+                    const __m512i u_hi = _mm512_srli_epi16(v64, 8);
+
+                    const __m512i q1_lo = _mm512_srli_epi16(_mm512_mullo_epi16(u_lo, v_mul_205), 10);
+                    const __m512i r0_lo = _mm512_sub_epi16(u_lo, _mm512_mullo_epi16(q1_lo, v_mul_5));
+                    const __m512i q2_lo = _mm512_srli_epi16(_mm512_mullo_epi16(q1_lo, v_mul_205), 10);
+                    const __m512i r1_lo = _mm512_sub_epi16(q1_lo, _mm512_mullo_epi16(q2_lo, v_mul_5));
+
+                    const __m512i q1_hi = _mm512_srli_epi16(_mm512_mullo_epi16(u_hi, v_mul_205), 10);
+                    const __m512i r0_hi = _mm512_sub_epi16(u_hi, _mm512_mullo_epi16(q1_hi, v_mul_5));
+                    const __m512i q2_hi = _mm512_srli_epi16(_mm512_mullo_epi16(q1_hi, v_mul_205), 10);
+                    const __m512i r1_hi = _mm512_sub_epi16(q1_hi, _mm512_mullo_epi16(q2_hi, v_mul_5));
+
+                    alignas(64) uint16_t r0_buf[32];
+                    alignas(64) uint16_t r1_buf[32];
+                    alignas(64) uint16_t r2_buf[32];
+                    _mm512_store_si512(reinterpret_cast<void*>(r0_buf),
+                        _mm512_packus_epi16(r0_lo, r0_hi));
+                    _mm512_store_si512(reinterpret_cast<void*>(r1_buf),
+                        _mm512_packus_epi16(r1_lo, r1_hi));
+                    _mm512_store_si512(reinterpret_cast<void*>(r2_buf),
+                        _mm512_packus_epi16(q2_lo, q2_hi));
+
+                    const uint8_t* r0_bytes = reinterpret_cast<const uint8_t*>(r0_buf);
+                    const uint8_t* r1_bytes = reinterpret_cast<const uint8_t*>(r1_buf);
+                    const uint8_t* r2_bytes = reinterpret_cast<const uint8_t*>(r2_buf);
+
                     while (active_mask != 0ULL) {
                         const unsigned byte_pos = static_cast<unsigned>(
                             std::countr_zero(active_mask));
                         active_mask &= (active_mask - 1ULL);
 
-                        const unsigned ucode = static_cast<unsigned>(b5_row[b_idx + byte_pos]);
-                        const unsigned q1 = (ucode * 205u) >> 10;
-                        const unsigned r0 = ucode - ((q1 << 2) + q1);
-                        const unsigned q2 = (q1 * 205u) >> 10;
-                        const unsigned r1 = q1 - ((q2 << 2) + q2);
-                        const unsigned r2 = q2;
-
-                        const unsigned digits[3]{r2, r1, r0};
+                        const unsigned digits[3]{
+                            static_cast<unsigned>(r2_bytes[byte_pos]),
+                            static_cast<unsigned>(r1_bytes[byte_pos]),
+                            static_cast<unsigned>(r0_bytes[byte_pos]),
+                        };
                         const std::size_t trit_base = c + static_cast<std::size_t>(byte_pos) * 3u;
 
                         for (std::size_t k = 0u; k < 3u; ++k) {
                             const unsigned d = digits[k];
                             if (d != 2u) {
                                 const std::size_t col = trit_base + k;
-                                const std::size_t w_idx = col / 64u;
-                                const unsigned bit_idx = static_cast<unsigned>(col % 64u);
+                                const std::size_t w_idx = col >> 6u;
+                                const unsigned bit_idx = static_cast<unsigned>(col & 63u);
                                 mask_row[w_idx] |= (1ULL << bit_idx);
 
                                 const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
@@ -388,12 +435,16 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                         }
                     }
                 }
+                if (tile_veto) {
+                    break;
+                }
 #endif
 
                 for (; b_idx < needed_bytes_per_row && c < cols; ++b_idx) {
                     const uint8_t code = b5_row[b_idx];
                     if (code >= kPentaryVetoCode) {
-                        return false;
+                        tile_veto = true;
+                        break;
                     }
                     if (code == kPentaryZeroTriplet) {
                         c += 3u;
@@ -412,8 +463,8 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                     for (std::size_t k = 0u; k < 3u && c < cols; ++k, ++c) {
                         const unsigned d = digits[k];
                         if (d != 2u) {
-                            const std::size_t w_idx = c / 64u;
-                            const unsigned bit_idx = static_cast<unsigned>(c % 64u);
+                            const std::size_t w_idx = c >> 6u;
+                            const unsigned bit_idx = static_cast<unsigned>(c & 63u);
                             mask_row[w_idx] |= (1ULL << bit_idx);
 
                             const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
@@ -425,14 +476,28 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                         }
                     }
                 }
+                if (tile_veto) {
+                    break;
+                }
 
                 if (q_bits > 0u) {
                     tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
                 tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
             }
+
+            if (tile_veto) {
+                veto_triggered.store(true, std::memory_order_relaxed);
+                continue;
+            }
+
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
-            out_mat.tiles.push_back(std::move(tile));
+            out_mat.tiles[t_idx] = std::move(tile);
+        }
+
+        if (veto_triggered.load(std::memory_order_relaxed)) {
+            out_mat.tiles.clear();
+            return false;
         }
 
         out_mat.rows = rows;
@@ -474,12 +539,22 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
         constexpr std::size_t kLayerBytes = 167u;
         constexpr std::size_t kLayerTrits = 500u;
         constexpr std::size_t kCols = kLayerTrits * 2u; // 1000
-        constexpr std::size_t kWordsPerRow = (kCols + 63u) / 64u;
+        constexpr std::size_t kWordsPerRow = (kCols + 63u) >> 6u;
 
         const std::size_t num_tiles = (num_monoliths + kTileRows - 1u) / kTileRows;
-        out_mat.tiles.reserve(num_tiles);
+        out_mat.tiles.resize(num_tiles);
 
-        for (std::size_t t_idx = 0u; t_idx < num_tiles; ++t_idx) {
+        std::atomic<bool> veto_triggered{false};
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(num_tiles >= 2u)
+#endif
+        for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_tiles); ++t_i) {
+            if (veto_triggered.load(std::memory_order_relaxed)) {
+                continue;
+            }
+
+            const std::size_t t_idx = static_cast<std::size_t>(t_i);
             const std::size_t r_begin = t_idx * kTileRows;
             const std::size_t r_count = std::min<std::size_t>(kTileRows, num_monoliths - r_begin);
 
@@ -489,6 +564,9 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
             tile.nz_masks.assign(r_count * kWordsPerRow, 0ULL);
             tile.row_quad_offsets.assign(r_count + 1u, 0u);
             tile.row_kirchhoff_sums.assign(r_count, 0);
+            tile.quad_bytes.reserve((r_count * kWordsPerRow) << 1u);
+
+            bool tile_veto = false;
 
             for (std::size_t lr = 0u; lr < r_count; ++lr) {
                 tile.row_quad_offsets[lr] = tile.quad_bytes.size();
@@ -502,11 +580,68 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                 for (std::size_t layer = 0u; layer < 2u; ++layer) {
                     const uint8_t* layer_ptr = mono + layer * kLayerBytes;
                     const std::size_t col_base = layer * kLayerTrits;
+                    std::size_t b_idx = 0u;
 
-                    for (std::size_t b_idx = 0u; b_idx < kLayerBytes; ++b_idx) {
+#if defined(__AVX512BW__)
+                    const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
+                    const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kPentaryZeroTriplet));
+
+                    for (; b_idx + 64u <= 128u; b_idx += 64u) {
+                        const __m512i v64 = _mm512_loadu_si512(
+                            reinterpret_cast<const void*>(layer_ptr + b_idx));
+                        if (_mm512_cmpge_epu8_mask(v64, v_veto) != 0ULL) {
+                            tile_veto = true;
+                            break;
+                        }
+                        uint64_t active_mask = _mm512_cmpneq_epu8_mask(v64, v_zero62);
+                        if (active_mask == 0ULL) {
+                            continue;
+                        }
+
+                        while (active_mask != 0ULL) {
+                            const unsigned byte_pos = static_cast<unsigned>(
+                                std::countr_zero(active_mask));
+                            active_mask &= (active_mask - 1ULL);
+
+                            const std::size_t abs_b = b_idx + static_cast<std::size_t>(byte_pos);
+                            const unsigned ucode = static_cast<unsigned>(layer_ptr[abs_b]);
+                            const unsigned q1 = (ucode * 205u) >> 10;
+                            const unsigned r0 = ucode - ((q1 << 2) + q1);
+                            const unsigned q2 = (q1 * 205u) >> 10;
+                            const unsigned r1 = q1 - ((q2 << 2) + q2);
+                            const unsigned r2 = q2;
+
+                            const unsigned digits[3]{r0, r1, r2};
+                            const std::size_t trit_base = col_base + abs_b * 3u;
+
+                            for (std::size_t k = 0u; k < 3u; ++k) {
+                                const unsigned d = digits[k];
+                                if (d != 2u) {
+                                    const std::size_t col = trit_base + k;
+                                    const std::size_t w_idx = col >> 6u;
+                                    const unsigned bit_idx = static_cast<unsigned>(col & 63u);
+                                    mask_row[w_idx] |= (1ULL << bit_idx);
+
+                                    const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
+                                    q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
+                                    q_bits += 2u;
+                                    detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                                    k_sum += static_cast<int64_t>(
+                                        detail::quad_to_signed_weight_i32(q_val));
+                                }
+                            }
+                        }
+                    }
+                    if (tile_veto) {
+                        break;
+                    }
+#endif
+
+                    for (; b_idx < kLayerBytes; ++b_idx) {
                         const uint8_t code = layer_ptr[b_idx];
                         if (code >= kPentaryVetoCode) {
-                            return false;
+                            tile_veto = true;
+                            break;
                         }
                         if (code == kPentaryZeroTriplet) {
                             continue;
@@ -521,7 +656,8 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
 
                         const bool is_last_byte = (b_idx + 1u == kLayerBytes);
                         if (is_last_byte && r2 != 0u) {
-                            return false; // ASIL-D veto: 167th byte carries only 2 trits
+                            tile_veto = true;
+                            break;
                         }
 
                         const std::size_t lane_count = is_last_byte ? 2u : 3u;
@@ -532,8 +668,8 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                             const unsigned d = digits[k];
                             if (d != 2u) {
                                 const std::size_t col = trit_base + k;
-                                const std::size_t w_idx = col / 64u;
-                                const unsigned bit_idx = static_cast<unsigned>(col % 64u);
+                                const std::size_t w_idx = col >> 6u;
+                                const unsigned bit_idx = static_cast<unsigned>(col & 63u);
                                 mask_row[w_idx] |= (1ULL << bit_idx);
 
                                 const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
@@ -545,6 +681,12 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                             }
                         }
                     }
+                    if (tile_veto) {
+                        break;
+                    }
+                }
+                if (tile_veto) {
+                    break;
                 }
 
                 if (q_bits > 0u) {
@@ -552,8 +694,19 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                 }
                 tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
             }
+
+            if (tile_veto) {
+                veto_triggered.store(true, std::memory_order_relaxed);
+                continue;
+            }
+
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
-            out_mat.tiles.push_back(std::move(tile));
+            out_mat.tiles[t_idx] = std::move(tile);
+        }
+
+        if (veto_triggered.load(std::memory_order_relaxed)) {
+            out_mat.tiles.clear();
+            return false;
         }
 
         out_mat.rows = num_monoliths;
