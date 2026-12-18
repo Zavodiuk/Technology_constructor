@@ -574,9 +574,10 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
 
 // === END OF SECTION 2.2 ===
 // ============================================================================
-// SECTION 3.1: BRANCHLESS ZERO-BIAS SIMD KERNEL - CONSTANTS & TRANSPOSE (VARIANT C)
+// SECTION 3.1: BRANCHLESS ZERO-BIAS SIMD KERNEL - CONSTANTS & TRANSPOSE (VNNI)
 // ============================================================================
 #include <bit>
+#include <cstring>
 #include <mutex>
 
 namespace zvd::accel120 {
@@ -594,7 +595,126 @@ inline constexpr int16_t quad_to_signed_weight(uint8_t q_code) noexcept {
     return static_cast<int16_t>(q - 2u + (q >> 1));
 }
 
-// Transposes [lane_count x cols] -> [cols x kBatchTile] in int16_t once per batch slice.
+// Transposes [lane_count x cols] -> [cols x kBatchTile] in uint8_t with +128 (xor 0x80)
+// for direct AVX-512 VNNI (_mm512_dpbusd_epi32) + Kirchhoff -128 * sum(w) correction.
+inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
+                                          std::size_t b_begin,
+                                          std::size_t lane_count,
+                                          std::size_t cols,
+                                          uint8_t* x_t) noexcept {
+    static constexpr uint8_t kZeroBiasU8 = 0x80u;
+
+    if (lane_count == kBatchTile) {
+        std::size_t c = 0u;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
+        const __m512i idx_01_45 = _mm512_setr_epi32(
+            0,  4,  8, 12,   1,  5,  9, 13,
+            16, 20, 24, 28,  17, 21, 25, 29);
+        const __m512i idx_89_cd = _mm512_setr_epi32(
+            2,  6, 10, 14,   3,  7, 11, 15,
+            18, 22, 26, 30,  19, 23, 27, 31);
+
+        for (; c + 16u <= cols; c += 16u) {
+            for (std::size_t blk = 0u; blk < kBatchTile; blk += 16u) {
+                __m128i rows[16];
+                for (std::size_t r = 0u; r < 16u; ++r) {
+                    const int8_t* src = x_batch + (b_begin + blk + r) * cols + c;
+                    rows[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+                }
+
+                // Pack 16 rows (16B each) into 4 ZMM registers (4 rows per ZMM).
+                const __m256i p01 = _mm256_set_m128i(rows[1], rows[0]);
+                const __m256i p23 = _mm256_set_m128i(rows[3], rows[2]);
+                const __m256i p45 = _mm256_set_m128i(rows[5], rows[4]);
+                const __m256i p67 = _mm256_set_m128i(rows[7], rows[6]);
+                const __m256i p89 = _mm256_set_m128i(rows[9], rows[8]);
+                const __m256i pab = _mm256_set_m128i(rows[11], rows[10]);
+                const __m256i pcd = _mm256_set_m128i(rows[13], rows[12]);
+                const __m256i pef = _mm256_set_m128i(rows[15], rows[14]);
+
+                const __m512i z0 = _mm512_inserti64x4(_mm512_castsi256_si512(p01), p23, 1);
+                const __m512i z1 = _mm512_inserti64x4(_mm512_castsi256_si512(p45), p67, 1);
+                const __m512i z2 = _mm512_inserti64x4(_mm512_castsi256_si512(p89), pab, 1);
+                const __m512i z3 = _mm512_inserti64x4(_mm512_castsi256_si512(pcd), pef, 1);
+
+                // Cascade 1: 8-bit interleave inside 128-bit lanes.
+                const __m512i u0_lo = _mm512_unpacklo_epi8(z0, z1);
+                const __m512i u0_hi = _mm512_unpackhi_epi8(z0, z1);
+                const __m512i u1_lo = _mm512_unpacklo_epi8(z2, z3);
+                const __m512i u1_hi = _mm512_unpackhi_epi8(z2, z3);
+
+                // Cascade 2: 16-bit interleave inside 128-bit lanes.
+                const __m512i v0 = _mm512_unpacklo_epi16(u0_lo, u1_lo);
+                const __m512i v1 = _mm512_unpackhi_epi16(u0_lo, u1_lo);
+                const __m512i v2 = _mm512_unpacklo_epi16(u0_hi, u1_hi);
+                const __m512i v3 = _mm512_unpackhi_epi16(u0_hi, u1_hi);
+
+                // Cascade 3: ZERO-LUT 16x16 byte column assembly & +128 bias flip.
+                const __m512i t0 = _mm512_xor_si512(
+                    _mm512_permutex2var_epi32(v0, idx_01_45, v2), v_xor80);
+                const __m512i t1 = _mm512_xor_si512(
+                    _mm512_permutex2var_epi32(v0, idx_89_cd, v2), v_xor80);
+                const __m512i t2 = _mm512_xor_si512(
+                    _mm512_permutex2var_epi32(v1, idx_01_45, v3), v_xor80);
+                const __m512i t3 = _mm512_xor_si512(
+                    _mm512_permutex2var_epi32(v1, idx_89_cd, v3), v_xor80);
+
+                auto store_col = [&](std::size_t col_idx, const __m128i lane) noexcept {
+                    _mm_storeu_si128(
+                        reinterpret_cast<__m128i*>(x_t + (c + col_idx) * kBatchTile + blk),
+                        lane);
+                };
+
+                // t0: columns {0, 1, 4, 5}
+                store_col(0u, _mm512_extracti32x4_epi32(t0, 0));
+                store_col(1u, _mm512_extracti32x4_epi32(t0, 1));
+                store_col(4u, _mm512_extracti32x4_epi32(t0, 2));
+                store_col(5u, _mm512_extracti32x4_epi32(t0, 3));
+
+                // t1: columns {8, 9, 12, 13}
+                store_col(8u,  _mm512_extracti32x4_epi32(t1, 0));
+                store_col(9u,  _mm512_extracti32x4_epi32(t1, 1));
+                store_col(12u, _mm512_extracti32x4_epi32(t1, 2));
+                store_col(13u, _mm512_extracti32x4_epi32(t1, 3));
+
+                // t2: columns {2, 3, 6, 7}
+                store_col(2u, _mm512_extracti32x4_epi32(t2, 0));
+                store_col(3u, _mm512_extracti32x4_epi32(t2, 1));
+                store_col(6u, _mm512_extracti32x4_epi32(t2, 2));
+                store_col(7u, _mm512_extracti32x4_epi32(t2, 3));
+
+                // t3: columns {10, 11, 14, 15}
+                store_col(10u, _mm512_extracti32x4_epi32(t3, 0));
+                store_col(11u, _mm512_extracti32x4_epi32(t3, 1));
+                store_col(14u, _mm512_extracti32x4_epi32(t3, 2));
+                store_col(15u, _mm512_extracti32x4_epi32(t3, 3));
+            }
+        }
+#endif
+        for (; c < cols; ++c) {
+            uint8_t* dst_col = x_t + c * kBatchTile;
+            for (std::size_t k = 0u; k < kBatchTile; ++k) {
+                const uint8_t s = static_cast<uint8_t>(x_batch[(b_begin + k) * cols + c]);
+                dst_col[k] = static_cast<uint8_t>(s ^ kZeroBiasU8);
+            }
+        }
+        return;
+    }
+
+    for (std::size_t c = 0u; c < cols; ++c) {
+        uint8_t* dst_col = x_t + c * kBatchTile;
+        for (std::size_t k = 0u; k < lane_count; ++k) {
+            const uint8_t s = static_cast<uint8_t>(x_batch[(b_begin + k) * cols + c]);
+            dst_col[k] = static_cast<uint8_t>(s ^ kZeroBiasU8);
+        }
+        for (std::size_t k = lane_count; k < kBatchTile; ++k) {
+            dst_col[k] = kZeroBiasU8;
+        }
+    }
+}
+
+// Temporary AVX2 compatibility bridge until Sections 3.2 and 4.1 switch to uint8_t VNNI.
 inline void transpose_batch_slice_i16(const int8_t* x_batch,
                                       std::size_t b_begin,
                                       std::size_t lane_count,
@@ -603,7 +723,6 @@ inline void transpose_batch_slice_i16(const int8_t* x_batch,
     if (lane_count == kBatchTile) {
         std::size_t c = 0u;
 #if defined(__AVX2__)
-        // Transpose 8 columns x 64 lanes at a time using 128-bit unpack blocks.
         for (; c + 8u <= cols; c += 8u) {
             for (std::size_t blk = 0u; blk < kBatchTile; blk += 8u) {
                 __m128i rows_i16[8];
