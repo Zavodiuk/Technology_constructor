@@ -510,8 +510,8 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
 
     set_omp_threads_safe(threads);
     auto ws = std::make_unique<MacroCellWorkspace>();
-    std::memset(ws.get(), 0, sizeof(MacroCellWorkspace));
-
+    std::memset(ws->payload_arena.data(), 0, ws->payload_arena.size());
+    
     std::vector<uint8_t> dec(len + 4096u, 0u);
     std::memset(dec.data(), 0, dec.size());
 
