@@ -38,9 +38,6 @@
 #endif
 
 // Contour 13.12 modules (g_zvd_global_shutdown is declared inside qr_vault_v35.hpp)
-#include "13.12_zvd_datacenter_node_v28_lite.c"
-#include "13.12_zvd_spherical_router_v32.hpp"
-#include "13.12_zvd_nested_storage_codec_v32.hpp"
 #include "13.12_zvd_qr_vault_v35.hpp"
 
 namespace zvd::media_bench {
