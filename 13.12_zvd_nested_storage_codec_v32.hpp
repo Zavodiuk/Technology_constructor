@@ -2027,12 +2027,12 @@ inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
 #if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX2__)
     // Analytical 64-byte register index: idx(k) = ((k & 15) * 4) + (k >> 4).
     // Maps 16 interleaved quads into [p0(16B), p1(16B), p2(16B), p3(16B)].
-    const __m512i idx64 = _mm512_setr_epi8(
-        0,  4,  8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
-        1,  5,  9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61,
-        2,  6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62,
-        3,  7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63);
-
+        const __m512i idx64 = _mm512_setr_epi32(
+        0x0C080400, 0x1C181410, 0x2C282420, 0x3C383430,
+        0x0D090501, 0x1D191511, 0x2D292521, 0x3D393531,
+        0x0E0A0602, 0x1E1A1612, 0x2E2A2622, 0x3E3A3632,
+        0x0F0B0703, 0x1F1B1713, 0x2F2B2723, 0x3F3B3733);
+  
     for (; q + 16u <= full_quads; q += 16u) {
         const __m512i v = _mm512_loadu_si512(
             reinterpret_cast<const void*>(buf + (q << 2u)));
