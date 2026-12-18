@@ -75,7 +75,7 @@ inline uint8_t pack_quadrant_byte(const uint8_t q[4], std::size_t count) noexcep
 
 } // namespace zvd::accel120
 // ============================================================================
-// SECTION 2: L1D-TILED MATRIX STRUCTURES & PACKERS (INT8 & NATIVE BASE-5)
+// SECTION 2.1: L1D-TILED MATRIX STRUCTURES & ZERO-LUT PACKERS (INT8 & BASE-5)
 // ============================================================================
 namespace zvd::accel120 {
 
@@ -111,6 +111,34 @@ inline void finalize_lgz4_stats(ZvdLgz4Matrix& out_mat) noexcept {
             static_cast<double>(raw_bytes) / static_cast<double>(bytes);
     } else {
         out_mat.ratio_vs_int8 = 1.0;
+    }
+}
+
+inline constexpr unsigned base5_digit_to_quad(unsigned d) noexcept {
+    return d - ((d + 1u) >> 2);
+}
+
+inline bool encode_nonzero_quad_code_zero_lut(int8_t w,
+                                              uint8_t& out_q2,
+                                              bool& out_is_nz) noexcept {
+    if (w < -2 || w > 2) {
+        out_q2 = 0u;
+        out_is_nz = false;
+        return false;
+    }
+    const unsigned d = static_cast<unsigned>(static_cast<int>(w) + 2);
+    out_is_nz = (d != 2u);
+    out_q2 = out_is_nz ? static_cast<uint8_t>(base5_digit_to_quad(d) & 0x03u) : 0u;
+    return true;
+}
+
+inline void flush_quad_acc_byte(uint64_t& q_acc,
+                                unsigned& q_bits,
+                                std::vector<uint8_t>& quad_bytes) {
+    while (q_bits >= 8u) {
+        quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
+        q_acc >>= 8u;
+        q_bits -= 8u;
     }
 }
 
@@ -155,13 +183,13 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
                 const int8_t* row_ptr = weights + (r_begin + lr) * cols;
                 uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
 
-                uint8_t q_buf[4]{0u, 0u, 0u, 0u};
-                std::size_t q_fill = 0u;
+                uint64_t q_acc = 0ULL;
+                unsigned q_bits = 0u;
 
                 for (std::size_t c = 0u; c < cols; ++c) {
                     uint8_t q2 = 0u;
                     bool is_nz = false;
-                    if (!encode_nonzero_quad_code(row_ptr[c], q2, is_nz)) {
+                    if (!detail::encode_nonzero_quad_code_zero_lut(row_ptr[c], q2, is_nz)) {
                         return false;
                     }
                     if (is_nz) {
@@ -169,16 +197,13 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
                         const unsigned b_idx = static_cast<unsigned>(c % 64u);
                         mask_row[w_idx] |= (1ULL << b_idx);
 
-                        q_buf[q_fill++] = q2;
-                        if (q_fill == 4u) {
-                            tile.quad_bytes.push_back(pack_quadrant_byte(q_buf, 4u));
-                            q_fill = 0u;
-                            q_buf[0] = q_buf[1] = q_buf[2] = q_buf[3] = 0u;
-                        }
+                        q_acc |= (static_cast<uint64_t>(q2) << q_bits);
+                        q_bits += 2u;
+                        detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
                     }
                 }
-                if (q_fill > 0u) {
-                    tile.quad_bytes.push_back(pack_quadrant_byte(q_buf, q_fill));
+                if (q_bits > 0u) {
+                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
             }
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
@@ -198,6 +223,14 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
         return false;
     }
 }
+
+} // namespace zvd::accel120
+
+// === END OF SECTION 2.1 ===
+// ============================================================================
+// SECTION 2.2: ZERO-LUT BASE-5 & MONOLITH-334 PACKERS
+// ============================================================================
+namespace zvd::accel120 {
 
 // Packs a native base-5 3-in-1 stream (stride_b5 packed bytes per row; each byte
 // encodes 3 pentary digits in 0..124 as 25*d0 + 5*d1 + d2, with 62 representing
@@ -241,8 +274,8 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                 const uint8_t* b5_row = packed_b5 + (r_begin + lr) * stride_b5;
                 uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
 
-                uint8_t q_buf[4]{0u, 0u, 0u, 0u};
-                std::size_t q_fill = 0u;
+                uint64_t q_acc = 0ULL;
+                unsigned q_bits = 0u;
                 std::size_t c = 0u;
 
                 for (std::size_t b_idx = 0u; b_idx < needed_bytes_per_row && c < cols; ++b_idx) {
@@ -257,39 +290,31 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
 
                     const unsigned ucode = static_cast<unsigned>(code);
                     const unsigned q1 = (ucode * 205u) >> 10;
-                    const unsigned d2 = ucode - q1 * 5u;
+                    const unsigned r0 = ucode - ((q1 << 2) + q1);
                     const unsigned q2 = (q1 * 205u) >> 10;
-                    const unsigned d1 = q1 - q2 * 5u;
-                    const unsigned d0 = q2;
+                    const unsigned r1 = q1 - ((q2 << 2) + q2);
+                    const unsigned r2 = q2;
 
-                    const int8_t digits[3]{
-                        static_cast<int8_t>(static_cast<int>(d0) - 2),
-                        static_cast<int8_t>(static_cast<int>(d1) - 2),
-                        static_cast<int8_t>(static_cast<int>(d2) - 2)};
+                    const unsigned digits[3]{r2, r1, r0};
 
                     for (std::size_t k = 0u; k < 3u && c < cols; ++k, ++c) {
-                        uint8_t q2_val = 0u;
-                        bool is_nz = false;
-                        if (!encode_nonzero_quad_code(digits[k], q2_val, is_nz)) {
-                            return false;
-                        }
-                        if (is_nz) {
+                        const unsigned d = digits[k];
+                        if (d != 2u) {
                             const std::size_t w_idx = c / 64u;
                             const unsigned bit_idx = static_cast<unsigned>(c % 64u);
                             mask_row[w_idx] |= (1ULL << bit_idx);
 
-                            q_buf[q_fill++] = q2_val;
-                            if (q_fill == 4u) {
-                                tile.quad_bytes.push_back(pack_quadrant_byte(q_buf, 4u));
-                                q_fill = 0u;
-                                q_buf[0] = q_buf[1] = q_buf[2] = q_buf[3] = 0u;
-                            }
+                            const uint64_t q_val = static_cast<uint64_t>(
+                                detail::base5_digit_to_quad(d) & 0x03u);
+                            q_acc |= (q_val << q_bits);
+                            q_bits += 2u;
+                            detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
                         }
                     }
                 }
 
-                if (q_fill > 0u) {
-                    tile.quad_bytes.push_back(pack_quadrant_byte(q_buf, q_fill));
+                if (q_bits > 0u) {
+                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
             }
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
@@ -310,7 +335,126 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
     }
 }
 
+// Direct zero-LUT bridge for ZVD_Monolith334 arrays:
+// Each monolith is 334 bytes (167-byte face layer + 167-byte vertex layer),
+// mapped to 1 row x 1000 cols (500 trits per layer). Reverse digit order
+// (r0, r1, r2) is used, and byte 166 of each layer holds only 2 trits (r2 == 0).
+inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
+                                     std::size_t num_monoliths,
+                                     ZvdLgz4Matrix& out_mat) noexcept {
+    try {
+        out_mat.rows = 0u;
+        out_mat.cols = 0u;
+        out_mat.tiles.clear();
+        out_mat.total_packed_bytes = 0u;
+        out_mat.ratio_vs_int8 = 1.0;
+
+        if (num_monoliths == 0u) {
+            return true;
+        }
+        if (!monolith_bytes) {
+            return false;
+        }
+
+        constexpr std::size_t kMonolithBytes = 334u;
+        constexpr std::size_t kLayerBytes = 167u;
+        constexpr std::size_t kLayerTrits = 500u;
+        constexpr std::size_t kCols = kLayerTrits * 2u; // 1000
+        constexpr std::size_t kWordsPerRow = (kCols + 63u) / 64u;
+
+        const std::size_t num_tiles = (num_monoliths + kTileRows - 1u) / kTileRows;
+        out_mat.tiles.reserve(num_tiles);
+
+        for (std::size_t t_idx = 0u; t_idx < num_tiles; ++t_idx) {
+            const std::size_t r_begin = t_idx * kTileRows;
+            const std::size_t r_count = std::min<std::size_t>(kTileRows, num_monoliths - r_begin);
+
+            ZvdLgz4Tile tile;
+            tile.row_begin = r_begin;
+            tile.row_count = r_count;
+            tile.nz_masks.assign(r_count * kWordsPerRow, 0ULL);
+            tile.row_quad_offsets.assign(r_count + 1u, 0u);
+
+            for (std::size_t lr = 0u; lr < r_count; ++lr) {
+                tile.row_quad_offsets[lr] = tile.quad_bytes.size();
+                const uint8_t* mono = monolith_bytes + (r_begin + lr) * kMonolithBytes;
+                uint64_t* mask_row = tile.nz_masks.data() + lr * kWordsPerRow;
+
+                uint64_t q_acc = 0ULL;
+                unsigned q_bits = 0u;
+
+                for (std::size_t layer = 0u; layer < 2u; ++layer) {
+                    const uint8_t* layer_ptr = mono + layer * kLayerBytes;
+                    const std::size_t col_base = layer * kLayerTrits;
+
+                    for (std::size_t b_idx = 0u; b_idx < kLayerBytes; ++b_idx) {
+                        const uint8_t code = layer_ptr[b_idx];
+                        if (code >= kPentaryVetoCode) {
+                            return false;
+                        }
+                        if (code == kPentaryZeroTriplet) {
+                            continue;
+                        }
+
+                        const unsigned ucode = static_cast<unsigned>(code);
+                        const unsigned q1 = (ucode * 205u) >> 10;
+                        const unsigned r0 = ucode - ((q1 << 2) + q1);
+                        const unsigned q2 = (q1 * 205u) >> 10;
+                        const unsigned r1 = q1 - ((q2 << 2) + q2);
+                        const unsigned r2 = q2;
+
+                        const bool is_last_byte = (b_idx + 1u == kLayerBytes);
+                        if (is_last_byte && r2 != 0u) {
+                            return false; // ASIL-D veto: 167th byte carries only 2 trits
+                        }
+
+                        const std::size_t lane_count = is_last_byte ? 2u : 3u;
+                        const unsigned digits[3]{r0, r1, r2};
+                        const std::size_t trit_base = col_base + b_idx * 3u;
+
+                        for (std::size_t k = 0u; k < lane_count; ++k) {
+                            const unsigned d = digits[k];
+                            if (d != 2u) {
+                                const std::size_t c = trit_base + k;
+                                const std::size_t w_idx = c / 64u;
+                                const unsigned bit_idx = static_cast<unsigned>(c % 64u);
+                                mask_row[w_idx] |= (1ULL << bit_idx);
+
+                                const uint64_t q_val = static_cast<uint64_t>(
+                                    detail::base5_digit_to_quad(d) & 0x03u);
+                                q_acc |= (q_val << q_bits);
+                                q_bits += 2u;
+                                detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                            }
+                        }
+                    }
+                }
+
+                if (q_bits > 0u) {
+                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
+                }
+            }
+            tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
+            out_mat.tiles.push_back(std::move(tile));
+        }
+
+        out_mat.rows = num_monoliths;
+        out_mat.cols = kCols;
+        detail::finalize_lgz4_stats(out_mat);
+        return true;
+    } catch (...) {
+        out_mat.tiles.clear();
+        out_mat.rows = 0u;
+        out_mat.cols = 0u;
+        out_mat.total_packed_bytes = 0u;
+        out_mat.ratio_vs_int8 = 1.0;
+        return false;
+    }
+}
+
 } // namespace zvd::accel120
+
+// === END OF SECTION 2.2 ===
 // ============================================================================
 // SECTION 3: BRANCHLESS ZERO-BIAS SIMD KERNEL (kBatchTile = 64)
 // ============================================================================
