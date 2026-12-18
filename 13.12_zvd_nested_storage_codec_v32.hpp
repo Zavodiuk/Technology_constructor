@@ -1723,7 +1723,7 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
 }
 
 // Single-pass analyzer using Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk.
-// Preserves exact lgz_acc accumulation while fusing range, vacuum-62, and 63-link scans.
+// Preserves exact lgz_acc accumulation with register-resident min/max & vacuum-62 checks.
 inline MicroTetraAnalysis analyze_micro_tetra(
     const uint8_t* data,
     size_t len,
@@ -1748,6 +1748,7 @@ inline MicroTetraAnalysis analyze_micro_tetra(
         (static_cast<uint64_t>(ball.radial_shell) << 8u) |
         static_cast<uint64_t>(ball.local_cube ^ cube_sig);
 
+    // Fast pre-check on the first 16 bytes to reject non-base2/non-base5 streams early.
     bool ok_base2 = true;
     bool ok_base5 = true;
     bool seen_v0 = false;
@@ -1755,188 +1756,9 @@ inline MicroTetraAnalysis analyze_micro_tetra(
     uint8_t v0 = 0u;
     uint8_t v1 = 0u;
 
-    uint8_t mn = 255u;
-    uint8_t mx = 0u;
-    size_t zeros = 0u;
-    size_t vac62 = 0u;
-    size_t smooth_transitions = 0u;
-    uint64_t evens_energy = 0ULL;
-    uint64_t odds_energy = 0ULL;
-    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
-
-    size_t pos = 0u;
-
-#if defined(__AVX512BW__) && defined(__AVX2__)
-    const __m512i v_zero = _mm512_setzero_si512();
-    const __m512i v_62 = _mm512_set1_epi8(62);
-    const __m512i v_plus2 = _mm512_set1_epi8(2);
-    const __m512i v_four = _mm512_set1_epi8(4);
-
-    for (; pos + 64u <= len; pos += 64u) {
-        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(data + pos));
-
-        const __m512i v_prev = _mm512_alignr_epi8(v, v, 15);
-        const __m512i v_next = _mm512_alignr_epi8(v, v, 1);
-
-        const __mmask64 m_zero = _mm512_cmpeq_epi8_mask(v, v_zero);
-        const __mmask64 m_62 = _mm512_cmpeq_epi8_mask(v, v_62);
-        zeros += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_zero)));
-        vac62 += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_62)));
-
-        const __m512i v_diff = _mm512_or_si512(
-            _mm512_subs_epu8(v, v_next),
-            _mm512_subs_epu8(v_next, v));
-        const uint64_t smooth_mask63 =
-            static_cast<uint64_t>(_mm512_cmple_epu8_mask(v_diff, v_four)) &
-            0x7FFFFFFFFFFFFFFFULL;
-        smooth_transitions += static_cast<size_t>(std::popcount(smooth_mask63));
-
-        if (ok_base5) {
-            const __m512i v_shifted = _mm512_add_epi8(v, v_plus2);
-            if (_mm512_cmpgt_epu8_mask(v_shifted, v_four) != 0ULL) {
-                ok_base5 = false;
-            }
-        }
-
-        const __m512i v_min = _mm512_min_epu8(v, v_prev);
-        const __m512i v_max = _mm512_max_epu8(v, v_prev);
-        alignas(64) uint8_t lane_min[64];
-        alignas(64) uint8_t lane_max[64];
-        _mm512_store_si512(reinterpret_cast<void*>(lane_min), v_min);
-        _mm512_store_si512(reinterpret_cast<void*>(lane_max), v_max);
-        for (size_t k = 0u; k < 64u; ++k) {
-            if (lane_min[k] < mn) mn = lane_min[k];
-            if (lane_max[k] > mx) mx = lane_max[k];
-        }
-
-        for (size_t w_idx = 0u; w_idx < 8u; ++w_idx) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
-            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
-
-            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
-            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
-            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-        }
-
-        if (ok_base2) {
-            for (size_t k = 0u; k < 64u; ++k) {
-                const uint8_t u = data[pos + k];
-                if (!seen_v0) {
-                    v0 = u;
-                    seen_v0 = true;
-                } else if (u != v0) {
-                    if (!seen_v1) {
-                        v1 = u;
-                        seen_v1 = true;
-                    } else if (u != v1) {
-                        ok_base2 = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-#elif defined(__AVX2__)
-    const __m256i v_zero256 = _mm256_setzero_si256();
-    const __m256i v_62_256 = _mm256_set1_epi8(62);
-    const __m256i v_plus2_256 = _mm256_set1_epi8(2);
-    const __m256i v_four_256 = _mm256_set1_epi8(4);
-
-    for (; pos + 32u <= len; pos += 32u) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
-
-        const uint32_t m_zero = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_zero256)));
-        const uint32_t m_62 = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_62_256)));
-        zeros += static_cast<size_t>(std::popcount(m_zero));
-        vac62 += static_cast<size_t>(std::popcount(m_62));
-
-        const __m256i v_next = _mm256_alignr_epi8(
-            _mm256_permute2x128_si256(v, v, _MM_SHUFFLE(2, 0, 3, 1)), v, 1);
-        const __m256i v_diff = _mm256_or_si256(
-            _mm256_subs_epu8(v, v_next),
-            _mm256_subs_epu8(v_next, v));
-        const uint32_t smooth_mask31 = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_subs_epu8(v_diff, v_four_256), v_zero256))) &
-            0x7FFFFFFFu;
-        smooth_transitions += static_cast<size_t>(std::popcount(smooth_mask31));
-
-        if (ok_base5) {
-            const __m256i v_shifted = _mm256_add_epi8(v, v_plus2_256);
-            const __m256i v_excess = _mm256_subs_epu8(v_shifted, v_four_256);
-            const uint32_t ok5_mask = static_cast<uint32_t>(
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v_excess, v_zero256)));
-            if (ok5_mask != 0xFFFFFFFFu) {
-                ok_base5 = false;
-            }
-        }
-
-        alignas(32) uint8_t lane32[32];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(lane32), v);
-        for (size_t k = 0u; k < 32u; ++k) {
-            const uint8_t u = lane32[k];
-            if (u < mn) mn = u;
-            if (u > mx) mx = u;
-            if (ok_base2) {
-                if (!seen_v0) {
-                    v0 = u;
-                    seen_v0 = true;
-                } else if (u != v0) {
-                    if (!seen_v1) {
-                        v1 = u;
-                        seen_v1 = true;
-                    } else if (u != v1) {
-                        ok_base2 = false;
-                    }
-                }
-            }
-        }
-
-        for (size_t w_idx = 0u; w_idx < 4u; ++w_idx) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
-            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
-
-            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
-            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
-            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-        }
-    }
-#endif
-
-    // Tail & word-aligned exact accumulation for remaining bytes.
-    const size_t tail_words = (len - pos) >> 3u;
-    for (size_t w_idx = 0u; w_idx < tail_words; ++w_idx) {
-        const size_t base = pos + (w_idx << 3u);
-        uint64_t w = 0ULL;
-        std::memcpy(&w, data + base, sizeof(w));
-        lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
-
-        const uint64_t zmask = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
-        zeros += static_cast<size_t>(std::popcount(zmask));
-
-        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
-        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
-        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-    }
-
-    for (size_t i = pos; i < len; ++i) {
+    const size_t pre_len = (len < 16u) ? len : 16u;
+    for (size_t i = 0u; i < pre_len; ++i) {
         const uint8_t u = data[i];
-        if (u < mn) mn = u;
-        if (u > mx) mx = u;
-        if (u == 62u) ++vac62;
-        if (i >= pos && (i + 1u) < len) {
-            const uint8_t next_u = data[i + 1u];
-            const unsigned diff = (u >= next_u)
-                ? static_cast<unsigned>(u - next_u)
-                : static_cast<unsigned>(next_u - u);
-            if (diff <= 4u) ++smooth_transitions;
-        }
         if (ok_base2) {
             if (!seen_v0) {
                 v0 = u;
@@ -1956,14 +1778,202 @@ inline MicroTetraAnalysis analyze_micro_tetra(
                 ok_base5 = false;
             }
         }
+        if (!ok_base2 && !ok_base5) break;
+    }
+
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    size_t zeros = 0u;
+    size_t vac62 = 0u;
+    uint64_t evens_energy = 0ULL;
+    uint64_t odds_energy = 0ULL;
+    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
+
+    size_t pos = 0u;
+
+#if defined(__AVX512BW__) && defined(__AVX2__)
+    const __m512i v_zero = _mm512_setzero_si512();
+    const __m512i v_62 = _mm512_set1_epi8(62);
+    const __m512i v_plus2 = _mm512_set1_epi8(2);
+    const __m512i v_four = _mm512_set1_epi8(4);
+    __m512i vmin512 = _mm512_set1_epi8(static_cast<char>(0xFF));
+    __m512i vmax512 = _mm512_setzero_si512();
+
+    for (; pos + 64u <= len; pos += 64u) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(data + pos));
+
+        vmin512 = _mm512_min_epu8(vmin512, v);
+        vmax512 = _mm512_max_epu8(vmax512, v);
+
+        const __mmask64 m_zero = _mm512_cmpeq_epi8_mask(v, v_zero);
+        const __mmask64 m_62 = _mm512_cmpeq_epi8_mask(v, v_62);
+        zeros += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_zero)));
+        vac62 += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_62)));
+
+        if (ok_base5) {
+            const __m512i v_shifted = _mm512_add_epi8(v, v_plus2);
+            if (_mm512_cmpgt_epu8_mask(v_shifted, v_four) != 0ULL) {
+                ok_base5 = false;
+            }
+        }
+
+        for (size_t w_idx = 0u; w_idx < 8u; ++w_idx) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
+            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        }
+    }
+
+    if (pos > 0u) {
+        const __m256i min256 = _mm256_min_epu8(
+            _mm512_castsi512_si256(vmin512),
+            _mm512_extracti64x4_epi64(vmin512, 1));
+        const __m256i max256 = _mm256_max_epu8(
+            _mm512_castsi512_si256(vmax512),
+            _mm512_extracti64x4_epi64(vmax512, 1));
+
+        const __m128i min128 = _mm_min_epu8(
+            _mm256_castsi256_si128(min256),
+            _mm256_extracti128_si256(min256, 1));
+        const __m128i max128 = _mm_max_epu8(
+            _mm256_castsi256_si128(max256),
+            _mm256_extracti128_si256(max256, 1));
+
+        __m128i rmin = _mm_min_epu8(min128, _mm_srli_si128(min128, 8));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 4));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 2));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 1));
+        mn = static_cast<uint8_t>(_mm_cvtsi128_si32(rmin) & 0xFF);
+
+        __m128i rmax = _mm_max_epu8(max128, _mm_srli_si128(max128, 8));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 4));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 2));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 1));
+        mx = static_cast<uint8_t>(_mm_cvtsi128_si32(rmax) & 0xFF);
+    }
+#elif defined(__AVX2__)
+    const __m256i v_zero256 = _mm256_setzero_si256();
+    const __m256i v_62_256 = _mm256_set1_epi8(62);
+    const __m256i v_plus2_256 = _mm256_set1_epi8(2);
+    const __m256i v_four_256 = _mm256_set1_epi8(4);
+    __m256i vmin256 = _mm256_set1_epi8(static_cast<char>(0xFF));
+    __m256i vmax256 = _mm256_setzero_si256();
+
+    for (; pos + 32u <= len; pos += 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
+
+        vmin256 = _mm256_min_epu8(vmin256, v);
+        vmax256 = _mm256_max_epu8(vmax256, v);
+
+        const uint32_t m_zero = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_zero256)));
+        const uint32_t m_62 = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_62_256)));
+        zeros += static_cast<size_t>(std::popcount(m_zero));
+        vac62 += static_cast<size_t>(std::popcount(m_62));
+
+        if (ok_base5) {
+            const __m256i v_shifted = _mm256_add_epi8(v, v_plus2_256);
+            const __m256i v_excess = _mm256_subs_epu8(v_shifted, v_four_256);
+            const uint32_t ok5_mask = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v_excess, v_zero256)));
+            if (ok5_mask != 0xFFFFFFFFu) {
+                ok_base5 = false;
+            }
+        }
+
+        for (size_t w_idx = 0u; w_idx < 4u; ++w_idx) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
+            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        }
+    }
+
+    if (pos > 0u) {
+        const __m128i min128 = _mm_min_epu8(
+            _mm256_castsi256_si128(vmin256),
+            _mm256_extracti128_si256(vmin256, 1));
+        const __m128i max128 = _mm_max_epu8(
+            _mm256_castsi256_si128(vmax256),
+            _mm256_extracti128_si256(vmax256, 1));
+
+        __m128i rmin = _mm_min_epu8(min128, _mm_srli_si128(min128, 8));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 4));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 2));
+        rmin = _mm_min_epu8(rmin, _mm_srli_si128(rmin, 1));
+        mn = static_cast<uint8_t>(_mm_cvtsi128_si32(rmin) & 0xFF);
+
+        __m128i rmax = _mm_max_epu8(max128, _mm_srli_si128(max128, 8));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 4));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 2));
+        rmax = _mm_max_epu8(rmax, _mm_srli_si128(rmax, 1));
+        mx = static_cast<uint8_t>(_mm_cvtsi128_si32(rmax) & 0xFF);
+    }
+#endif
+
+    // Tail word-aligned exact accumulation for lgz_acc and energies.
+    const size_t tail_words = (len - pos) >> 3u;
+    for (size_t w_idx = 0u; w_idx < tail_words; ++w_idx) {
+        const size_t base = pos + (w_idx << 3u);
+        uint64_t w = 0ULL;
+        std::memcpy(&w, data + base, sizeof(w));
+        lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+    }
+
+    for (size_t i = pos; i < len; ++i) {
+        const uint8_t u = data[i];
+        if (u < mn) mn = u;
+        if (u > mx) mx = u;
+        if (u == 0u) ++zeros;
+        if (u == 62u) ++vac62;
+        if (ok_base5) {
+            const int s = static_cast<int>(static_cast<int8_t>(u));
+            if (static_cast<unsigned>(s + 2) > 4u) {
+                ok_base5 = false;
+            }
+        }
     }
 
     const size_t tail_start = pos + (tail_words << 3u);
     for (size_t r = tail_start; r < len; ++r) {
         const uint8_t v = data[r];
-        if (v == 0u) ++zeros;
         if (((r - tail_start) & 1u) == 0u) evens_energy += v;
         else odds_energy += v;
+    }
+
+    // If the entire buffer fit in the 16-byte pre-check (no SIMD pass ran),
+    // verify base2 across all bytes for exactness.
+    if (pos == 0u && ok_base2) {
+        for (size_t i = pre_len; i < len; ++i) {
+            const uint8_t u = data[i];
+            if (!seen_v0) {
+                v0 = u;
+                seen_v0 = true;
+            } else if (u != v0) {
+                if (!seen_v1) {
+                    v1 = u;
+                    seen_v1 = true;
+                } else if (u != v1) {
+                    ok_base2 = false;
+                    break;
+                }
+            }
+        }
     }
 
     res.try_lgz = (ok_base2 || ok_base5);
@@ -1982,11 +1992,9 @@ inline MicroTetraAnalysis analyze_micro_tetra(
         const size_t lgz_bonus = static_cast<size_t>((lgz_acc ^ (lgz_acc >> 32u)) & 7u);
         const size_t zero_score = (zeros << 3u) + lgz_bonus;
         const size_t vacuum_score = ((zeros + vac62) << 2u) + lgz_bonus;
-        const size_t total_links = (len > 1u) ? (len - 1u) : 1u;
         res.try_lz4 = res.try_lgz ||
                       (span <= 192u) ||
                       (zero_score >= len) ||
-                      (smooth_transitions * 3u >= total_links) ||
                       (vacuum_score >= len);
     }
 
