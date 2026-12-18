@@ -75,8 +75,10 @@ inline uint8_t pack_quadrant_byte(const uint8_t q[4], std::size_t count) noexcep
 
 } // namespace zvd::accel120
 // ============================================================================
-// SECTION 2.1: L1D-TILED MATRIX STRUCTURES & ZERO-LUT PACKERS (INT8 & BASE-5)
+// SECTION 2.1: L1D-TILED MATRIX STRUCTURES & ZERO-LUT PACKERS (INT8 & KIRCHHOFF)
 // ============================================================================
+#include <bit>
+
 namespace zvd::accel120 {
 
 struct ZvdLgz4Tile {
@@ -85,6 +87,7 @@ struct ZvdLgz4Tile {
     std::vector<uint64_t> nz_masks;
     std::vector<uint8_t> quad_bytes;
     std::vector<std::size_t> row_quad_offsets;
+    std::vector<int32_t> row_kirchhoff_sums;
 };
 
 struct ZvdLgz4Matrix {
@@ -103,6 +106,7 @@ inline void finalize_lgz4_stats(ZvdLgz4Matrix& out_mat) noexcept {
         bytes += t.nz_masks.size() * sizeof(uint64_t);
         bytes += t.quad_bytes.size() * sizeof(uint8_t);
         bytes += t.row_quad_offsets.size() * sizeof(std::size_t);
+        bytes += t.row_kirchhoff_sums.size() * sizeof(int32_t);
     }
     out_mat.total_packed_bytes = bytes;
     const std::size_t raw_bytes = out_mat.rows * out_mat.cols;
@@ -116,6 +120,11 @@ inline void finalize_lgz4_stats(ZvdLgz4Matrix& out_mat) noexcept {
 
 inline constexpr unsigned base5_digit_to_quad(unsigned d) noexcept {
     return d - ((d + 1u) >> 2);
+}
+
+inline constexpr int32_t quad_to_signed_weight_i32(unsigned q) noexcept {
+    const unsigned q2 = q & 0x03u;
+    return static_cast<int32_t>(q2) - 2 + static_cast<int32_t>(q2 >> 1);
 }
 
 inline bool encode_nonzero_quad_code_zero_lut(int8_t w,
@@ -143,6 +152,54 @@ inline void flush_quad_acc_byte(uint64_t& q_acc,
 }
 
 } // namespace detail
+
+// ASIL-D integrity check: verifies nz_masks popcount matches quad_bytes count
+// and recomputed Kirchhoff current sum matches row_kirchhoff_sums[lr].
+inline bool verify_lgz4_kirchhoff(const ZvdLgz4Matrix& mat) noexcept {
+    const std::size_t words_per_row = (mat.cols + 63u) / 64u;
+
+    for (const auto& tile : mat.tiles) {
+        if (tile.row_quad_offsets.size() != tile.row_count + 1u ||
+            tile.row_kirchhoff_sums.size() != tile.row_count ||
+            tile.nz_masks.size() != tile.row_count * words_per_row) {
+            return false;
+        }
+
+        for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
+            const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
+            std::size_t mask_nz = 0u;
+            for (std::size_t w = 0u; w < words_per_row; ++w) {
+                mask_nz += static_cast<std::size_t>(std::popcount(mask_row[w]));
+            }
+
+            const std::size_t q_start = tile.row_quad_offsets[lr];
+            const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+            if (q_end < q_start || q_end > tile.quad_bytes.size()) {
+                return false;
+            }
+
+            const std::size_t q_span = q_end - q_start;
+            const std::size_t max_possible_nz = q_span * 4u;
+            const std::size_t min_possible_nz = (q_span == 0u) ? 0u : ((q_span - 1u) * 4u + 1u);
+            if (mask_nz < min_possible_nz || mask_nz > max_possible_nz) {
+                return false;
+            }
+
+            int64_t sum_w = 0;
+            for (std::size_t idx = 0u; idx < mask_nz; ++idx) {
+                const uint8_t qb = tile.quad_bytes[q_start + (idx >> 2u)];
+                const unsigned q = static_cast<unsigned>((qb >> ((idx & 3u) << 1u)) & 0x03u);
+                sum_w += static_cast<int64_t>(detail::quad_to_signed_weight_i32(q));
+            }
+
+            if (sum_w != static_cast<int64_t>(tile.row_kirchhoff_sums[lr])) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
 
 // Packs a dense row-major int8_t pentary weight matrix into L1d-resident LGZ-4 tiles.
 // Guaranteed not to throw or call std::terminate; returns false on invalid weights or OOM.
@@ -177,6 +234,7 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
             tile.row_count = r_count;
             tile.nz_masks.assign(r_count * words_per_row, 0ULL);
             tile.row_quad_offsets.assign(r_count + 1u, 0u);
+            tile.row_kirchhoff_sums.assign(r_count, 0);
 
             for (std::size_t lr = 0u; lr < r_count; ++lr) {
                 tile.row_quad_offsets[lr] = tile.quad_bytes.size();
@@ -185,6 +243,7 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
 
                 uint64_t q_acc = 0ULL;
                 unsigned q_bits = 0u;
+                int64_t k_sum = 0;
 
                 for (std::size_t c = 0u; c < cols; ++c) {
                     uint8_t q2 = 0u;
@@ -200,11 +259,13 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
                         q_acc |= (static_cast<uint64_t>(q2) << q_bits);
                         q_bits += 2u;
                         detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                        k_sum += static_cast<int64_t>(detail::quad_to_signed_weight_i32(q2));
                     }
                 }
                 if (q_bits > 0u) {
                     tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
+                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
             }
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
             out_mat.tiles.push_back(std::move(tile));
@@ -228,7 +289,7 @@ inline bool pack_matrix_lgz4(const int8_t* weights,
 
 // === END OF SECTION 2.1 ===
 // ============================================================================
-// SECTION 2.2: ZERO-LUT BASE-5 & MONOLITH-334 PACKERS
+// SECTION 2.2: ZERO-LUT BASE-5 & MONOLITH-334 PACKERS (AVX-512 62-FILTER)
 // ============================================================================
 namespace zvd::accel120 {
 
@@ -268,6 +329,7 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
             tile.row_count = r_count;
             tile.nz_masks.assign(r_count * words_per_row, 0ULL);
             tile.row_quad_offsets.assign(r_count + 1u, 0u);
+            tile.row_kirchhoff_sums.assign(r_count, 0);
 
             for (std::size_t lr = 0u; lr < r_count; ++lr) {
                 tile.row_quad_offsets[lr] = tile.quad_bytes.size();
@@ -276,9 +338,59 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
 
                 uint64_t q_acc = 0ULL;
                 unsigned q_bits = 0u;
+                int64_t k_sum = 0;
+                std::size_t b_idx = 0u;
                 std::size_t c = 0u;
 
-                for (std::size_t b_idx = 0u; b_idx < needed_bytes_per_row && c < cols; ++b_idx) {
+#if defined(__AVX512BW__)
+                const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(125));
+                const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kPentaryZeroTriplet));
+
+                for (; b_idx + 64u <= needed_bytes_per_row && c + 192u <= cols;
+                     b_idx += 64u, c += 192u) {
+                    const __m512i v64 = _mm512_loadu_si512(
+                        reinterpret_cast<const void*>(b5_row + b_idx));
+                    if (_mm512_cmpge_epu8_mask(v64, v_veto) != 0ULL) {
+                        return false;
+                    }
+
+                    uint64_t active_mask = _mm512_cmpneq_epu8_mask(v64, v_zero62);
+                    while (active_mask != 0ULL) {
+                        const unsigned byte_pos = static_cast<unsigned>(
+                            std::countr_zero(active_mask));
+                        active_mask &= (active_mask - 1ULL);
+
+                        const unsigned ucode = static_cast<unsigned>(b5_row[b_idx + byte_pos]);
+                        const unsigned q1 = (ucode * 205u) >> 10;
+                        const unsigned r0 = ucode - ((q1 << 2) + q1);
+                        const unsigned q2 = (q1 * 205u) >> 10;
+                        const unsigned r1 = q1 - ((q2 << 2) + q2);
+                        const unsigned r2 = q2;
+
+                        const unsigned digits[3]{r2, r1, r0};
+                        const std::size_t trit_base = c + static_cast<std::size_t>(byte_pos) * 3u;
+
+                        for (std::size_t k = 0u; k < 3u; ++k) {
+                            const unsigned d = digits[k];
+                            if (d != 2u) {
+                                const std::size_t col = trit_base + k;
+                                const std::size_t w_idx = col / 64u;
+                                const unsigned bit_idx = static_cast<unsigned>(col % 64u);
+                                mask_row[w_idx] |= (1ULL << bit_idx);
+
+                                const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
+                                q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
+                                q_bits += 2u;
+                                detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                                k_sum += static_cast<int64_t>(
+                                    detail::quad_to_signed_weight_i32(q_val));
+                            }
+                        }
+                    }
+                }
+#endif
+
+                for (; b_idx < needed_bytes_per_row && c < cols; ++b_idx) {
                     const uint8_t code = b5_row[b_idx];
                     if (code >= kPentaryVetoCode) {
                         return false;
@@ -304,11 +416,12 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                             const unsigned bit_idx = static_cast<unsigned>(c % 64u);
                             mask_row[w_idx] |= (1ULL << bit_idx);
 
-                            const uint64_t q_val = static_cast<uint64_t>(
-                                detail::base5_digit_to_quad(d) & 0x03u);
-                            q_acc |= (q_val << q_bits);
+                            const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
+                            q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
                             q_bits += 2u;
                             detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                            k_sum += static_cast<int64_t>(
+                                detail::quad_to_signed_weight_i32(q_val));
                         }
                     }
                 }
@@ -316,6 +429,7 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
                 if (q_bits > 0u) {
                     tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
+                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
             }
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
             out_mat.tiles.push_back(std::move(tile));
@@ -374,6 +488,7 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
             tile.row_count = r_count;
             tile.nz_masks.assign(r_count * kWordsPerRow, 0ULL);
             tile.row_quad_offsets.assign(r_count + 1u, 0u);
+            tile.row_kirchhoff_sums.assign(r_count, 0);
 
             for (std::size_t lr = 0u; lr < r_count; ++lr) {
                 tile.row_quad_offsets[lr] = tile.quad_bytes.size();
@@ -382,6 +497,7 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
 
                 uint64_t q_acc = 0ULL;
                 unsigned q_bits = 0u;
+                int64_t k_sum = 0;
 
                 for (std::size_t layer = 0u; layer < 2u; ++layer) {
                     const uint8_t* layer_ptr = mono + layer * kLayerBytes;
@@ -415,16 +531,17 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                         for (std::size_t k = 0u; k < lane_count; ++k) {
                             const unsigned d = digits[k];
                             if (d != 2u) {
-                                const std::size_t c = trit_base + k;
-                                const std::size_t w_idx = c / 64u;
-                                const unsigned bit_idx = static_cast<unsigned>(c % 64u);
+                                const std::size_t col = trit_base + k;
+                                const std::size_t w_idx = col / 64u;
+                                const unsigned bit_idx = static_cast<unsigned>(col % 64u);
                                 mask_row[w_idx] |= (1ULL << bit_idx);
 
-                                const uint64_t q_val = static_cast<uint64_t>(
-                                    detail::base5_digit_to_quad(d) & 0x03u);
-                                q_acc |= (q_val << q_bits);
+                                const unsigned q_val = detail::base5_digit_to_quad(d) & 0x03u;
+                                q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
                                 q_bits += 2u;
                                 detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
+                                k_sum += static_cast<int64_t>(
+                                    detail::quad_to_signed_weight_i32(q_val));
                             }
                         }
                     }
@@ -433,6 +550,7 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
                 if (q_bits > 0u) {
                     tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
                 }
+                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
             }
             tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
             out_mat.tiles.push_back(std::move(tile));
