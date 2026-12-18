@@ -934,7 +934,8 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
                     for (std::size_t m = 0u; m < n_grp; ++m) {
                         const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
-                        const __m512i xu8 = _mm512_load_si512(reinterpret_cast<const void*>(col_ptr));
+                        const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
+                        
                         const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
                         const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
                         const __m512i vw = _mm512_set1_epi16(w_grp[m]);
