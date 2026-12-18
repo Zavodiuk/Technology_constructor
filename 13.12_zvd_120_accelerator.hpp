@@ -1113,8 +1113,11 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 4.1: BATCH DRIVER - GEMV FAST-PATH & VNNI COLLAPSE(2) EVALUATOR
+// SECTION 4.1: BATCH DRIVER - ZERO-MALLOC TLS, VECTOR GEMV & VNNI EVALUATOR
+// Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
 // ============================================================================
+#include <cstdint>
+
 namespace zvd::accel120 {
 
 inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
@@ -1143,12 +1146,79 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                     const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
                     const std::size_t q_start = tile.row_quad_offsets[lr];
                     const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+
+                    // Vacuum-62 zero-row skip.
+                    if (q_start == q_end) {
+                        y_batch[global_r] = 0;
+                        continue;
+                    }
+
                     const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
                     const std::size_t q_avail = q_end - q_start;
 
-                    int32_t acc = 0;
                     std::size_t nz_idx = 0u;
 
+#if defined(__AVX512VBMI2__) && defined(__AVX512BW__) && defined(__AVX512F__)
+                    const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
+                    const __m512i v_ones16 = _mm512_set1_epi16(1);
+                    int32_t biased_sum = 0;
+
+                    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                        const uint64_t mask = mask_row[w_idx];
+                        if (mask == 0ULL) continue;
+
+                        const std::size_t col_base = w_idx * 64u;
+                        const std::size_t nnz = static_cast<std::size_t>(std::popcount(mask));
+
+                        if (col_base + 64u <= cols && (nz_idx + nnz) <= (q_avail << 2u)) {
+                            const __m512i x_raw = _mm512_loadu_si512(
+                                reinterpret_cast<const void*>(x_batch + col_base));
+                            const __m512i x_u8 = _mm512_xor_si512(x_raw, v_xor80);
+                            const __m512i x_comp = _mm512_maskz_compress_epi8(
+                                static_cast<__mmask64>(mask), x_u8);
+
+                            alignas(64) int8_t w_buf[64]{};
+                            for (std::size_t k = 0u; k < nnz; ++k) {
+                                const std::size_t idx = nz_idx + k;
+                                const uint8_t q_code = static_cast<uint8_t>(
+                                    (q_ptr[idx >> 2u] >> ((idx & 3u) << 1u)) & 0x03u);
+                                w_buf[k] = static_cast<int8_t>(detail::quad_to_signed_weight(q_code));
+                            }
+                            const __m512i vw = _mm512_load_si512(
+                                reinterpret_cast<const void*>(w_buf));
+                            const __m512i prod16 = _mm512_maddubs_epi16(x_comp, vw);
+                            const __m512i prod32 = _mm512_madd_epi16(prod16, v_ones16);
+                            biased_sum += _mm512_reduce_add_epi32(prod32);
+                            nz_idx += nnz;
+                            continue;
+                        }
+
+                        uint64_t m_cur = mask;
+                        while (m_cur != 0ULL) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
+                            m_cur &= (m_cur - 1ULL);
+                            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                            const std::size_t byte_pos = nz_idx >> 2u;
+                            const uint8_t q_code = (byte_pos < q_avail)
+                                ? static_cast<uint8_t>((q_ptr[byte_pos] >> ((nz_idx & 3u) << 1u)) & 0x03u)
+                                : 0u;
+                            ++nz_idx;
+                            if (col < cols) {
+                                const int32_t w32 = static_cast<int32_t>(
+                                    detail::quad_to_signed_weight(q_code));
+                                const int32_t u_x = static_cast<int32_t>(
+                                    static_cast<uint8_t>(x_batch[col]) ^ 0x80u);
+                                biased_sum += w32 * u_x;
+                            }
+                        }
+                    }
+
+                    const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
+                        ? tile.row_kirchhoff_sums[lr]
+                        : 0;
+                    y_batch[global_r] = biased_sum - 128 * k_sum;
+#else
+                    int32_t acc = 0;
                     for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
                         uint64_t mask = mask_row[w_idx];
                         const std::size_t col_base = w_idx * 64u;
@@ -1165,7 +1235,8 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                                     : 0u;
                                 ++nz_idx;
                                 if (col < cols) {
-                                    const int32_t w32 = static_cast<int32_t>(detail::quad_to_signed_weight(q_code));
+                                    const int32_t w32 = static_cast<int32_t>(
+                                        detail::quad_to_signed_weight(q_code));
                                     acc += w32 * static_cast<int32_t>(x_batch[col]);
                                 }
                                 ++grp;
@@ -1173,6 +1244,7 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                         }
                     }
                     y_batch[global_r] = acc;
+#endif
                 }
             }
             return true;
@@ -1188,6 +1260,8 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                     const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
                     const std::size_t q_start = tile.row_quad_offsets[lr];
                     const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+                    if (q_start == q_end) continue;
+
                     const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
                     const std::size_t q_avail = q_end - q_start;
 
@@ -1209,7 +1283,8 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                             ++nz_idx;
                             if (col >= cols) continue;
 
-                            const int32_t w32 = static_cast<int32_t>(detail::quad_to_signed_weight(q_code));
+                            const int32_t w32 = static_cast<int32_t>(
+                                detail::quad_to_signed_weight(q_code));
                             for (std::size_t b = 0u; b < batch_size; ++b) {
                                 acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
                             }
@@ -1230,13 +1305,18 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
         const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
         const std::size_t total_xt_bytes = num_batch_tiles * cols * kBatchTile;
 
-        constexpr std::size_t kStackCapBytes = 131072u;
+        constexpr std::size_t kStackCapBytes = 524288u; // 512 KiB = 8192 * 64B
         alignas(64) uint8_t x_t_stack[kStackCapBytes];
-        std::vector<uint8_t> x_t_heap;
+        static thread_local std::vector<uint8_t> x_t_tls_raw;
         uint8_t* x_t_all = x_t_stack;
         if (total_xt_bytes > kStackCapBytes) {
-            x_t_heap.resize(total_xt_bytes);
-            x_t_all = x_t_heap.data();
+            const std::size_t needed = total_xt_bytes + 64u;
+            if (x_t_tls_raw.size() < needed) {
+                x_t_tls_raw.resize(needed);
+            }
+            const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(x_t_tls_raw.data());
+            const std::uintptr_t aligned_addr = (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
+            x_t_all = reinterpret_cast<uint8_t*>(aligned_addr);
         }
 
         if (num_batch_tiles == 1u) {
