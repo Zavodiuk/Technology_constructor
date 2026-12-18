@@ -1999,8 +1999,6 @@ inline MicroTetraAnalysis analyze_micro_tetra(
 // Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
 // =====================================================================
 
-namespace ZvdNestedCodecDetail {
-
 inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
     static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
     if (!buf || len < 4u || len > kMaxSplitBytes) return;
