@@ -320,8 +320,10 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
 namespace zvd::accel120 {
 
 inline constexpr std::size_t kBatchTile = 64u;
-// Safe upper bound for arbitrary int8_t inputs: 64 * max(|d|=4) * 127 = 32512 < 32767.
-inline constexpr std::size_t kMaxInt16SafeNz = 64u;
+// Safe upper bound for shifted-weight int16_t accumulation: 63 * 4 * 128 = 32256 <= 32767.
+inline constexpr std::size_t kMaxInt16SafeNz = 63u;
+// Safe upper bound for direct signed shift-weight int16_t accumulation: 127 * 2 * 128 = 32512 <= 32767.
+inline constexpr std::size_t kMaxInt16SafeSignedNz = 127u;
 
 namespace detail {
 
@@ -332,12 +334,74 @@ namespace detail {
 //   q=3 (w=+2) -> d=4
 inline constexpr int16_t kQuadToUnsignedD[4]{0, 1, 3, 4};
 
+// Direct signed weight w in {-2, -1, +1, +2} for quadrant codes q in {0, 1, 2, 3}.
+inline constexpr int16_t kQuadToSignedW[4]{-2, -1, 1, 2};
+
 // Transposes [lane_count x cols] -> [cols x kBatchTile] in int16_t once per batch slice.
 inline void transpose_batch_slice_i16(const int8_t* x_batch,
                                       std::size_t b_begin,
                                       std::size_t lane_count,
                                       std::size_t cols,
                                       int16_t* x_t) noexcept {
+    if (lane_count == kBatchTile) {
+        std::size_t c = 0u;
+#if defined(__AVX2__)
+        // Transpose 8 columns x 64 lanes at a time using 256-bit unpack/permute blocks.
+        for (; c + 8u <= cols; c += 8u) {
+            for (std::size_t blk = 0u; blk < kBatchTile; blk += 8u) {
+                __m128i rows_i16[8];
+                for (std::size_t k = 0u; k < 8u; ++k) {
+                    const int8_t* src = x_batch + (b_begin + blk + k) * cols + c;
+                    const __m128i v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+                    rows_i16[k] = _mm_cvtepi8_epi16(v8);
+                }
+
+                // 8x8 16-bit transpose across the 8 rows.
+                const __m128i t0 = _mm_unpacklo_epi16(rows_i16[0], rows_i16[1]);
+                const __m128i t1 = _mm_unpackhi_epi16(rows_i16[0], rows_i16[1]);
+                const __m128i t2 = _mm_unpacklo_epi16(rows_i16[2], rows_i16[3]);
+                const __m128i t3 = _mm_unpackhi_epi16(rows_i16[2], rows_i16[3]);
+                const __m128i t4 = _mm_unpacklo_epi16(rows_i16[4], rows_i16[5]);
+                const __m128i t5 = _mm_unpackhi_epi16(rows_i16[4], rows_i16[5]);
+                const __m128i t6 = _mm_unpacklo_epi16(rows_i16[6], rows_i16[7]);
+                const __m128i t7 = _mm_unpackhi_epi16(rows_i16[6], rows_i16[7]);
+
+                const __m128i u0 = _mm_unpacklo_epi32(t0, t2);
+                const __m128i u1 = _mm_unpackhi_epi32(t0, t2);
+                const __m128i u2 = _mm_unpacklo_epi32(t1, t3);
+                const __m128i u3 = _mm_unpackhi_epi32(t1, t3);
+                const __m128i u4 = _mm_unpacklo_epi32(t4, t6);
+                const __m128i u5 = _mm_unpackhi_epi32(t4, t6);
+                const __m128i u6 = _mm_unpacklo_epi32(t5, t7);
+                const __m128i u7 = _mm_unpackhi_epi32(t5, t7);
+
+                const __m128i cols_out[8]{
+                    _mm_unpacklo_epi64(u0, u4),
+                    _mm_unpackhi_epi64(u0, u4),
+                    _mm_unpacklo_epi64(u1, u5),
+                    _mm_unpackhi_epi64(u1, u5),
+                    _mm_unpacklo_epi64(u2, u6),
+                    _mm_unpackhi_epi64(u2, u6),
+                    _mm_unpacklo_epi64(u3, u7),
+                    _mm_unpackhi_epi64(u3, u7),
+                };
+
+                for (std::size_t col_off = 0u; col_off < 8u; ++col_off) {
+                    int16_t* dst = x_t + (c + col_off) * kBatchTile + blk;
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), cols_out[col_off]);
+                }
+            }
+        }
+#endif
+        for (; c < cols; ++c) {
+            int16_t* dst_col = x_t + c * kBatchTile;
+            for (std::size_t k = 0u; k < kBatchTile; ++k) {
+                dst_col[k] = static_cast<int16_t>(x_batch[(b_begin + k) * cols + c]);
+            }
+        }
+        return;
+    }
+
     for (std::size_t c = 0u; c < cols; ++c) {
         int16_t* dst_col = x_t + c * kBatchTile;
         for (std::size_t k = 0u; k < lane_count; ++k) {
@@ -350,12 +414,9 @@ inline void transpose_batch_slice_i16(const int8_t* x_batch,
 }
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
-inline void flush_i16_x32_branchless_avx512(__m512i& vacc512,
-                                            __m512i& vsum_x512,
-                                            int32_t* dst_i32_32) noexcept {
-    const __m512i vtrue = _mm512_sub_epi16(vacc512, _mm512_slli_epi16(vsum_x512, 1));
-    const __m256i lo16 = _mm512_castsi512_si256(vtrue);
-    const __m256i hi16 = _mm512_extracti64x4_epi64(vtrue, 1);
+inline void flush_i16_x32_signed_avx512(__m512i& vacc512, int32_t* dst_i32_32) noexcept {
+    const __m256i lo16 = _mm512_castsi512_si256(vacc512);
+    const __m256i hi16 = _mm512_extracti64x4_epi64(vacc512, 1);
 
     const __m512i lo32 = _mm512_cvtepi16_epi32(lo16);
     const __m512i hi32 = _mm512_cvtepi16_epi32(hi16);
@@ -367,15 +428,26 @@ inline void flush_i16_x32_branchless_avx512(__m512i& vacc512,
     _mm512_store_si512(reinterpret_cast<void*>(dst_i32_32 + 16u), _mm512_add_epi32(cur_hi, hi32));
 
     vacc512 = _mm512_setzero_si512();
-    vsum_x512 = _mm512_setzero_si512();
+}
+
+inline __m512i apply_quad_weight_avx512(__m512i vx, uint8_t q_code) noexcept {
+    const uint8_t q = static_cast<uint8_t>(q_code & 0x03u);
+    // q in {0, 3} -> shift by 1 (multiply by 2); q in {1, 2} -> shift by 0.
+    const uint16_t shift_mask_u16 = static_cast<uint16_t>(
+        0u - static_cast<uint16_t>(((q ^ (q >> 1u) ^ 1u) & 1u)));
+    const __m512i vshift_mask = _mm512_set1_epi16(static_cast<int16_t>(shift_mask_u16));
+    const __m512i vmag = _mm512_add_epi16(vx, _mm512_and_si512(vx, vshift_mask));
+
+    // q in {0, 1} -> negative (-1); q in {2, 3} -> positive (+1).
+    const uint16_t neg_mask_u16 = static_cast<uint16_t>(
+        0u - static_cast<uint16_t>(((q >> 1u) & 1u) == 0u ? 1u : 0u));
+    const __m512i vneg_mask = _mm512_set1_epi16(static_cast<int16_t>(neg_mask_u16));
+    return _mm512_sub_epi16(_mm512_xor_si512(vmag, vneg_mask), vneg_mask);
 }
 #elif defined(__AVX2__)
-inline void flush_i16_x16_branchless_avx2(__m256i& vacc256,
-                                          __m256i& vsum_x256,
-                                          int32_t* dst_i32_16) noexcept {
-    const __m256i vtrue = _mm256_sub_epi16(vacc256, _mm256_slli_epi16(vsum_x256, 1));
-    const __m128i lo16 = _mm256_castsi256_si128(vtrue);
-    const __m128i hi16 = _mm256_extracti128_si256(vtrue, 1);
+inline void flush_i16_x16_signed_avx2(__m256i& vacc256, int32_t* dst_i32_16) noexcept {
+    const __m128i lo16 = _mm256_castsi256_si128(vacc256);
+    const __m128i hi16 = _mm256_extracti128_si256(vacc256, 1);
 
     const __m256i lo32 = _mm256_cvtepi16_epi32(lo16);
     const __m256i hi32 = _mm256_cvtepi16_epi32(hi16);
@@ -387,12 +459,24 @@ inline void flush_i16_x16_branchless_avx2(__m256i& vacc256,
     _mm256_store_si256(reinterpret_cast<__m256i*>(dst_i32_16 + 8u), _mm256_add_epi32(cur_hi, hi32));
 
     vacc256 = _mm256_setzero_si256();
-    vsum_x256 = _mm256_setzero_si256();
+}
+
+inline __m256i apply_quad_weight_avx2(__m256i vx, uint8_t q_code) noexcept {
+    const uint8_t q = static_cast<uint8_t>(q_code & 0x03u);
+    const uint16_t shift_mask_u16 = static_cast<uint16_t>(
+        0u - static_cast<uint16_t>(((q ^ (q >> 1u) ^ 1u) & 1u)));
+    const __m256i vshift_mask = _mm256_set1_epi16(static_cast<int16_t>(shift_mask_u16));
+    const __m256i vmag = _mm256_add_epi16(vx, _mm256_and_si256(vx, vshift_mask));
+
+    const uint16_t neg_mask_u16 = static_cast<uint16_t>(
+        0u - static_cast<uint16_t>(((q >> 1u) & 1u) == 0u ? 1u : 0u));
+    const __m256i vneg_mask = _mm256_set1_epi16(static_cast<int16_t>(neg_mask_u16));
+    return _mm256_sub_epi16(_mm256_xor_si256(vmag, vneg_mask), vneg_mask);
 }
 #endif
 
 // Evaluates a single L1d tile over a pre-transposed batch slice [b_begin, b_end)
-// using branchless zero-bias arithmetic over 64-wide batch slices.
+// using branchless direct signed shift-weight arithmetic over 64-wide batch slices.
 inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                                        const ZvdLgz4Tile& tile,
                                        const int16_t* x_t,
@@ -418,17 +502,11 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 #if defined(__AVX512BW__) && defined(__AVX2__)
         __m512i vacc0 = _mm512_setzero_si512();
         __m512i vacc1 = _mm512_setzero_si512();
-        __m512i vsum0 = _mm512_setzero_si512();
-        __m512i vsum1 = _mm512_setzero_si512();
 #elif defined(__AVX2__)
         __m256i vacc0 = _mm256_setzero_si256();
         __m256i vacc1 = _mm256_setzero_si256();
         __m256i vacc2 = _mm256_setzero_si256();
         __m256i vacc3 = _mm256_setzero_si256();
-        __m256i vsum0 = _mm256_setzero_si256();
-        __m256i vsum1 = _mm256_setzero_si256();
-        __m256i vsum2 = _mm256_setzero_si256();
-        __m256i vsum3 = _mm256_setzero_si256();
 #endif
 
         for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
@@ -453,53 +531,44 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
                 ++nz_idx;
                 ++nz_since_flush;
 
-                const int16_t d_val = kQuadToUnsignedD[q_code];
                 const int16_t* x_col = x_t + col * kBatchTile;
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
                 if (lane_count == kBatchTile) {
-                    const __m512i vd = _mm512_set1_epi16(d_val);
                     const __m512i vx0 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_col));
                     const __m512i vx1 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_col + 32u));
-                    vsum0 = _mm512_add_epi16(vsum0, vx0);
-                    vsum1 = _mm512_add_epi16(vsum1, vx1);
-                    vacc0 = _mm512_add_epi16(vacc0, _mm512_mullo_epi16(vx0, vd));
-                    vacc1 = _mm512_add_epi16(vacc1, _mm512_mullo_epi16(vx1, vd));
+                    vacc0 = _mm512_add_epi16(vacc0, apply_quad_weight_avx512(vx0, q_code));
+                    vacc1 = _mm512_add_epi16(vacc1, apply_quad_weight_avx512(vx1, q_code));
 
-                    if (nz_since_flush >= kMaxInt16SafeNz) {
-                        flush_i16_x32_branchless_avx512(vacc0, vsum0, row_acc32);
-                        flush_i16_x32_branchless_avx512(vacc1, vsum1, row_acc32 + 32u);
+                    if (nz_since_flush >= kMaxInt16SafeSignedNz) {
+                        flush_i16_x32_signed_avx512(vacc0, row_acc32);
+                        flush_i16_x32_signed_avx512(vacc1, row_acc32 + 32u);
                         nz_since_flush = 0u;
                     }
                     continue;
                 }
 #elif defined(__AVX2__)
                 if (lane_count == kBatchTile) {
-                    const __m256i vd = _mm256_set1_epi16(d_val);
                     const __m256i vx0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col));
                     const __m256i vx1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 16u));
                     const __m256i vx2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 32u));
                     const __m256i vx3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_col + 48u));
-                    vsum0 = _mm256_add_epi16(vsum0, vx0);
-                    vsum1 = _mm256_add_epi16(vsum1, vx1);
-                    vsum2 = _mm256_add_epi16(vsum2, vx2);
-                    vsum3 = _mm256_add_epi16(vsum3, vx3);
-                    vacc0 = _mm256_add_epi16(vacc0, _mm256_mullo_epi16(vx0, vd));
-                    vacc1 = _mm256_add_epi16(vacc1, _mm256_mullo_epi16(vx1, vd));
-                    vacc2 = _mm256_add_epi16(vacc2, _mm256_mullo_epi16(vx2, vd));
-                    vacc3 = _mm256_add_epi16(vacc3, _mm256_mullo_epi16(vx3, vd));
+                    vacc0 = _mm256_add_epi16(vacc0, apply_quad_weight_avx2(vx0, q_code));
+                    vacc1 = _mm256_add_epi16(vacc1, apply_quad_weight_avx2(vx1, q_code));
+                    vacc2 = _mm256_add_epi16(vacc2, apply_quad_weight_avx2(vx2, q_code));
+                    vacc3 = _mm256_add_epi16(vacc3, apply_quad_weight_avx2(vx3, q_code));
 
-                    if (nz_since_flush >= kMaxInt16SafeNz) {
-                        flush_i16_x16_branchless_avx2(vacc0, vsum0, row_acc32);
-                        flush_i16_x16_branchless_avx2(vacc1, vsum1, row_acc32 + 16u);
-                        flush_i16_x16_branchless_avx2(vacc2, vsum2, row_acc32 + 32u);
-                        flush_i16_x16_branchless_avx2(vacc3, vsum3, row_acc32 + 48u);
+                    if (nz_since_flush >= kMaxInt16SafeSignedNz) {
+                        flush_i16_x16_signed_avx2(vacc0, row_acc32);
+                        flush_i16_x16_signed_avx2(vacc1, row_acc32 + 16u);
+                        flush_i16_x16_signed_avx2(vacc2, row_acc32 + 32u);
+                        flush_i16_x16_signed_avx2(vacc3, row_acc32 + 48u);
                         nz_since_flush = 0u;
                     }
                     continue;
                 }
 #endif
-                const int32_t w32 = static_cast<int32_t>(d_val) - 2;
+                const int32_t w32 = static_cast<int32_t>(kQuadToSignedW[q_code]);
                 for (std::size_t k = 0u; k < lane_count; ++k) {
                     row_acc32[k] += w32 * static_cast<int32_t>(x_col[k]);
                 }
@@ -508,15 +577,15 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 #if defined(__AVX512BW__) && defined(__AVX2__)
         if (lane_count == kBatchTile && nz_since_flush > 0u) {
-            flush_i16_x32_branchless_avx512(vacc0, vsum0, row_acc32);
-            flush_i16_x32_branchless_avx512(vacc1, vsum1, row_acc32 + 32u);
+            flush_i16_x32_signed_avx512(vacc0, row_acc32);
+            flush_i16_x32_signed_avx512(vacc1, row_acc32 + 32u);
         }
 #elif defined(__AVX2__)
         if (lane_count == kBatchTile && nz_since_flush > 0u) {
-            flush_i16_x16_branchless_avx2(vacc0, vsum0, row_acc32);
-            flush_i16_x16_branchless_avx2(vacc1, vsum1, row_acc32 + 16u);
-            flush_i16_x16_branchless_avx2(vacc2, vsum2, row_acc32 + 32u);
-            flush_i16_x16_branchless_avx2(vacc3, vsum3, row_acc32 + 48u);
+            flush_i16_x16_signed_avx2(vacc0, row_acc32);
+            flush_i16_x16_signed_avx2(vacc1, row_acc32 + 16u);
+            flush_i16_x16_signed_avx2(vacc2, row_acc32 + 32u);
+            flush_i16_x16_signed_avx2(vacc3, row_acc32 + 48u);
         }
 #endif
 
