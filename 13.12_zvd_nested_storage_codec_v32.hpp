@@ -2002,6 +2002,7 @@ inline MicroTetraAnalysis analyze_micro_tetra(
 }
 
 // === END OF SECTION 6.1.A ===
+// =================================================================
 // =====================================================================
 // SECTION 6.1.B: SIMD PLANE-SPLIT & COUPLED MICRO TAG32
 // Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
@@ -2023,32 +2024,51 @@ inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
 
     size_t q = 0u;
 
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__AVX2__)
+    // Analytical 64-byte register index: idx(k) = ((k & 15) * 4) + (k >> 4).
+    // Maps 16 interleaved quads into [p0(16B), p1(16B), p2(16B), p3(16B)].
+    const __m512i idx64 = _mm512_setr_epi8(
+        0,  4,  8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
+        1,  5,  9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61,
+        2,  6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62,
+        3,  7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63);
+
+    for (; q + 16u <= full_quads; q += 16u) {
+        const __m512i v = _mm512_loadu_si512(
+            reinterpret_cast<const void*>(buf + (q << 2u)));
+        const __m512i planes = _mm512_permutexvar_epi8(idx64, v);
+
+        const __m128i lane0 = _mm512_extracti32x4_epi32(planes, 0);
+        const __m128i lane1 = _mm512_extracti32x4_epi32(planes, 1);
+        const __m128i lane2 = _mm512_extracti32x4_epi32(planes, 2);
+        const __m128i lane3 = _mm512_extracti32x4_epi32(planes, 3);
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + q), lane0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + q), lane1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p2 + q), lane2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p3 + q), lane3);
+    }
+#endif
+
 #if defined(__AVX2__)
     const __m256i shuf_mask = _mm256_setr_epi8(
         0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15,
         0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
-    const __m256i perm_p0 = _mm256_setr_epi32(0, 4, 0, 0, 0, 0, 0, 0);
-    const __m256i perm_p1 = _mm256_setr_epi32(1, 5, 0, 0, 0, 0, 0, 0);
-    const __m256i perm_p2 = _mm256_setr_epi32(2, 6, 0, 0, 0, 0, 0, 0);
-    const __m256i perm_p3 = _mm256_setr_epi32(3, 7, 0, 0, 0, 0, 0, 0);
+    const __m256i perm_all = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
 
     for (; q + 8u <= full_quads; q += 8u) {
         const __m256i v = _mm256_loadu_si256(
             reinterpret_cast<const __m256i*>(buf + (q << 2u)));
         const __m256i deint = _mm256_shuffle_epi8(v, shuf_mask);
+        const __m256i packed = _mm256_permutevar8x32_epi32(deint, perm_all);
 
-        const uint64_t w0 = static_cast<uint64_t>(
-            _mm_cvtsi128_si64(_mm256_castsi256_si128(
-                _mm256_permutevar8x32_epi32(deint, perm_p0))));
-        const uint64_t w1 = static_cast<uint64_t>(
-            _mm_cvtsi128_si64(_mm256_castsi256_si128(
-                _mm256_permutevar8x32_epi32(deint, perm_p1))));
-        const uint64_t w2 = static_cast<uint64_t>(
-            _mm_cvtsi128_si64(_mm256_castsi256_si128(
-                _mm256_permutevar8x32_epi32(deint, perm_p2))));
-        const uint64_t w3 = static_cast<uint64_t>(
-            _mm_cvtsi128_si64(_mm256_castsi256_si128(
-                _mm256_permutevar8x32_epi32(deint, perm_p3))));
+        const __m128i lo128 = _mm256_castsi256_si128(packed);
+        const __m128i hi128 = _mm256_extracti128_si256(packed, 1);
+
+        const uint64_t w0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo128));
+        const uint64_t w1 = static_cast<uint64_t>(_mm_extract_epi64(lo128, 1));
+        const uint64_t w2 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi128));
+        const uint64_t w3 = static_cast<uint64_t>(_mm_extract_epi64(hi128, 1));
 
         std::memcpy(p0 + q, &w0, sizeof(w0));
         std::memcpy(p1 + q, &w1, sizeof(w1));
@@ -2091,28 +2111,27 @@ inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
     size_t q = 0u;
 
 #if defined(__AVX2__)
-    for (; q + 8u <= full_quads; q += 8u) {
-        uint64_t w0 = 0ULL;
-        uint64_t w1 = 0ULL;
-        uint64_t w2 = 0ULL;
-        uint64_t w3 = 0ULL;
-        std::memcpy(&w0, s0 + q, sizeof(w0));
-        std::memcpy(&w1, s1 + q, sizeof(w1));
-        std::memcpy(&w2, s2 + q, sizeof(w2));
-        std::memcpy(&w3, s3 + q, sizeof(w3));
-
-        const __m128i v0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w0));
-        const __m128i v1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w1));
-        const __m128i v2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w2));
-        const __m128i v3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w3));
+    for (; q + 16u <= full_quads; q += 16u) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + q));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + q));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2 + q));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s3 + q));
 
         const __m128i t01_lo = _mm_unpacklo_epi8(v0, v1);
+        const __m128i t01_hi = _mm_unpackhi_epi8(v0, v1);
         const __m128i t23_lo = _mm_unpacklo_epi8(v2, v3);
-        const __m128i q01 = _mm_unpacklo_epi16(t01_lo, t23_lo);
-        const __m128i q23 = _mm_unpackhi_epi16(t01_lo, t23_lo);
+        const __m128i t23_hi = _mm_unpackhi_epi8(v2, v3);
 
-        const __m256i out256 = _mm256_set_m128i(q23, q01);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(rebuilt + (q << 2u)), out256);
+        const __m128i q0 = _mm_unpacklo_epi16(t01_lo, t23_lo);
+        const __m128i q1 = _mm_unpackhi_epi16(t01_lo, t23_lo);
+        const __m128i q2 = _mm_unpacklo_epi16(t01_hi, t23_hi);
+        const __m128i q3 = _mm_unpackhi_epi16(t01_hi, t23_hi);
+
+        const __m256i out_lo256 = _mm256_set_m128i(q1, q0);
+        const __m256i out_hi256 = _mm256_set_m128i(q3, q2);
+
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(rebuilt + (q << 2u)), out_lo256);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(rebuilt + (q << 2u) + 32u), out_hi256);
     }
 #endif
 
@@ -2184,13 +2203,26 @@ inline uint32_t compute_coupled_micro_tag32(
 
         const size_t words = payload_len >> 3u;
         size_t i = 0u;
-        for (; i + 2u <= words; i += 2u) {
-            uint64_t w0 = 0ULL;
-            uint64_t w1 = 0ULL;
-            std::memcpy(&w0, payload + (i << 3u), sizeof(w0));
-            std::memcpy(&w1, payload + ((i + 1u) << 3u), sizeof(w1));
+        for (; i + 8u <= words; i += 8u) {
+            const uint8_t* base = payload + (i << 3u);
+            uint64_t w0 = 0ULL, w1 = 0ULL, w2 = 0ULL, w3 = 0ULL;
+            uint64_t w4 = 0ULL, w5 = 0ULL, w6 = 0ULL, w7 = 0ULL;
+            std::memcpy(&w0, base +  0u, sizeof(w0));
+            std::memcpy(&w1, base +  8u, sizeof(w1));
+            std::memcpy(&w2, base + 16u, sizeof(w2));
+            std::memcpy(&w3, base + 24u, sizeof(w3));
+            std::memcpy(&w4, base + 32u, sizeof(w4));
+            std::memcpy(&w5, base + 40u, sizeof(w5));
+            std::memcpy(&w6, base + 48u, sizeof(w6));
+            std::memcpy(&w7, base + 56u, sizeof(w7));
             mix_word(w0);
             mix_word(w1);
+            mix_word(w2);
+            mix_word(w3);
+            mix_word(w4);
+            mix_word(w5);
+            mix_word(w6);
+            mix_word(w7);
         }
         for (; i < words; ++i) {
             uint64_t w = 0ULL;
