@@ -1,0 +1,55 @@
+name: ZVD-120D Media & Optical QR Vault Benchmark
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_media_qr_bench.cpp'
+      - '13.12_zvd_qr_vault_v35.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '.github/workflows/zvd_media_qr_bench.yml'
+  # Manual dispatch with runner selection between GitHub cloud and a self-hosted runner
+  workflow_dispatch:
+    inputs:
+      runner_target:
+        description: 'Target runner: cloud (ubuntu-latest) or local machine (self-hosted)'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
+
+jobs:
+  media-qr-bench-x64:
+    # Default to the cloud runner on push/dispatch or use the selected self-hosted runner
+    runs-on: ${{ github.event.inputs.runner_target || 'ubuntu-latest' }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Inspect CPU topology, available cores/threads, and compiler version
+      - name: Show CPU & Compiler Info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
+          g++ --version
+
+      # Compile the QR Vault media benchmark in strict C++20 mode with OpenMP
+      - name: Compile ZVD-120D Media & Optical QR Vault Benchmark
+        run: |
+          g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp \
+              -Wall -Wextra -Werror -pedantic -I. \
+              13.12_zvd_media_qr_bench.cpp \
+              -o zvd_media_qr_bench -lm -lpthread
+
+      # Run without a hardcoded thread cap, pinned to physical cores
+      - name: Run Media & Optical QR Vault Benchmark
+        env:
+          OMP_PROC_BIND: close
+          OMP_PLACES: cores
+        run: |
+          ./zvd_media_qr_bench
