@@ -1692,7 +1692,8 @@ inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) no
 
 // === END OF SECTION 5.2 ===
 // =====================================================================
-// SECTION 6.1: BALL B^3 + LGZ 3-4-5 ANALYTICS, PLANE SPLIT & TAG32
+// SECTION 6.1.A: ZAVODYUK 62-63-64 ANALYZER & EGYPT 3-4-5 HYPOT
+// Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
 // =====================================================================
 #include <bit>
 
@@ -1721,66 +1722,8 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     return static_cast<uint32_t>(res);
 }
 
-inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
-    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
-    if (!buf || len < 4u || len > kMaxSplitBytes) return;
-
-    const size_t full_quads = len >> 2u;
-    const size_t rem = len & 3u;
-    const size_t quad_bytes = full_quads << 2u;
-
-    alignas(64) uint8_t tmp[kMaxSplitBytes];
-    uint8_t* p0 = tmp;
-    uint8_t* p1 = p0 + full_quads;
-    uint8_t* p2 = p1 + full_quads;
-    uint8_t* p3 = p2 + full_quads;
-
-    for (size_t q = 0u; q < full_quads; ++q) {
-        uint32_t qword = 0u;
-        std::memcpy(&qword, buf + (q << 2u), 4u);
-        p0[q] = static_cast<uint8_t>(qword & 0xFFu);
-        p1[q] = static_cast<uint8_t>((qword >> 8u) & 0xFFu);
-        p2[q] = static_cast<uint8_t>((qword >> 16u) & 0xFFu);
-        p3[q] = static_cast<uint8_t>((qword >> 24u) & 0xFFu);
-    }
-
-    std::memcpy(buf, tmp, quad_bytes);
-
-    for (size_t r = 0u; r < rem; ++r) {
-        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
-    }
-}
-
-inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
-    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
-    if (!buf || len < 4u || len > kMaxSplitBytes) return;
-
-    const size_t full_quads = len >> 2u;
-    const size_t rem = len & 3u;
-    const size_t quad_bytes = full_quads << 2u;
-
-    alignas(64) uint8_t rebuilt[kMaxSplitBytes];
-    const uint8_t* s0 = buf;
-    const uint8_t* s1 = s0 + full_quads;
-    const uint8_t* s2 = s1 + full_quads;
-    const uint8_t* s3 = s2 + full_quads;
-
-    for (size_t q = 0u; q < full_quads; ++q) {
-        const uint32_t qword =
-            static_cast<uint32_t>(s0[q]) |
-            (static_cast<uint32_t>(s1[q]) << 8u) |
-            (static_cast<uint32_t>(s2[q]) << 16u) |
-            (static_cast<uint32_t>(s3[q]) << 24u);
-        std::memcpy(rebuilt + (q << 2u), &qword, 4u);
-    }
-
-    std::memcpy(buf, rebuilt, quad_bytes);
-
-    for (size_t r = 0u; r < rem; ++r) {
-        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
-    }
-}
-
+// Single-pass analyzer using Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk.
+// Preserves exact lgz_acc accumulation while fusing range, vacuum-62, and 63-link scans.
 inline MicroTetraAnalysis analyze_micro_tetra(
     const uint8_t* data,
     size_t len,
@@ -1812,8 +1755,188 @@ inline MicroTetraAnalysis analyze_micro_tetra(
     uint8_t v0 = 0u;
     uint8_t v1 = 0u;
 
-    for (size_t i = 0u; i < len; ++i) {
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    size_t zeros = 0u;
+    size_t vac62 = 0u;
+    size_t smooth_transitions = 0u;
+    uint64_t evens_energy = 0ULL;
+    uint64_t odds_energy = 0ULL;
+    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
+
+    size_t pos = 0u;
+
+#if defined(__AVX512BW__) && defined(__AVX2__)
+    const __m512i v_zero = _mm512_setzero_si512();
+    const __m512i v_62 = _mm512_set1_epi8(62);
+    const __m512i v_plus2 = _mm512_set1_epi8(2);
+    const __m512i v_four = _mm512_set1_epi8(4);
+
+    for (; pos + 64u <= len; pos += 64u) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(data + pos));
+
+        const __m512i v_prev = _mm512_alignr_epi8(v, v, 15);
+        const __m512i v_next = _mm512_alignr_epi8(v, v, 1);
+
+        const __mmask64 m_zero = _mm512_cmpeq_epi8_mask(v, v_zero);
+        const __mmask64 m_62 = _mm512_cmpeq_epi8_mask(v, v_62);
+        zeros += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_zero)));
+        vac62 += static_cast<size_t>(std::popcount(static_cast<uint64_t>(m_62)));
+
+        const __m512i v_diff = _mm512_or_si512(
+            _mm512_subs_epu8(v, v_next),
+            _mm512_subs_epu8(v_next, v));
+        const uint64_t smooth_mask63 =
+            static_cast<uint64_t>(_mm512_cmple_epu8_mask(v_diff, v_four)) &
+            0x7FFFFFFFFFFFFFFFULL;
+        smooth_transitions += static_cast<size_t>(std::popcount(smooth_mask63));
+
+        if (ok_base5) {
+            const __m512i v_shifted = _mm512_add_epi8(v, v_plus2);
+            if (_mm512_cmpgt_epu8_mask(v_shifted, v_four) != 0ULL) {
+                ok_base5 = false;
+            }
+        }
+
+        const __m512i v_min = _mm512_min_epu8(v, v_prev);
+        const __m512i v_max = _mm512_max_epu8(v, v_prev);
+        alignas(64) uint8_t lane_min[64];
+        alignas(64) uint8_t lane_max[64];
+        _mm512_store_si512(reinterpret_cast<void*>(lane_min), v_min);
+        _mm512_store_si512(reinterpret_cast<void*>(lane_max), v_max);
+        for (size_t k = 0u; k < 64u; ++k) {
+            if (lane_min[k] < mn) mn = lane_min[k];
+            if (lane_max[k] > mx) mx = lane_max[k];
+        }
+
+        for (size_t w_idx = 0u; w_idx < 8u; ++w_idx) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
+            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        }
+
+        if (ok_base2) {
+            for (size_t k = 0u; k < 64u; ++k) {
+                const uint8_t u = data[pos + k];
+                if (!seen_v0) {
+                    v0 = u;
+                    seen_v0 = true;
+                } else if (u != v0) {
+                    if (!seen_v1) {
+                        v1 = u;
+                        seen_v1 = true;
+                    } else if (u != v1) {
+                        ok_base2 = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256i v_zero256 = _mm256_setzero_si256();
+    const __m256i v_62_256 = _mm256_set1_epi8(62);
+    const __m256i v_plus2_256 = _mm256_set1_epi8(2);
+    const __m256i v_four_256 = _mm256_set1_epi8(4);
+
+    for (; pos + 32u <= len; pos += 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
+
+        const uint32_t m_zero = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_zero256)));
+        const uint32_t m_62 = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_62_256)));
+        zeros += static_cast<size_t>(std::popcount(m_zero));
+        vac62 += static_cast<size_t>(std::popcount(m_62));
+
+        const __m256i v_next = _mm256_alignr_epi8(
+            _mm256_permute2x128_si256(v, v, _MM_SHUFFLE(2, 0, 3, 1)), v, 1);
+        const __m256i v_diff = _mm256_or_si256(
+            _mm256_subs_epu8(v, v_next),
+            _mm256_subs_epu8(v_next, v));
+        const uint32_t smooth_mask31 = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_subs_epu8(v_diff, v_four_256), v_zero256))) &
+            0x7FFFFFFFu;
+        smooth_transitions += static_cast<size_t>(std::popcount(smooth_mask31));
+
+        if (ok_base5) {
+            const __m256i v_shifted = _mm256_add_epi8(v, v_plus2_256);
+            const __m256i v_excess = _mm256_subs_epu8(v_shifted, v_four_256);
+            const uint32_t ok5_mask = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v_excess, v_zero256)));
+            if (ok5_mask != 0xFFFFFFFFu) {
+                ok_base5 = false;
+            }
+        }
+
+        alignas(32) uint8_t lane32[32];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lane32), v);
+        for (size_t k = 0u; k < 32u; ++k) {
+            const uint8_t u = lane32[k];
+            if (u < mn) mn = u;
+            if (u > mx) mx = u;
+            if (ok_base2) {
+                if (!seen_v0) {
+                    v0 = u;
+                    seen_v0 = true;
+                } else if (u != v0) {
+                    if (!seen_v1) {
+                        v1 = u;
+                        seen_v1 = true;
+                    } else if (u != v1) {
+                        ok_base2 = false;
+                    }
+                }
+            }
+        }
+
+        for (size_t w_idx = 0u; w_idx < 4u; ++w_idx) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, data + pos + (w_idx << 3u), sizeof(w));
+            lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+            const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+            const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+            evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+            odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        }
+    }
+#endif
+
+    // Tail & word-aligned exact accumulation for remaining bytes.
+    const size_t tail_words = (len - pos) >> 3u;
+    for (size_t w_idx = 0u; w_idx < tail_words; ++w_idx) {
+        const size_t base = pos + (w_idx << 3u);
+        uint64_t w = 0ULL;
+        std::memcpy(&w, data + base, sizeof(w));
+        lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
+
+        const uint64_t zmask = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+        zeros += static_cast<size_t>(std::popcount(zmask));
+
+        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+    }
+
+    for (size_t i = pos; i < len; ++i) {
         const uint8_t u = data[i];
+        if (u < mn) mn = u;
+        if (u > mx) mx = u;
+        if (u == 62u) ++vac62;
+        if (i >= pos && (i + 1u) < len) {
+            const uint8_t next_u = data[i + 1u];
+            const unsigned diff = (u >= next_u)
+                ? static_cast<unsigned>(u - next_u)
+                : static_cast<unsigned>(next_u - u);
+            if (diff <= 4u) ++smooth_transitions;
+        }
         if (ok_base2) {
             if (!seen_v0) {
                 v0 = u;
@@ -1833,47 +1956,17 @@ inline MicroTetraAnalysis analyze_micro_tetra(
                 ok_base5 = false;
             }
         }
-        if (!ok_base2 && !ok_base5) break;
-    }
-    res.try_lgz = (ok_base2 || ok_base5);
-
-    uint8_t mn = 255u;
-    uint8_t mx = 0u;
-    for (size_t i = 0u; i < len; ++i) {
-        const uint8_t v = data[i];
-        mn = (v < mn) ? v : mn;
-        mx = (v > mx) ? v : mx;
     }
 
-    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
-    size_t zeros = 0u;
-    uint64_t evens_energy = 0ULL;
-    uint64_t odds_energy = 0ULL;
-
-    const size_t words = len >> 3u;
-    for (size_t i = 0u; i < words; ++i) {
-        uint64_t w = 0ULL;
-        std::memcpy(&w, data + (i << 3u), sizeof(w));
-        lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
-
-        const uint64_t zmask = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
-        zeros += static_cast<size_t>(std::popcount(zmask));
-
-        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
-        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
-        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
-    }
-
-    const size_t tail_start = words << 3u;
-    const size_t rem = len & 7u;
-    for (size_t r = 0u; r < rem; ++r) {
-        const uint8_t v = data[tail_start + r];
+    const size_t tail_start = pos + (tail_words << 3u);
+    for (size_t r = tail_start; r < len; ++r) {
+        const uint8_t v = data[r];
         if (v == 0u) ++zeros;
-        if ((r & 1u) == 0u) evens_energy += v;
+        if (((r - tail_start) & 1u) == 0u) evens_energy += v;
         else odds_energy += v;
     }
 
+    res.try_lgz = (ok_base2 || ok_base5);
     res.min_val = mn;
     res.max_val = mx;
     res.zero_count = zeros;
@@ -1888,10 +1981,152 @@ inline MicroTetraAnalysis analyze_micro_tetra(
         const unsigned span = static_cast<unsigned>(mx - mn);
         const size_t lgz_bonus = static_cast<size_t>((lgz_acc ^ (lgz_acc >> 32u)) & 7u);
         const size_t zero_score = (zeros << 3u) + lgz_bonus;
-        res.try_lz4 = res.try_lgz || (span <= 192u) || (zero_score >= len);
+        const size_t vacuum_score = ((zeros + vac62) << 2u) + lgz_bonus;
+        const size_t total_links = (len > 1u) ? (len - 1u) : 1u;
+        res.try_lz4 = res.try_lgz ||
+                      (span <= 192u) ||
+                      (zero_score >= len) ||
+                      (smooth_transitions * 3u >= total_links) ||
+                      (vacuum_score >= len);
     }
 
     return res;
+}
+
+} // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 6.1.A ===
+// =====================================================================
+// SECTION 6.1.B: SIMD PLANE-SPLIT & COUPLED MICRO TAG32
+// Zavodyuk 62-63-64 Resonance Method (c) Vladimir Zavodyuk
+// =====================================================================
+
+namespace ZvdNestedCodecDetail {
+
+inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
+
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    alignas(64) uint8_t tmp[kMaxSplitBytes];
+    uint8_t* p0 = tmp;
+    uint8_t* p1 = p0 + full_quads;
+    uint8_t* p2 = p1 + full_quads;
+    uint8_t* p3 = p2 + full_quads;
+
+    size_t q = 0u;
+
+#if defined(__AVX2__)
+    const __m256i shuf_mask = _mm256_setr_epi8(
+        0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15,
+        0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
+    const __m256i perm_p0 = _mm256_setr_epi32(0, 4, 0, 0, 0, 0, 0, 0);
+    const __m256i perm_p1 = _mm256_setr_epi32(1, 5, 0, 0, 0, 0, 0, 0);
+    const __m256i perm_p2 = _mm256_setr_epi32(2, 6, 0, 0, 0, 0, 0, 0);
+    const __m256i perm_p3 = _mm256_setr_epi32(3, 7, 0, 0, 0, 0, 0, 0);
+
+    for (; q + 8u <= full_quads; q += 8u) {
+        const __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(buf + (q << 2u)));
+        const __m256i deint = _mm256_shuffle_epi8(v, shuf_mask);
+
+        const uint64_t w0 = static_cast<uint64_t>(
+            _mm_cvtsi128_si64(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(deint, perm_p0))));
+        const uint64_t w1 = static_cast<uint64_t>(
+            _mm_cvtsi128_si64(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(deint, perm_p1))));
+        const uint64_t w2 = static_cast<uint64_t>(
+            _mm_cvtsi128_si64(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(deint, perm_p2))));
+        const uint64_t w3 = static_cast<uint64_t>(
+            _mm_cvtsi128_si64(_mm256_castsi256_si128(
+                _mm256_permutevar8x32_epi32(deint, perm_p3))));
+
+        std::memcpy(p0 + q, &w0, sizeof(w0));
+        std::memcpy(p1 + q, &w1, sizeof(w1));
+        std::memcpy(p2 + q, &w2, sizeof(w2));
+        std::memcpy(p3 + q, &w3, sizeof(w3));
+    }
+#endif
+
+    for (; q < full_quads; ++q) {
+        uint32_t qword = 0u;
+        std::memcpy(&qword, buf + (q << 2u), 4u);
+        p0[q] = static_cast<uint8_t>(qword & 0xFFu);
+        p1[q] = static_cast<uint8_t>((qword >> 8u) & 0xFFu);
+        p2[q] = static_cast<uint8_t>((qword >> 16u) & 0xFFu);
+        p3[q] = static_cast<uint8_t>((qword >> 24u) & 0xFFu);
+    }
+
+    std::memcpy(buf, tmp, quad_bytes);
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(
+            buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
+}
+
+inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
+
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    alignas(64) uint8_t rebuilt[kMaxSplitBytes];
+    const uint8_t* s0 = buf;
+    const uint8_t* s1 = s0 + full_quads;
+    const uint8_t* s2 = s1 + full_quads;
+    const uint8_t* s3 = s2 + full_quads;
+
+    size_t q = 0u;
+
+#if defined(__AVX2__)
+    for (; q + 8u <= full_quads; q += 8u) {
+        uint64_t w0 = 0ULL;
+        uint64_t w1 = 0ULL;
+        uint64_t w2 = 0ULL;
+        uint64_t w3 = 0ULL;
+        std::memcpy(&w0, s0 + q, sizeof(w0));
+        std::memcpy(&w1, s1 + q, sizeof(w1));
+        std::memcpy(&w2, s2 + q, sizeof(w2));
+        std::memcpy(&w3, s3 + q, sizeof(w3));
+
+        const __m128i v0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w0));
+        const __m128i v1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w1));
+        const __m128i v2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w2));
+        const __m128i v3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&w3));
+
+        const __m128i t01_lo = _mm_unpacklo_epi8(v0, v1);
+        const __m128i t23_lo = _mm_unpacklo_epi8(v2, v3);
+        const __m128i q01 = _mm_unpacklo_epi16(t01_lo, t23_lo);
+        const __m128i q23 = _mm_unpackhi_epi16(t01_lo, t23_lo);
+
+        const __m256i out256 = _mm256_set_m128i(q23, q01);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(rebuilt + (q << 2u)), out256);
+    }
+#endif
+
+    for (; q < full_quads; ++q) {
+        const uint32_t qword =
+            static_cast<uint32_t>(s0[q]) |
+            (static_cast<uint32_t>(s1[q]) << 8u) |
+            (static_cast<uint32_t>(s2[q]) << 16u) |
+            (static_cast<uint32_t>(s3[q]) << 24u);
+        std::memcpy(rebuilt + (q << 2u), &qword, 4u);
+    }
+
+    std::memcpy(buf, rebuilt, quad_bytes);
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(
+            buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
 }
 
 inline uint32_t compute_coupled_micro_tag32(
@@ -1918,7 +2153,9 @@ inline uint32_t compute_coupled_micro_tag32(
     static_assert(sizeof(CubeLevel2Anchor) <= 16u, "CubeLevel2Anchor size check");
     std::memcpy(&cube_lo, &cube_anchor, sizeof(CubeLevel2Anchor) >= 8u ? 8u : sizeof(CubeLevel2Anchor));
     if (sizeof(CubeLevel2Anchor) > 8u) {
-        std::memcpy(&cube_hi, reinterpret_cast<const uint8_t*>(&cube_anchor) + 8u, sizeof(CubeLevel2Anchor) - 8u);
+        std::memcpy(&cube_hi,
+                    reinterpret_cast<const uint8_t*>(&cube_anchor) + 8u,
+                    sizeof(CubeLevel2Anchor) - 8u);
     }
 
     uint64_t acc =
@@ -1933,32 +2170,45 @@ inline uint32_t compute_coupled_micro_tag32(
     acc = (3ULL * acc) + (4ULL * ball_tag) + (5ULL * (acc ^ ball_tag)) + 150ULL;
 
     if (payload && payload_len > 0u) {
-        const size_t words = payload_len >> 3u;
-        for (size_t i = 0u; i < words; ++i) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, payload + (i << 3u), sizeof(w));
+        auto mix_word = [&](uint64_t w) noexcept {
             const uint64_t mix = (3ULL * acc) + (4ULL * w) + (5ULL * (acc ^ w)) + 150ULL;
             const uint64_t r6  = (mix << 6) | (mix >> 58);
             const uint64_t r24 = ((w ^ mix) << 24) | ((w ^ mix) >> 40);
             const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
             acc = r6 ^ r24 ^ r56;
+        };
+
+        const size_t words = payload_len >> 3u;
+        size_t i = 0u;
+        for (; i + 2u <= words; i += 2u) {
+            uint64_t w0 = 0ULL;
+            uint64_t w1 = 0ULL;
+            std::memcpy(&w0, payload + (i << 3u), sizeof(w0));
+            std::memcpy(&w1, payload + ((i + 1u) << 3u), sizeof(w1));
+            mix_word(w0);
+            mix_word(w1);
+        }
+        for (; i < words; ++i) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, payload + (i << 3u), sizeof(w));
+            mix_word(w);
         }
 
         const size_t tail_start = words << 3u;
         const size_t rem = payload_len & 7u;
-        for (size_t i = 0u; i < rem; ++i) {
-            const uint64_t b = static_cast<uint64_t>(payload[tail_start + i]);
-            const uint64_t mix = (3ULL * acc) + (4ULL * b) + (5ULL * (acc ^ b)) + 150ULL;
-            const uint64_t r6  = (mix << 6) | (mix >> 58);
-            const uint64_t r24 = ((b ^ mix) << 24) | ((b ^ mix) >> 40);
-            const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
-            acc = r6 ^ r24 ^ r56;
+        for (size_t r = 0u; r < rem; ++r) {
+            const uint64_t b = static_cast<uint64_t>(payload[tail_start + r]);
+            mix_word(b);
         }
     }
 
     const uint64_t folded = acc ^ (acc >> 32);
     return static_cast<uint32_t>(folded & 0xFFFFFFFFULL);
 }
+
+} // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 6.1.B ===
 // =====================================================================
 // SECTION 6.2.1: BALL B^3 + LGZ 3-4-5 PHASE RESONATOR & MICRO PACK
 // =====================================================================
