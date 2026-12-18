@@ -2210,8 +2210,6 @@ inline uint32_t compute_coupled_micro_tag32(
     return static_cast<uint32_t>(folded & 0xFFFFFFFFULL);
 }
 
-} // namespace ZvdNestedCodecDetail
-
 // === END OF SECTION 6.1.B ===
 // =====================================================================
 // SECTION 6.2.1: BALL B^3 + LGZ 3-4-5 PHASE RESONATOR & MICRO PACK
