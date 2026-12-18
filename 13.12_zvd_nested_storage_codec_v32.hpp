@@ -1222,6 +1222,7 @@ inline void pyth_345_transform_buffer(
 // =====================================================================
 // SECTION 5.1.A: HORNER-ZAVODYUK POLYNOMIAL & COUPLED SLOT KEY DERIVATION
 // =====================================================================
+     namespace ZvdNestedCodecDetail {
 
 inline uint64_t rotl64_s5(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63u;
