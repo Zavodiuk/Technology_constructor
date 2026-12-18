@@ -1437,8 +1437,6 @@ inline uint64_t wave64_tail_key_t(uint64_t wave1, uint64_t wave2) noexcept {
     return horner_zavodyuk_step_t<Deg>(wave1 ^ tail_lgz, wave2);
 }
 
-} // namespace ZvdNestedCodecDetail
-
 inline void wave64_huygens_lehmer_crypt_buffer(
     uint8_t* buf,
     size_t len,
@@ -1454,12 +1452,12 @@ inline void wave64_huygens_lehmer_crypt_buffer(
     const size_t blocks = len >> 3u;
     const size_t tail = len & 7u;
 
-    uint64_t wave1 = ZvdNestedCodecDetail::horner_zavodyuk_step(
+    uint64_t wave1 = horner_zavodyuk_step(
         k0 ^ static_cast<uint64_t>(geo_id),
         k1 ^ static_cast<uint64_t>(len),
         deg
     );
-    uint64_t wave2 = ZvdNestedCodecDetail::horner_zavodyuk_step(
+    uint64_t wave2 = horner_zavodyuk_step(
         k1 ^ static_cast<uint64_t>(geo_id),
         k0 + static_cast<uint64_t>(len),
         deg
@@ -1468,31 +1466,31 @@ inline void wave64_huygens_lehmer_crypt_buffer(
     if (forward) {
         switch (deg) {
             case 2u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<2u, true>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<2u, true>(buf, blocks, wave1, wave2);
                 break;
             case 3u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<3u, true>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<3u, true>(buf, blocks, wave1, wave2);
                 break;
             case 4u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<4u, true>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<4u, true>(buf, blocks, wave1, wave2);
                 break;
             default:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<5u, true>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<5u, true>(buf, blocks, wave1, wave2);
                 break;
         }
     } else {
         switch (deg) {
             case 2u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<2u, false>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<2u, false>(buf, blocks, wave1, wave2);
                 break;
             case 3u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<3u, false>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<3u, false>(buf, blocks, wave1, wave2);
                 break;
             case 4u:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<4u, false>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<4u, false>(buf, blocks, wave1, wave2);
                 break;
             default:
-                ZvdNestedCodecDetail::wave64_crypt_blocks_t<5u, false>(buf, blocks, wave1, wave2);
+                wave64_crypt_blocks_t<5u, false>(buf, blocks, wave1, wave2);
                 break;
         }
     }
@@ -1501,16 +1499,16 @@ inline void wave64_huygens_lehmer_crypt_buffer(
         uint64_t tail_key = 0ULL;
         switch (deg) {
             case 2u:
-                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<2u>(wave1, wave2);
+                tail_key = wave64_tail_key_t<2u>(wave1, wave2);
                 break;
             case 3u:
-                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<3u>(wave1, wave2);
+                tail_key = wave64_tail_key_t<3u>(wave1, wave2);
                 break;
             case 4u:
-                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<4u>(wave1, wave2);
+                tail_key = wave64_tail_key_t<4u>(wave1, wave2);
                 break;
             default:
-                tail_key = ZvdNestedCodecDetail::wave64_tail_key_t<5u>(wave1, wave2);
+                tail_key = wave64_tail_key_t<5u>(wave1, wave2);
                 break;
         }
         const size_t base = blocks << 3u;
