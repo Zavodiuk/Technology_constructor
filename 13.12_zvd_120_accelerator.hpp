@@ -877,23 +877,23 @@ ZVD_ALWAYS_INLINE void transpose_16x16_u8_xor80_avx512(const __m128i rows[16],
     };
 
     store_col(0u,  _mm512_extracti32x4_epi32(t0, 0));
-    store_col(1u,  _mm512_extracti32x4_epi32(t0, 1));
-    store_col(2u,  _mm512_extracti32x4_epi32(t0, 2));
-    store_col(3u,  _mm512_extracti32x4_epi32(t0, 3));
+    store_col(4u,  _mm512_extracti32x4_epi32(t0, 1));
+    store_col(8u,  _mm512_extracti32x4_epi32(t0, 2));
+    store_col(12u, _mm512_extracti32x4_epi32(t0, 3));
 
-    store_col(4u,  _mm512_extracti32x4_epi32(t1, 0));
+    store_col(1u,  _mm512_extracti32x4_epi32(t1, 0));
     store_col(5u,  _mm512_extracti32x4_epi32(t1, 1));
-    store_col(6u,  _mm512_extracti32x4_epi32(t1, 2));
-    store_col(7u,  _mm512_extracti32x4_epi32(t1, 3));
+    store_col(9u,  _mm512_extracti32x4_epi32(t1, 2));
+    store_col(13u, _mm512_extracti32x4_epi32(t1, 3));
 
-    store_col(8u,  _mm512_extracti32x4_epi32(t2, 0));
-    store_col(9u,  _mm512_extracti32x4_epi32(t2, 1));
+    store_col(2u,  _mm512_extracti32x4_epi32(t2, 0));
+    store_col(6u,  _mm512_extracti32x4_epi32(t2, 1));
     store_col(10u, _mm512_extracti32x4_epi32(t2, 2));
-    store_col(11u, _mm512_extracti32x4_epi32(t2, 3));
+    store_col(14u, _mm512_extracti32x4_epi32(t2, 3));
 
-    store_col(12u, _mm512_extracti32x4_epi32(t3, 0));
-    store_col(13u, _mm512_extracti32x4_epi32(t3, 1));
-    store_col(14u, _mm512_extracti32x4_epi32(t3, 2));
+    store_col(3u,  _mm512_extracti32x4_epi32(t3, 0));
+    store_col(7u,  _mm512_extracti32x4_epi32(t3, 1));
+    store_col(11u, _mm512_extracti32x4_epi32(t3, 2));
     store_col(15u, _mm512_extracti32x4_epi32(t3, 3));
 }
 #endif
