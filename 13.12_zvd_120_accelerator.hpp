@@ -1650,7 +1650,8 @@ inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
- {
+
+namespace zvd::accel120::detail {
 
 inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
                                           const int8_t* x_batch,
@@ -1699,7 +1700,17 @@ inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
                         mask &= ((1ULL << rem_cols) - 1ULL);
                     }
 
-                    
+                    while (mask != 0ULL) {
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                        mask &= (mask - 1ULL);
+                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                        const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                        const int32_t w32 = static_cast<int32_t>(canon::quad_to_weight(q_code));
+
+                        for (std::size_t b = 0u; b < batch_size; ++b) {
+                            acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
+                        }
+                    }
                 }
 
                 for (std::size_t b = 0u; b < batch_size; ++b) {
