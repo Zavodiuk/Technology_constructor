@@ -964,6 +964,7 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
+// ============================================================================
 // SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW EVALUATORS (CANON 62-63-64 & LGZ)
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -1117,17 +1118,77 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
     }
 }
 #elif defined(__AVX2__)
+ZVD_ALWAYS_INLINE uint16_t make_weight_pair_u16(int16_t w0, int16_t w1) noexcept {
+    const uint16_t b0 = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(w0)));
+    const uint16_t b1 = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(w1)));
+    return static_cast<uint16_t>(b0 | (b1 << 8u));
+}
+
 ZVD_ALWAYS_INLINE void flush_i16_to_i32_avx2(__m256i (&acc16)[4],
                                             __m256i (&vacc32)[4][2],
-                                            std::size_t& nz_since_flush) noexcept {
+                                            std::size_t& pairs_since_flush) noexcept {
+    // Lane order of _mm256_unpack{lo,hi}_epi8 across two 128-bit lanes:
+    //   acc16[0]: [0..7] (lo128), [16..23] (hi128)
+    //   acc16[1]: [8..15] (lo128), [24..31] (hi128)
+    //   acc16[2]: [32..39] (lo128), [48..55] (hi128)
+    //   acc16[3]: [40..47] (lo128), [56..63] (hi128)
+    const __m128i p0_lo = _mm256_castsi256_si128(acc16[0]);
+    const __m128i p0_hi = _mm256_extracti128_si256(acc16[0], 1);
+    const __m128i p1_lo = _mm256_castsi256_si128(acc16[1]);
+    const __m128i p1_hi = _mm256_extracti128_si256(acc16[1], 1);
+    const __m128i p2_lo = _mm256_castsi256_si128(acc16[2]);
+    const __m128i p2_hi = _mm256_extracti128_si256(acc16[2], 1);
+    const __m128i p3_lo = _mm256_castsi256_si128(acc16[3]);
+    const __m128i p3_hi = _mm256_extracti128_si256(acc16[3], 1);
+
+    vacc32[0][0] = _mm256_add_epi32(vacc32[0][0], _mm256_cvtepi16_epi32(p0_lo));
+    vacc32[0][1] = _mm256_add_epi32(vacc32[0][1], _mm256_cvtepi16_epi32(p1_lo));
+    vacc32[1][0] = _mm256_add_epi32(vacc32[1][0], _mm256_cvtepi16_epi32(p0_hi));
+    vacc32[1][1] = _mm256_add_epi32(vacc32[1][1], _mm256_cvtepi16_epi32(p1_hi));
+    vacc32[2][0] = _mm256_add_epi32(vacc32[2][0], _mm256_cvtepi16_epi32(p2_lo));
+    vacc32[2][1] = _mm256_add_epi32(vacc32[2][1], _mm256_cvtepi16_epi32(p3_lo));
+    vacc32[3][0] = _mm256_add_epi32(vacc32[3][0], _mm256_cvtepi16_epi32(p2_hi));
+    vacc32[3][1] = _mm256_add_epi32(vacc32[3][1], _mm256_cvtepi16_epi32(p3_hi));
+
     for (std::size_t q = 0u; q < 4u; ++q) {
-        const __m128i lo = _mm256_castsi256_si128(acc16[q]);
-        const __m128i hi = _mm256_extracti128_si256(acc16[q], 1);
-        vacc32[q][0] = _mm256_add_epi32(vacc32[q][0], _mm256_cvtepi16_epi32(lo));
-        vacc32[q][1] = _mm256_add_epi32(vacc32[q][1], _mm256_cvtepi16_epi32(hi));
         acc16[q] = _mm256_setzero_si256();
     }
-    nz_since_flush = 0u;
+    pairs_since_flush = 0u;
+}
+
+ZVD_ALWAYS_INLINE void eval_col_pair_avx2(const uint8_t* x_t,
+                                        std::size_t col0,
+                                        std::size_t col1,
+                                        uint16_t w_pair_u16,
+                                        __m256i (&acc16)[4],
+                                        __m256i (&vacc32)[4][2],
+                                        std::size_t& pairs_since_flush) noexcept {
+    static constexpr std::size_t kMaxSafePairsAvx2 = (kMaxInt16SafePairs >> 1u);
+
+    if (pairs_since_flush + 1u > kMaxSafePairsAvx2) {
+        flush_i16_to_i32_avx2(acc16, vacc32, pairs_since_flush);
+    }
+
+    const uint8_t* p0 = x_t + col0 * kBatchTile;
+    const uint8_t* p1 = x_t + col1 * kBatchTile;
+
+    const __m256i x0_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
+    const __m256i x0_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 32u));
+    const __m256i x1_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1));
+    const __m256i x1_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + 32u));
+
+    const __m256i i0 = _mm256_unpacklo_epi8(x0_lo, x1_lo);
+    const __m256i i1 = _mm256_unpackhi_epi8(x0_lo, x1_lo);
+    const __m256i i2 = _mm256_unpacklo_epi8(x0_hi, x1_hi);
+    const __m256i i3 = _mm256_unpackhi_epi8(x0_hi, x1_hi);
+
+    const __m256i vw_pair = _mm256_set1_epi16(static_cast<int16_t>(w_pair_u16));
+
+    acc16[0] = _mm256_add_epi16(acc16[0], _mm256_maddubs_epi16(i0, vw_pair));
+    acc16[1] = _mm256_add_epi16(acc16[1], _mm256_maddubs_epi16(i1, vw_pair));
+    acc16[2] = _mm256_add_epi16(acc16[2], _mm256_maddubs_epi16(i2, vw_pair));
+    acc16[3] = _mm256_add_epi16(acc16[3], _mm256_maddubs_epi16(i3, vw_pair));
+    ++pairs_since_flush;
 }
 
 ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
@@ -1136,8 +1197,6 @@ ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
                                         std::size_t words_per_row,
                                         const uint8_t* x_t,
                                         int32_t* dst_row64) noexcept {
-    static constexpr std::size_t kSafeNzBeforeFlush = kMaxInt16SafePairs;
-
     const std::size_t cols = mat.cols;
     const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
     const std::size_t q_start = tile.row_quad_offsets[lr];
@@ -1146,7 +1205,7 @@ ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
     const std::size_t q_avail = q_end - q_start;
 
     std::size_t nz_idx = 0u;
-    std::size_t nz_since_flush = 0u;
+    std::size_t pairs_since_flush = 0u;
 
     __m256i vacc32[4][2]{
         {_mm256_setzero_si256(), _mm256_setzero_si256()},
@@ -1171,29 +1230,55 @@ ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
         }
 
         while (mask != 0ULL) {
-            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-            mask &= (mask - 1ULL);
-            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-            const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+            const int pop = std::popcount(mask);
+            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
+                const uint8_t qb = q_ptr[nz_idx >> 2u];
+                nz_idx += 4u;
+                int16_t w_grp[4]{0, 0, 0, 0};
+                canon::unpack_quad4_weights(qb, w_grp);
 
-            if (nz_since_flush + 1u > kSafeNzBeforeFlush) {
-                flush_i16_to_i32_avx2(acc16, vacc32, nz_since_flush);
-            }
+                std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
+                for (std::size_t m = 0u; m < 4u; ++m) {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                    mask &= (mask - 1ULL);
+                    cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
+                }
 
-            const __m256i vw = _mm256_set1_epi16(canon::quad_to_weight(q_code));
-            const uint8_t* col_ptr = x_t + col * kBatchTile;
-            for (std::size_t q = 0u; q < 4u; ++q) {
-                const __m128i x16 = _mm_loadu_si128(
-                    reinterpret_cast<const __m128i*>(col_ptr + q * 16u));
-                const __m256i x_ext = _mm256_cvtepu8_epi16(x16);
-                acc16[q] = _mm256_add_epi16(acc16[q], _mm256_mullo_epi16(x_ext, vw));
+                eval_col_pair_avx2(x_t, cols_grp[0], cols_grp[1],
+                                   make_weight_pair_u16(w_grp[0], w_grp[1]),
+                                   acc16, vacc32, pairs_since_flush);
+                eval_col_pair_avx2(x_t, cols_grp[2], cols_grp[3],
+                                   make_weight_pair_u16(w_grp[2], w_grp[3]),
+                                   acc16, vacc32, pairs_since_flush);
+            } else if (pop >= 2) {
+                const unsigned b0 = static_cast<unsigned>(std::countr_zero(mask));
+                mask &= (mask - 1ULL);
+                const unsigned b1 = static_cast<unsigned>(std::countr_zero(mask));
+                mask &= (mask - 1ULL);
+
+                const std::size_t col0 = col_base + static_cast<std::size_t>(b0);
+                const std::size_t col1 = col_base + static_cast<std::size_t>(b1);
+                const int16_t w0 = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
+                const int16_t w1 = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
+
+                eval_col_pair_avx2(x_t, col0, col1,
+                                   make_weight_pair_u16(w0, w1),
+                                   acc16, vacc32, pairs_since_flush);
+            } else {
+                const unsigned b_last = static_cast<unsigned>(std::countr_zero(mask));
+                mask &= (mask - 1ULL);
+                const std::size_t col_last = col_base + static_cast<std::size_t>(b_last);
+                const int16_t w_last = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
+
+                eval_col_pair_avx2(x_t, col_last, col_last,
+                                   make_weight_pair_u16(w_last, 0),
+                                   acc16, vacc32, pairs_since_flush);
             }
-            ++nz_since_flush;
         }
     }
 
-    if (nz_since_flush > 0u) {
-        flush_i16_to_i32_avx2(acc16, vacc32, nz_since_flush);
+    if (pairs_since_flush > 0u) {
+        flush_i16_to_i32_avx2(acc16, vacc32, pairs_since_flush);
     }
 
     const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
