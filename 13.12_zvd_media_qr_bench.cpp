@@ -1164,6 +1164,9 @@ inline double run_highway_bus_pass_ms(const uint8_t* buf,
         sink_acc += static_cast<double>(acc & 0xFF);
         total_ops += static_cast<uint64_t>(sz);
     }
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : : "memory");
+#endif
     const auto t1 = std::chrono::steady_clock::now();
 
     out_ops = total_ops;
@@ -1189,7 +1192,12 @@ inline double run_openblas_bus_pass_ms(const uint8_t* buf,
     constexpr std::size_t kChunk = 1048576u; // 1 MiB
     const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
 
-    std::vector<float> ones_f32(kChunk, 1.0f);
+    std::vector<float> fbuf(bytes, 0.0f);
+    std::vector<float> ones_f32(std::min<std::size_t>(bytes, kChunk), 1.0f);
+    for (std::size_t i = 0u; i < bytes; ++i) {
+        fbuf[i] = static_cast<float>(static_cast<int8_t>(buf[i]));
+    }
+
     uint64_t total_ops = 0u;
     int64_t total_sum = 0;
     double sink_acc = 0.0;
@@ -1204,41 +1212,17 @@ inline double run_openblas_bus_pass_ms(const uint8_t* buf,
         const std::size_t off = u * kChunk;
         const std::size_t sz = std::min<std::size_t>(kChunk, bytes - off);
 
-        static thread_local std::vector<float> fbuf;
-        if (fbuf.size() < kChunk) {
-            fbuf.resize(kChunk, 0.0f);
-        }
-
-        const int8_t* p = reinterpret_cast<const int8_t*>(buf + off);
-        std::size_t i = 0u;
-
-#if defined(__AVX512F__)
-        for (; i + 16u <= sz; i += 16u) {
-            const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-            const __m512i vi32 = _mm512_cvtepi8_epi32(v16);
-            const __m512 vf32 = _mm512_cvtepi32_ps(vi32);
-            _mm512_storeu_ps(fbuf.data() + i, vf32);
-        }
-#elif defined(__AVX2__)
-        for (; i + 8u <= sz; i += 8u) {
-            const __m128i v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + i));
-            const __m256i vi32 = _mm256_cvtepi8_epi32(v8);
-            const __m256 vf32 = _mm256_cvtepi32_ps(vi32);
-            _mm256_storeu_ps(fbuf.data() + i, vf32);
-        }
-#endif
-        for (; i < sz; ++i) {
-            fbuf[i] = static_cast<float>(p[i]);
-        }
-
         const float dot_val = cblas_sdot(
-            static_cast<int>(sz), fbuf.data(), 1, ones_f32.data(), 1);
+            static_cast<int>(sz), fbuf.data() + off, 1, ones_f32.data(), 1);
         const int64_t acc = static_cast<int64_t>(std::llround(dot_val));
 
         total_sum += acc;
         sink_acc += static_cast<double>(acc & 0xFF);
         total_ops += static_cast<uint64_t>(sz);
     }
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : : "memory");
+#endif
     const auto t1 = std::chrono::steady_clock::now();
 
     out_ops = total_ops;
@@ -1261,61 +1245,45 @@ inline double run_onednn_bus_pass_ms(const uint8_t* buf,
         return 0.0;
     }
 
-    constexpr std::size_t kChunk = 1048576u; // 1 MiB
-    const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
-
-    std::vector<int8_t> ones_s8(kChunk, 1);
-    uint64_t total_ops = 0u;
+    constexpr std::size_t kMaxGemmK = 2147483647u; // INT32_MAX
+    std::vector<int8_t> ones_s8(bytes, static_cast<int8_t>(1));
+    const int8_t ao = 0;
+    const int8_t bo = 0;
+    const int32_t co = 0;
     int64_t total_sum = 0;
-    int ok_flag = 1;
-    double sink_acc = 0.0;
+    bool ok_all = true;
 
     set_omp_threads_safe(threads);
     const auto t0 = std::chrono::steady_clock::now();
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc) reduction(&:ok_flag)
-#endif
-    for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
-        const std::size_t u = static_cast<std::size_t>(idx);
-        const std::size_t off = u * kChunk;
-        const std::size_t sz = std::min<std::size_t>(kChunk, bytes - off);
-
+    std::size_t off = 0u;
+    while (off < bytes) {
+        const std::size_t blk = std::min<std::size_t>(kMaxGemmK, bytes - off);
         int32_t c_out = 0;
-        const int8_t ao = 0;
-        const int8_t bo = 0;
-        const int32_t co = 0;
-
+        const dnnl::memory::dim k_dim = static_cast<dnnl::memory::dim>(blk);
         const dnnl::status st = dnnl::gemm_s8s8s32(
             'N', 'N', 'F',
-            1, 1, static_cast<dnnl::memory::dim>(sz),
+            1, 1, k_dim,
             1.0f,
-            reinterpret_cast<const int8_t*>(buf + off),
-            static_cast<dnnl::memory::dim>(sz),
-            ao,
-            ones_s8.data(),
-            1,
-            bo,
+            reinterpret_cast<const int8_t*>(buf) + off, k_dim, ao,
+            ones_s8.data() + off, 1, bo,
             0.0f,
-            &c_out,
-            1,
-            &co);
-
+            &c_out, 1, &co);
         if (st != dnnl::status::success) {
-            ok_flag = 0;
-            continue;
+            ok_all = false;
+            break;
         }
-
-        const int64_t acc = static_cast<int64_t>(c_out);
-        total_sum += acc;
-        sink_acc += static_cast<double>(acc & 0xFF);
-        total_ops += static_cast<uint64_t>(sz);
+        total_sum += static_cast<int64_t>(c_out);
+        off += blk;
     }
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : : "memory");
+#endif
     const auto t1 = std::chrono::steady_clock::now();
 
-    out_ops = total_ops;
-    out_sum = (ok_flag != 0) ? total_sum : 0;
+    out_ops = static_cast<uint64_t>(off);
+    out_sum = ok_all ? total_sum : 0;
     const double sv = g_sink;
-    g_sink = sv + sink_acc;
+    g_sink = sv + static_cast<double>(total_sum & 0xFF);
     return elapsed_ms(t0, t1);
 }
 #endif
