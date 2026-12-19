@@ -87,6 +87,7 @@ jobs:
           OMP_PROC_BIND: close
           OMP_PLACES: cores
           OPENBLAS_NUM_THREADS: "1"
+          DNNL_VERBOSE: "0"
         run: |
           ./zvd_media_qr_bench | tee bench_output.log
           grep -q "ALL_13_12_MEDIA_QR_GATES_PASSED=1" bench_output.log
