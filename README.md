@@ -58,12 +58,14 @@ Head-to-head comparison against standard datacenter libraries (`zlib`, `ZSTD`, G
 | **Real Uncompressed `VIDEO_YUV` (63.3 MiB)** | ZIP-1 (`zlib` unencrypted baseline) | `295 / 880 MiB/s` | `248 / 690 MiB/s` | `4.70x` (`memcmp == 0`) |
 
 ---
+## Benchmarks & CI Workflows
 
-## Build & Run
+1. **Matrix Accelerator & Core Stack (Honest 1T / nT):**
+   * Benchmark Source: [`13.12_zvd_120_honest_bench.cpp`](13.12_zvd_120_honest_bench.cpp)
+   * GitHub Actions Workflow: [`.github/workflows/<имя_первого_workflow>.yml`](.github/workflows/<имя_первого_workflow>.yml)
 
-### 1. Matrix Accelerator & Core Stack Benchmark
-
-```bash
-g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp -Wall -Wextra -Werror -pedantic \
-    13.12_zvd_120_honest_bench.cpp -o zvd_120_honest_bench && ./zvd_120_honest_bench
+2. **Real Media Compression & 128 MiB RAM Bus:**
+   * Benchmark Source: [`13.12_zvd_media_qr_bench.cpp`](13.12_zvd_media_qr_bench.cpp)
+   * GitHub Actions Workflow: [`.github/workflows/zvd_media_qr_bench.yml`](.github/workflows/zvd_media_qr_bench.yml)
+   * 
     
