@@ -1820,24 +1820,9 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
     std::size_t lr = 0u;
 #if defined(__AVX512BW__) && defined(__AVX512F__)
     if (lane_count == kBatchTile) {
-        for (; lr + 2u <= tile.row_count; lr += 2u) {
-            const bool empty0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
-            const bool empty1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
-            if (empty0 && empty1) {
-                continue; // Vacuum-62 zero-pair skip
-            }
-            if (empty0) {
-                eval_row_avx512_4x(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
-            } else if (empty1) {
-                eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-            } else {
-                eval_2rows_avx512_4x(mat, tile, lr, words_per_row, x_t,
-                                     y_tile[lr], y_tile[lr + 1u]);
-            }
-        }
         for (; lr < tile.row_count; ++lr) {
             if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
-                continue;
+                continue; // Vacuum-62 zero-row skip
             }
             eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
         }
