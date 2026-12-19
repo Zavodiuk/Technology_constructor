@@ -291,7 +291,7 @@ inline std::vector<StreamSample> build_five_streams() {
         out.push_back(StreamSample{"HIGH_ENT", false, std::move(buf)});
     }
 
-    // 4. SPARSE_MIX: 80% zeros, 20% {-2, -1, 1, 2}
+    // 4. SPARSE_MIX: 60% zeros, 40% {-2, -1, 1, 2}
     {
         static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
         std::vector<uint8_t> buf(kStreamBytes, 0u);
