@@ -1930,7 +1930,7 @@ inline bool ensure_cached_lgz4(std::size_t rows,
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
                 const unsigned bucket = static_cast<unsigned>(rng % 10u);
-                weights[i] = (bucket < 8u)
+                weights[i] = (bucket < 6u)
                     ? int8_t{0}
                     : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
             }
