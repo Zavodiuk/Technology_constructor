@@ -753,7 +753,7 @@ inline bool bench_zstd_media_ms(const uint8_t* src,
 
 // === END OF SECTION 2.1.A.2 ===
 // ============================================================================
-// SECTION 2.1.B: ZVD3 & ZVDM CODEC BENCHMARKS WITH LGZ 3-4-5 PENTADS & DELTA
+// SECTION 2.1.B: ZVD3 & ZVDM CODEC BENCHMARKS WITH OPTIONAL 1D DELTA FILTER
 // ============================================================================
 namespace zvd::media_bench::detail {
 
@@ -777,29 +777,25 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
     std::vector<uint8_t> dec(chunk_cap + 4096u, 0u);
     std::memset(dec.data(), 0, dec.size());
 
-    const std::size_t pentad_len = len * 4u;
-    std::vector<uint8_t> pentad_src(pentad_len, 0u);
-    std::vector<uint8_t> restored_pentads(pentad_len, 0u);
-    std::vector<uint8_t> delta_tmp(use_delta_filter ? len : 0u, 0u);
-    std::vector<uint8_t> restored_dst(len, 0u);
+    std::vector<uint8_t> delta_src(use_delta_filter ? len : 0u, 0u);
+    std::vector<uint8_t> restored_dst(use_delta_filter ? len : 0u, 0u);
 
     auto run_chunked_roundtrip = [&](std::size_t& total_compressed_bytes) -> bool {
         total_compressed_bytes = 0u;
-        const uint8_t* pentad_in = src;
+        const uint8_t* enc_src = src;
         if (use_delta_filter) {
-            encode_delta1d_u8(src, len, delta_tmp.data());
-            pentad_in = delta_tmp.data();
+            encode_delta1d_u8(src, len, delta_src.data());
+            enc_src = delta_src.data();
         }
-        encode_bytes_to_lgz345_pentads(pentad_in, len, pentad_src.data());
 
         std::size_t offset = 0u;
-        while (offset < pentad_len) {
-            const std::size_t chunk_len = std::min(chunk_cap, pentad_len - offset);
+        while (offset < len) {
+            const std::size_t chunk_len = std::min(chunk_cap, len - offset);
             std::size_t dec_len = 0u;
             bool bp = false;
 
             const bool enc_ok = zvd_nested_encode_macro_cell(
-                pentad_src.data() + offset, chunk_len, kBenchKey,
+                enc_src + offset, chunk_len, kBenchKey,
                 ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
             if (!enc_ok) {
                 return false;
@@ -808,23 +804,24 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
             const bool dec_ok = zvd_nested_decode_macro_cell(
                 *ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp);
             if (!dec_ok || !bp || dec_len != chunk_len ||
-                std::memcmp(pentad_src.data() + offset, dec.data(), chunk_len) != 0) {
+                std::memcmp(enc_src + offset, dec.data(), chunk_len) != 0) {
                 return false;
             }
 
-            std::memcpy(restored_pentads.data() + offset, dec.data(), chunk_len);
+            if (use_delta_filter) {
+                std::memcpy(restored_dst.data() + offset, dec.data(), chunk_len);
+            }
 
             const std::size_t used = (ws->payload_used > 0u) ? ws->payload_used : chunk_len;
             total_compressed_bytes += used;
             offset += chunk_len;
         }
 
-        decode_lgz345_pentads_to_bytes(restored_pentads.data(), len, restored_dst.data());
         if (use_delta_filter) {
             decode_delta1d_u8(restored_dst.data(), len, restored_dst.data());
-        }
-        if (std::memcmp(src, restored_dst.data(), len) != 0) {
-            return false;
+            if (std::memcmp(src, restored_dst.data(), len) != 0) {
+                return false;
+            }
         }
         return true;
     };
@@ -872,18 +869,16 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
     }
 
     set_omp_threads_safe(threads);
-    const std::size_t pentad_len = len * 4u;
-    const std::size_t num_blocks = (pentad_len + 65535u) >> 16;
+    const std::size_t num_blocks = (len + 65535u) >> 16;
     const std::size_t cap = sizeof(ZVD_OpticStreamHeader) +
                             num_blocks * (sizeof(ZVD_OpticDatacenterHeader) + 65536u) + 4096u;
     std::vector<uint8_t> packed(cap, 0u);
-    std::vector<uint8_t> pentad_src(pentad_len, 0u);
-    std::vector<uint8_t> unpacked_pentads(pentad_len, 0u);
+    std::vector<uint8_t> unpacked(len, 0u);
     std::memset(packed.data(), 0, packed.size());
-    std::memset(unpacked_pentads.data(), 0, unpacked_pentads.data() ? unpacked_pentads.size() : 0u);
+    std::memset(unpacked.data(), 0, unpacked.size());
 
-    std::vector<uint8_t> delta_tmp(use_delta_filter ? len : 0u, 0u);
-    std::vector<uint8_t> restored_dst(len, 0u);
+    std::vector<uint8_t> delta_src(use_delta_filter ? len : 0u, 0u);
+    std::vector<uint8_t> restored_dst(use_delta_filter ? len : 0u, 0u);
 
     std::size_t packed_sz = 0u;
     std::size_t unpacked_sz = 0u;
@@ -892,33 +887,31 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
 
     auto run_once = [&](std::size_t& out_packed_sz) noexcept -> bool {
         out_packed_sz = 0u;
-        const uint8_t* pentad_in = src;
+        const uint8_t* enc_src = src;
         if (use_delta_filter) {
-            encode_delta1d_u8(src, len, delta_tmp.data());
-            pentad_in = delta_tmp.data();
+            encode_delta1d_u8(src, len, delta_src.data());
+            enc_src = delta_src.data();
         }
-        encode_bytes_to_lgz345_pentads(pentad_in, len, pentad_src.data());
 
         packed_sz = 0u;
         unpacked_sz = 0u;
         bp = false;
         const bool p_ok = zvd_optic_stream_pack(
-            101u, 202u, pentad_src.data(), pentad_len, kBenchKey,
-            packed.data(), packed.size(), &packed_sz, &root_mono);
+            101u, 202u, enc_src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
         const bool u_ok = p_ok
             ? zvd_optic_stream_unpack(packed.data(), packed_sz, 101u, 202u, kBenchKey,
-                                      unpacked_pentads.data(), unpacked_pentads.size(),
-                                      &unpacked_sz, &bp)
+                                      unpacked.data(), unpacked.size(), &unpacked_sz, &bp)
             : false;
-        if (!p_ok || !u_ok || !bp || unpacked_sz != pentad_len) {
+        if (!p_ok || !u_ok || !bp || unpacked_sz != len) {
             return false;
         }
 
-        decode_lgz345_pentads_to_bytes(unpacked_pentads.data(), len, restored_dst.data());
         if (use_delta_filter) {
-            decode_delta1d_u8(restored_dst.data(), len, restored_dst.data());
-        }
-        if (std::memcmp(src, restored_dst.data(), len) != 0) {
+            decode_delta1d_u8(unpacked.data(), len, restored_dst.data());
+            if (std::memcmp(src, restored_dst.data(), len) != 0) {
+                return false;
+            }
+        } else if (std::memcmp(src, unpacked.data(), len) != 0) {
             return false;
         }
 
