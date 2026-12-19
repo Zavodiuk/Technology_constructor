@@ -1,11 +1,10 @@
-name: ZVD-120D Media & Optical QR Vault Benchmark
+name: ZVD-120D Media & Stream Benchmark
 
 on:
   push:
     branches: [ main ]
     paths:
       - '13.12_zvd_media_qr_bench.cpp'
-      - '13.12_zvd_qr_vault_v35.hpp'
       - '13.12_zvd_nested_storage_codec_v32.hpp'
       - '13.12_zvd_spherical_router_v32.hpp'
       - '13.12_zvd_datacenter_node_v28_lite.c'
@@ -28,19 +27,27 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Show CPU & Compiler Info
         run: |
           lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
           g++ --version
 
+      - name: Install Datacenter Accelerators, Archivers & Media Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            ffmpeg \
+            libopenblas-dev \
+            libdnnl-dev \
+            libhwy-dev \
+            libzstd-dev \
+            zlib1g-dev
+          dpkg -l | grep -E "openblas|dnnl|hwy|zstd|zlib" || true
+
       - name: Generate Real ZIP & Video Payloads (64 MiB)
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          fi
-
           # 1. Real uncompressed YUV420p video (~66.3 MiB, 48 frames @ 1280x720)
           ffmpeg -loglevel error -y -f lavfi \
             -i "testsrc2=size=1280x720:rate=24,noise=alls=14:allf=t" \
@@ -67,17 +74,20 @@ jobs:
 
           ls -lh /tmp/zvd_real_*
 
-      - name: Compile ZVD-120D Media & Optical QR Vault Benchmark
+      - name: Compile ZVD-120D Media & Stream Benchmark
         run: |
           g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp \
               -Wall -Wextra -Werror -pedantic -I. \
+              -DZVD_HAS_ONEDNN=1 -DZVD_HAS_OPENBLAS=1 -DZVD_HAS_HWY=1 -DZVD_HAS_ZSTD=1 -DZVD_HAS_ZLIB=1 \
               13.12_zvd_media_qr_bench.cpp \
-              -o zvd_media_qr_bench -lm -lpthread
+              -o zvd_media_qr_bench -ldnnl -lopenblas -lhwy -lzstd -lz -lm -lpthread
 
-      - name: Run Media & Optical QR Vault Benchmark
+      - name: Run Media & Stream Benchmark
         env:
           OMP_PROC_BIND: close
           OMP_PLACES: cores
+          OPENBLAS_NUM_THREADS: "1"
         run: |
-          ./zvd_media_qr_bench
+          ./zvd_media_qr_bench | tee bench_output.log
+          grep -q "ALL_13_12_MEDIA_QR_GATES_PASSED=1" bench_output.log
           
