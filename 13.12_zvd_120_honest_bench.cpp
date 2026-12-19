@@ -959,6 +959,45 @@ inline bool run_section3_128mib_bus(int run_threads) {
 // ============================================================================
 namespace zvd::short_bench {
 
+namespace detail {
+
+inline uint64_t fill_sparse_pentary_xorshift(std::vector<int8_t>& buf,
+                                            uint64_t seed) noexcept {
+    static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
+    uint64_t rng = seed;
+    uint64_t nnz = 0u;
+    for (std::size_t i = 0u; i < buf.size(); ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const unsigned bucket = static_cast<unsigned>(rng % 10u);
+        const int8_t val = (bucket < 8u)
+            ? int8_t{0}
+            : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
+        buf[i] = val;
+        if (val != 0) {
+            ++nnz;
+        }
+    }
+    return nnz;
+}
+
+template <typename Fn>
+inline double median_elapsed_ms(int repeats, Fn&& fn) {
+    std::vector<double> times;
+    times.reserve(static_cast<std::size_t>(repeats));
+    for (int r = 0; r < repeats; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        const auto t1 = std::chrono::steady_clock::now();
+        times.push_back(elapsed_ms(t0, t1));
+    }
+    std::sort(times.begin(), times.end());
+    return times[static_cast<std::size_t>(repeats / 2)];
+}
+
+} // namespace detail
+
 inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     const int mt = std::max(1, run_threads);
 
@@ -967,95 +1006,150 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
     print_sep_52('-');
 
 #if ZVD_HAS_120_ACCELERATOR
+    char line[96];
+
+    // --- Profile 1: [256x960] baseline matrix + gold verification ---
     const std::size_t kBatch = static_cast<std::size_t>(mt) * 256u;
     constexpr std::size_t kCols = 960u;
     constexpr std::size_t kRows = 256u;
-    constexpr int kRepeats = 25;
+    constexpr int kRepeatsSmall = 25;
 
     std::vector<int8_t> x_batch(kBatch * kCols, 0);
     std::vector<int32_t> y1(kBatch * kRows, 0);
     std::vector<int32_t> y_mt(kBatch * kRows, 0);
+    const uint64_t nnz_x_small = detail::fill_sparse_pentary_xorshift(
+        x_batch, 0xA5A5A5A55A5A5A5AULL);
 
-    static constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
-    uint64_t rng = 0xA5A5A5A55A5A5A5AULL;
-    uint64_t nnz_x = 0u;
-    for (std::size_t i = 0u; i < x_batch.size(); ++i) {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        const unsigned bucket = static_cast<unsigned>(rng % 10u);
-        const int8_t val = (bucket < 8u)
-            ? int8_t{0}
-            : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
-        x_batch[i] = val;
-        if (val != 0) {
-            ++nnz_x;
-        }
-    }
+    double ratio_small = 1.0;
+    bool ok1 = true;
+    bool ok_mt = true;
 
-    double weight_ratio_vs_int8 = 1.0;
-
-    // 1. Warm up caches and internal weight tables before timing
     detail::set_omp_threads_safe(1);
-    bool ok1 = zvd_accel_120d_eval_batch(
-        x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
-    detail::set_omp_threads_safe(mt);
-    bool ok_mt = zvd_accel_120d_eval_batch(
-        x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &weight_ratio_vs_int8);
-
-    // 2. Measure 1T performance using the median of 25 runs
-    std::vector<double> times_1t;
-    times_1t.reserve(kRepeats);
-    detail::set_omp_threads_safe(1);
-    for (int r = 0; r < kRepeats; ++r) {
-        const auto t0 = std::chrono::steady_clock::now();
+    ok1 = ok1 && zvd_accel_120d_eval_batch(
+        x_batch.data(), kBatch, kCols, kRows, y1.data(), &ratio_small);
+    const double ms1 = detail::median_elapsed_ms(kRepeatsSmall, [&]() {
         ok1 = ok1 && zvd_accel_120d_eval_batch(
-            x_batch.data(), kBatch, kCols, kRows, y1.data(), &weight_ratio_vs_int8);
-        const auto t1 = std::chrono::steady_clock::now();
-        times_1t.push_back(detail::elapsed_ms(t0, t1));
-    }
-    std::sort(times_1t.begin(), times_1t.end());
-    const double ms1 = times_1t[kRepeats / 2];
+            x_batch.data(), kBatch, kCols, kRows, y1.data(), &ratio_small);
+    });
 
-    // 3. Measure MT performance using the median of 25 runs
-    std::vector<double> times_mt;
-    times_mt.reserve(kRepeats);
     detail::set_omp_threads_safe(mt);
-    for (int r = 0; r < kRepeats; ++r) {
-        const auto t0 = std::chrono::steady_clock::now();
+    ok_mt = ok_mt && zvd_accel_120d_eval_batch(
+        x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &ratio_small);
+    const double ms_mt = detail::median_elapsed_ms(kRepeatsSmall, [&]() {
         ok_mt = ok_mt && zvd_accel_120d_eval_batch(
-            x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &weight_ratio_vs_int8);
-        const auto t1 = std::chrono::steady_clock::now();
-        times_mt.push_back(detail::elapsed_ms(t0, t1));
-    }
-    std::sort(times_mt.begin(), times_mt.end());
-    const double ms_mt = times_mt[kRepeats / 2];
+            x_batch.data(), kBatch, kCols, kRows, y_mt.data(), &ratio_small);
+    });
 
-    const bool exact_match = ok1 && ok_mt &&
+    const bool gold_small =
+        zvd_accel_120d_verify_batch_exact(x_batch.data(), y1.data(), kBatch, kCols, kRows) &&
+        zvd_accel_120d_verify_batch_exact(x_batch.data(), y_mt.data(), kBatch, kCols, kRows);
+    const bool exact_small = ok1 && ok_mt && gold_small &&
         (std::memcmp(y1.data(), y_mt.data(), y1.size() * sizeof(int32_t)) == 0);
 
-    // Two honest throughput metrics:
-    // 1) Dense-equivalent (Effective GOPS)
-    const uint64_t dense_ops = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
-    // 2) Executed non-zero MAC operations (Executed GOPS)
-    const uint64_t exec_ops = nnz_x * kRows * 2u;
+    const uint64_t dense_ops_small = static_cast<uint64_t>(kBatch) * kCols * kRows * 2u;
+    const uint64_t exec_ops_small = nnz_x_small * kRows * 2u;
 
-    char line[96];
-    std::snprintf(line, sizeof(line), "Accel120 Pack Ratio: %.2fx vs INT8 (%s)",
-                  weight_ratio_vs_int8, exact_match ? "EXACT" : "ERR");
+    std::snprintf(line, sizeof(line), "[256x960] Ratio: %.2fx vs INT8 (%s)",
+                  ratio_small, exact_small ? "EXACT" : "ERR");
     print_bold_52(line);
 
-    std::snprintf(line, sizeof(line), "Effective (Dense-Eq) 1T/%dT: %.2f / %.2f GOPS",
-                  mt, detail::calc_gops(dense_ops, ms1), detail::calc_gops(dense_ops, ms_mt));
+    std::snprintf(line, sizeof(line), " Eff 1T/%dT: %.2f / %.2f GOPS | Exec: %.2f / %.2f",
+                  mt,
+                  detail::calc_gops(dense_ops_small, ms1),
+                  detail::calc_gops(dense_ops_small, ms_mt),
+                  detail::calc_gops(exec_ops_small, ms1),
+                  detail::calc_gops(exec_ops_small, ms_mt));
     print_bold_52(line);
 
-    std::snprintf(line, sizeof(line), "Executed (Non-Zero)  1T/%dT: %.2f / %.2f GOPS",
-                  mt, detail::calc_gops(exec_ops, ms1), detail::calc_gops(exec_ops, ms_mt));
+    // --- Profile 2: [1024x4096] full neural layer ---
+    const std::size_t kBatchBig = static_cast<std::size_t>(mt) * 256u;
+    constexpr std::size_t kColsBig = 4096u;
+    constexpr std::size_t kRowsBig = 1024u;
+    constexpr int kRepeatsBig = 15;
+
+    std::vector<int8_t> x_big(kBatchBig * kColsBig, 0);
+    std::vector<int32_t> y1_big(kBatchBig * kRowsBig, 0);
+    std::vector<int32_t> y_mt_big(kBatchBig * kRowsBig, 0);
+    const uint64_t nnz_x_big = detail::fill_sparse_pentary_xorshift(
+        x_big, 0x5A5A5A5AA5A5A5A5ULL);
+
+    double ratio_big = 1.0;
+    bool ok1_big = true;
+    bool ok_mt_big = true;
+
+    detail::set_omp_threads_safe(1);
+    ok1_big = ok1_big && zvd_accel_120d_eval_batch(
+        x_big.data(), kBatchBig, kColsBig, kRowsBig, y1_big.data(), &ratio_big);
+    const double ms1_big = detail::median_elapsed_ms(kRepeatsBig, [&]() {
+        ok1_big = ok1_big && zvd_accel_120d_eval_batch(
+            x_big.data(), kBatchBig, kColsBig, kRowsBig, y1_big.data(), &ratio_big);
+    });
+
+    detail::set_omp_threads_safe(mt);
+    ok_mt_big = ok_mt_big && zvd_accel_120d_eval_batch(
+        x_big.data(), kBatchBig, kColsBig, kRowsBig, y_mt_big.data(), &ratio_big);
+    const double ms_mt_big = detail::median_elapsed_ms(kRepeatsBig, [&]() {
+        ok_mt_big = ok_mt_big && zvd_accel_120d_eval_batch(
+            x_big.data(), kBatchBig, kColsBig, kRowsBig, y_mt_big.data(), &ratio_big);
+    });
+
+    const std::size_t gold_big_batch = std::min<std::size_t>(kBatchBig, 16u);
+    const bool gold_big = zvd_accel_120d_verify_batch_exact(
+        x_big.data(), y1_big.data(), gold_big_batch, kColsBig, kRowsBig);
+    const bool exact_big = ok1_big && ok_mt_big && gold_big &&
+        (std::memcmp(y1_big.data(), y_mt_big.data(), y1_big.size() * sizeof(int32_t)) == 0);
+
+    const uint64_t dense_ops_big =
+        static_cast<uint64_t>(kBatchBig) * kColsBig * kRowsBig * 2u;
+    const uint64_t exec_ops_big = nnz_x_big * kRowsBig * 2u;
+
+    std::snprintf(line, sizeof(line), "[1024x4096] Ratio: %.2fx vs INT8 (%s)",
+                  ratio_big, exact_big ? "EXACT" : "ERR");
+    print_bold_52(line);
+
+    std::snprintf(line, sizeof(line), " Eff 1T/%dT: %.2f / %.2f GOPS | Exec: %.2f / %.2f",
+                  mt,
+                  detail::calc_gops(dense_ops_big, ms1_big),
+                  detail::calc_gops(dense_ops_big, ms_mt_big),
+                  detail::calc_gops(exec_ops_big, ms1_big),
+                  detail::calc_gops(exec_ops_big, ms_mt_big));
+    print_bold_52(line);
+
+    // --- Profile 3: [1024x4096 B=1] 1T LLM decode ---
+    constexpr int kRepeatsB1 = 100;
+    std::vector<int32_t> y_b1(kRowsBig, 0);
+    bool ok_b1 = true;
+
+    detail::set_omp_threads_safe(1);
+    ok_b1 = ok_b1 && zvd_accel_120d_eval_batch(
+        x_big.data(), 1u, kColsBig, kRowsBig, y_b1.data(), nullptr);
+    const double ms_b1 = detail::median_elapsed_ms(kRepeatsB1, [&]() {
+        ok_b1 = ok_b1 && zvd_accel_120d_eval_batch(
+            x_big.data(), 1u, kColsBig, kRowsBig, y_b1.data(), nullptr);
+    });
+
+    const bool gold_b1 = zvd_accel_120d_verify_batch_exact(
+        x_big.data(), y_b1.data(), 1u, kColsBig, kRowsBig);
+    const bool exact_b1 = ok_b1 && gold_b1;
+
+    uint64_t nnz_x_b1 = 0u;
+    for (std::size_t i = 0u; i < kColsBig; ++i) {
+        if (x_big[i] != 0) {
+            ++nnz_x_b1;
+        }
+    }
+    const uint64_t dense_ops_b1 = static_cast<uint64_t>(kColsBig) * kRowsBig * 2u;
+    const uint64_t exec_ops_b1 = nnz_x_b1 * kRowsBig * 2u;
+
+    std::snprintf(line, sizeof(line), "[1024x4096 B=1] Eff: %.2f GOPS | Exec: %.2f GOPS",
+                  detail::calc_gops(dense_ops_b1, ms_b1),
+                  detail::calc_gops(exec_ops_b1, ms_b1));
     print_bold_52(line);
 
     const double sv = g_sink;
-    g_sink = sv + static_cast<double>(y1[0]) + static_cast<double>(y_mt[0]);
-    return exact_match;
+    g_sink = sv + static_cast<double>(y1[0]) + static_cast<double>(y_mt[0]) +
+             static_cast<double>(y1_big[0]) + static_cast<double>(y_b1[0]);
+    return exact_small && exact_big && exact_b1;
 #else
     (void)mt;
     print_line_52("[13.12_zvd_120_accelerator.hpp: PENDING]");
