@@ -1171,12 +1171,14 @@ inline double run_onednn_bus_pass_ms(const uint8_t* buf,
             1.0f,
             reinterpret_cast<const int8_t*>(buf + off),
             static_cast<dnnl::memory::dim>(sz),
+            ao,
             ones_s8.data(),
             1,
+            bo,
             0.0f,
             &c_out,
             1,
-            &ao, &bo, &co);
+            &co);
 
         if (st != dnnl::status::success) {
             ok_flag = 0;
