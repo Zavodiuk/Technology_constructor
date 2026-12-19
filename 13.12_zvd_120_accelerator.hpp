@@ -1400,7 +1400,7 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 3.2b ===
 // ============================================================================
-// ============================================================================
+ // ============================================================================
 // SECTION 4.1a.1: BATCH DRIVER - BATCH=1 AVX-512 4-ROW GEMV & FALLBACKS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -1418,10 +1418,18 @@ inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
 #if defined(__AVX512BW__) && defined(__AVX512F__)
     const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
     const __m512i v_ones16 = _mm512_set1_epi16(1);
+    const __m512i v_neg1 = _mm512_set1_epi8(static_cast<char>(-1));
+    const __m512i v_pos1 = _mm512_set1_epi8(static_cast<char>(1));
+    const __m512i v_pos2 = _mm512_set1_epi8(static_cast<char>(2));
     constexpr std::size_t kMaxSafePairSteps = 31u; // 31 * 1020 = 31620 <= INT16_MAX
 #endif
 
-    for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
+    const bool use_omp = (mat.rows * cols) >= 131072u;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(use_omp && num_row_tiles >= 2u)
+#endif
+    for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_row_tiles); ++t_i) {
+        const std::size_t t_idx = static_cast<std::size_t>(t_i);
         const ZvdLgz4Tile& tile = mat.tiles[t_idx];
         std::size_t lr = 0u;
 
@@ -1514,44 +1522,47 @@ inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
                             if (m[k] == 0ULL) {
                                 continue;
                             }
-                            alignas(64) int8_t w64[kQuantum64]{};
+                            uint64_t mask_m2 = 0ULL;
+                            uint64_t mask_m1 = 0ULL;
+                            uint64_t mask_p1 = 0ULL;
+                            uint64_t mask_p2 = 0ULL;
+
                             uint64_t m_cur = m[k];
-
-                            while ((nz_idx[k] & 3u) == 0u &&
-                                   (nz_idx[k] >> 2u) < q_avail[k] &&
-                                   std::popcount(m_cur) >= 4) {
-                                const uint8_t qb = q_ptr[k][nz_idx[k] >> 2u];
-                                nz_idx[k] += 4u;
-                                int16_t w_grp[4]{0, 0, 0, 0};
-                                canon::unpack_quad4_weights(qb, w_grp);
-
-                                const unsigned b0 = static_cast<unsigned>(std::countr_zero(m_cur));
-                                m_cur &= (m_cur - 1ULL);
-                                const unsigned b1 = static_cast<unsigned>(std::countr_zero(m_cur));
-                                m_cur &= (m_cur - 1ULL);
-                                const unsigned b2 = static_cast<unsigned>(std::countr_zero(m_cur));
-                                m_cur &= (m_cur - 1ULL);
-                                const unsigned b3 = static_cast<unsigned>(std::countr_zero(m_cur));
-                                m_cur &= (m_cur - 1ULL);
-
-                                w64[b0] = static_cast<int8_t>(w_grp[0]);
-                                w64[b1] = static_cast<int8_t>(w_grp[1]);
-                                w64[b2] = static_cast<int8_t>(w_grp[2]);
-                                w64[b3] = static_cast<int8_t>(w_grp[3]);
-                            }
+                            std::size_t cur_idx = nz_idx[k];
+                            uint8_t cur_qb = q_ptr[k][cur_idx >> 2u];
+                            std::size_t cur_byte_idx = cur_idx >> 2u;
 
                             while (m_cur != 0ULL) {
-                                const unsigned bit_pos = static_cast<unsigned>(
-                                    std::countr_zero(m_cur));
-                                m_cur &= (m_cur - 1ULL);
-                                const uint8_t q_code = canon::unpack_quad_at(
-                                    q_ptr[k], q_avail[k], nz_idx[k]++);
-                                w64[bit_pos] = static_cast<int8_t>(
-                                    canon::quad_to_weight(q_code));
-                            }
+                                const std::size_t byte_idx = cur_idx >> 2u;
+                                if (byte_idx != cur_byte_idx) {
+                                    cur_qb = q_ptr[k][byte_idx];
+                                    cur_byte_idx = byte_idx;
+                                }
+                                const unsigned shift = static_cast<unsigned>((cur_idx & 3u) << 1u);
+                                const uint8_t q_code = static_cast<uint8_t>((cur_qb >> shift) & 0x03u);
+                                ++cur_idx;
 
-                            const __m512i w_s8 = _mm512_load_si512(
-                                reinterpret_cast<const void*>(w64));
+                                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+
+                                const uint64_t bit_mask = 1ULL << bit_pos;
+                                mask_m2 |= (static_cast<uint64_t>(q_code == 0u) << bit_pos);
+                                mask_m1 |= (static_cast<uint64_t>(q_code == 1u) << bit_pos);
+                                mask_p1 |= (static_cast<uint64_t>(q_code == 2u) << bit_pos);
+                                mask_p2 |= (static_cast<uint64_t>(q_code == 3u) << bit_pos);
+                                (void)bit_mask;
+                            }
+                            nz_idx[k] = cur_idx;
+
+                            __m512i w_s8 = _mm512_maskz_set1_epi8(
+                                static_cast<__mmask64>(mask_m2), static_cast<char>(-2));
+                            w_s8 = _mm512_mask_mov_epi8(
+                                w_s8, static_cast<__mmask64>(mask_m1), v_neg1);
+                            w_s8 = _mm512_mask_mov_epi8(
+                                w_s8, static_cast<__mmask64>(mask_p1), v_pos1);
+                            w_s8 = _mm512_mask_mov_epi8(
+                                w_s8, static_cast<__mmask64>(mask_p2), v_pos2);
+
                             const __m512i prod16 = _mm512_maddubs_epi16(x_u8, w_s8);
                             pair16[k] = _mm512_add_epi16(pair16[k], prod16);
                         }
@@ -1642,46 +1653,48 @@ inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
                         pair_steps = 0u;
                     }
 
-                    alignas(64) int8_t w64[kQuantum64]{};
+                    uint64_t mask_m2 = 0ULL;
+                    uint64_t mask_m1 = 0ULL;
+                    uint64_t mask_p1 = 0ULL;
+                    uint64_t mask_p2 = 0ULL;
+
                     uint64_t m_cur = mask;
-
-                    while ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
-                           std::popcount(m_cur) >= 4) {
-                        const uint8_t qb = q_ptr[nz_idx >> 2u];
-                        nz_idx += 4u;
-                        int16_t w_grp[4]{0, 0, 0, 0};
-                        canon::unpack_quad4_weights(qb, w_grp);
-
-                        const unsigned b0 = static_cast<unsigned>(std::countr_zero(m_cur));
-                        m_cur &= (m_cur - 1ULL);
-                        const unsigned b1 = static_cast<unsigned>(std::countr_zero(m_cur));
-                        m_cur &= (m_cur - 1ULL);
-                        const unsigned b2 = static_cast<unsigned>(std::countr_zero(m_cur));
-                        m_cur &= (m_cur - 1ULL);
-                        const unsigned b3 = static_cast<unsigned>(std::countr_zero(m_cur));
-                        m_cur &= (m_cur - 1ULL);
-
-                        w64[b0] = static_cast<int8_t>(w_grp[0]);
-                        w64[b1] = static_cast<int8_t>(w_grp[1]);
-                        w64[b2] = static_cast<int8_t>(w_grp[2]);
-                        w64[b3] = static_cast<int8_t>(w_grp[3]);
-                    }
+                    std::size_t cur_idx = nz_idx;
+                    uint8_t cur_qb = q_ptr[cur_idx >> 2u];
+                    std::size_t cur_byte_idx = cur_idx >> 2u;
 
                     while (m_cur != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(
-                            std::countr_zero(m_cur));
+                        const std::size_t byte_idx = cur_idx >> 2u;
+                        if (byte_idx != cur_byte_idx) {
+                            cur_qb = q_ptr[byte_idx];
+                            cur_byte_idx = byte_idx;
+                        }
+                        const unsigned shift = static_cast<unsigned>((cur_idx & 3u) << 1u);
+                        const uint8_t q_code = static_cast<uint8_t>((cur_qb >> shift) & 0x03u);
+                        ++cur_idx;
+
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
                         m_cur &= (m_cur - 1ULL);
-                        const uint8_t q_code = canon::unpack_quad_at(
-                            q_ptr, q_avail, nz_idx++);
-                        w64[bit_pos] = static_cast<int8_t>(
-                            canon::quad_to_weight(q_code));
+
+                        mask_m2 |= (static_cast<uint64_t>(q_code == 0u) << bit_pos);
+                        mask_m1 |= (static_cast<uint64_t>(q_code == 1u) << bit_pos);
+                        mask_p1 |= (static_cast<uint64_t>(q_code == 2u) << bit_pos);
+                        mask_p2 |= (static_cast<uint64_t>(q_code == 3u) << bit_pos);
                     }
+                    nz_idx = cur_idx;
+
+                    __m512i w_s8 = _mm512_maskz_set1_epi8(
+                        static_cast<__mmask64>(mask_m2), static_cast<char>(-2));
+                    w_s8 = _mm512_mask_mov_epi8(
+                        w_s8, static_cast<__mmask64>(mask_m1), v_neg1);
+                    w_s8 = _mm512_mask_mov_epi8(
+                        w_s8, static_cast<__mmask64>(mask_p1), v_pos1);
+                    w_s8 = _mm512_mask_mov_epi8(
+                        w_s8, static_cast<__mmask64>(mask_p2), v_pos2);
 
                     const __m512i x_raw = _mm512_loadu_si512(
                         reinterpret_cast<const void*>(x_batch + col_base));
                     const __m512i x_u8 = _mm512_xor_si512(x_raw, v_xor80);
-                    const __m512i w_s8 = _mm512_load_si512(
-                        reinterpret_cast<const void*>(w64));
 
                     const __m512i prod16 = _mm512_maddubs_epi16(x_u8, w_s8);
                     pair16 = _mm512_add_epi16(pair16, prod16);
@@ -1821,7 +1834,7 @@ inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
 
 } // namespace zvd::accel120::detail
 
-// === END OF SECTION 4.1a.1 ===
+ // === END OF SECTION 4.1a.1 ===
 // ============================================================================
 // SECTION 4.1a.2: BATCH DRIVER - GUARD CHECKS, DISPATCH & SMALL BATCH GEMV
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
