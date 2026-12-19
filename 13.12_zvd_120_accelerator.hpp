@@ -1401,16 +1401,431 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 // === END OF SECTION 3.2b ===
 // ============================================================================
 // ============================================================================
-// SECTION 4.1a: BATCH DRIVER - GUARD CHECKS, BATCH=1 VECTOR GEMV & SMALL BATCH
+// SECTION 4.1a.1: BATCH DRIVER - BATCH=1 AVX-512 4-ROW GEMV & FALLBACKS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Input validation and single-vector (batch=1) AVX-512BW/F maddubs_epi16
-//     zero-bias GEMV with 4x quadrant byte unrolling, AVX2 8-wide madd, and
-//     scalar fallback.
-//   - Kirchhoff First Law zero-bias correction via canon::kirchhoff_bias_corr.
-//   - Low-overhead small-batch GEMV (2 <= batch_size < 16) without transpose.
+// ============================================================================
+
+namespace zvd::accel120::detail {
+
+inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
+                                     const int8_t* x_batch,
+                                     int32_t* y_batch) noexcept {
+    const std::size_t cols = mat.cols;
+    const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
+    const std::size_t num_row_tiles = mat.tiles.size();
+
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+    const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
+    const __m512i v_ones16 = _mm512_set1_epi16(1);
+    constexpr std::size_t kMaxSafePairSteps = 31u; // 31 * 1020 = 31620 <= INT16_MAX
+#endif
+
+    for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
+        const ZvdLgz4Tile& tile = mat.tiles[t_idx];
+        std::size_t lr = 0u;
+
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        for (; lr + 4u <= tile.row_count; lr += 4u) {
+            const uint8_t* q_ptr[4]{};
+            std::size_t q_avail[4]{0u, 0u, 0u, 0u};
+            std::size_t nz_idx[4]{0u, 0u, 0u, 0u};
+            int32_t tail_biased_sum[4]{0, 0, 0, 0};
+            bool any_active = false;
+
+            for (std::size_t k = 0u; k < 4u; ++k) {
+                const std::size_t r = lr + k;
+                const std::size_t global_r = tile.row_begin + r;
+                const std::size_t q_start = tile.row_quad_offsets[r];
+                const std::size_t q_end = tile.row_quad_offsets[r + 1u];
+                if (q_start == q_end) {
+                    y_batch[global_r] = 0;
+                } else {
+                    q_ptr[k] = tile.quad_bytes.data() + q_start;
+                    q_avail[k] = q_end - q_start;
+                    any_active = true;
+                }
+            }
+            if (!any_active) {
+                continue;
+            }
+
+            __m512i acc32[4]{
+                _mm512_setzero_si512(), _mm512_setzero_si512(),
+                _mm512_setzero_si512(), _mm512_setzero_si512()};
+            __m512i pair16[4]{
+                _mm512_setzero_si512(), _mm512_setzero_si512(),
+                _mm512_setzero_si512(), _mm512_setzero_si512()};
+            std::size_t pair_steps = 0u;
+
+            auto flush_pair16 = [&]() noexcept {
+                for (std::size_t k = 0u; k < 4u; ++k) {
+                    acc32[k] = _mm512_add_epi32(
+                        acc32[k], _mm512_madd_epi16(pair16[k], v_ones16));
+                    pair16[k] = _mm512_setzero_si512();
+                }
+                pair_steps = 0u;
+            };
+
+            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                const std::size_t col_base = w_idx << 6u;
+                if (col_base >= cols) {
+                    break;
+                }
+                const std::size_t rem_cols = cols - col_base;
+                const uint64_t col_mask = (rem_cols < kQuantum64)
+                    ? ((1ULL << rem_cols) - 1ULL)
+                    : ~0ULL;
+
+                uint64_t m[4]{0ULL, 0ULL, 0ULL, 0ULL};
+                uint64_t group_mask = 0ULL;
+                for (std::size_t k = 0u; k < 4u; ++k) {
+                    if (q_avail[k] != 0u) {
+                        m[k] = (tile.nz_masks.data() + (lr + k) * words_per_row)[w_idx] & col_mask;
+                        group_mask |= m[k];
+                    }
+                }
+                if (group_mask == 0ULL) {
+                    continue;
+                }
+
+                if (col_base + kQuantum64 <= cols) {
+                    bool all_fit = true;
+                    for (std::size_t k = 0u; k < 4u; ++k) {
+                        if (m[k] != 0ULL) {
+                            const std::size_t nnz = static_cast<std::size_t>(std::popcount(m[k]));
+                            if ((nz_idx[k] + nnz) > (q_avail[k] << 2u)) {
+                                all_fit = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (all_fit) {
+                        if (pair_steps + 1u > kMaxSafePairSteps) {
+                            flush_pair16();
+                        }
+
+                        const __m512i x_raw = _mm512_loadu_si512(
+                            reinterpret_cast<const void*>(x_batch + col_base));
+                        const __m512i x_u8 = _mm512_xor_si512(x_raw, v_xor80);
+
+                        for (std::size_t k = 0u; k < 4u; ++k) {
+                            if (m[k] == 0ULL) {
+                                continue;
+                            }
+                            alignas(64) int8_t w64[kQuantum64]{};
+                            uint64_t m_cur = m[k];
+
+                            while ((nz_idx[k] & 3u) == 0u &&
+                                   (nz_idx[k] >> 2u) < q_avail[k] &&
+                                   std::popcount(m_cur) >= 4) {
+                                const uint8_t qb = q_ptr[k][nz_idx[k] >> 2u];
+                                nz_idx[k] += 4u;
+                                int16_t w_grp[4]{0, 0, 0, 0};
+                                canon::unpack_quad4_weights(qb, w_grp);
+
+                                const unsigned b0 = static_cast<unsigned>(std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+                                const unsigned b1 = static_cast<unsigned>(std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+                                const unsigned b2 = static_cast<unsigned>(std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+                                const unsigned b3 = static_cast<unsigned>(std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+
+                                w64[b0] = static_cast<int8_t>(w_grp[0]);
+                                w64[b1] = static_cast<int8_t>(w_grp[1]);
+                                w64[b2] = static_cast<int8_t>(w_grp[2]);
+                                w64[b3] = static_cast<int8_t>(w_grp[3]);
+                            }
+
+                            while (m_cur != 0ULL) {
+                                const unsigned bit_pos = static_cast<unsigned>(
+                                    std::countr_zero(m_cur));
+                                m_cur &= (m_cur - 1ULL);
+                                const uint8_t q_code = canon::unpack_quad_at(
+                                    q_ptr[k], q_avail[k], nz_idx[k]++);
+                                w64[bit_pos] = static_cast<int8_t>(
+                                    canon::quad_to_weight(q_code));
+                            }
+
+                            const __m512i w_s8 = _mm512_load_si512(
+                                reinterpret_cast<const void*>(w64));
+                            const __m512i prod16 = _mm512_maddubs_epi16(x_u8, w_s8);
+                            pair16[k] = _mm512_add_epi16(pair16[k], prod16);
+                        }
+                        ++pair_steps;
+                        continue;
+                    }
+                }
+
+                for (std::size_t k = 0u; k < 4u; ++k) {
+                    uint64_t m_cur = m[k];
+                    while (m_cur != 0ULL) {
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                        const uint8_t q_code = canon::unpack_quad_at(
+                            q_ptr[k], q_avail[k], nz_idx[k]++);
+                        const int32_t w32 = static_cast<int32_t>(
+                            canon::quad_to_weight(q_code));
+                        const int32_t u_x = static_cast<int32_t>(
+                            static_cast<uint8_t>(x_batch[col]) ^ 0x80u);
+                        tail_biased_sum[k] += w32 * u_x;
+                    }
+                }
+            }
+
+            if (pair_steps > 0u) {
+                flush_pair16();
+            }
+
+            for (std::size_t k = 0u; k < 4u; ++k) {
+                const std::size_t r = lr + k;
+                if (q_avail[k] == 0u) {
+                    continue;
+                }
+                const int32_t biased_sum =
+                    _mm512_reduce_add_epi32(acc32[k]) + tail_biased_sum[k];
+                const int32_t k_sum = (r < tile.row_kirchhoff_sums.size())
+                    ? tile.row_kirchhoff_sums[r]
+                    : 0;
+                y_batch[tile.row_begin + r] =
+                    biased_sum - canon::kirchhoff_bias_corr(k_sum);
+            }
+        }
+#endif
+
+        for (; lr < tile.row_count; ++lr) {
+            const std::size_t global_r = tile.row_begin + lr;
+            const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
+            const std::size_t q_start = tile.row_quad_offsets[lr];
+            const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
+
+            if (q_start == q_end) {
+                y_batch[global_r] = 0;
+                continue;
+            }
+
+            const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
+            const std::size_t q_avail = q_end - q_start;
+            std::size_t nz_idx = 0u;
+
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+            __m512i acc32 = _mm512_setzero_si512();
+            __m512i pair16 = _mm512_setzero_si512();
+            std::size_t pair_steps = 0u;
+            int32_t tail_biased_sum = 0;
+
+            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                const std::size_t col_base = w_idx << 6u;
+                if (col_base >= cols) {
+                    break;
+                }
+                uint64_t mask = mask_row[w_idx];
+                const std::size_t rem_cols = cols - col_base;
+                if (rem_cols < kQuantum64) {
+                    mask &= ((1ULL << rem_cols) - 1ULL);
+                }
+                if (mask == 0ULL) {
+                    continue;
+                }
+
+                const std::size_t nnz = static_cast<std::size_t>(std::popcount(mask));
+
+                if (col_base + kQuantum64 <= cols && (nz_idx + nnz) <= (q_avail << 2u)) {
+                    if (pair_steps + 1u > kMaxSafePairSteps) {
+                        acc32 = _mm512_add_epi32(
+                            acc32, _mm512_madd_epi16(pair16, v_ones16));
+                        pair16 = _mm512_setzero_si512();
+                        pair_steps = 0u;
+                    }
+
+                    alignas(64) int8_t w64[kQuantum64]{};
+                    uint64_t m_cur = mask;
+
+                    while ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
+                           std::popcount(m_cur) >= 4) {
+                        const uint8_t qb = q_ptr[nz_idx >> 2u];
+                        nz_idx += 4u;
+                        int16_t w_grp[4]{0, 0, 0, 0};
+                        canon::unpack_quad4_weights(qb, w_grp);
+
+                        const unsigned b0 = static_cast<unsigned>(std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+                        const unsigned b1 = static_cast<unsigned>(std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+                        const unsigned b2 = static_cast<unsigned>(std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+                        const unsigned b3 = static_cast<unsigned>(std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+
+                        w64[b0] = static_cast<int8_t>(w_grp[0]);
+                        w64[b1] = static_cast<int8_t>(w_grp[1]);
+                        w64[b2] = static_cast<int8_t>(w_grp[2]);
+                        w64[b3] = static_cast<int8_t>(w_grp[3]);
+                    }
+
+                    while (m_cur != 0ULL) {
+                        const unsigned bit_pos = static_cast<unsigned>(
+                            std::countr_zero(m_cur));
+                        m_cur &= (m_cur - 1ULL);
+                        const uint8_t q_code = canon::unpack_quad_at(
+                            q_ptr, q_avail, nz_idx++);
+                        w64[bit_pos] = static_cast<int8_t>(
+                            canon::quad_to_weight(q_code));
+                    }
+
+                    const __m512i x_raw = _mm512_loadu_si512(
+                        reinterpret_cast<const void*>(x_batch + col_base));
+                    const __m512i x_u8 = _mm512_xor_si512(x_raw, v_xor80);
+                    const __m512i w_s8 = _mm512_load_si512(
+                        reinterpret_cast<const void*>(w64));
+
+                    const __m512i prod16 = _mm512_maddubs_epi16(x_u8, w_s8);
+                    pair16 = _mm512_add_epi16(pair16, prod16);
+                    ++pair_steps;
+                    continue;
+                }
+
+                uint64_t m_cur = mask;
+                while (m_cur != 0ULL) {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
+                    m_cur &= (m_cur - 1ULL);
+                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                    const int32_t w32 = static_cast<int32_t>(
+                        canon::quad_to_weight(q_code));
+                    const int32_t u_x = static_cast<int32_t>(
+                        static_cast<uint8_t>(x_batch[col]) ^ 0x80u);
+                    tail_biased_sum += w32 * u_x;
+                }
+            }
+
+            if (pair_steps > 0u) {
+                acc32 = _mm512_add_epi32(
+                    acc32, _mm512_madd_epi16(pair16, v_ones16));
+            }
+
+            const int32_t biased_sum =
+                _mm512_reduce_add_epi32(acc32) + tail_biased_sum;
+            const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
+                ? tile.row_kirchhoff_sums[lr]
+                : 0;
+            y_batch[global_r] = biased_sum - canon::kirchhoff_bias_corr(k_sum);
+#elif defined(__AVX2__)
+            __m256i acc32 = _mm256_setzero_si256();
+            int32_t scalar_acc = 0;
+
+            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                const std::size_t col_base = w_idx << 6u;
+                if (col_base >= cols) {
+                    break;
+                }
+                uint64_t mask = mask_row[w_idx];
+                const std::size_t rem_cols = cols - col_base;
+                if (rem_cols < kQuantum64) {
+                    mask &= ((1ULL << rem_cols) - 1ULL);
+                }
+
+                while (mask != 0ULL) {
+                    std::size_t n_grp = 0u;
+                    alignas(32) int16_t x_grp[16]{};
+                    alignas(32) int16_t w_grp[16]{};
+
+                    if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
+                        std::popcount(mask) >= 4) {
+                        const uint8_t qb = q_ptr[nz_idx >> 2u];
+                        int16_t unpacked_w[4]{0, 0, 0, 0};
+                        canon::unpack_quad4_weights(qb, unpacked_w);
+                        nz_idx += 4u;
+
+                        for (std::size_t m = 0u; m < 4u; ++m) {
+                            const unsigned bit_pos = static_cast<unsigned>(
+                                std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base +
+                                static_cast<std::size_t>(bit_pos);
+                            x_grp[n_grp] = static_cast<int16_t>(x_batch[col]);
+                            w_grp[n_grp] = unpacked_w[m];
+                            ++n_grp;
+                        }
+                    } else {
+                        while (n_grp < 8u && mask != 0ULL) {
+                            const unsigned bit_pos = static_cast<unsigned>(
+                                std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base +
+                                static_cast<std::size_t>(bit_pos);
+                            const uint8_t q_code = canon::unpack_quad_at(
+                                q_ptr, q_avail, nz_idx++);
+                            x_grp[n_grp] = static_cast<int16_t>(x_batch[col]);
+                            w_grp[n_grp] = canon::quad_to_weight(q_code);
+                            ++n_grp;
+                        }
+                    }
+
+                    if (n_grp == 8u) {
+                        const __m256i vx = _mm256_load_si256(
+                            reinterpret_cast<const __m256i*>(x_grp));
+                        const __m256i vw = _mm256_load_si256(
+                            reinterpret_cast<const __m256i*>(w_grp));
+                        acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(vx, vw));
+                    } else {
+                        for (std::size_t k = 0u; k < n_grp; ++k) {
+                            scalar_acc += static_cast<int32_t>(x_grp[k]) *
+                                          static_cast<int32_t>(w_grp[k]);
+                        }
+                    }
+                }
+            }
+
+            const __m128i lo128 = _mm256_castsi256_si128(acc32);
+            const __m128i hi128 = _mm256_extracti128_si256(acc32, 1);
+            const __m128i sum128 = _mm_add_epi32(lo128, hi128);
+            const __m128i shuf64 = _mm_unpackhi_epi64(sum128, sum128);
+            const __m128i sum64 = _mm_add_epi32(sum128, shuf64);
+            const __m128i shuf32 = _mm_shuffle_epi32(sum64, 0x01);
+            const __m128i sum32 = _mm_add_epi32(sum64, shuf32);
+            y_batch[global_r] = _mm_cvtsi128_si32(sum32) + scalar_acc;
+#else
+            int32_t acc = 0;
+            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
+                const std::size_t col_base = w_idx << 6u;
+                if (col_base >= cols) {
+                    break;
+                }
+                uint64_t mask = mask_row[w_idx];
+                const std::size_t rem_cols = cols - col_base;
+                if (rem_cols < kQuantum64) {
+                    mask &= ((1ULL << rem_cols) - 1ULL);
+                }
+
+                while (mask != 0ULL) {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                    mask &= (mask - 1ULL);
+                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                    const int32_t w32 = static_cast<int32_t>(
+                        canon::quad_to_weight(q_code));
+                    acc += w32 * static_cast<int32_t>(x_batch[col]);
+                }
+            }
+            y_batch[global_r] = acc;
+#endif
+        }
+    }
+    return true;
+}
+
+} // namespace zvd::accel120::detail
+
+// === END OF SECTION 4.1a.1 ===
+// ============================================================================
+// SECTION 4.1a.2: BATCH DRIVER - GUARD CHECKS, DISPATCH & SMALL BATCH GEMV
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
 
 namespace zvd::accel120::detail {
@@ -1427,220 +1842,8 @@ inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
     const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
     const std::size_t num_row_tiles = mat.tiles.size();
 
-    // Dedicated fast-path for single-vector GEMV (no transpose, no OpenMP pool).
     if (batch_size == 1u) {
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-        const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
-        const __m512i v_ones16 = _mm512_set1_epi16(1);
-#endif
-        for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
-            const ZvdLgz4Tile& tile = mat.tiles[t_idx];
-            for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
-                const std::size_t global_r = tile.row_begin + lr;
-                const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-                const std::size_t q_start = tile.row_quad_offsets[lr];
-                const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-
-                // Vacuum-62 zero-row skip.
-                if (q_start == q_end) {
-                    y_batch[global_r] = 0;
-                    continue;
-                }
-
-                const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-                const std::size_t q_avail = q_end - q_start;
-                std::size_t nz_idx = 0u;
-
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-                __m512i acc32 = _mm512_setzero_si512();
-                int32_t tail_biased_sum = 0;
-
-                for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-                    const std::size_t col_base = w_idx << 6u;
-                    if (col_base >= cols) {
-                        break;
-                    }
-                    uint64_t mask = mask_row[w_idx];
-                    const std::size_t rem_cols = cols - col_base;
-                    if (rem_cols < kQuantum64) {
-                        mask &= ((1ULL << rem_cols) - 1ULL);
-                    }
-                    if (mask == 0ULL) {
-                        continue;
-                    }
-
-                    const std::size_t nnz = static_cast<std::size_t>(std::popcount(mask));
-
-                    if (col_base + kQuantum64 <= cols && (nz_idx + nnz) <= (q_avail << 2u)) {
-                        alignas(64) int8_t w64[kQuantum64]{};
-                        uint64_t m_cur = mask;
-
-                        while ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
-                               std::popcount(m_cur) >= 4) {
-                            const uint8_t qb = q_ptr[nz_idx >> 2u];
-                            nz_idx += 4u;
-                            int16_t w_grp[4]{0, 0, 0, 0};
-                            canon::unpack_quad4_weights(qb, w_grp);
-
-                            const unsigned b0 = static_cast<unsigned>(std::countr_zero(m_cur));
-                            m_cur &= (m_cur - 1ULL);
-                            const unsigned b1 = static_cast<unsigned>(std::countr_zero(m_cur));
-                            m_cur &= (m_cur - 1ULL);
-                            const unsigned b2 = static_cast<unsigned>(std::countr_zero(m_cur));
-                            m_cur &= (m_cur - 1ULL);
-                            const unsigned b3 = static_cast<unsigned>(std::countr_zero(m_cur));
-                            m_cur &= (m_cur - 1ULL);
-
-                            w64[b0] = static_cast<int8_t>(w_grp[0]);
-                            w64[b1] = static_cast<int8_t>(w_grp[1]);
-                            w64[b2] = static_cast<int8_t>(w_grp[2]);
-                            w64[b3] = static_cast<int8_t>(w_grp[3]);
-                        }
-
-                        while (m_cur != 0ULL) {
-                            const unsigned bit_pos = static_cast<unsigned>(
-                                std::countr_zero(m_cur));
-                            m_cur &= (m_cur - 1ULL);
-                            const uint8_t q_code = canon::unpack_quad_at(
-                                q_ptr, q_avail, nz_idx++);
-                            w64[bit_pos] = static_cast<int8_t>(
-                                canon::quad_to_weight(q_code));
-                        }
-
-                        const __m512i x_raw = _mm512_loadu_si512(
-                            reinterpret_cast<const void*>(x_batch + col_base));
-                        const __m512i x_u8 = _mm512_xor_si512(x_raw, v_xor80);
-                        const __m512i w_s8 = _mm512_load_si512(
-                            reinterpret_cast<const void*>(w64));
-
-                        const __m512i prod16 = _mm512_maddubs_epi16(x_u8, w_s8);
-                        acc32 = _mm512_add_epi32(
-                            acc32, _mm512_madd_epi16(prod16, v_ones16));
-                        continue;
-                    }
-
-                    uint64_t m_cur = mask;
-                    while (m_cur != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_cur));
-                        m_cur &= (m_cur - 1ULL);
-                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                        const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                        const int32_t w32 = static_cast<int32_t>(
-                            canon::quad_to_weight(q_code));
-                        const int32_t u_x = static_cast<int32_t>(
-                            static_cast<uint8_t>(x_batch[col]) ^ 0x80u);
-                        tail_biased_sum += w32 * u_x;
-                    }
-                }
-
-                const int32_t biased_sum =
-                    _mm512_reduce_add_epi32(acc32) + tail_biased_sum;
-                const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
-                    ? tile.row_kirchhoff_sums[lr]
-                    : 0;
-                y_batch[global_r] = biased_sum - canon::kirchhoff_bias_corr(k_sum);
-#elif defined(__AVX2__)
-                __m256i acc32 = _mm256_setzero_si256();
-                int32_t scalar_acc = 0;
-
-                for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-                    const std::size_t col_base = w_idx << 6u;
-                    if (col_base >= cols) {
-                        break;
-                    }
-                    uint64_t mask = mask_row[w_idx];
-                    const std::size_t rem_cols = cols - col_base;
-                    if (rem_cols < kQuantum64) {
-                        mask &= ((1ULL << rem_cols) - 1ULL);
-                    }
-
-                    while (mask != 0ULL) {
-                        std::size_t n_grp = 0u;
-                        alignas(32) int16_t x_grp[16]{};
-                        alignas(32) int16_t w_grp[16]{};
-
-                        if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
-                            std::popcount(mask) >= 4) {
-                            const uint8_t qb = q_ptr[nz_idx >> 2u];
-                            int16_t unpacked_w[4]{0, 0, 0, 0};
-                            canon::unpack_quad4_weights(qb, unpacked_w);
-                            nz_idx += 4u;
-
-                            for (std::size_t m = 0u; m < 4u; ++m) {
-                                const unsigned bit_pos = static_cast<unsigned>(
-                                    std::countr_zero(mask));
-                                mask &= (mask - 1ULL);
-                                const std::size_t col = col_base +
-                                    static_cast<std::size_t>(bit_pos);
-                                x_grp[n_grp] = static_cast<int16_t>(x_batch[col]);
-                                w_grp[n_grp] = unpacked_w[m];
-                                ++n_grp;
-                            }
-                        } else {
-                            while (n_grp < 8u && mask != 0ULL) {
-                                const unsigned bit_pos = static_cast<unsigned>(
-                                    std::countr_zero(mask));
-                                mask &= (mask - 1ULL);
-                                const std::size_t col = col_base +
-                                    static_cast<std::size_t>(bit_pos);
-                                const uint8_t q_code = canon::unpack_quad_at(
-                                    q_ptr, q_avail, nz_idx++);
-                                x_grp[n_grp] = static_cast<int16_t>(x_batch[col]);
-                                w_grp[n_grp] = canon::quad_to_weight(q_code);
-                                ++n_grp;
-                            }
-                        }
-
-                        if (n_grp == 8u) {
-                            const __m256i vx = _mm256_load_si256(
-                                reinterpret_cast<const __m256i*>(x_grp));
-                            const __m256i vw = _mm256_load_si256(
-                                reinterpret_cast<const __m256i*>(w_grp));
-                            acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(vx, vw));
-                        } else {
-                            for (std::size_t k = 0u; k < n_grp; ++k) {
-                                scalar_acc += static_cast<int32_t>(x_grp[k]) *
-                                              static_cast<int32_t>(w_grp[k]);
-                            }
-                        }
-                    }
-                }
-
-                const __m128i lo128 = _mm256_castsi256_si128(acc32);
-                const __m128i hi128 = _mm256_extracti128_si256(acc32, 1);
-                const __m128i sum128 = _mm_add_epi32(lo128, hi128);
-                const __m128i shuf64 = _mm_unpackhi_epi64(sum128, sum128);
-                const __m128i sum64 = _mm_add_epi32(sum128, shuf64);
-                const __m128i shuf32 = _mm_shuffle_epi32(sum64, 0x01);
-                const __m128i sum32 = _mm_add_epi32(sum64, shuf32);
-                y_batch[global_r] = _mm_cvtsi128_si32(sum32) + scalar_acc;
-#else
-                int32_t acc = 0;
-                for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-                    const std::size_t col_base = w_idx << 6u;
-                    if (col_base >= cols) {
-                        break;
-                    }
-                    uint64_t mask = mask_row[w_idx];
-                    const std::size_t rem_cols = cols - col_base;
-                    if (rem_cols < kQuantum64) {
-                        mask &= ((1ULL << rem_cols) - 1ULL);
-                    }
-
-                    while (mask != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                        mask &= (mask - 1ULL);
-                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                        const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                        const int32_t w32 = static_cast<int32_t>(
-                            canon::quad_to_weight(q_code));
-                        acc += w32 * static_cast<int32_t>(x_batch[col]);
-                    }
-                }
-                y_batch[global_r] = acc;
-#endif
-            }
-        }
+        eval_lgz4_batch_one_gemv(mat, x_batch, y_batch);
         handled = true;
         return true;
     }
@@ -1675,15 +1878,39 @@ inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
                     }
 
                     while (mask != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                        mask &= (mask - 1ULL);
-                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                        const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                        if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
+                            std::popcount(mask) >= 4) {
+                            const uint8_t qb = q_ptr[nz_idx >> 2u];
+                            nz_idx += 4u;
+                            int16_t w_grp[4]{0, 0, 0, 0};
+                            canon::unpack_quad4_weights(qb, w_grp);
 
-                        const int32_t w32 = static_cast<int32_t>(
-                            canon::quad_to_weight(q_code));
-                        for (std::size_t b = 0u; b < batch_size; ++b) {
-                            acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
+                            std::size_t cols_4[4]{0u, 0u, 0u, 0u};
+                            for (std::size_t m = 0u; m < 4u; ++m) {
+                                const unsigned bit_pos = static_cast<unsigned>(
+                                    std::countr_zero(mask));
+                                mask &= (mask - 1ULL);
+                                cols_4[m] = col_base + static_cast<std::size_t>(bit_pos);
+                            }
+
+                            for (std::size_t b = 0u; b < batch_size; ++b) {
+                                const int8_t* xb = x_batch + b * cols;
+                                acc[b] += static_cast<int32_t>(w_grp[0]) * static_cast<int32_t>(xb[cols_4[0]])
+                                        + static_cast<int32_t>(w_grp[1]) * static_cast<int32_t>(xb[cols_4[1]])
+                                        + static_cast<int32_t>(w_grp[2]) * static_cast<int32_t>(xb[cols_4[2]])
+                                        + static_cast<int32_t>(w_grp[3]) * static_cast<int32_t>(xb[cols_4[3]]);
+                            }
+                        } else {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= (mask - 1ULL);
+                            const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                            const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+
+                            const int32_t w32 = static_cast<int32_t>(
+                                canon::quad_to_weight(q_code));
+                            for (std::size_t b = 0u; b < batch_size; ++b) {
+                                acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
+                            }
                         }
                     }
                 }
@@ -1702,7 +1929,7 @@ inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
 
 } // namespace zvd::accel120::detail
 
-// === END OF SECTION 4.1a ===
+// === END OF SECTION 4.1a.2 ===
 // ============================================================================
 // SECTION 4.1b: BATCH DRIVER - ZERO-MALLOC TLS, PARALLEL TRANSPOSE & OPENMP
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
