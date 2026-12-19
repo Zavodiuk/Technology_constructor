@@ -1379,65 +1379,7 @@ inline int32_t hsum_epi32_avx512(__m512i v) noexcept {
     const __m256i hi256 = _mm512_extracti64x4_epi64(v, 1);
     return hsum_epi32_avx2(_mm256_add_epi32(lo256, hi256));
 }
-
-inline void decode_q1_weights_avx512(__m512i q1_16,
-                                     __m512i& out_w1_16,
-                                     __m512i& out_w2_16) noexcept {
-    const __m512i c205 = _mm512_set1_epi16(205);
-    const __m512i c5 = _mm512_set1_epi16(5);
-    const __m512i c2 = _mm512_set1_epi16(2);
-
-    const __m512i q2 = _mm512_srli_epi16(_mm512_mullo_epi16(q1_16, c205), 10);
-    const __m512i d1 = _mm512_sub_epi16(q1_16, _mm512_mullo_epi16(q2, c5));
-
-    out_w1_16 = _mm512_sub_epi16(d1, c2);
-    out_w2_16 = _mm512_sub_epi16(q2, c2);
-}
 #endif
-
-inline void decode_q1_weights_avx2(__m256i q1_16,
-                                   __m256i& out_w1_16,
-                                   __m256i& out_w2_16) noexcept {
-    const __m256i k15 = _mm256_set1_epi16(15);
-    const __m256i k16 = _mm256_set1_epi16(16);
-    const __m256i k0x80 = _mm256_set1_epi16(0x0080);
-
-    const __m256i gt15 = _mm256_cmpgt_epi16(q1_16, k15);
-    const __m256i idx_lo = _mm256_blendv_epi8(q1_16, k0x80, gt15);
-    const __m256i q1_sub16 = _mm256_sub_epi16(q1_16, k16);
-    const __m256i idx_hi = _mm256_blendv_epi8(k0x80, q1_sub16, gt15);
-
-    const __m256i lut_w1_lo = _mm256_setr_epi8(
-        -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2,
-        -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2);
-    const __m256i lut_w1_hi = _mm256_setr_epi8(
-        -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0,
-        -1, 0, 1, 2, -2, -1, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0);
-
-    const __m256i lut_w2_lo = _mm256_setr_epi8(
-        -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1,
-        -2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 1);
-    const __m256i lut_w2_hi = _mm256_setr_epi8(
-        1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0,
-        1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0);
-
-    const __m256i b_lo = _mm256_packus_epi16(idx_lo, idx_lo);
-    const __m256i b_hi = _mm256_packus_epi16(idx_hi, idx_hi);
-
-    const __m256i w1_p_lo = _mm256_shuffle_epi8(lut_w1_lo, b_lo);
-    const __m256i w1_p_hi = _mm256_shuffle_epi8(lut_w1_hi, b_hi);
-    const __m256i w1_bytes = _mm256_or_si256(w1_p_lo, w1_p_hi);
-
-    const __m256i w2_p_lo = _mm256_shuffle_epi8(lut_w2_lo, b_lo);
-    const __m256i w2_p_hi = _mm256_shuffle_epi8(lut_w2_hi, b_hi);
-    const __m256i w2_bytes = _mm256_or_si256(w2_p_lo, w2_p_hi);
-
-    const __m256i w1_aligned = _mm256_permute4x64_epi64(w1_bytes, _MM_SHUFFLE(3, 1, 2, 0));
-    const __m256i w2_aligned = _mm256_permute4x64_epi64(w2_bytes, _MM_SHUFFLE(3, 1, 2, 0));
-
-    out_w1_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1_aligned));
-    out_w2_16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w2_aligned));
-}
 #endif
 
 inline double run_int8_bus_pass_ms(const uint8_t* buf, std::size_t bytes, int threads,
@@ -1645,20 +1587,17 @@ inline double run_base5_regvec_bus_pass_ms(const uint8_t* packed, std::size_t pa
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
         const __m512i c205_512 = _mm512_set1_epi16(205);
-        const __m512i c5_512 = _mm512_set1_epi16(5);
-        const __m512i c2_512 = _mm512_set1_epi16(2);
+        const __m512i c164_512 = _mm512_set1_epi16(164);
+        const __m512i c6_512 = _mm512_set1_epi16(6);
         const __m512i ones16_512 = _mm512_set1_epi16(1);
         __m512i vsum32_a = _mm512_setzero_si512();
         __m512i vsum32_b = _mm512_setzero_si512();
 
         auto eval_half32_regvec = [&](__m512i c16) noexcept -> __m512i {
             const __m512i q1 = _mm512_srli_epi16(_mm512_mullo_epi16(c16, c205_512), 10);
-            const __m512i d0 = _mm512_sub_epi16(c16, _mm512_mullo_epi16(q1, c5_512));
-            const __m512i w0 = _mm512_sub_epi16(d0, c2_512);
-            __m512i w1 = _mm512_setzero_si512();
-            __m512i w2 = _mm512_setzero_si512();
-            decode_q1_weights_avx512(q1, w1, w2);
-            const __m512i sum3 = _mm512_add_epi16(_mm512_add_epi16(w0, w1), w2);
+            const __m512i q2 = _mm512_srli_epi16(_mm512_mullo_epi16(c16, c164_512), 12);
+            const __m512i q_sum_shift2 = _mm512_slli_epi16(_mm512_add_epi16(q1, q2), 2);
+            const __m512i sum3 = _mm512_sub_epi16(_mm512_sub_epi16(c16, q_sum_shift2), c6_512);
             return _mm512_madd_epi16(sum3, ones16_512);
         };
 
@@ -1684,19 +1623,16 @@ inline double run_base5_regvec_bus_pass_ms(const uint8_t* packed, std::size_t pa
         acc += static_cast<int64_t>(hsum_epi32_avx512(vsum32_a));
 #elif defined(__AVX2__)
         const __m256i c205 = _mm256_set1_epi16(205);
-        const __m256i c5 = _mm256_set1_epi16(5);
-        const __m256i c2 = _mm256_set1_epi16(2);
+        const __m256i c164 = _mm256_set1_epi16(164);
+        const __m256i c6 = _mm256_set1_epi16(6);
         const __m256i ones16 = _mm256_set1_epi16(1);
         __m256i vsum32 = _mm256_setzero_si256();
 
         auto eval_half16_regvec = [&](__m256i c16) noexcept -> __m256i {
             const __m256i q1 = _mm256_srli_epi16(_mm256_mullo_epi16(c16, c205), 10);
-            const __m256i d0 = _mm256_sub_epi16(c16, _mm256_mullo_epi16(q1, c5));
-            const __m256i w0 = _mm256_sub_epi16(d0, c2);
-            __m256i w1 = _mm256_setzero_si256();
-            __m256i w2 = _mm256_setzero_si256();
-            decode_q1_weights_avx2(q1, w1, w2);
-            const __m256i sum3 = _mm256_add_epi16(_mm256_add_epi16(w0, w1), w2);
+            const __m256i q2 = _mm256_srli_epi16(_mm256_mullo_epi16(c16, c164), 12);
+            const __m256i q_sum_shift2 = _mm256_slli_epi16(_mm256_add_epi16(q1, q2), 2);
+            const __m256i sum3 = _mm256_sub_epi16(_mm256_sub_epi16(c16, q_sum_shift2), c6);
             return _mm256_madd_epi16(sum3, ones16);
         };
 
