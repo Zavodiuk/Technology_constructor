@@ -62,7 +62,7 @@ Head-to-head comparison against standard datacenter libraries (`zlib`, `ZSTD`, G
 
 1. **Matrix Accelerator & Core Stack (Honest 1T / nT):**
    * Benchmark Source: [`13.12_zvd_120_honest_bench.cpp`](13.12_zvd_120_honest_bench.cpp)
-   * GitHub Actions Workflow: [``](.github/workflows/<имя_первого_workflow>.yml)
+   * GitHub Actions Workflow: [``](.github/workflows/< [>](https://github.com/Zavodiuk/Technology_constructor/blob/main/.github/workflows/zvd_120_honest_bench.yml).yml)
 
 2. **Real Media Compression & 128 MiB RAM Bus:**
    * Benchmark Source: [`13.12_zvd_media_qr_bench.cpp`](13.12_zvd_media_qr_bench.cpp)
