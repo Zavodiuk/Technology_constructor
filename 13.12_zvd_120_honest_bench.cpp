@@ -1112,3 +1112,27 @@ inline bool run_section3_3_accelerator_and_triad(int run_threads) {
 }
 
 } // namespace zvd::short_bench
+int main() {
+    int mt = 1;
+#if defined(_OPENMP)
+    mt = omp_get_max_threads();
+    if (mt < 1) {
+        mt = 1;
+    }
+#endif
+
+    zvd::short_bench::warmup_silicon_global(600);
+
+    const bool ok2 = zvd::short_bench::run_section2_compression_and_stack(mt);
+    const bool ok31 = zvd::short_bench::run_section3_128mib_bus(mt);
+    const bool ok33 = zvd::short_bench::run_section3_3_accelerator_and_triad(mt);
+
+    const bool all_ok = ok2 && ok31 && ok33;
+
+    zvd::short_bench::print_sep_52('=');
+    zvd::short_bench::print_bold_52(all_ok ? "BENCHMARK RESULT: PASS" : "BENCHMARK RESULT: FAIL");
+    zvd::short_bench::print_sep_52('=');
+
+    std::cout << "ALL_13_12_SHORT_SYNERGY_GATES_PASSED=" << (all_ok ? 1 : 0) << '\n';
+    return all_ok ? 0 : 1;
+}
