@@ -84,7 +84,7 @@ jobs:
 
       - name: Run Media & Stream Benchmark
         env:
-          OMP_PROC_BIND: close
+          OMP_PROC_BIND: spread
           OMP_PLACES: cores
           OPENBLAS_NUM_THREADS: "1"
           DNNL_VERBOSE: "0"
