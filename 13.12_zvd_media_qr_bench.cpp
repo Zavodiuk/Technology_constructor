@@ -1210,7 +1210,24 @@ inline double run_openblas_bus_pass_ms(const uint8_t* buf,
         }
 
         const int8_t* p = reinterpret_cast<const int8_t*>(buf + off);
-        for (std::size_t i = 0u; i < sz; ++i) {
+        std::size_t i = 0u;
+
+#if defined(__AVX512F__)
+        for (; i + 16u <= sz; i += 16u) {
+            const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+            const __m512i vi32 = _mm512_cvtepi8_epi32(v16);
+            const __m512 vf32 = _mm512_cvtepi32_ps(vi32);
+            _mm512_storeu_ps(fbuf.data() + i, vf32);
+        }
+#elif defined(__AVX2__)
+        for (; i + 8u <= sz; i += 8u) {
+            const __m128i v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + i));
+            const __m256i vi32 = _mm256_cvtepi8_epi32(v8);
+            const __m256 vf32 = _mm256_cvtepi32_ps(vi32);
+            _mm256_storeu_ps(fbuf.data() + i, vf32);
+        }
+#endif
+        for (; i < sz; ++i) {
             fbuf[i] = static_cast<float>(p[i]);
         }
 
