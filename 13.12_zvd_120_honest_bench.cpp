@@ -301,7 +301,7 @@ inline std::vector<StreamSample> build_five_streams() {
             state ^= state >> 7;
             state ^= state << 17;
             const unsigned bucket = static_cast<unsigned>(state % 10u);
-            const int8_t sv = (bucket < 8u)
+            const int8_t sv = (bucket < 6u)
                 ? int8_t{0}
                 : kNonZero[static_cast<std::size_t>((state >> 8) & 3u)];
             buf[i] = static_cast<uint8_t>(sv);
@@ -971,7 +971,7 @@ inline uint64_t fill_sparse_pentary_xorshift(std::vector<int8_t>& buf,
         rng ^= rng >> 7;
         rng ^= rng << 17;
         const unsigned bucket = static_cast<unsigned>(rng % 10u);
-        const int8_t val = (bucket < 8u)
+        const int8_t val = (bucket < 6u)
             ? int8_t{0}
             : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
         buf[i] = val;
