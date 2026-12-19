@@ -1144,7 +1144,7 @@ inline double run_onednn_bus_pass_ms(const uint8_t* buf,
     constexpr std::size_t kChunk = 1048576u; // 1 MiB
     const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
 
-    std::vector<uint8_t> ones_u8(kChunk, 1u);
+    std::vector<int8_t> ones_s8(kChunk, 1);
     uint64_t total_ops = 0u;
     int64_t total_sum = 0;
     int ok_flag = 1;
@@ -1162,16 +1162,16 @@ inline double run_onednn_bus_pass_ms(const uint8_t* buf,
 
         int32_t c_out = 0;
         const int8_t ao = 0;
-        const uint8_t bo = 0;
+        const int8_t bo = 0;
         const int32_t co = 0;
 
-        const dnnl::status st = dnnl::gemm_s8u8s32(
+        const dnnl::status st = dnnl::gemm_s8s8s32(
             'N', 'N', 'F',
             1, 1, static_cast<dnnl::memory::dim>(sz),
             1.0f,
             reinterpret_cast<const int8_t*>(buf + off),
             static_cast<dnnl::memory::dim>(sz),
-            ones_u8.data(),
+            ones_s8.data(),
             1,
             0.0f,
             &c_out,
