@@ -335,7 +335,7 @@ inline std::vector<MediaStreamSample> build_media_streams(
 
 // === END OF SECTION 1.2 ===
 // ============================================================================
-// SECTION 2.1: REAL FILE LOADER & WARM CODEC TIMING KERNELS
+// SECTION 2.1.A: FILE LOADER, 1D DELTA FILTER & WARM CODEC TIMING KERNELS
 // ============================================================================
 namespace zvd::media_bench::detail {
 
@@ -378,6 +378,51 @@ inline bool try_load_file_capped(const char* path,
         return false;
     }
     return true;
+}
+
+inline void encode_delta1d_u8(const uint8_t* src,
+                              std::size_t len,
+                              uint8_t* dst) noexcept {
+    if (!src || !dst || len == 0u) {
+        return;
+    }
+    dst[0] = src[0];
+    std::size_t i = 1u;
+    for (; i + 4u <= len; i += 4u) {
+        dst[i + 0u] = static_cast<uint8_t>(src[i + 0u] - src[i - 1u]);
+        dst[i + 1u] = static_cast<uint8_t>(src[i + 1u] - src[i + 0u]);
+        dst[i + 2u] = static_cast<uint8_t>(src[i + 2u] - src[i + 1u]);
+        dst[i + 3u] = static_cast<uint8_t>(src[i + 3u] - src[i + 2u]);
+    }
+    for (; i < len; ++i) {
+        dst[i] = static_cast<uint8_t>(src[i] - src[i - 1u]);
+    }
+}
+
+inline void decode_delta1d_u8(const uint8_t* delta,
+                              std::size_t len,
+                              uint8_t* dst) noexcept {
+    if (!delta || !dst || len == 0u) {
+        return;
+    }
+    uint8_t prev = delta[0];
+    dst[0] = prev;
+    std::size_t i = 1u;
+    for (; i + 4u <= len; i += 4u) {
+        const uint8_t s0 = static_cast<uint8_t>(prev + delta[i + 0u]);
+        const uint8_t s1 = static_cast<uint8_t>(s0 + delta[i + 1u]);
+        const uint8_t s2 = static_cast<uint8_t>(s1 + delta[i + 2u]);
+        const uint8_t s3 = static_cast<uint8_t>(s2 + delta[i + 3u]);
+        dst[i + 0u] = s0;
+        dst[i + 1u] = s1;
+        dst[i + 2u] = s2;
+        dst[i + 3u] = s3;
+        prev = s3;
+    }
+    for (; i < len; ++i) {
+        prev = static_cast<uint8_t>(prev + delta[i]);
+        dst[i] = prev;
+    }
 }
 
 inline double bench_int8_media_baseline_ms(const uint8_t* src,
@@ -650,11 +695,20 @@ inline bool bench_zstd_media_ms(const uint8_t* src,
 }
 #endif
 
+} // namespace zvd::media_bench::detail
+
+// === END OF SECTION 2.1.A ===
+// ============================================================================
+// SECTION 2.1.B: ZVD3 & ZVDM CODEC BENCHMARKS WITH OPTIONAL 1D DELTA FILTER
+// ============================================================================
+namespace zvd::media_bench::detail {
+
 inline bool bench_zvd3_media_ms(const uint8_t* src,
                                 std::size_t len,
                                 int threads,
                                 double& out_ms,
-                                double& out_ratio) {
+                                double& out_ratio,
+                                bool use_delta_filter = false) {
     out_ms = 0.0;
     out_ratio = 1.0;
     if (!src || len == 0u) {
@@ -669,8 +723,17 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
     std::vector<uint8_t> dec(chunk_cap + 4096u, 0u);
     std::memset(dec.data(), 0, dec.size());
 
+    std::vector<uint8_t> delta_src(use_delta_filter ? len : 0u, 0u);
+    std::vector<uint8_t> restored_dst(use_delta_filter ? len : 0u, 0u);
+
     auto run_chunked_roundtrip = [&](std::size_t& total_compressed_bytes) -> bool {
         total_compressed_bytes = 0u;
+        const uint8_t* enc_src = src;
+        if (use_delta_filter) {
+            encode_delta1d_u8(src, len, delta_src.data());
+            enc_src = delta_src.data();
+        }
+
         std::size_t offset = 0u;
         while (offset < len) {
             const std::size_t chunk_len = std::min(chunk_cap, len - offset);
@@ -678,7 +741,7 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
             bool bp = false;
 
             const bool enc_ok = zvd_nested_encode_macro_cell(
-                src + offset, chunk_len, kBenchKey,
+                enc_src + offset, chunk_len, kBenchKey,
                 ZvdCodecTopologyMode::STELLA_8_VERT, *ws);
             if (!enc_ok) {
                 return false;
@@ -687,13 +750,24 @@ inline bool bench_zvd3_media_ms(const uint8_t* src,
             const bool dec_ok = zvd_nested_decode_macro_cell(
                 *ws, kBenchKey, dec.data(), dec.size(), &dec_len, &bp);
             if (!dec_ok || !bp || dec_len != chunk_len ||
-                std::memcmp(src + offset, dec.data(), chunk_len) != 0) {
+                std::memcmp(enc_src + offset, dec.data(), chunk_len) != 0) {
                 return false;
+            }
+
+            if (use_delta_filter) {
+                std::memcpy(restored_dst.data() + offset, dec.data(), chunk_len);
             }
 
             const std::size_t used = (ws->payload_used > 0u) ? ws->payload_used : chunk_len;
             total_compressed_bytes += used;
             offset += chunk_len;
+        }
+
+        if (use_delta_filter) {
+            decode_delta1d_u8(restored_dst.data(), len, restored_dst.data());
+            if (std::memcmp(src, restored_dst.data(), len) != 0) {
+                return false;
+            }
         }
         return true;
     };
@@ -732,7 +806,8 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
                                 std::size_t len,
                                 int threads,
                                 double& out_ms,
-                                double& out_ratio) {
+                                double& out_ratio,
+                                bool use_delta_filter = false) {
     out_ms = 0.0;
     out_ratio = 1.0;
     if (!src || len == 0u) {
@@ -748,43 +823,65 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
     std::memset(packed.data(), 0, packed.size());
     std::memset(unpacked.data(), 0, unpacked.size());
 
+    std::vector<uint8_t> delta_src(use_delta_filter ? len : 0u, 0u);
+    std::vector<uint8_t> restored_dst(use_delta_filter ? len : 0u, 0u);
+
     std::size_t packed_sz = 0u;
     std::size_t unpacked_sz = 0u;
     bool bp = false;
     ZVD_Monolith334 root_mono{};
 
+    auto run_once = [&](std::size_t& out_packed_sz) noexcept -> bool {
+        out_packed_sz = 0u;
+        const uint8_t* enc_src = src;
+        if (use_delta_filter) {
+            encode_delta1d_u8(src, len, delta_src.data());
+            enc_src = delta_src.data();
+        }
+
+        packed_sz = 0u;
+        unpacked_sz = 0u;
+        bp = false;
+        const bool p_ok = zvd_optic_stream_pack(
+            101u, 202u, enc_src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
+        const bool u_ok = p_ok
+            ? zvd_optic_stream_unpack(packed.data(), packed_sz, 101u, 202u, kBenchKey,
+                                      unpacked.data(), unpacked.size(), &unpacked_sz, &bp)
+            : false;
+        if (!p_ok || !u_ok || !bp || unpacked_sz != len) {
+            return false;
+        }
+
+        if (use_delta_filter) {
+            decode_delta1d_u8(unpacked.data(), len, restored_dst.data());
+            if (std::memcmp(src, restored_dst.data(), len) != 0) {
+                return false;
+            }
+        } else if (std::memcmp(src, unpacked.data(), len) != 0) {
+            return false;
+        }
+
+        out_packed_sz = packed_sz;
+        return true;
+    };
+
     // 1 warmup roundtrip
-    bool ok = zvd_optic_stream_pack(
-        101u, 202u, src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
-    if (ok) {
-        ok = zvd_optic_stream_unpack(
-            packed.data(), packed_sz, 101u, 202u, kBenchKey,
-            unpacked.data(), unpacked.size(), &unpacked_sz, &bp);
-    }
-    if (!ok || !bp || unpacked_sz != len || std::memcmp(src, unpacked.data(), len) != 0) {
+    std::size_t total_packed_sz = 0u;
+    if (!run_once(total_packed_sz)) {
         return false;
     }
 
     constexpr int kIters = 3;
     double best_ms = 1e30;
     for (int it = 0; it < kIters; ++it) {
-        packed_sz = 0u;
-        unpacked_sz = 0u;
-        bp = false;
+        std::size_t iter_packed_sz = 0u;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool p_ok = zvd_optic_stream_pack(
-            101u, 202u, src, len, kBenchKey, packed.data(), packed.size(), &packed_sz, &root_mono);
-        const bool u_ok = p_ok
-            ? zvd_optic_stream_unpack(packed.data(), packed_sz, 101u, 202u, kBenchKey,
-                                      unpacked.data(), unpacked.size(), &unpacked_sz, &bp)
-            : false;
+        const bool ok = run_once(iter_packed_sz);
         const auto t1 = std::chrono::steady_clock::now();
-
-        if (!p_ok || !u_ok || !bp || unpacked_sz != len ||
-            std::memcmp(src, unpacked.data(), len) != 0) {
+        if (!ok) {
             return false;
         }
-
+        total_packed_sz = iter_packed_sz;
         const double ms = elapsed_ms(t0, t1);
         if (ms < best_ms) {
             best_ms = ms;
@@ -792,15 +889,15 @@ inline bool bench_zvdm_media_ms(const uint8_t* src,
     }
 
     out_ms = (best_ms < 1e29) ? best_ms : 0.0;
-    out_ratio = (packed_sz > 0u)
-        ? (static_cast<double>(len) / static_cast<double>(packed_sz))
+    out_ratio = (total_packed_sz > 0u)
+        ? (static_cast<double>(len) / static_cast<double>(total_packed_sz))
         : 1.0;
     return true;
 }
 
 } // namespace zvd::media_bench::detail
 
-// === END OF SECTION 2.1 ===
+// === END OF SECTION 2.1.B ===
 // ============================================================================
 // SECTION 2.2: MEDIA STREAMS BENCHMARK DRIVER - MiB/s & GOPS
 // ============================================================================
@@ -905,17 +1002,19 @@ inline bool run_section2_media_streams(int max_threads,
         (void)zs_ratio1;
 #endif
 
+        const bool use_delta = (st.label == "VIDEO_YUV" || st.label == "VIDEO_RAW_4K");
+
         double c1_ms = 0.0, c_mt_ms = 0.0, c_ratio1 = 1.0, c_ratio_mt = 1.0;
         const bool c1_ok = detail::bench_zvd3_media_ms(
-            st.data.data(), st.data.size(), 1, c1_ms, c_ratio1);
+            st.data.data(), st.data.size(), 1, c1_ms, c_ratio1, use_delta);
         const bool c_mt_ok = detail::bench_zvd3_media_ms(
-            st.data.data(), st.data.size(), mt, c_mt_ms, c_ratio_mt);
+            st.data.data(), st.data.size(), mt, c_mt_ms, c_ratio_mt, use_delta);
 
         double s1_ms = 0.0, s_mt_ms = 0.0, s_ratio1 = 1.0, s_ratio_mt = 1.0;
         const bool s1_ok = detail::bench_zvdm_media_ms(
-            st.data.data(), st.data.size(), 1, s1_ms, s_ratio1);
+            st.data.data(), st.data.size(), 1, s1_ms, s_ratio1, use_delta);
         const bool s_mt_ok = detail::bench_zvdm_media_ms(
-            st.data.data(), st.data.size(), mt, s_mt_ms, s_ratio_mt);
+            st.data.data(), st.data.size(), mt, s_mt_ms, s_ratio_mt, use_delta);
 
         ok = ok && c1_ok && c_mt_ok && s1_ok && s_mt_ok;
         (void)c_ratio1;
