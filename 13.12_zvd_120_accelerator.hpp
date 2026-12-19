@@ -965,6 +965,7 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 // === END OF SECTION 3.1 ===
 // ============================================================================
 // ============================================================================
+// ============================================================================
 // SECTION 3.2a: BRANCHLESS ZERO-BIAS SIMD KERNEL - ROW EVALUATORS (CANON 62-63-64 & LGZ)
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -982,31 +983,54 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 namespace zvd::accel120::detail {
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
-ZVD_ALWAYS_INLINE void flush_i16_to_i32_avx512(__m512i (&acc_lo)[4],
-                                              __m512i (&acc_hi)[4],
-                                              __m512i (&vacc32)[4],
-                                              std::size_t& nz_since_flush) noexcept {
-    const __m512i sum_lo = _mm512_add_epi16(
-        _mm512_add_epi16(acc_lo[0], acc_lo[1]),
-        _mm512_add_epi16(acc_lo[2], acc_lo[3]));
-    const __m512i sum_hi = _mm512_add_epi16(
-        _mm512_add_epi16(acc_hi[0], acc_hi[1]),
-        _mm512_add_epi16(acc_hi[2], acc_hi[3]));
+ZVD_ALWAYS_INLINE uint32_t make_weight_quad_u32(int16_t w0,
+                                                int16_t w1,
+                                                int16_t w2,
+                                                int16_t w3) noexcept {
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w0)));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w1)));
+    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w2)));
+    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w3)));
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
 
-    vacc32[0] = _mm512_add_epi32(
-        vacc32[0], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(sum_lo)));
-    vacc32[1] = _mm512_add_epi32(
-        vacc32[1], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(sum_lo, 1)));
-    vacc32[2] = _mm512_add_epi32(
-        vacc32[2], _mm512_cvtepi16_epi32(_mm512_castsi512_si256(sum_hi)));
-    vacc32[3] = _mm512_add_epi32(
-        vacc32[3], _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(sum_hi, 1)));
+ZVD_ALWAYS_INLINE __m512i dpbusd_or_vnni_fallback_avx512(__m512i acc32,
+                                                         __m512i xu8,
+                                                         __m512i ws8) noexcept {
+#if defined(__AVX512VNNI__)
+    return _mm512_dpbusd_epi32(acc32, xu8, ws8);
+#else
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    const __m512i prod16 = _mm512_maddubs_epi16(xu8, ws8);
+    return _mm512_add_epi32(acc32, _mm512_madd_epi16(prod16, ones16));
+#endif
+}
 
-    for (std::size_t i = 0u; i < 4u; ++i) {
-        acc_lo[i] = _mm512_setzero_si512();
-        acc_hi[i] = _mm512_setzero_si512();
-    }
-    nz_since_flush = 0u;
+ZVD_ALWAYS_INLINE void eval_col_quad_avx512(const uint8_t* x_t,
+                                         const std::size_t (&cols_grp)[4],
+                                         uint32_t w_quad_u32,
+                                         __m512i (&vacc32)[4]) noexcept {
+    const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[0] * kBatchTile));
+    const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[1] * kBatchTile));
+    const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[2] * kBatchTile));
+    const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[3] * kBatchTile));
+
+    const __m512i t01_lo = _mm512_unpacklo_epi8(x0, x1);
+    const __m512i t01_hi = _mm512_unpackhi_epi8(x0, x1);
+    const __m512i t23_lo = _mm512_unpacklo_epi8(x2, x3);
+    const __m512i t23_hi = _mm512_unpackhi_epi8(x2, x3);
+
+    const __m512i q0 = _mm512_unpacklo_epi16(t01_lo, t23_lo);
+    const __m512i q1 = _mm512_unpackhi_epi16(t01_lo, t23_lo);
+    const __m512i q2 = _mm512_unpacklo_epi16(t01_hi, t23_hi);
+    const __m512i q3 = _mm512_unpackhi_epi16(t01_hi, t23_hi);
+
+    const __m512i vw_quad = _mm512_set1_epi32(static_cast<int32_t>(w_quad_u32));
+
+    vacc32[0] = dpbusd_or_vnni_fallback_avx512(vacc32[0], q0, vw_quad);
+    vacc32[1] = dpbusd_or_vnni_fallback_avx512(vacc32[1], q1, vw_quad);
+    vacc32[2] = dpbusd_or_vnni_fallback_avx512(vacc32[2], q2, vw_quad);
+    vacc32[3] = dpbusd_or_vnni_fallback_avx512(vacc32[3], q3, vw_quad);
 }
 
 ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
@@ -1015,8 +1039,6 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                                            std::size_t words_per_row,
                                            const uint8_t* x_t,
                                            int32_t* dst_row64) noexcept {
-    static constexpr std::size_t kSafeNzBeforeFlush = kMaxInt16SafePairs;
-
     const std::size_t cols = mat.cols;
     const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
     const std::size_t q_start = tile.row_quad_offsets[lr];
@@ -1025,17 +1047,8 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
     const std::size_t q_avail = q_end - q_start;
 
     std::size_t nz_idx = 0u;
-    std::size_t nz_since_flush = 0u;
 
     __m512i vacc32[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-    __m512i acc_lo[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-    __m512i acc_hi[4]{
         _mm512_setzero_si512(), _mm512_setzero_si512(),
         _mm512_setzero_si512(), _mm512_setzero_si512(),
     };
@@ -1052,12 +1065,8 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
         }
 
         while (mask != 0ULL) {
-            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
-                std::popcount(mask) >= 4) {
-                if (nz_since_flush + 4u > kSafeNzBeforeFlush) {
-                    flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
-                }
-
+            const int pop = std::popcount(mask);
+            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
                 const uint8_t qb = q_ptr[nz_idx >> 2u];
                 nz_idx += 4u;
                 int16_t w_grp[4]{0, 0, 0, 0};
@@ -1070,51 +1079,55 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
                     cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
                 }
 
-                for (std::size_t m = 0u; m < 4u; ++m) {
-                    const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
-                    const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
-                    const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
-                    const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
-                    const __m512i vw = _mm512_set1_epi16(w_grp[m]);
-
-                    acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
-                    acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
-                }
-                nz_since_flush += 4u;
+                eval_col_quad_avx512(
+                    x_t, cols_grp,
+                    make_weight_quad_u32(w_grp[0], w_grp[1], w_grp[2], w_grp[3]),
+                    vacc32);
             } else {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                const int n_valid = std::min(pop, 4);
+                std::size_t cols_tail[4]{0u, 0u, 0u, 0u};
+                int16_t w_tail[4]{0, 0, 0, 0};
 
-                if (nz_since_flush + 1u > kSafeNzBeforeFlush) {
-                    flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
+                for (int m = 0; m < n_valid; ++m) {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                    mask &= (mask - 1ULL);
+                    cols_tail[m] = col_base + static_cast<std::size_t>(bit_pos);
+                    w_tail[m] = canon::quad_to_weight(
+                        canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
+                }
+                for (int m = n_valid; m < 4; ++m) {
+                    cols_tail[m] = cols_tail[0];
+                    w_tail[m] = 0;
                 }
 
-                const uint8_t* col_ptr = x_t + col * kBatchTile;
-                const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
-                const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
-                const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
-                const __m512i vw = _mm512_set1_epi16(canon::quad_to_weight(q_code));
-
-                acc_lo[0] = _mm512_add_epi16(acc_lo[0], _mm512_mullo_epi16(x_lo16, vw));
-                acc_hi[0] = _mm512_add_epi16(acc_hi[0], _mm512_mullo_epi16(x_hi16, vw));
-                ++nz_since_flush;
+                eval_col_quad_avx512(
+                    x_t, cols_tail,
+                    make_weight_quad_u32(w_tail[0], w_tail[1], w_tail[2], w_tail[3]),
+                    vacc32);
             }
         }
-    }
-
-    if (nz_since_flush > 0u) {
-        flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
     }
 
     const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
         ? tile.row_kirchhoff_sums[lr]
         : 0;
     const __m512i v_corr = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum));
-    for (std::size_t i = 0u; i < 4u; ++i) {
-        vacc32[i] = _mm512_sub_epi32(vacc32[i], v_corr);
-        _mm512_store_si512(reinterpret_cast<void*>(dst_row64 + i * 16u), vacc32[i]);
+    for (std::size_t m = 0u; m < 4u; ++m) {
+        vacc32[m] = _mm512_sub_epi32(vacc32[m], v_corr);
+    }
+
+    // vacc32[m] stores 128-bit groups at offsets [4m..4m+3] within each 16-batch lane.
+    for (int lane = 0; lane < 4; ++lane) {
+        const __m128i g0 = _mm512_extracti32x4_epi32(vacc32[0], lane);
+        const __m128i g1 = _mm512_extracti32x4_epi32(vacc32[1], lane);
+        const __m128i g2 = _mm512_extracti32x4_epi32(vacc32[2], lane);
+        const __m128i g3 = _mm512_extracti32x4_epi32(vacc32[3], lane);
+
+        int32_t* dst = dst_row64 + static_cast<std::size_t>(lane) * 16u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u), g0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 4u), g1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8u), g2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 12u), g3);
     }
 }
 #elif defined(__AVX2__)
