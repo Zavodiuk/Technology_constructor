@@ -1,15 +1,14 @@
 // ============================================================================
-// ZVD-120D MEDIA & OPTICAL QR VAULT BENCHMARK SUITE
+// ZVD-120D MEDIA & STREAM BENCHMARK SUITE
 // File:      13.12_zvd_media_qr_bench.cpp
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
 // Methodology:
 //   - Honest, separate 1T and MT measurements for high-entropy archives (ZIP),
-//     RAW/DELTA video streams, and QR Vault optical matrix storage.
+//     RAW/DELTA video streams, and 128 MiB pentary RAM bus reduction.
 //   - Direct reporting of real compression/packing ratios (Ratio), throughput
-//     (MiB/s), and compute density (GOPS), paired with Babylonian cuneiform
-//     tile visual snapshots.
+//     (MiB/s), and compute density (GOPS) against datacenter baselines.
 // ============================================================================
 
 #define ZVD_NO_MAIN 1
@@ -37,8 +36,45 @@
 #include <omp.h>
 #endif
 
-// Contour 13.12 modules (g_zvd_global_shutdown is declared inside qr_vault_v35.hpp)
-#include "13.12_zvd_qr_vault_v35.hpp"
+#if defined(ZVD_HAS_ZLIB) && defined(__has_include)
+#  if __has_include(<zlib.h>)
+#    include <zlib.h>
+#    define ZVD_USE_ZLIB 1
+#  endif
+#endif
+
+#if defined(ZVD_HAS_ZSTD) && defined(__has_include)
+#  if __has_include(<zstd.h>)
+#    include <zstd.h>
+#    define ZVD_USE_ZSTD 1
+#  endif
+#endif
+
+#if defined(ZVD_HAS_OPENBLAS) && defined(__has_include)
+#  if __has_include(<cblas.h>)
+#    include <cblas.h>
+#    define ZVD_USE_OPENBLAS 1
+#  endif
+#endif
+
+#if defined(ZVD_HAS_ONEDNN) && defined(__has_include)
+#  if __has_include(<dnnl.hpp>)
+#    include <dnnl.hpp>
+#    define ZVD_USE_ONEDNN 1
+#  endif
+#endif
+
+#if defined(ZVD_HAS_HWY) && defined(__has_include)
+#  if __has_include(<hwy/highway.h>)
+#    include <hwy/highway.h>
+#    define ZVD_USE_HWY 1
+#  endif
+#endif
+
+inline std::atomic<bool> g_zvd_global_shutdown{false};
+
+// Contour 13.12 codec & datacenter stream engine (QR Vault removed)
+#include "13.12_zvd_nested_storage_codec_v32.hpp"
 
 namespace zvd::media_bench {
 
@@ -49,7 +85,6 @@ inline constexpr std::size_t kMediaStreamBytes =
     4055040u;
 #endif
 
-inline constexpr std::size_t kShortVideoBytes = 32768u;
 inline constexpr const char* kBenchKey = "ZVD-MEDIA-QR-KEY-2026";
 
 struct MediaStreamSample {
@@ -110,22 +145,11 @@ inline void print_sep_52(char ch = '-') {
     std::cout << std::string(52u, ch) << '\n';
 }
 
-inline const char* tile_to_cuneiform_utf8(uint8_t tile_val) noexcept {
-    switch (tile_val) {
-        case 0u: return "█";
-        case 1u: return "◢";
-        case 2u: return "◤";
-        case 3u: return "◣";
-        case 4u: return "◥";
-        default: return "?";
-    }
-}
-
 } // namespace zvd::media_bench
 
 // === END OF SECTION 0 ===
 // ============================================================================
-// SECTION 1.1: SILICON WARMUP & ENGLISH JACK HOUSE TEXT
+// SECTION 1.1: SILICON WARMUP
 // ============================================================================
 namespace zvd::media_bench {
 
@@ -214,67 +238,6 @@ inline void warmup_cache_local(const uint8_t* buf, std::size_t bytes, int durati
     g_sink = static_cast<double>(h & 0xFFFFULL);
 }
 
-inline std::string get_jack_house_english_text() {
-    return R"JACK(This is the house that Jack built.
-
-This is the malt that lay in the house that Jack built.
-
-This is the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the cat that killed the rat
-That ate the malt that lay in the house that Jack built.
-
-This is the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the maiden all forlorn
-That milked the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the man all tattered and torn
-That kissed the maiden all forlorn
-That milked the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the priest all shaven and shorn
-That married the man all tattered and torn
-That kissed the maiden all forlorn
-That milked the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the cock that crowed in the morn
-That waked the priest all shaven and shorn
-That married the man all tattered and torn
-That kissed the maiden all forlorn
-That milked the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.
-
-This is the farmer sowing his corn
-That kept the cock that crowed in the morn
-That waked the priest all shaven and shorn
-That married the man all tattered and torn
-That kissed the maiden all forlorn
-That milked the cow with the crumpled horn
-That tossed the dog that worried the cat
-That killed the rat that ate the malt
-That lay in the house that Jack built.)JACK";
-}
-
 } // namespace zvd::media_bench
 
 // === END OF SECTION 1.1 ===
@@ -290,34 +253,6 @@ inline uint64_t xorshift64_next(uint64_t& state) noexcept {
     x ^= x << 17;
     state = x;
     return x;
-}
-
-inline std::vector<uint8_t> build_short_video_clip() {
-    std::vector<uint8_t> clip(kShortVideoBytes, 0u);
-    constexpr std::size_t kIframeBytes = 8192u;
-    constexpr std::size_t kRowWidth = 128u;
-    constexpr int8_t kPentary[4] = {-2, -1, 1, 2};
-
-    const std::size_t iframe_limit = std::min(kIframeBytes, clip.size());
-    for (std::size_t i = 0u; i < iframe_limit; ++i) {
-        const std::size_t y = i / kRowWidth;
-        const std::size_t x = i % kRowWidth;
-        clip[i] = static_cast<uint8_t>((x + y) & 0xFFu);
-    }
-
-    uint64_t rng = 0x517CC1B727220A95ULL;
-    for (std::size_t i = iframe_limit; i < clip.size(); ++i) {
-        const uint64_t r = xorshift64_next(rng);
-        const unsigned bucket = static_cast<unsigned>(r % 100u);
-        if (bucket < 85u) {
-            clip[i] = 0u;
-        } else {
-            const int8_t delta = kPentary[static_cast<std::size_t>((r >> 8) & 3u)];
-            clip[i] = static_cast<uint8_t>(delta);
-        }
-    }
-
-    return clip;
 }
 
 inline std::vector<MediaStreamSample> build_media_streams(
@@ -496,6 +431,224 @@ inline double bench_int8_media_baseline_ms(const uint8_t* src,
     out_roundtrip_ops = static_cast<uint64_t>(len) * 2u;
     return (best_ms < 1e29) ? best_ms : 0.0;
 }
+
+#if defined(ZVD_USE_ZLIB)
+inline bool bench_zlib_media_ms(const uint8_t* src,
+                                std::size_t len,
+                                int threads,
+                                double& out_ms,
+                                double& out_ratio) {
+    out_ms = 0.0;
+    out_ratio = 1.0;
+    if (!src || len == 0u) {
+        return false;
+    }
+
+    set_omp_threads_safe(threads);
+    constexpr std::size_t kChunk = 1048576u; // 1 MiB
+    const std::size_t n_chunks = (len + kChunk - 1u) / kChunk;
+
+    std::vector<uLongf> bound_per_chunk(n_chunks, 0u);
+    std::size_t total_cap = 0u;
+    for (std::size_t c = 0u; c < n_chunks; ++c) {
+        const std::size_t off = c * kChunk;
+        const std::size_t sz = std::min(kChunk, len - off);
+        const uLongf b = compressBound(static_cast<uLong>(sz));
+        bound_per_chunk[c] = b;
+        total_cap += static_cast<std::size_t>(b);
+    }
+
+    std::vector<uint8_t> comp_buf(total_cap, 0u);
+    std::vector<std::size_t> comp_offsets(n_chunks, 0u);
+    std::vector<uLongf> comp_sizes(n_chunks, 0u);
+    {
+        std::size_t cur = 0u;
+        for (std::size_t c = 0u; c < n_chunks; ++c) {
+            comp_offsets[c] = cur;
+            cur += static_cast<std::size_t>(bound_per_chunk[c]);
+        }
+    }
+    std::vector<uint8_t> dec_buf(len, 0u);
+
+    auto run_once = [&](std::size_t& out_comp_bytes) noexcept -> bool {
+        out_comp_bytes = 0u;
+        int ok_flag = 1;
+        std::size_t sum_comp = 0u;
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(n_chunks);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+:sum_comp) reduction(&:ok_flag)
+#endif
+        for (std::ptrdiff_t idx = 0; idx < n; ++idx) {
+            const std::size_t c = static_cast<std::size_t>(idx);
+            const std::size_t off = c * kChunk;
+            const std::size_t sz = std::min(kChunk, len - off);
+
+            uLongf dest_len = bound_per_chunk[c];
+            uint8_t* dst_ptr = comp_buf.data() + comp_offsets[c];
+            const int z_enc = compress2(
+                dst_ptr, &dest_len, src + off, static_cast<uLong>(sz), Z_BEST_SPEED);
+            if (z_enc != Z_OK) {
+                ok_flag = 0;
+                continue;
+            }
+
+            uLongf uncomp_len = static_cast<uLongf>(sz);
+            uint8_t* dec_ptr = dec_buf.data() + off;
+            const int z_dec = uncompress(dec_ptr, &uncomp_len, dst_ptr, dest_len);
+            if (z_dec != Z_OK || static_cast<std::size_t>(uncomp_len) != sz ||
+                std::memcmp(src + off, dec_ptr, sz) != 0) {
+                ok_flag = 0;
+                continue;
+            }
+
+            comp_sizes[c] = dest_len;
+            sum_comp += static_cast<std::size_t>(dest_len);
+        }
+
+        out_comp_bytes = sum_comp;
+        return ok_flag != 0;
+    };
+
+    std::size_t total_comp_bytes = 0u;
+    if (!run_once(total_comp_bytes)) {
+        return false;
+    }
+
+    constexpr int kIters = 3;
+    double best_ms = 1e30;
+    for (int it = 0; it < kIters; ++it) {
+        std::size_t iter_comp = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = run_once(iter_comp);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!ok) {
+            return false;
+        }
+        total_comp_bytes = iter_comp;
+        const double ms = elapsed_ms(t0, t1);
+        if (ms < best_ms) {
+            best_ms = ms;
+        }
+    }
+
+    out_ms = (best_ms < 1e29) ? best_ms : 0.0;
+    out_ratio = (total_comp_bytes > 0u)
+        ? (static_cast<double>(len) / static_cast<double>(total_comp_bytes))
+        : 1.0;
+
+    const double sv = g_sink;
+    g_sink = sv + static_cast<double>(total_comp_bytes & 0xFFu);
+    return true;
+}
+#endif
+
+#if defined(ZVD_USE_ZSTD)
+inline bool bench_zstd_media_ms(const uint8_t* src,
+                                std::size_t len,
+                                int threads,
+                                double& out_ms,
+                                double& out_ratio) {
+    out_ms = 0.0;
+    out_ratio = 1.0;
+    if (!src || len == 0u) {
+        return false;
+    }
+
+    set_omp_threads_safe(threads);
+    constexpr std::size_t kChunk = 1048576u; // 1 MiB
+    const std::size_t n_chunks = (len + kChunk - 1u) / kChunk;
+
+    std::vector<std::size_t> bound_per_chunk(n_chunks, 0u);
+    std::size_t total_cap = 0u;
+    for (std::size_t c = 0u; c < n_chunks; ++c) {
+        const std::size_t off = c * kChunk;
+        const std::size_t sz = std::min(kChunk, len - off);
+        const std::size_t b = ZSTD_compressBound(sz);
+        bound_per_chunk[c] = b;
+        total_cap += b;
+    }
+
+    std::vector<uint8_t> comp_buf(total_cap, 0u);
+    std::vector<std::size_t> comp_offsets(n_chunks, 0u);
+    {
+        std::size_t cur = 0u;
+        for (std::size_t c = 0u; c < n_chunks; ++c) {
+            comp_offsets[c] = cur;
+            cur += bound_per_chunk[c];
+        }
+    }
+    std::vector<uint8_t> dec_buf(len, 0u);
+
+    auto run_once = [&](std::size_t& out_comp_bytes) noexcept -> bool {
+        out_comp_bytes = 0u;
+        int ok_flag = 1;
+        std::size_t sum_comp = 0u;
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(n_chunks);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+:sum_comp) reduction(&:ok_flag)
+#endif
+        for (std::ptrdiff_t idx = 0; idx < n; ++idx) {
+            const std::size_t c = static_cast<std::size_t>(idx);
+            const std::size_t off = c * kChunk;
+            const std::size_t sz = std::min(kChunk, len - off);
+
+            uint8_t* dst_ptr = comp_buf.data() + comp_offsets[c];
+            const std::size_t c_sz = ZSTD_compress(
+                dst_ptr, bound_per_chunk[c], src + off, sz, 1);
+            if (ZSTD_isError(c_sz)) {
+                ok_flag = 0;
+                continue;
+            }
+
+            uint8_t* dec_ptr = dec_buf.data() + off;
+            const std::size_t d_sz = ZSTD_decompress(dec_ptr, sz, dst_ptr, c_sz);
+            if (ZSTD_isError(d_sz) || d_sz != sz ||
+                std::memcmp(src + off, dec_ptr, sz) != 0) {
+                ok_flag = 0;
+                continue;
+            }
+
+            sum_comp += c_sz;
+        }
+
+        out_comp_bytes = sum_comp;
+        return ok_flag != 0;
+    };
+
+    std::size_t total_comp_bytes = 0u;
+    if (!run_once(total_comp_bytes)) {
+        return false;
+    }
+
+    constexpr int kIters = 3;
+    double best_ms = 1e30;
+    for (int it = 0; it < kIters; ++it) {
+        std::size_t iter_comp = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = run_once(iter_comp);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!ok) {
+            return false;
+        }
+        total_comp_bytes = iter_comp;
+        const double ms = elapsed_ms(t0, t1);
+        if (ms < best_ms) {
+            best_ms = ms;
+        }
+    }
+
+    out_ms = (best_ms < 1e29) ? best_ms : 0.0;
+    out_ratio = (total_comp_bytes > 0u)
+        ? (static_cast<double>(len) / static_cast<double>(total_comp_bytes))
+        : 1.0;
+
+    const double sv = g_sink;
+    g_sink = sv + static_cast<double>(total_comp_bytes & 0xFFu);
+    return true;
+}
+#endif
 
 inline bool bench_zvd3_media_ms(const uint8_t* src,
                                 std::size_t len,
@@ -732,6 +885,26 @@ inline bool run_section2_media_streams(int max_threads,
         const double i8_mt_ms = detail::bench_int8_media_baseline_ms(
             st.data.data(), st.data.size(), mt, i8_ops_mt);
 
+#if defined(ZVD_USE_ZLIB)
+        double z_1_ms = 0.0, z_mt_ms = 0.0, z_ratio1 = 1.0, z_ratio_mt = 1.0;
+        const bool z_1_ok = detail::bench_zlib_media_ms(
+            st.data.data(), st.data.size(), 1, z_1_ms, z_ratio1);
+        const bool z_mt_ok = detail::bench_zlib_media_ms(
+            st.data.data(), st.data.size(), mt, z_mt_ms, z_ratio_mt);
+        ok = ok && z_1_ok && z_mt_ok;
+        (void)z_ratio1;
+#endif
+
+#if defined(ZVD_USE_ZSTD)
+        double zs_1_ms = 0.0, zs_mt_ms = 0.0, zs_ratio1 = 1.0, zs_ratio_mt = 1.0;
+        const bool zs_1_ok = detail::bench_zstd_media_ms(
+            st.data.data(), st.data.size(), 1, zs_1_ms, zs_ratio1);
+        const bool zs_mt_ok = detail::bench_zstd_media_ms(
+            st.data.data(), st.data.size(), mt, zs_mt_ms, zs_ratio_mt);
+        ok = ok && zs_1_ok && zs_mt_ok;
+        (void)zs_ratio1;
+#endif
+
         double c1_ms = 0.0, c_mt_ms = 0.0, c_ratio1 = 1.0, c_ratio_mt = 1.0;
         const bool c1_ok = detail::bench_zvd3_media_ms(
             st.data.data(), st.data.size(), 1, c1_ms, c_ratio1);
@@ -760,6 +933,18 @@ inline bool run_section2_media_streams(int max_threads,
                       s_ratio_mt);
         print_bold_52(line);
 
+#if defined(ZVD_USE_ZLIB) && defined(ZVD_USE_ZSTD)
+        std::snprintf(line, sizeof(line), " ZIP %.2fx | ZSTD %.2fx",
+                      z_ratio_mt, zs_ratio_mt);
+        print_bold_52(line);
+#elif defined(ZVD_USE_ZLIB)
+        std::snprintf(line, sizeof(line), " ZIP %.2fx", z_ratio_mt);
+        print_bold_52(line);
+#elif defined(ZVD_USE_ZSTD)
+        std::snprintf(line, sizeof(line), " ZSTD %.2fx", zs_ratio_mt);
+        print_bold_52(line);
+#endif
+
         std::snprintf(line, sizeof(line), " INT8 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
                       mt,
                       detail::calc_mib_s(roundtrip_bytes, i8_1_ms),
@@ -767,6 +952,22 @@ inline bool run_section2_media_streams(int max_threads,
                       detail::calc_gops(i8_ops_1, i8_1_ms),
                       detail::calc_gops(i8_ops_mt, i8_mt_ms));
         print_bold_52(line);
+
+#if defined(ZVD_USE_ZLIB)
+        std::snprintf(line, sizeof(line), " ZIP-1 1T/%dT: %.0f/%.0f MiB/s",
+                      mt,
+                      detail::calc_mib_s(roundtrip_bytes, z_1_ms),
+                      detail::calc_mib_s(roundtrip_bytes, z_mt_ms));
+        print_bold_52(line);
+#endif
+
+#if defined(ZVD_USE_ZSTD)
+        std::snprintf(line, sizeof(line), " ZSTD-1 1T/%dT: %.0f/%.0f MiB/s",
+                      mt,
+                      detail::calc_mib_s(roundtrip_bytes, zs_1_ms),
+                      detail::calc_mib_s(roundtrip_bytes, zs_mt_ms));
+        print_bold_52(line);
+#endif
 
         std::snprintf(line, sizeof(line), " ZVD3 1T/%dT: %.0f/%.0f MiB/s | %.1f/%.1f GOPS",
                       mt,
@@ -796,7 +997,212 @@ inline bool run_section2_media_streams(int max_threads,
 
 // === END OF SECTION 2.2 ===
 // ============================================================================
-// SECTION 3: AVX2 / AVX-512 BUS REDUCTION & PENTARY SIMD KERNELS
+// SECTION 3.1: DATACENTER BUS KERNELS - HIGHWAY, OPENBLAS & ONEDNN
+// ============================================================================
+namespace zvd::media_bench::detail {
+
+#if defined(ZVD_USE_HWY)
+inline double run_highway_bus_pass_ms(const uint8_t* buf,
+                                      std::size_t bytes,
+                                      int threads,
+                                      uint64_t& out_ops,
+                                      int64_t& out_sum) {
+    out_ops = 0u;
+    out_sum = 0;
+    if (!buf || bytes == 0u) {
+        return 0.0;
+    }
+
+    namespace hn = hwy::HWY_NAMESPACE;
+    const hn::ScalableTag<int8_t> d8;
+    const hn::ScalableTag<int16_t> d16;
+    const hn::ScalableTag<int32_t> d32;
+    const std::size_t lanes8 = hn::Lanes(d8);
+
+    constexpr std::size_t kChunk = 1048576u; // 1 MiB
+    const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
+
+    uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
+    double sink_acc = 0.0;
+
+    set_omp_threads_safe(threads);
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc)
+#endif
+    for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
+        const std::size_t u = static_cast<std::size_t>(idx);
+        const std::size_t off = u * kChunk;
+        const std::size_t sz = std::min<std::size_t>(kChunk, bytes - off);
+
+        const int8_t* p = reinterpret_cast<const int8_t*>(buf + off);
+        auto vacc = hn::Zero(d32);
+        std::size_t i = 0u;
+
+        for (; i + lanes8 <= sz; i += lanes8) {
+            const auto v8 = hn::LoadU(d8, p + i);
+            const auto lo16 = hn::PromoteLowerTo(d16, v8);
+            const auto hi16 = hn::PromoteUpperTo(d16, v8);
+
+            const auto lo32_a = hn::PromoteLowerTo(d32, lo16);
+            const auto lo32_b = hn::PromoteUpperTo(d32, lo16);
+            const auto hi32_a = hn::PromoteLowerTo(d32, hi16);
+            const auto hi32_b = hn::PromoteUpperTo(d32, hi16);
+
+            vacc = hn::Add(vacc, lo32_a);
+            vacc = hn::Add(vacc, lo32_b);
+            vacc = hn::Add(vacc, hi32_a);
+            vacc = hn::Add(vacc, hi32_b);
+        }
+
+        int64_t acc = static_cast<int64_t>(hn::ReduceSum(d32, vacc));
+        for (; i < sz; ++i) {
+            acc += static_cast<int64_t>(p[i]);
+        }
+
+        total_sum += acc;
+        sink_acc += static_cast<double>(acc & 0xFF);
+        total_ops += static_cast<uint64_t>(sz);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    out_ops = total_ops;
+    out_sum = total_sum;
+    const double sv = g_sink;
+    g_sink = sv + sink_acc;
+    return elapsed_ms(t0, t1);
+}
+#endif
+
+#if defined(ZVD_USE_OPENBLAS)
+inline double run_openblas_bus_pass_ms(const uint8_t* buf,
+                                       std::size_t bytes,
+                                       int threads,
+                                       uint64_t& out_ops,
+                                       int64_t& out_sum) {
+    out_ops = 0u;
+    out_sum = 0;
+    if (!buf || bytes == 0u) {
+        return 0.0;
+    }
+
+    constexpr std::size_t kChunk = 1048576u; // 1 MiB
+    const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
+
+    std::vector<float> ones_f32(kChunk, 1.0f);
+    uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
+    double sink_acc = 0.0;
+
+    set_omp_threads_safe(threads);
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc)
+#endif
+    for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
+        const std::size_t u = static_cast<std::size_t>(idx);
+        const std::size_t off = u * kChunk;
+        const std::size_t sz = std::min<std::size_t>(kChunk, bytes - off);
+
+        std::vector<float> fbuf(sz, 0.0f);
+        const int8_t* p = reinterpret_cast<const int8_t*>(buf + off);
+        for (std::size_t i = 0u; i < sz; ++i) {
+            fbuf[i] = static_cast<float>(p[i]);
+        }
+
+        const float dot_val = cblas_sdot(
+            static_cast<int>(sz), fbuf.data(), 1, ones_f32.data(), 1);
+        const int64_t acc = static_cast<int64_t>(std::llround(dot_val));
+
+        total_sum += acc;
+        sink_acc += static_cast<double>(acc & 0xFF);
+        total_ops += static_cast<uint64_t>(sz);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    out_ops = total_ops;
+    out_sum = total_sum;
+    const double sv = g_sink;
+    g_sink = sv + sink_acc;
+    return elapsed_ms(t0, t1);
+}
+#endif
+
+#if defined(ZVD_USE_ONEDNN)
+inline double run_onednn_bus_pass_ms(const uint8_t* buf,
+                                     std::size_t bytes,
+                                     int threads,
+                                     uint64_t& out_ops,
+                                     int64_t& out_sum) {
+    out_ops = 0u;
+    out_sum = 0;
+    if (!buf || bytes == 0u) {
+        return 0.0;
+    }
+
+    constexpr std::size_t kChunk = 1048576u; // 1 MiB
+    const std::size_t n_chunks = (bytes + kChunk - 1u) / kChunk;
+
+    std::vector<uint8_t> ones_u8(kChunk, 1u);
+    uint64_t total_ops = 0u;
+    int64_t total_sum = 0;
+    int ok_flag = 1;
+    double sink_acc = 0.0;
+
+    set_omp_threads_safe(threads);
+    const auto t0 = std::chrono::steady_clock::now();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(+:total_ops, total_sum, sink_acc) reduction(&:ok_flag)
+#endif
+    for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(n_chunks); ++idx) {
+        const std::size_t u = static_cast<std::size_t>(idx);
+        const std::size_t off = u * kChunk;
+        const std::size_t sz = std::min<std::size_t>(kChunk, bytes - off);
+
+        int32_t c_out = 0;
+        const int8_t ao = 0;
+        const uint8_t bo = 0;
+        const int32_t co = 0;
+
+        const dnnl::status st = dnnl::gemm_s8u8s32(
+            'N', 'N', 'F',
+            1, 1, static_cast<dnnl::memory::dim>(sz),
+            1.0f,
+            reinterpret_cast<const int8_t*>(buf + off),
+            static_cast<dnnl::memory::dim>(sz),
+            ones_u8.data(),
+            1,
+            0.0f,
+            &c_out,
+            1,
+            &ao, &bo, &co);
+
+        if (st != dnnl::status::success) {
+            ok_flag = 0;
+            continue;
+        }
+
+        const int64_t acc = static_cast<int64_t>(c_out);
+        total_sum += acc;
+        sink_acc += static_cast<double>(acc & 0xFF);
+        total_ops += static_cast<uint64_t>(sz);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    out_ops = total_ops;
+    out_sum = (ok_flag != 0) ? total_sum : 0;
+    const double sv = g_sink;
+    g_sink = sv + sink_acc;
+    return elapsed_ms(t0, t1);
+}
+#endif
+
+} // namespace zvd::media_bench::detail
+
+// === END OF SECTION 3.1 ===
+// ============================================================================
+// SECTION 3.2: AVX2 / AVX-512 BUS REDUCTION & PENTARY SIMD KERNELS
 // ============================================================================
 namespace zvd::media_bench::detail {
 
@@ -1150,8 +1556,9 @@ inline double run_base5_regvec_bus_pass_ms(const uint8_t* packed, std::size_t pa
     return elapsed_ms(t0, t1);
 }
 
-} // namespace detail
-// === END OF SECTION 3 ===
+} // namespace zvd::media_bench::detail
+
+// === END OF SECTION 3.2 ===
 // ============================================================================
 // SECTION 4: 128 MiB PENTARY RAM BUS VERIFICATION - 1T / MT
 // ============================================================================
@@ -1205,6 +1612,33 @@ inline bool run_section4_128mib_bus(int run_threads) {
     const double ms_i8_mt = detail::run_int8_bus_pass_ms(
         raw_buf.data(), verified_elems, mt, ops_i8_mt, sum_i8_mt);
 
+#if defined(ZVD_USE_HWY)
+    uint64_t ops_hwy_1 = 0u, ops_hwy_mt = 0u;
+    int64_t sum_hwy_1 = 0, sum_hwy_mt = 0;
+    const double ms_hwy_1 = detail::run_highway_bus_pass_ms(
+        raw_buf.data(), verified_elems, 1, ops_hwy_1, sum_hwy_1);
+    const double ms_hwy_mt = detail::run_highway_bus_pass_ms(
+        raw_buf.data(), verified_elems, mt, ops_hwy_mt, sum_hwy_mt);
+#endif
+
+#if defined(ZVD_USE_OPENBLAS)
+    uint64_t ops_blas_1 = 0u, ops_blas_mt = 0u;
+    int64_t sum_blas_1 = 0, sum_blas_mt = 0;
+    const double ms_blas_1 = detail::run_openblas_bus_pass_ms(
+        raw_buf.data(), verified_elems, 1, ops_blas_1, sum_blas_1);
+    const double ms_blas_mt = detail::run_openblas_bus_pass_ms(
+        raw_buf.data(), verified_elems, mt, ops_blas_mt, sum_blas_mt);
+#endif
+
+#if defined(ZVD_USE_ONEDNN)
+    uint64_t ops_dnnl_1 = 0u, ops_dnnl_mt = 0u;
+    int64_t sum_dnnl_1 = 0, sum_dnnl_mt = 0;
+    const double ms_dnnl_1 = detail::run_onednn_bus_pass_ms(
+        raw_buf.data(), verified_elems, 1, ops_dnnl_1, sum_dnnl_1);
+    const double ms_dnnl_mt = detail::run_onednn_bus_pass_ms(
+        raw_buf.data(), verified_elems, mt, ops_dnnl_mt, sum_dnnl_mt);
+#endif
+
     uint64_t ops_a_1 = 0u, ops_a_mt = 0u;
     int64_t sum_a_1 = 0, sum_a_mt = 0;
     const double ms_a_1 = detail::run_base5_arith_bus_pass_ms(
@@ -1219,10 +1653,20 @@ inline bool run_section4_128mib_bus(int run_threads) {
     const double ms_r_mt = detail::run_base5_regvec_bus_pass_ms(
         packed_buf.data(), packed_bytes, mt, ops_r_mt, sum_r_mt);
 
-    const bool sums_match =
+    bool sums_match =
         (sum_i8_1 == ref_sum) && (sum_i8_mt == ref_sum) &&
         (sum_a_1 == ref_sum) && (sum_a_mt == ref_sum) &&
         (sum_r_1 == ref_sum) && (sum_r_mt == ref_sum);
+
+#if defined(ZVD_USE_HWY)
+    sums_match = sums_match && (sum_hwy_1 == ref_sum) && (sum_hwy_mt == ref_sum);
+#endif
+#if defined(ZVD_USE_OPENBLAS)
+    sums_match = sums_match && (sum_blas_1 == ref_sum) && (sum_blas_mt == ref_sum);
+#endif
+#if defined(ZVD_USE_ONEDNN)
+    sums_match = sums_match && (sum_dnnl_1 == ref_sum) && (sum_dnnl_mt == ref_sum);
+#endif
 
     std::snprintf(line, sizeof(line), "Bus Ratio: %.2fx | Check: %s",
                   pack_ratio, sums_match ? "VERIFIED" : "MISMATCH");
@@ -1233,6 +1677,30 @@ inline bool run_section4_128mib_bus(int run_threads) {
                   detail::calc_gops(ops_i8_1, ms_i8_1),
                   detail::calc_gops(ops_i8_mt, ms_i8_mt));
     print_bold_52(line);
+
+#if defined(ZVD_USE_HWY)
+    std::snprintf(line, sizeof(line), "HWY 1T/%dT: %.2f / %.2f GOPS",
+                  mt,
+                  detail::calc_gops(ops_hwy_1, ms_hwy_1),
+                  detail::calc_gops(ops_hwy_mt, ms_hwy_mt));
+    print_bold_52(line);
+#endif
+
+#if defined(ZVD_USE_OPENBLAS)
+    std::snprintf(line, sizeof(line), "OpenBLAS 1T/%dT: %.2f / %.2f GOPS",
+                  mt,
+                  detail::calc_gops(ops_blas_1, ms_blas_1),
+                  detail::calc_gops(ops_blas_mt, ms_blas_mt));
+    print_bold_52(line);
+#endif
+
+#if defined(ZVD_USE_ONEDNN)
+    std::snprintf(line, sizeof(line), "oneDNN 1T/%dT: %.2f / %.2f GOPS",
+                  mt,
+                  detail::calc_gops(ops_dnnl_1, ms_dnnl_1),
+                  detail::calc_gops(ops_dnnl_mt, ms_dnnl_mt));
+    print_bold_52(line);
+#endif
 
     std::snprintf(line, sizeof(line), "B5Arith 1T/%dT: %.2f / %.2f GOPS",
                   mt,
@@ -1255,229 +1723,7 @@ inline bool run_section4_128mib_bus(int run_threads) {
 
 // === END OF SECTION 4 ===
 // ============================================================================
-// SECTION 5: OPTICAL QR VAULT KERNEL & CUNEIFORM EXTRACTOR
-// ============================================================================
-namespace zvd::media_bench::detail {
-
-struct QrVaultBenchMetrics {
-    bool ok{false};
-    std::size_t raw_bytes{0u};
-    std::size_t pgm_bytes{0u};
-    std::size_t matrix_w{0u};
-    std::size_t matrix_h{0u};
-    double enc_ms{0.0};
-    double dec_ms{0.0};
-    uint64_t total_ops{0u};
-    std::vector<std::string> cuneiform_rows;
-};
-
-inline QrVaultBenchMetrics run_qr_vault_single_item(
-    const uint8_t* data,
-    std::size_t len,
-    uint64_t seq_id,
-    int threads,
-    std::size_t preview_rows = 6u,
-    std::size_t preview_cols = 36u) {
-    QrVaultBenchMetrics out;
-    out.raw_bytes = len;
-    if (!data || len == 0u) {
-        return out;
-    }
-
-    set_omp_threads_safe(threads);
-
-    ZvdQrVaultDetail::ZvdQrVaultKey key{
-        kBenchKey, 45u, ZvdSphereDomain::AUTO, 0x13122026ULL};
-
-    auto ws = std::make_unique<MacroCellWorkspace>();
-    constexpr std::size_t kScratchCap = 8u * 1024u * 1024u;
-    std::vector<uint8_t> scratch(kScratchCap, 0u);
-    std::vector<uint8_t> pgm_buf(kScratchCap, 0u);
-    std::vector<uint8_t> restored(len + 256u, 0u);
-
-    std::size_t pgm_len = 0u;
-
-    const auto enc_t0 = std::chrono::steady_clock::now();
-    const bool enc_ok = zvd_qr_vault_encode(
-        data,
-        len,
-        key,
-        seq_id,
-        ZvdCodecTopologyMode::STELLA_8_VERT,
-        ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4,
-        false,
-        ZvdQrVaultDetail::ZvdQrImageFormat::PGM_P5,
-        *ws,
-        scratch.data(),
-        scratch.size(),
-        pgm_buf.data(),
-        pgm_buf.size(),
-        pgm_len);
-    const auto enc_t1 = std::chrono::steady_clock::now();
-
-    out.enc_ms = elapsed_ms(enc_t0, enc_t1);
-    out.pgm_bytes = pgm_len;
-
-    if (!enc_ok || pgm_len == 0u) {
-        return out;
-    }
-
-    std::size_t dec_len = 0u;
-    bool bit_perfect = false;
-
-    const auto dec_t0 = std::chrono::steady_clock::now();
-    const bool dec_ok = zvd_qr_vault_decode(
-        pgm_buf.data(),
-        pgm_len,
-        key,
-        *ws,
-        scratch.data(),
-        scratch.size(),
-        restored.data(),
-        restored.size(),
-        dec_len,
-        bit_perfect);
-    const auto dec_t1 = std::chrono::steady_clock::now();
-
-    out.dec_ms = elapsed_ms(dec_t0, dec_t1);
-
-    const bool payload_match = dec_ok && bit_perfect && (dec_len == len) &&
-                               (std::memcmp(data, restored.data(), len) == 0);
-    out.ok = payload_match;
-
-    // Parse PGM into grayscale buffer and extract cuneiform tile preview
-    std::vector<uint8_t> gray(kScratchCap, 0u);
-    std::size_t gray_w = 0u;
-    std::size_t gray_h = 0u;
-    if (ZvdQrVaultDetail::zvd_qr_parse_image_to_gray(
-            pgm_buf.data(), pgm_len, gray.data(), gray.size(), gray_w, gray_h) &&
-        gray_w > 0u && gray_h > 0u) {
-        out.matrix_w = gray_w;
-        out.matrix_h = gray_h;
-
-        constexpr std::size_t kTileStep = 4u;
-        const std::size_t ox = static_cast<std::size_t>(
-            ZvdQrVaultDetail::ZVD_QR_MARGIN_PX + ZvdQrVaultDetail::ZVD_QR_CORNER_PX);
-        const std::size_t oy = ox;
-        const std::size_t strip_px = static_cast<std::size_t>(
-            ZvdQrVaultDetail::ZVD_QR_STRIP_PX);
-
-        if (gray_w > 2u * ox && gray_h > 2u * oy + strip_px) {
-            const std::size_t avail_cols = (gray_w - 2u * ox) / kTileStep;
-            const std::size_t avail_rows = (gray_h - 2u * oy - strip_px) / kTileStep;
-            const std::size_t r_lim = std::min(preview_rows, avail_rows);
-            const std::size_t c_lim = std::min(preview_cols, avail_cols);
-
-            out.cuneiform_rows.reserve(r_lim);
-            for (std::size_t r = 0u; r < r_lim; ++r) {
-                std::string row;
-                row.reserve(c_lim * 4u + 2u);
-                row.push_back('|');
-                for (std::size_t c = 0u; c < c_lim; ++c) {
-                    const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
-                        gray.data(),
-                        gray_w,
-                        gray_w,
-                        gray_h,
-                        ox + c * kTileStep,
-                        oy + r * kTileStep,
-                        ZvdQrVaultDetail::ZvdQrTileMode::ULTRA_4X4);
-                    row.append(tile_to_cuneiform_utf8(cls));
-                }
-                row.push_back('|');
-                out.cuneiform_rows.push_back(std::move(row));
-            }
-        }
-    }
-
-    const uint64_t codec_ops = static_cast<uint64_t>(len) * 28u;
-    const uint64_t aead_ops = static_cast<uint64_t>(pgm_len) * 18u;
-    const uint64_t render_ops = static_cast<uint64_t>(out.matrix_w) *
-                                static_cast<uint64_t>(out.matrix_h) * 12u;
-    out.total_ops = codec_ops + aead_ops + render_ops;
-
-    const double sv = g_sink;
-    g_sink = sv + static_cast<double>(pgm_len ^ dec_len) * 1e-12 +
-             static_cast<double>(restored.front());
-
-    return out;
-}
-
-} // namespace zvd::media_bench::detail
-
-// === END OF SECTION 5 ===
-
-// ============================================================================
-// SECTION 6: QR VAULT VISUAL BENCHMARK DRIVER
-// ============================================================================
-namespace zvd::media_bench {
-
-inline bool run_section6_qr_vault_visual(int max_threads) {
-    const int mt = std::max(1, max_threads);
-    bool all_ok = true;
-    char line[128];
-
-    print_sep_52('=');
-    print_line_52("SECTION 6: OPTICAL QR VAULT & CUNEIFORM");
-    print_sep_52('-');
-
-    auto print_item = [&](const char* label,
-                          const uint8_t* data,
-                          std::size_t len,
-                          uint64_t seq_id) {
-        warmup_cache_local(data, len, 100);
-
-        const detail::QrVaultBenchMetrics m1 =
-            detail::run_qr_vault_single_item(data, len, seq_id, 1);
-        const detail::QrVaultBenchMetrics m_mt =
-            detail::run_qr_vault_single_item(data, len, seq_id, mt);
-
-        const bool item_ok = m1.ok && m_mt.ok;
-        all_ok = all_ok && item_ok;
-
-        const double ms1 = std::max(1e-9, m1.enc_ms + m1.dec_ms);
-        const double ms_mt = std::max(1e-9, m_mt.enc_ms + m_mt.dec_ms);
-
-        const double mib_1 = detail::calc_mib_s(len, ms1);
-        const double mib_mt = detail::calc_mib_s(len, ms_mt);
-        const double gops_1 = detail::calc_gops(m1.total_ops, ms1);
-        const double gops_mt = detail::calc_gops(m_mt.total_ops, ms_mt);
-
-        std::snprintf(line, sizeof(line), "[%s] %zux%zu PGM:%zuB (%s)",
-                      label, m_mt.matrix_w, m_mt.matrix_h, m_mt.pgm_bytes,
-                      item_ok ? "BIT-PERFECT" : "FAIL");
-        print_bold_52(line);
-
-        std::snprintf(line, sizeof(line), " 1T/%dT: %.1f/%.1f MiB/s | %.2f/%.2f GOPS",
-                      mt, mib_1, mib_mt, gops_1, gops_mt);
-        print_bold_52(line);
-
-        for (const auto& row : m_mt.cuneiform_rows) {
-            std::cout << row << '\n';
-        }
-        print_sep_52('-');
-    };
-
-    const std::string jack_text = get_jack_house_english_text();
-    print_item("JACK_HOUSE_EN",
-               reinterpret_cast<const uint8_t*>(jack_text.data()),
-               jack_text.size(),
-               1001ULL);
-
-    const std::vector<uint8_t> clip = detail::build_short_video_clip();
-    print_item("VIDEO_CLIP_32K",
-               clip.data(),
-               clip.size(),
-               2002ULL);
-
-    return all_ok;
-}
-
-} // namespace zvd::media_bench
-
-// === END OF SECTION 6 ===
-// ============================================================================
-// SECTION 7: MAIN DRIVER & SYNERGY GATE
+// SECTION 5: MAIN DRIVER & SYNERGY GATE
 // ============================================================================
 int main(int argc, char** argv) {
     int run_threads = 0;
@@ -1510,13 +1756,11 @@ int main(int argc, char** argv) {
         zvd::media_bench::run_section2_media_streams(run_threads, custom_video_path);
     const bool s4_ok =
         zvd::media_bench::run_section4_128mib_bus(run_threads);
-    const bool s6_ok =
-        zvd::media_bench::run_section6_qr_vault_visual(run_threads);
 
     zvd::media_bench::print_sep_52('=');
-    const bool all_ok = s2_ok && s4_ok && s6_ok;
+    const bool all_ok = s2_ok && s4_ok;
     zvd::media_bench::print_bold_52(
-        all_ok ? "MEDIA QR BENCH RESULT: PASS" : "MEDIA QR BENCH RESULT: FAIL");
+        all_ok ? "MEDIA STREAM BENCH RESULT: PASS" : "MEDIA STREAM BENCH RESULT: FAIL");
     zvd::media_bench::print_sep_52('=');
 
     if (all_ok) {
@@ -1526,4 +1770,4 @@ int main(int argc, char** argv) {
     return 1;
 }
 
-// === END OF SECTION 7 ===
+// === END OF SECTION 5 ===
