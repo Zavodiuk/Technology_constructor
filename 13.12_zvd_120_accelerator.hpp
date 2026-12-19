@@ -812,6 +812,7 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
 
 // === END OF SECTION 2.2 ===
 // ============================================================================
+// ============================================================================
 // SECTION 3.1: BRANCHLESS ZERO-BIAS SIMD KERNEL - TRANSPOSE 16X16 / 16X64
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -1035,6 +1036,8 @@ inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
 // Methodology (Vladimir Zavodiuk):
 //   - Zero-LUT row evaluators over L1d-transposed uint8_t (+128 xor 0x80)
 //     batch slices with First Kirchhoff Law bias compensation.
+//   - Upfront 64-bit mask column clipping eliminates per-element bounds checks
+//     and branchy group counters inside the inner hot loops.
 //   - Direct delegation to zvd::accel120::canon (unpack_quad4_weights,
 //     unpack_quad_at, quad_to_weight, kirchhoff_bias_corr) without local
 //     duplication or anonymous namespaces.
@@ -1102,63 +1105,66 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
     };
 
     for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        uint64_t mask = mask_row[w_idx];
         const std::size_t col_base = w_idx << 6u;
+        if (col_base >= cols) {
+            break;
+        }
+        uint64_t mask = mask_row[w_idx];
+        const std::size_t rem_cols = cols - col_base;
+        if (rem_cols < kQuantum64) {
+            mask &= ((1ULL << rem_cols) - 1ULL);
+        }
 
         while (mask != 0ULL) {
-            std::size_t cols_grp[4]{cols, cols, cols, cols};
-            int16_t w_grp[4]{0, 0, 0, 0};
-            std::size_t n_grp = 0u;
-
             if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
                 std::popcount(mask) >= 4) {
-                const uint8_t qb = q_ptr[nz_idx >> 2u];
-                int16_t unpacked_w[4]{0, 0, 0, 0};
-                canon::unpack_quad4_weights(qb, unpacked_w);
-                nz_idx += 4u;
+                if (nz_since_flush + 4u > kSafeNzBeforeFlush) {
+                    flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
+                }
 
+                const uint8_t qb = q_ptr[nz_idx >> 2u];
+                nz_idx += 4u;
+                int16_t w_grp[4]{0, 0, 0, 0};
+                canon::unpack_quad4_weights(qb, w_grp);
+
+                std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
                 for (std::size_t m = 0u; m < 4u; ++m) {
                     const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
                     mask &= (mask - 1ULL);
-                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                    if (col < cols) {
-                        cols_grp[n_grp] = col;
-                        w_grp[n_grp] = unpacked_w[m];
-                        ++n_grp;
-                    }
+                    cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
                 }
+
+                for (std::size_t m = 0u; m < 4u; ++m) {
+                    const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
+                    const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
+                    const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
+                    const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
+                    const __m512i vw = _mm512_set1_epi16(w_grp[m]);
+
+                    acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
+                    acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
+                }
+                nz_since_flush += 4u;
             } else {
-                while (n_grp < 4u && mask != 0ULL) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                    mask &= (mask - 1ULL);
-                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                    if (col < cols) {
-                        cols_grp[n_grp] = col;
-                        w_grp[n_grp] = canon::quad_to_weight(q_code);
-                        ++n_grp;
-                    }
+                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
+                mask &= (mask - 1ULL);
+                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
+                const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+
+                if (nz_since_flush + 1u > kSafeNzBeforeFlush) {
+                    flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
                 }
-            }
 
-            if (n_grp == 0u) {
-                continue;
-            }
-            if (nz_since_flush + n_grp > kSafeNzBeforeFlush) {
-                flush_i16_to_i32_avx512(acc_lo, acc_hi, vacc32, nz_since_flush);
-            }
-
-            for (std::size_t m = 0u; m < n_grp; ++m) {
-                const uint8_t* col_ptr = x_t + cols_grp[m] * kBatchTile;
+                const uint8_t* col_ptr = x_t + col * kBatchTile;
                 const __m512i xu8 = _mm512_loadu_si512(reinterpret_cast<const void*>(col_ptr));
                 const __m512i x_lo16 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xu8));
                 const __m512i x_hi16 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(xu8, 1));
-                const __m512i vw = _mm512_set1_epi16(w_grp[m]);
+                const __m512i vw = _mm512_set1_epi16(canon::quad_to_weight(q_code));
 
-                acc_lo[m] = _mm512_add_epi16(acc_lo[m], _mm512_mullo_epi16(x_lo16, vw));
-                acc_hi[m] = _mm512_add_epi16(acc_hi[m], _mm512_mullo_epi16(x_hi16, vw));
+                acc_lo[0] = _mm512_add_epi16(acc_lo[0], _mm512_mullo_epi16(x_lo16, vw));
+                acc_hi[0] = _mm512_add_epi16(acc_hi[0], _mm512_mullo_epi16(x_hi16, vw));
+                ++nz_since_flush;
             }
-            nz_since_flush += n_grp;
         }
     }
 
@@ -1176,17 +1182,15 @@ ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
     }
 }
 #elif defined(__AVX2__)
-ZVD_ALWAYS_INLINE void flush_i16_to_i32_avx2(__m256i (&acc16)[2][4],
+ZVD_ALWAYS_INLINE void flush_i16_to_i32_avx2(__m256i (&acc16)[4],
                                             __m256i (&vacc32)[4][2],
                                             std::size_t& nz_since_flush) noexcept {
     for (std::size_t q = 0u; q < 4u; ++q) {
-        const __m256i sum16 = _mm256_add_epi16(acc16[0][q], acc16[1][q]);
-        const __m128i lo = _mm256_castsi256_si128(sum16);
-        const __m128i hi = _mm256_extracti128_si256(sum16, 1);
+        const __m128i lo = _mm256_castsi256_si128(acc16[q]);
+        const __m128i hi = _mm256_extracti128_si256(acc16[q], 1);
         vacc32[q][0] = _mm256_add_epi32(vacc32[q][0], _mm256_cvtepi16_epi32(lo));
         vacc32[q][1] = _mm256_add_epi32(vacc32[q][1], _mm256_cvtepi16_epi32(hi));
-        acc16[0][q] = _mm256_setzero_si256();
-        acc16[1][q] = _mm256_setzero_si256();
+        acc16[q] = _mm256_setzero_si256();
     }
     nz_since_flush = 0u;
 }
@@ -1208,7 +1212,6 @@ ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
 
     std::size_t nz_idx = 0u;
     std::size_t nz_since_flush = 0u;
-    std::size_t bank_toggle = 0u;
 
     __m256i vacc32[4][2]{
         {_mm256_setzero_si256(), _mm256_setzero_si256()},
@@ -1216,44 +1219,40 @@ ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
         {_mm256_setzero_si256(), _mm256_setzero_si256()},
         {_mm256_setzero_si256(), _mm256_setzero_si256()},
     };
-    __m256i acc16[2][4]{
-        {
-            _mm256_setzero_si256(), _mm256_setzero_si256(),
-            _mm256_setzero_si256(), _mm256_setzero_si256(),
-        },
-        {
-            _mm256_setzero_si256(), _mm256_setzero_si256(),
-            _mm256_setzero_si256(), _mm256_setzero_si256(),
-        },
+    __m256i acc16[4]{
+        _mm256_setzero_si256(), _mm256_setzero_si256(),
+        _mm256_setzero_si256(), _mm256_setzero_si256(),
     };
 
     for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        uint64_t mask = mask_row[w_idx];
         const std::size_t col_base = w_idx << 6u;
+        if (col_base >= cols) {
+            break;
+        }
+        uint64_t mask = mask_row[w_idx];
+        const std::size_t rem_cols = cols - col_base;
+        if (rem_cols < kQuantum64) {
+            mask &= ((1ULL << rem_cols) - 1ULL);
+        }
 
         while (mask != 0ULL) {
             const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
             mask &= (mask - 1ULL);
             const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
             const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-            if (col >= cols) continue;
 
             if (nz_since_flush + 1u > kSafeNzBeforeFlush) {
                 flush_i16_to_i32_avx2(acc16, vacc32, nz_since_flush);
-                bank_toggle = 0u;
             }
 
             const __m256i vw = _mm256_set1_epi16(canon::quad_to_weight(q_code));
             const uint8_t* col_ptr = x_t + col * kBatchTile;
-            const std::size_t bank = bank_toggle & 1u;
             for (std::size_t q = 0u; q < 4u; ++q) {
                 const __m128i x16 = _mm_loadu_si128(
                     reinterpret_cast<const __m128i*>(col_ptr + q * 16u));
                 const __m256i x_ext = _mm256_cvtepu8_epi16(x16);
-                acc16[bank][q] = _mm256_add_epi16(
-                    acc16[bank][q], _mm256_mullo_epi16(x_ext, vw));
+                acc16[q] = _mm256_add_epi16(acc16[q], _mm256_mullo_epi16(x_ext, vw));
             }
-            ++bank_toggle;
             ++nz_since_flush;
         }
     }
