@@ -1499,12 +1499,26 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 // === END OF SECTION 3.2b ===
 // ============================================================================
 // ============================================================================
+// ============================================================================
 // SECTION 4.1a.1x: B=1 GEMV KERNEL - LGZ-4 ZERO-MUL BUCKET EVALUATOR
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
 
 namespace zvd::accel120::detail {
+
+#if defined(__AVX2__)
+ZVD_ALWAYS_INLINE int32_t hsum_epi32_b1_avx2(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    const __m128i sum128 = _mm_add_epi32(lo, hi);
+    const __m128i shuf1 = _mm_shuffle_epi32(sum128, _MM_SHUFFLE(1, 0, 3, 2));
+    const __m128i sum64 = _mm_add_epi32(sum128, shuf1);
+    const __m128i shuf2 = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
+    const __m128i sum32 = _mm_add_epi32(sum64, shuf2);
+    return _mm_cvtsi128_si32(sum32);
+}
+#endif
 
 ZVD_ALWAYS_INLINE int32_t eval_row_b1_lgz4_buckets_zero_mul(const ZvdLgz4Matrix& mat,
                                                             const ZvdLgz4Tile& tile,
@@ -1523,7 +1537,14 @@ ZVD_ALWAYS_INLINE int32_t eval_row_b1_lgz4_buckets_zero_mul(const ZvdLgz4Matrix&
     const std::size_t q_avail = q_end - q_start;
 
     std::size_t nz_idx = 0u;
-    int32_t s[4]{0, 0, 0, 0};
+    int32_t s_a[4]{0, 0, 0, 0};
+    int32_t s_b[4]{0, 0, 0, 0};
+    int32_t vec_acc32 = 0;
+
+#if defined(__AVX2__)
+    const __m256i bias128 = _mm256_set1_epi8(static_cast<char>(0x80u));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
 
     for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
         const std::size_t col_base = w_idx << 6u;
@@ -1532,9 +1553,64 @@ ZVD_ALWAYS_INLINE int32_t eval_row_b1_lgz4_buckets_zero_mul(const ZvdLgz4Matrix&
         }
         uint64_t mask = mask_row[w_idx];
         const std::size_t rem_cols = cols - col_base;
-        if (rem_cols < kQuantum64) {
+        const bool is_full_quantum = (rem_cols >= kQuantum64);
+        if (!is_full_quantum) {
             mask &= ((1ULL << rem_cols) - 1ULL);
         }
+
+        if (mask == 0ULL) {
+            continue;
+        }
+
+#if defined(__AVX2__)
+        if (is_full_quantum && std::popcount(mask) >= 16) {
+            alignas(32) int8_t w64[64]{};
+            int32_t sum_w_quantum = 0;
+            uint64_t m_work = mask;
+
+            while (m_work != 0ULL) {
+                const int pop = std::popcount(m_work);
+                if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
+                    const uint8_t qb = q_ptr[nz_idx >> 2u];
+                    nz_idx += 4u;
+                    int16_t w_grp[4]{0, 0, 0, 0};
+                    canon::unpack_quad4_weights(qb, w_grp);
+
+                    for (std::size_t k = 0u; k < 4u; ++k) {
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work));
+                        m_work &= (m_work - 1ULL);
+                        w64[bit_pos] = static_cast<int8_t>(w_grp[k]);
+                        sum_w_quantum += static_cast<int32_t>(w_grp[k]);
+                    }
+                } else {
+                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work));
+                    m_work &= (m_work - 1ULL);
+                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
+                    const int16_t w_val = canon::quad_to_weight(q_code);
+                    w64[bit_pos] = static_cast<int8_t>(w_val);
+                    sum_w_quantum += static_cast<int32_t>(w_val);
+                }
+            }
+
+            const __m256i x_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_batch + col_base)),
+                bias128);
+            const __m256i x_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_batch + col_base + 32u)),
+                bias128);
+            const __m256i w_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(w64));
+            const __m256i w_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(w64 + 32u));
+
+            const __m256i prod_lo = _mm256_maddubs_epi16(x_lo, w_lo);
+            const __m256i prod_hi = _mm256_maddubs_epi16(x_hi, w_hi);
+            const __m256i acc_lo = _mm256_madd_epi16(prod_lo, ones16);
+            const __m256i acc_hi = _mm256_madd_epi16(prod_hi, ones16);
+
+            const int32_t q_sum = hsum_epi32_b1_avx2(_mm256_add_epi32(acc_lo, acc_hi));
+            vec_acc32 += q_sum - (128 * sum_w_quantum);
+            continue;
+        }
+#endif
 
         while (mask != 0ULL) {
             if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
@@ -1551,23 +1627,30 @@ ZVD_ALWAYS_INLINE int32_t eval_row_b1_lgz4_buckets_zero_mul(const ZvdLgz4Matrix&
                 const unsigned b3 = static_cast<unsigned>(std::countr_zero(mask));
                 mask &= (mask - 1ULL);
 
-                s[(qb >> 0u) & 0x03u] += static_cast<int32_t>(x_batch[col_base + b0]);
-                s[(qb >> 2u) & 0x03u] += static_cast<int32_t>(x_batch[col_base + b1]);
-                s[(qb >> 4u) & 0x03u] += static_cast<int32_t>(x_batch[col_base + b2]);
-                s[(qb >> 6u) & 0x03u] += static_cast<int32_t>(x_batch[col_base + b3]);
+                s_a[static_cast<std::size_t>((qb >> 0u) & 0x03u)] +=
+                    static_cast<int32_t>(x_batch[col_base + b0]);
+                s_a[static_cast<std::size_t>((qb >> 2u) & 0x03u)] +=
+                    static_cast<int32_t>(x_batch[col_base + b1]);
+                s_b[static_cast<std::size_t>((qb >> 4u) & 0x03u)] +=
+                    static_cast<int32_t>(x_batch[col_base + b2]);
+                s_b[static_cast<std::size_t>((qb >> 6u) & 0x03u)] +=
+                    static_cast<int32_t>(x_batch[col_base + b3]);
             } else {
                 const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
                 mask &= (mask - 1ULL);
                 const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                s[static_cast<std::size_t>(q_code & 0x03u)] +=
+                s_a[static_cast<std::size_t>(q_code & 0x03u)] +=
                     static_cast<int32_t>(x_batch[col_base + bit_pos]);
             }
         }
     }
 
-    const int32_t diff_12 = s[2] - s[1];
-    const int32_t diff_03 = s[3] - s[0];
-    return diff_12 + (diff_03 << 1);
+    const int32_t s0 = s_a[0] + s_b[0];
+    const int32_t s1 = s_a[1] + s_b[1];
+    const int32_t s2 = s_a[2] + s_b[2];
+    const int32_t s3 = s_a[3] + s_b[3];
+    const int32_t bucket_sum = (s2 - s1) + ((s3 - s0) * 2);
+    return vec_acc32 + bucket_sum;
 }
 
 } // namespace zvd::accel120::detail
