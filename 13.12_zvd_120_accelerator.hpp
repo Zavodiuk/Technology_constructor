@@ -1757,6 +1757,7 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 3.2.A.2 ===
 // ============================================================================
+// ============================================================================
 // SECTION 3.2b: BRANCHLESS ZERO-BIAS SIMD KERNEL - TILE DISPATCH & 16X16 L1D FLUSH
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -1843,21 +1844,6 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
     }
 #elif defined(__AVX2__)
     if (lane_count == kBatchTile) {
-        for (; lr + 2u <= tile.row_count; lr += 2u) {
-            const bool empty0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
-            const bool empty1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
-            if (empty0 && empty1) {
-                continue;
-            }
-            if (empty0) {
-                eval_row_avx2_64(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
-            } else if (empty1) {
-                eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-            } else {
-                eval_2rows_avx2_64(mat, tile, lr, words_per_row, x_t,
-                                   y_tile[lr], y_tile[lr + 1u]);
-            }
-        }
         for (; lr < tile.row_count; ++lr) {
             if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
                 continue;
