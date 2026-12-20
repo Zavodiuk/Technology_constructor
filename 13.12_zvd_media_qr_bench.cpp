@@ -1412,7 +1412,8 @@ inline int32_t hsum_epi32_avx2(__m256i v) noexcept {
 inline int32_t hsum_epi32_avx512(__m512i v) noexcept {
     const __m256i lo256 = _mm512_castsi512_si256(v);
     const __m256i hi256 = _mm512_extracti64x4_epi64(v, 1);
-    return hsum_epi32_avx2(_mm_add_epi32(lo256, hi256));
+    return hsum_epi32_avx2(_mm256_add_epi32(lo256, hi256));
+    
 }
 #endif
 #endif
