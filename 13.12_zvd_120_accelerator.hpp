@@ -1764,7 +1764,8 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
 //
 // Methodology (Vladimir Zavodiuk):
 //   - L1d-resident tile dispatch (kBatchTile = 64) delegating full 64-lane
-//     rows to AVX-512 / AVX2 row evaluators and partial slices to scalar paths.
+//     rows to AVX-512 / AVX2 row & 2-row evaluators and partial slices to
+//     scalar paths.
 //   - 16x16 register-blocked transpose flush into y_batch with full 64-byte
 //     cache-line writes and zero-LUT canon:: delegation.
 // ============================================================================
@@ -1820,20 +1821,48 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
     std::size_t lr = 0u;
 #if defined(__AVX512BW__) && defined(__AVX512F__)
     if (lane_count == kBatchTile) {
-        for (; lr < tile.row_count; ++lr) {
-            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
-                continue; // Vacuum-62 zero-row skip
+        for (; lr + 2u <= tile.row_count; lr += 2u) {
+            const bool empty0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
+            const bool empty1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
+            if (empty0 && empty1) {
+                continue; // Vacuum-62 zero-row pair skip
             }
-            eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            if (!empty0 && !empty1) {
+                eval_2rows_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
+            } else if (!empty0) {
+                eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            } else {
+                eval_row_avx512_4x(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
+            }
+        }
+        if (lr < tile.row_count) {
+            if (tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
+                eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            }
+            ++lr;
         }
     }
 #elif defined(__AVX2__)
     if (lane_count == kBatchTile) {
-        for (; lr < tile.row_count; ++lr) {
-            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
-                continue;
+        for (; lr + 2u <= tile.row_count; lr += 2u) {
+            const bool empty0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
+            const bool empty1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
+            if (empty0 && empty1) {
+                continue; // Vacuum-62 zero-row pair skip
             }
-            eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            if (!empty0 && !empty1) {
+                eval_2rows_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
+            } else if (!empty0) {
+                eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            } else {
+                eval_row_avx2_64(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
+            }
+        }
+        if (lr < tile.row_count) {
+            if (tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
+                eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            }
+            ++lr;
         }
     }
 #endif
