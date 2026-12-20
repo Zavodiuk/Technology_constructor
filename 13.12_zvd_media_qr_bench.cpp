@@ -1818,7 +1818,7 @@ inline bool run_section4_128mib_bus(int run_threads) {
     std::vector<int32_t> ref_y(M, 0);
     int64_t ref_checksum = 0;
 #if defined(_OPENMP)
-    set_omp_threads_safe(mt);
+    detail::set_omp_threads_safe(mt);
 #pragma omp parallel for schedule(static) reduction(+:ref_checksum)
 #endif
     for (std::ptrdiff_t m_idx = 0; m_idx < static_cast<std::ptrdiff_t>(M); ++m_idx) {
