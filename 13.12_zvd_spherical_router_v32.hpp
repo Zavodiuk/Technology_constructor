@@ -587,7 +587,6 @@ inline void eval_monolith_body160_simd(
          1LL,  1LL,  1LL,  1LL,  1LL,
         -1LL, -1LL, -1LL, -1LL, -1LL
     };
-    constexpr uint64_t kVac62Word64 = 0x3E3E3E3E3E3E3E3EULL;
 
 #if defined(__AVX2__)
     const __m256i v_vac62 = _mm256_set1_epi8(0x3E);
@@ -670,6 +669,8 @@ inline void eval_monolith_body160_simd(
         }
     }
 #else
+    constexpr uint64_t kVac62Word64 = 0x3E3E3E3E3E3E3E3EULL;
+
     for (size_t w = 0u; w < 20u; ++w) {
         uint64_t fw = 0ULL;
         uint64_t vw = 0ULL;
