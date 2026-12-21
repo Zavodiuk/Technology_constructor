@@ -535,6 +535,7 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
                                    static_cast<double>(cols) * 2.0;
 
     std::vector<int32_t> y_overlay(batch * rows, 0);
+    bool exact_eval_ok = true;
 
     auto eval_overlay = [&](int nthreads, int reps, double& out_lat_ms) -> double {
         const int safe_reps = (reps > 0) ? reps : 1;
@@ -545,9 +546,11 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
 #endif
         bool eval_ok = true;
 
-        // Warmup pass
-        eval_ok = eval_ok && zvd::accel120::eval_lgz4_batch(
-            lgz_mat, x_batch.data(), batch, y_overlay.data());
+        // Warmup passes (wake OpenMP worker pool before timing)
+        for (int w = 0; w < 2; ++w) {
+            eval_ok = eval_ok && zvd::accel120::eval_lgz4_batch(
+                lgz_mat, x_batch.data(), batch, y_overlay.data());
+        }
         compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]) ^ (eval_ok ? 0ULL : 1ULL));
 
         const auto t0 = Clock::now();
@@ -557,6 +560,8 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
         }
         const auto t1 = Clock::now();
         compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]) ^ (eval_ok ? 0ULL : 1ULL));
+
+        exact_eval_ok = exact_eval_ok && eval_ok;
 
         const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
         const double total_ops = single_pass_ops * static_cast<double>(safe_reps);
@@ -571,8 +576,8 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
     omp_set_num_threads(4);
 #endif
 
-    res.bit_exact_ok = verify_exact_match(base.y_ref, y_overlay);
-    res.gold_exact_ok = res.pack_ok && zvd::accel120::verify_lgz4_batch_exact(
+    res.bit_exact_ok = exact_eval_ok && verify_exact_match(base.y_ref, y_overlay);
+    res.gold_exact_ok = res.pack_ok && exact_eval_ok && zvd::accel120::verify_lgz4_batch_exact(
         w_row_major.data(), x_batch.data(), y_overlay.data(), batch, cols, rows);
     res.exact_ok = res.pack_ok && res.kirchhoff_ok && res.bit_exact_ok && res.gold_exact_ok;
 
@@ -829,7 +834,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
 } // namespace
 // ============================================================================
 // SECTION 5: FINAL VERIFICATION GATES, SUMMARY & ENTRYPOINT main()
-// Multi-Profile LLM Benchmarks (A/B/C/D), 4-Module C120 MoE Cascade & CI Gates
+// Multi-Profile LLM Benchmarks (A/B/C/D), 5-Module C120 MoE Cascade & CI Gates
 // ============================================================================
 
 int main() {
@@ -837,12 +842,12 @@ int main() {
 
     const RooflineMetrics roof = calibrate_silicon_roofline();
 
-    // Profile A: Prefill 1024x4096, B=64 (also reused for 4-module MoE cascade)
+    // Profile A: Prefill 1024x4096, B=64 (also reused for 5-module MoE cascade)
     const WorkloadProfile prof_a{
         "PROFILE A: Prefill 1024x4096 B=64",
         1024u, 4096u, 64u,
-        2, 4,
         4, 8,
+        16, 32,
         0x1312C0DEULL
     };
     std::vector<int8_t> w_a;
@@ -902,7 +907,7 @@ int main() {
         sweep_ok = sweep_ok && o_dyn.exact_ok;
     }
 
-    // Full 4-module C120 MoE cascade on Profile A geometry
+    // Full 5-module C120 MoE cascade on Profile A geometry
     const MoeCascadeResult moe = run_moe_cascade_bench(
         base_a, prof_a.rows, prof_a.cols, prof_a.batch, x_a);
 
