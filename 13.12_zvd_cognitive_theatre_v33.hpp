@@ -709,12 +709,12 @@ public:
         if (quarantined || gl_extreme) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 320u) {
+        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 3200u) {
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
             res.verdict = 0;
-            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 320u || res.resonance_lock > 210u) {
+            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 3200u || res.resonance_lock > 210u) {
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.routing_directive = "THEATRE_DEEP_COT";
