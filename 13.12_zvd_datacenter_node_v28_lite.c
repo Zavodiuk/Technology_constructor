@@ -2321,7 +2321,7 @@ uint8_t *zvd_codec345_decode_stream(
  * END OF SUBSECTION 3A2
  * ===================================================================== */
 /* =====================================================================
- * SUBSECTION 3B: ZVDO HUYGENS OPTICS, NODE PIPELINE & BATCH PROCESSOR
+ * SUBSECTION 3B (1/2): ZVDO HUYGENS OPTICS & FRAME PACK/UNPACK
  * ===================================================================== */
 
 #if defined(__cplusplus)
@@ -2522,6 +2522,101 @@ bool zvd_optic_frame_unpack(
     if (bit_perfect) *bit_perfect = hash_ok;
     return true;
 }
+/* =====================================================================
+ * SUBSECTION 3B (2/2): FACTORIAL ENTROPY, NODE INGEST & BATCH PROCESSOR
+ * ===================================================================== */
+
+static inline double zvd_factorial_horner_entropy(const uint8_t * restrict data, size_t len) {
+    if (!data || len == 0U) return 0.0;
+
+    const size_t sample_len = (len <= 512U) ? len : 512U;
+    uint64_t sum_dev = 0ULL;
+    uint64_t sum_grad = 0ULL;
+    size_t i = 0U;
+
+#if defined(__AVX2__)
+    const __m256i v_128 = _mm256_set1_epi8((char)-128);
+    const __m256i v_zero = _mm256_setzero_si256();
+    __m256i v_acc_dev = _mm256_setzero_si256();
+    __m256i v_acc_grad = _mm256_setzero_si256();
+    uint8_t prev_byte = data[0];
+
+    for (; i + 32U <= sample_len; i += 32U) {
+        const __m256i cur = _mm256_loadu_si256((const __m256i *)(const void *)(data + i));
+
+        /* |b - 128| via unsigned max/min */
+        const __m256i hi_c = _mm256_max_epu8(cur, v_128);
+        const __m256i lo_c = _mm256_min_epu8(cur, v_128);
+        const __m256i dev = _mm256_sub_epi8(hi_c, lo_c);
+        v_acc_dev = _mm256_add_epi64(v_acc_dev, _mm256_sad_epu8(dev, v_zero));
+
+        /* |cur[k] - prev[k]| across 32-byte window including boundary */
+        __m256i prev_v;
+        if (i == 0U) {
+            uint8_t shifted_bytes[32];
+            shifted_bytes[0] = data[0];
+            memcpy(shifted_bytes + 1, data + i, 31U);
+            prev_v = _mm256_loadu_si256((const __m256i *)(const void *)shifted_bytes);
+        } else {
+            prev_v = _mm256_loadu_si256((const __m256i *)(const void *)(data + i - 1U));
+        }
+        const __m256i hi_g = _mm256_max_epu8(cur, prev_v);
+        const __m256i lo_g = _mm256_min_epu8(cur, prev_v);
+        const __m256i grad = _mm256_sub_epi8(hi_g, lo_g);
+        v_acc_grad = _mm256_add_epi64(v_acc_grad, _mm256_sad_epu8(grad, v_zero));
+        prev_byte = data[i + 31U];
+    }
+
+#if defined(__cplusplus)
+    alignas(32) uint64_t dev_lanes[4];
+    alignas(32) uint64_t grad_lanes[4];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(32) uint64_t dev_lanes[4];
+    _Alignas(32) uint64_t grad_lanes[4];
+#else
+    uint64_t dev_lanes[4];
+    uint64_t grad_lanes[4];
+#endif
+    _mm256_storeu_si256((__m256i *)(void *)dev_lanes, v_acc_dev);
+    _mm256_storeu_si256((__m256i *)(void *)grad_lanes, v_acc_grad);
+    sum_dev += dev_lanes[0] + dev_lanes[1] + dev_lanes[2] + dev_lanes[3];
+    sum_grad += grad_lanes[0] + grad_lanes[1] + grad_lanes[2] + grad_lanes[3];
+
+    if (i > 0U && i < sample_len) {
+        const uint8_t cur_b = data[i];
+        const uint64_t g = (cur_b >= prev_byte) ? (uint64_t)(cur_b - prev_byte) : (uint64_t)(prev_byte - cur_b);
+        sum_grad += g;
+    }
+#endif
+
+    for (; i < sample_len; ++i) {
+        const uint8_t b = data[i];
+        const uint64_t d = (b >= 128U) ? (uint64_t)(b - 128U) : (uint64_t)(128U - b);
+        sum_dev += d;
+        if (i > 0U) {
+            const uint8_t p = data[i - 1U];
+            const uint64_t g = (b >= p) ? (uint64_t)(b - p) : (uint64_t)(p - b);
+            sum_grad += g;
+        }
+    }
+
+    const double denom_len = (double)sample_len;
+    const double spread = (double)sum_dev / (denom_len * 128.0);
+    const double grad_denom = (sample_len > 1U) ? ((double)(sample_len - 1U) * 255.0) : 255.0;
+    const double rough = (double)sum_grad / grad_denom;
+
+    double u = ((3.0 * spread) + (4.0 * rough)) * (1.0 / 7.0);
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+
+    const double u2 = u * u;
+    const double poly = u * (1.0 + u2 * (0.5 * (0.25 - u2 * (1.0 / 120.0)))) +
+                        (u * (150.0 / 2048.0));
+    double ent = poly * 7.45;
+    if (ent < 0.0) ent = 0.0;
+    if (ent > 8.0) ent = 8.0;
+    return ent;
+}
 
 bool zvd_node_ingest_monolith_only(
     const uint8_t * restrict raw_data,
@@ -2532,9 +2627,8 @@ bool zvd_node_ingest_monolith_only(
     if (!raw_data || len == 0 || !bi_core || !out_pkt) return false;
     zvd_ensure_luts();
 
-    uint64_t h64 = zvd_fast_hash64(raw_data, len);
-    size_t ent_len = (len <= 512U) ? len : 512U;
-    double ent = zvd_shannon_entropy(raw_data, ent_len);
+    const uint64_t h64 = zvd_fast_hash64(raw_data, len);
+    const double ent = zvd_factorial_horner_entropy(raw_data, len);
 
     zvd_bicore_update_rotation(bi_core, ent);
 
@@ -2543,9 +2637,9 @@ bool zvd_node_ingest_monolith_only(
 
     ZVD_ALIGN64 int8_t vec_120[ZVD_DIM_120];
     uint8_t lock_val = 0U;
-    float synthesis_energy = zvd_enterprise_synthesis_120d(collapsed, bi_core, vec_120, &lock_val);
+    const float synthesis_energy = zvd_enterprise_synthesis_120d(collapsed, bi_core, vec_120, &lock_val);
 
-    int8_t gl_inv = zvd_godel_lukasiewicz_reduce(vec_120);
+    const int8_t gl_inv = zvd_godel_lukasiewicz_reduce(vec_120);
 
     ZVD_RashomonAudit audit;
     zvd_rashomon_audit_120d(vec_120, &audit);
@@ -2560,11 +2654,86 @@ bool zvd_node_ingest_monolith_only(
     int64_t face_energy = 0LL;
     int64_t vertex_energy = 0LL;
     int64_t diff_sq_sum = 0LL;
-    for (int i = 0; i < ZVD_CELLS_PER_LAYER; i++) {
-        int f = (int)dual_cube.face_data[i];
-        int v = (int)dual_cube.vertex_data[i];
-        int d = f - v;
-        int abs_d = (d >= 0) ? d : -d;
+    int i = 0;
+
+#if defined(__AVX2__)
+    const __m256i v_one = _mm256_set1_epi8(1);
+    const __m256i v_w4 = _mm256_set1_epi8(4);
+    const __m256i v_w3 = _mm256_set1_epi8(3);
+    const __m256i v_zero = _mm256_setzero_si256();
+    __m256i v_agree = _mm256_setzero_si256();
+    __m256i v_fsq = _mm256_setzero_si256();
+    __m256i v_vsq = _mm256_setzero_si256();
+    __m256i v_dsq = _mm256_setzero_si256();
+
+    for (; i + 32 <= ZVD_CELLS_PER_LAYER; i += 32) {
+        const __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)(dual_cube.face_data + i));
+        const __m256i vv = _mm256_loadu_si256((const __m256i *)(const void *)(dual_cube.vertex_data + i));
+
+        const __m256i hi = _mm256_max_epi8(vf, vv);
+        const __m256i lo = _mm256_min_epi8(vf, vv);
+        const __m256i diff = _mm256_sub_epi8(hi, lo);
+
+        const __m256i eq0 = _mm256_cmpeq_epi8(diff, v_zero);
+        const __m256i eq1 = _mm256_cmpeq_epi8(diff, v_one);
+        const __m256i term = _mm256_or_si256(
+            _mm256_and_si256(eq0, v_w4),
+            _mm256_and_si256(eq1, v_w3)
+        );
+        v_agree = _mm256_add_epi64(v_agree, _mm256_sad_epu8(term, v_zero));
+
+        const __m256i f_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vf));
+        const __m256i f_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vf, 1));
+        const __m256i v_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vv));
+        const __m256i v_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vv, 1));
+        const __m256i d_lo = _mm256_sub_epi16(f_lo, v_lo);
+        const __m256i d_hi = _mm256_sub_epi16(f_hi, v_hi);
+
+        const __m256i f_p = _mm256_add_epi32(_mm256_madd_epi16(f_lo, f_lo), _mm256_madd_epi16(f_hi, f_hi));
+        const __m256i v_p = _mm256_add_epi32(_mm256_madd_epi16(v_lo, v_lo), _mm256_madd_epi16(v_hi, v_hi));
+        const __m256i d_p = _mm256_add_epi32(_mm256_madd_epi16(d_lo, d_lo), _mm256_madd_epi16(d_hi, d_hi));
+
+        v_fsq = _mm256_add_epi64(v_fsq, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(f_p)));
+        v_fsq = _mm256_add_epi64(v_fsq, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(f_p, 1)));
+        v_vsq = _mm256_add_epi64(v_vsq, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v_p)));
+        v_vsq = _mm256_add_epi64(v_vsq, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v_p, 1)));
+        v_dsq = _mm256_add_epi64(v_dsq, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d_p)));
+        v_dsq = _mm256_add_epi64(v_dsq, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d_p, 1)));
+    }
+
+#if defined(__cplusplus)
+    alignas(32) uint64_t a_lanes[4];
+    alignas(32) int64_t f_lanes[4];
+    alignas(32) int64_t v_lanes[4];
+    alignas(32) int64_t d_lanes[4];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(32) uint64_t a_lanes[4];
+    _Alignas(32) int64_t f_lanes[4];
+    _Alignas(32) int64_t v_lanes[4];
+    _Alignas(32) int64_t d_lanes[4];
+#else
+    uint64_t a_lanes[4];
+    int64_t f_lanes[4];
+    int64_t v_lanes[4];
+    int64_t d_lanes[4];
+#endif
+    _mm256_storeu_si256((__m256i *)(void *)a_lanes, v_agree);
+    _mm256_storeu_si256((__m256i *)(void *)f_lanes, v_fsq);
+    _mm256_storeu_si256((__m256i *)(void *)v_lanes, v_vsq);
+    _mm256_storeu_si256((__m256i *)(void *)d_lanes, v_dsq);
+    for (int k = 0; k < 4; ++k) {
+        agree += (int64_t)a_lanes[k];
+        face_energy += f_lanes[k];
+        vertex_energy += v_lanes[k];
+        diff_sq_sum += d_lanes[k];
+    }
+#endif
+
+    for (; i < ZVD_CELLS_PER_LAYER; i++) {
+        const int f = (int)dual_cube.face_data[i];
+        const int v = (int)dual_cube.vertex_data[i];
+        const int d = f - v;
+        const int abs_d = (d >= 0) ? d : -d;
         if (abs_d <= 1) {
             agree += (int64_t)(4 - abs_d);
         }
@@ -2572,17 +2741,18 @@ bool zvd_node_ingest_monolith_only(
         vertex_energy += (int64_t)(v * v);
         diff_sq_sum += (int64_t)(d * d);
     }
+
     double sym_d = (double)agree * (1.0 / (double)(ZVD_CELLS_PER_LAYER * 4));
     if (sym_d < 0.0) sym_d = 0.0;
     if (sym_d > 1.0) sym_d = 1.0;
-    float sym_score = (float)sym_d;
+    const float sym_score = (float)sym_d;
 
-    int64_t denom = 2LL * (face_energy + vertex_energy + 1LL);
+    const int64_t denom = 2LL * (face_energy + vertex_energy + 1LL);
     double dual_asym = (double)diff_sq_sum / (double)denom;
     if (dual_asym < 0.0) dual_asym = 0.0;
     if (dual_asym > 1.0) dual_asym = 1.0;
 
-    float abs_syn = (synthesis_energy >= 0.0f) ? synthesis_energy : -synthesis_energy;
+    const float abs_syn = (synthesis_energy >= 0.0f) ? synthesis_energy : -synthesis_energy;
 
     out_pkt->fast_hash64 = h64;
     out_pkt->gl_invariant = gl_inv;
@@ -2629,7 +2799,7 @@ size_t zvd_fabric_process_batch_mt(
     size_t cur_off = 0;
     size_t total_batch_bytes = 0;
     for (size_t i = 0; i < num_packets; i++) {
-        size_t psz = (packet_lens != NULL) ? packet_lens[i] : packet_size_fallback;
+        const size_t psz = (packet_lens != NULL) ? packet_lens[i] : packet_size_fallback;
         offsets[i] = cur_off;
         sizes[i] = psz;
         cur_off += psz;
@@ -2637,15 +2807,20 @@ size_t zvd_fabric_process_batch_mt(
     }
 
     size_t processed_count = 0;
-    bool use_mt = (num_packets >= (size_t)ZVD_HYPERSCALE_MIN_PACKETS) &&
-                  (total_batch_bytes >= (size_t)ZVD_HYPERSCALE_MIN_BYTES);
+    const bool use_mt = (num_packets >= (size_t)ZVD_HYPERSCALE_MIN_PACKETS) &&
+                        (total_batch_bytes >= (size_t)ZVD_HYPERSCALE_MIN_BYTES);
 
     if (!use_mt) {
         ZVD_BiCore120D local_core;
         for (size_t idx = 0; idx < num_packets; idx++) {
-            size_t psz = sizes[idx];
+            const size_t psz = sizes[idx];
             if (psz == 0) continue;
 
+#if defined(__GNUC__) || defined(__clang__)
+            if (idx + 1U < num_packets) {
+                __builtin_prefetch(batch_buffer + offsets[idx + 1U], 0, 3);
+            }
+#endif
             zvd_bicore_init(&local_core, (int)(idx & 0xFFU), 1);
 
             ZVD_DatacenterPacket pkt;
@@ -2663,15 +2838,24 @@ size_t zvd_fabric_process_batch_mt(
 #endif
         {
             ZVD_BiCore120D local_core;
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            zvd_bicore_init(&local_core, tid, 1);
+
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
             for (size_t idx = 0; idx < num_packets; idx++) {
-                size_t psz = sizes[idx];
+                const size_t psz = sizes[idx];
                 if (psz == 0) continue;
 
-                zvd_bicore_init(&local_core, (int)(idx & 0xFFU), 1);
-
+#if defined(__GNUC__) || defined(__clang__)
+                if (idx + 1U < num_packets) {
+                    __builtin_prefetch(batch_buffer + offsets[idx + 1U], 0, 3);
+                }
+#endif
                 ZVD_DatacenterPacket pkt;
                 if (zvd_node_ingest_monolith_only(batch_buffer + offsets[idx], psz, &local_core, &pkt)) {
                     out_monoliths[idx] = pkt.monolith;
