@@ -1,10 +1,19 @@
 name: ZVD-120D Overlay & Silicon Roofline Benchmark
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 on:
   workflow_dispatch:
   push:
     paths:
       - 13.12_zvd_overlay_roofline_bench.cpp
+      - 13.12_zvd_cognitive_theatre_v33.hpp
+      - .github/workflows/overlay-roofline-bench.yml
+  pull_request:
+    paths:
+      - 13.12_zvd_overlay_roofline_bench.cpp
+      - 13.12_zvd_cognitive_theatre_v33.hpp
       - .github/workflows/overlay-roofline-bench.yml
 
 permissions:
@@ -15,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Show CPU & Compiler Info
         run: |
