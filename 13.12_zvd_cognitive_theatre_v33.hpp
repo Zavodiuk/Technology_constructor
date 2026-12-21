@@ -187,34 +187,19 @@ inline int wrap_deg_360(int deg) noexcept {
     return d;
 }
 
-// Horner degree-5 odd polynomial for sin(theta) on [-pi/2, pi/2] in Q15 (32768 = 1.0):
-// sin(x) ~= x - x^3 / 6 + x^5 / 120
+// Bhaskara I rational sine formula on [0, 180] deg in full Q15 scale (32767 = 1.0, Zero-LUT)
 inline int32_t sin_q15_from_deg(int deg) noexcept {
     const int w = wrap_deg_360(deg);
-    int sign = 1;
-    int quadrant_deg = w;
-    if (quadrant_deg >= 180) {
-        quadrant_deg -= 180;
-        sign = -1;
+    const int32_t sign = (w >= 180) ? -1 : 1;
+    const int32_t theta = (w >= 180) ? (w - 180) : w;
+    if (theta == 0) {
+        return 0;
     }
-    if (quadrant_deg > 90) {
-        quadrant_deg = 180 - quadrant_deg;
-    }
-
-    const int32_t x_q14 = (static_cast<int32_t>(quadrant_deg) * 18641) >> 10;
-    const int64_t x2_q28 = (static_cast<int64_t>(x_q14) * static_cast<int64_t>(x_q14));
-    const int32_t x2_q14 = static_cast<int32_t>(x2_q28 >> 14);
-
-    const int32_t x4_q14 = static_cast<int32_t>((static_cast<int64_t>(x2_q14) * static_cast<int64_t>(x2_q14)) >> 14);
-    const int32_t x5_q14 = static_cast<int32_t>((static_cast<int64_t>(x4_q14) * static_cast<int64_t>(x_q14)) >> 14);
-    const int32_t term5_q14 = static_cast<int32_t>(((static_cast<int64_t>(x5_q14) * 2185LL) >> 18));
-
-    const int32_t x3_q14 = static_cast<int32_t>((static_cast<int64_t>(x2_q14) * static_cast<int64_t>(x_q14)) >> 14);
-    const int32_t term3_q14 = static_cast<int32_t>(((static_cast<int64_t>(x3_q14) * 43691LL) >> 18));
-
-    const int32_t y_q14 = x_q14 - term3_q14 + term5_q14;
-    const int32_t y_q15 = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(y_q14) << 1, -32768LL, 32767LL));
-    return static_cast<int32_t>(sign) * y_q15;
+    const int32_t p = theta * (180 - theta);
+    const int32_t num = 4 * p * 32767;
+    const int32_t den = 40500 - p;
+    const int32_t y_q15 = std::clamp<int32_t>(num / den, 0, 32767);
+    return sign * y_q15;
 }
 
 inline int32_t cos_q15_from_deg(int deg) noexcept {
@@ -648,21 +633,23 @@ public:
             (cap_val > 0) ? 1 : ((cap_val < 0) ? -1 : 0)
         );
 
-        // Stage 3: 60x60 counter-rotating Moire in monolith_ with Newton finite differences
+        // Stage 3: 60x60 counter-rotating Moire via Prosthaphaeresis & 62-63-64 Triad (Zero-LUT)
+        constexpr int64_t kTriad62_63_64 = (62LL + 63LL + 64LL) * 689LL + 133LL; // 2*cos(6 deg) in Q16
+        const int32_t cos_diff = ZvdTheatreMath::cos_q15_from_deg(bicore_.angle_deg_a - bicore_.angle_deg_b);
+        const int sum_deg0 = bicore_.angle_deg_a + bicore_.angle_deg_b;
+        int32_t c_prev = ZvdTheatreMath::cos_q15_from_deg(sum_deg0);
+        int32_t c_curr = ZvdTheatreMath::cos_q15_from_deg(sum_deg0 + 6);
+
         int coincidence_nodes = 0;
         int conflict_nodes = 0;
         uint32_t tension_sum_q8 = 0u;
-        int pa = bicore_.angle_deg_a;
-        int pb = bicore_.angle_deg_b;
         uint32_t k_sq = 0u; // Newton incremental square: (k+1)^2 = k^2 + 2*k + 1
 
         for (uint32_t k = 0u; k < 60u; ++k) {
             const int f_val = static_cast<int>(synth_120_[k]);
             const int v_val = static_cast<int>(synth_120_[60u + k]);
 
-            const int32_t wave_a = ZvdTheatreMath::sin_q15_from_deg(pa);
-            const int32_t wave_b = ZvdTheatreMath::sin_q15_from_deg(pb);
-            const int32_t moire_q15 = (wave_a * wave_b) >> 15;
+            const int32_t moire_q15 = (cos_diff - c_prev) >> 1;
 
             const int32_t prod = static_cast<int32_t>(f_val) * static_cast<int32_t>(v_val);
             if (prod >= 0 && moire_q15 >= 0) {
@@ -701,14 +688,9 @@ public:
             tension_sum_q8 += static_cast<uint32_t>(t_f);
 
             k_sq += (k << 1u) + 1u;
-            pa += 3;
-            if (pa >= 360) {
-                pa -= 360;
-            }
-            pb += 3;
-            if (pb >= 360) {
-                pb -= 360;
-            }
+            const int32_t c_next = static_cast<int32_t>(((kTriad62_63_64 * c_curr) >> 16) - c_prev);
+            c_prev = c_curr;
+            c_curr = std::clamp<int32_t>(c_next, -32768, 32767);
         }
 
         const uint32_t avg_tension_q8 = (tension_sum_q8 * 1093u) >> 16;
@@ -766,7 +748,6 @@ public:
         }
     }
 };
-
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
