@@ -859,7 +859,7 @@ int main() {
                             wall_speedup_gate &&
                             moe_speedup_gate;
 
-    std::printf("========================================================================\n");
+    std::printf("================================================================\n");
     std::printf("[SECTION 5] KIRCHHOFF=%s | BIT_EXACT=%s | GOLD_EXACT=%s | EXPERTS_PACK=%s\n",
                 all_kirchhoff_ok ? "PASS" : "FAIL",
                 all_bit_exact_ok ? "PASS" : "FAIL",
@@ -871,7 +871,6 @@ int main() {
     std::printf("[SECTION 5] C120_MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >10.0x: %s)\n",
                 moe.moe_speedup_1t, moe.moe_speedup_4t,
                 moe_speedup_gate ? "PASS" : "FAIL");
-    std::printf("========================================================================\n");
 
     const double peak_layer_exec_tops = ov_b.exec_gops_4t / 1000.0;
     const double peak_layer_eff_tops  = ov_b.eff_gops_4t  / 1000.0;
@@ -879,22 +878,26 @@ int main() {
     const double c120_moe_4t_tops     = moe.moe_eff_gops_4t / 1000.0;
     const double c120_total_bus_tops  = c120_moe_4t_tops * moe.bank_compression;
 
-    std::printf("========================================================================\n");
-    std::printf("|              ZVD-120D v13.12 HEADLINE PERFORMANCE (TOPS)             |\n");
-    std::printf("+----------------------------------------------------------------------+\n");
-    std::printf("|  1-Layer Silicon Exec (4T)  :  %6.2f TOPS  (%7.2f GOPS, %.1f%% L1)   |\n",
-                peak_layer_exec_tops, ov_b.exec_gops_4t, ov_b.l1_util_4t_pct);
-    std::printf("|  1-Layer Bus-Effective (4T) :  %6.2f TOPS  (%7.2f GOPS, %.2fx Bus)  |\n",
-                peak_layer_eff_tops, ov_b.eff_gops_4t, ov_b.bus_compression);
-    std::printf("|  C120 Sphere MoE 1T / 4T    :  %6.2f / %6.2f TOPS  (%.2fx vs INT8) |\n",
-                c120_moe_1t_tops, c120_moe_4t_tops, moe.moe_speedup_4t);
-    std::printf("|  C120 Combined (MoE + Bus)  :  %6.2f TOPS  (480 MiB -> %.1f MiB)   |\n",
-                c120_total_bus_tops, moe.bank_packed_mib);
-    std::printf("+======================================================================+\n");
+    constexpr const char* B_ON  = "\033[1m";
+    constexpr const char* B_GRN = "\033[1;32m";
+    constexpr const char* B_CYN = "\033[1;36m";
+    constexpr const char* B_OFF = "\033[0m";
 
-    std::printf("ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=%d\n", all_passed ? 1 : 0);
+    std::printf("================================================================\n");
+    std::printf("%s  ZVD-120D v13.12 HEADLINE PERFORMANCE (TOPS)%s\n", B_CYN, B_OFF);
+    std::printf("----------------------------------------------------------------\n");
+    std::printf("  1-Layer Silicon Exec (4T)  : %s%6.2f TOPS%s (%7.2f GOPS, %.1f%% L1)\n",
+                B_ON, peak_layer_exec_tops, B_OFF, ov_b.exec_gops_4t, ov_b.l1_util_4t_pct);
+    std::printf("  1-Layer Bus-Effective (4T) : %s%6.2f TOPS%s (%7.2f GOPS, %.2fx Bus)\n",
+                B_ON, peak_layer_eff_tops, B_OFF, ov_b.eff_gops_4t, ov_b.bus_compression);
+    std::printf("  C120 Sphere MoE (1T / 4T)  : %s%6.2f / %6.2f TOPS%s (%.2fx vs INT8)\n",
+                B_GRN, c120_moe_1t_tops, c120_moe_4t_tops, B_OFF, moe.moe_speedup_4t);
+    std::printf("  C120 Combined (MoE + Bus)  : %s%6.2f TOPS%s (480 -> %.1f MiB)\n",
+                B_GRN, c120_total_bus_tops, B_OFF, moe.bank_packed_mib);
+    std::printf("================================================================\n");
+    std::printf("%sALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=%d%s\n",
+                all_passed ? B_GRN : B_ON, all_passed ? 1 : 0, B_OFF);
     std::fflush(stdout);
 
     return all_passed ? 0 : 1;
 }
-
