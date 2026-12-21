@@ -707,7 +707,13 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     std::size_t deep_cnt = 0u;
     std::size_t veto_cnt = 0u;
 
-    auto run_cascade_pass = [&](uint64_t& sink, bool& ok_flag) {
+    alignas(64) char prompt_buf[512]{};
+    for (std::size_t i = 0u; i < 512u; ++i) {
+        prompt_buf[i] = static_cast<char>('A' + ((i * 3u + (i >> 3)) % 12u));
+    }
+    std::size_t pass_idx = 0u;
+
+    auto run_cascade_pass = [&](uint64_t& sink, bool& ok_flag, std::size_t& active_passes) {
         size_t wire_len = 0u;
         const bool stream_ok = zvd_optic_stream_pack(
             0u, 1u,
@@ -730,11 +736,10 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
         sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
                 static_cast<uint64_t>(coord.gl_invariant);
 
-        // 5th Module: Cognitive Theatre 120D Arbiter
-        const std::string_view prompt_view(
-            reinterpret_cast<const char*>(x_batch.data()),
-            std::min<std::size_t>(x_bytes, 512u)
-        );
+        // 5th Module: Cognitive Theatre 120D Arbiter (structured harmonic prompt)
+        prompt_buf[0] = static_cast<char>('A' + (pass_idx & 7u));
+        ++pass_idx;
+        const std::string_view prompt_view(prompt_buf, 512u);
         const double stream_entropy = zvd_shannon_entropy(
             reinterpret_cast<const uint8_t*>(prompt_view.data()),
             prompt_view.size()
@@ -770,6 +775,9 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
             experts_eval_ok = experts_eval_ok && e_ok;
             sink ^= e_ok ? 0ULL : 1ULL;
         }
+        if (dynamic_experts > 0u) {
+            ++active_passes;
+        }
         sink ^= static_cast<uint64_t>(y_moe[0]);
 
         const std::string_view resp_view(
@@ -796,22 +804,25 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
         (void)nthreads;
 #endif
         uint64_t sink = 0ULL;
+        std::size_t warmup_active = 0u;
+        std::size_t active_passes = 0u;
 
         // Warmup pass
-        run_cascade_pass(sink, cascade_all_ok);
-        compiler_barrier_u64(sink);
+        run_cascade_pass(sink, cascade_all_ok, warmup_active);
+        compiler_barrier_u64(sink ^ static_cast<uint64_t>(warmup_active));
 
         const auto t0 = Clock::now();
         for (int rep = 0; rep < safe_reps; ++rep) {
-            run_cascade_pass(sink, cascade_all_ok);
+            run_cascade_pass(sink, cascade_all_ok, active_passes);
         }
         const auto t1 = Clock::now();
         compiler_barrier_u64(sink);
 
         const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
+        const std::size_t counted_passes = std::max<std::size_t>(1u, active_passes);
         const double total_ops_equiv_120x = ops_equiv_120x_per_rep *
-                                            static_cast<double>(safe_reps);
-        const double total_x_mib = (static_cast<double>(safe_reps) * static_cast<double>(x_bytes)) /
+                                            static_cast<double>(counted_passes);
+        const double total_x_mib = (static_cast<double>(counted_passes) * static_cast<double>(x_bytes)) /
                                    (1024.0 * 1024.0);
 
         out_bw_mibps = total_x_mib / dt_sec;
