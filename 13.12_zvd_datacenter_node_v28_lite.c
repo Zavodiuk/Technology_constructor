@@ -884,8 +884,57 @@ int zvd_pythagorean_directive_lock(int val) {
 
 /* === END OF SUBSECTION 2B1 === */
 /* =====================================================================
- * SUBSECTION 2B2 (2/3): STRIDE COLLAPSE & VECTORIZED 120D SYNTHESIS
+ * SUBSECTION 2B2 (1/2): WAVE120 CACHE & QUANTUM-64 LGZ-345 STRIDE COLLAPSE
  * ===================================================================== */
+
+#if !defined(__cplusplus)
+#include <stdatomic.h>
+#endif
+
+#if defined(__cplusplus)
+static inline const int16_t* zvd_get_wave120_cached(void) {
+    struct Wave120Holder {
+        alignas(64) int16_t w[ZVD_DIM_120];
+        Wave120Holder() {
+            for (int h = 0; h < ZVD_DIM_120; ++h) {
+                w[h] = zvd_icosa_wave_q15(h);
+            }
+        }
+    };
+    static const Wave120Holder s_holder;
+    return s_holder.w;
+}
+#else
+static inline const int16_t* zvd_get_wave120_cached(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    static _Alignas(64) int16_t s_wave120[ZVD_DIM_120];
+#else
+    static int16_t s_wave120[ZVD_DIM_120];
+#endif
+    static atomic_int s_wave_state = 0; /* 0 = uninit, 1 = init, 2 = ready */
+
+    int state = atomic_load_explicit(&s_wave_state, memory_order_acquire);
+    if (state == 2) {
+        return s_wave120;
+    }
+
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &s_wave_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        for (int h = 0; h < ZVD_DIM_120; ++h) {
+            s_wave120[h] = zvd_icosa_wave_q15(h);
+        }
+        atomic_store_explicit(&s_wave_state, 2, memory_order_release);
+        return s_wave120;
+    }
+
+    while (atomic_load_explicit(&s_wave_state, memory_order_acquire) != 2) {
+        /* Spin until initialization completes */
+    }
+    return s_wave120;
+}
+#endif
 
 void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float * restrict out_120) {
     if (!out_120) return;
@@ -919,34 +968,133 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         return;
     }
 
-    size_t start = 0U;
-    size_t acc = 0U;
-    for (int i = 0; i < ZVD_DIM_120; i++) {
-        acc += len;
-        size_t end = start;
-        while (acc >= (size_t)ZVD_DIM_120) {
-            acc -= (size_t)ZVD_DIM_120;
-            end++;
+    /* Step 1: Quantum-64 accumulation over full 120-byte rows */
+    int64_t acc120[ZVD_DIM_120];
+    memset(acc120, 0, sizeof(acc120));
+
+    const size_t row_stride = (size_t)ZVD_DIM_120;
+    const size_t full_rows = len / row_stride;
+    const size_t kQuantum64 = 64U;
+
+    for (size_t row_base = 0U; row_base < full_rows; row_base += kQuantum64) {
+        size_t row_end = row_base + kQuantum64;
+        if (row_end > full_rows) row_end = full_rows;
+
+        const int phase_neg = (int)((((row_base >> 6U) * 7U) & 63U) & 1U);
+
+#if defined(__cplusplus)
+        alignas(64) int16_t q_acc[ZVD_DIM_120];
+#elif defined(__GNUC__) || defined(__clang__)
+        _Alignas(64) int16_t q_acc[ZVD_DIM_120];
+#else
+        int16_t q_acc[ZVD_DIM_120];
+#endif
+        memset(q_acc, 0, sizeof(q_acc));
+
+#if defined(__AVX2__)
+        const __m256i v_zero80 = _mm256_set1_epi8((char)-128);
+        const __m256i v_bias80 = _mm256_set1_epi8((char)-128);
+#endif
+
+        for (size_t r = row_base; r < row_end; ++r) {
+            const uint8_t *row_ptr = data + r * row_stride;
+
+#if defined(__AVX2__)
+            for (size_t blk = 0U; blk < 3U; ++blk) {
+                const __m256i raw = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(row_ptr + blk * 32U));
+                const __m256i cmp = _mm256_cmpeq_epi8(raw, v_zero80);
+                if (_mm256_movemask_epi8(cmp) == -1) {
+                    continue;
+                }
+                const __m256i centered = _mm256_xor_si256(raw, v_bias80);
+                const __m128i lo = _mm256_castsi256_si128(centered);
+                const __m128i hi = _mm256_extracti128_si256(centered, 1);
+                const __m256i v_lo = _mm256_cvtepi8_epi16(lo);
+                const __m256i v_hi = _mm256_cvtepi8_epi16(hi);
+
+                __m256i acc_lo = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(q_acc + blk * 32U));
+                __m256i acc_hi = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(q_acc + blk * 32U + 16U));
+
+                if (phase_neg) {
+                    acc_lo = _mm256_sub_epi16(acc_lo, v_lo);
+                    acc_hi = _mm256_sub_epi16(acc_hi, v_hi);
+                } else {
+                    acc_lo = _mm256_add_epi16(acc_lo, v_lo);
+                    acc_hi = _mm256_add_epi16(acc_hi, v_hi);
+                }
+
+                _mm256_storeu_si256((__m256i *)(void *)(q_acc + blk * 32U), acc_lo);
+                _mm256_storeu_si256((__m256i *)(void *)(q_acc + blk * 32U + 16U), acc_hi);
+            }
+            for (size_t c = 96U; c < row_stride; ++c) {
+                const int32_t s = (int32_t)(int8_t)(row_ptr[c] ^ 0x80U);
+                q_acc[c] = (int16_t)(phase_neg ? (q_acc[c] - s) : (q_acc[c] + s));
+            }
+#else
+            for (size_t c = 0U; c < row_stride; ++c) {
+                const int32_t s = (int32_t)(int8_t)(row_ptr[c] ^ 0x80U);
+                q_acc[c] = (int16_t)(phase_neg ? (q_acc[c] - s) : (q_acc[c] + s));
+            }
+#endif
         }
-        if (end <= start) end = start + 1U;
-        if (end > len) end = len;
 
-        /* Factorial quadrature nodes stepped by 2! = 2 and 3! = 6 */
-        size_t span = end - start;
-        size_t s2 = (span * 2U) >> 4;
-        size_t s3 = (span * (size_t)ZVD_FACT_3) >> 4;
-        uint32_t f_sum = (uint32_t)data[start] +
-                         (uint32_t)data[start + s2] +
-                         (uint32_t)data[start + s3] +
-                         (uint32_t)data[end - 1U];
+        for (size_t c = 0U; c < row_stride; ++c) {
+            acc120[c] += (int64_t)q_acc[c];
+        }
+    }
 
-        int32_t centered = (int32_t)(f_sum >> 1) - 255;
-        float x = (float)(centered * 257) * inv_q16;
-        float x2 = x * x;
-        out_120[i] = x * (1.0f + (x2 * c_f2 * (c_f34 - (x2 * c_f5))));
-        start = end;
+    /* Tail bytes (len % 120) with the phase sign of full_rows */
+    const size_t tail_offset = full_rows * row_stride;
+    if (tail_offset < len) {
+        const int tail_phase_neg = (int)((((full_rows >> 6U) * 7U) & 63U) & 1U);
+        const size_t tail_len = len - tail_offset;
+        for (size_t c = 0U; c < tail_len; ++c) {
+            const int32_t s = (int32_t)(int8_t)(data[tail_offset + c] ^ 0x80U);
+            acc120[c] += tail_phase_neg ? -(int64_t)s : (int64_t)s;
+        }
+    }
+
+    /* Step 2: Lukasiewicz-Godel-Zavodiuk 3-4-5 triad convolution (40 triads) */
+    for (size_t t = 0U; t < 40U; ++t) {
+        const size_t idx = t * 3U;
+        const int64_t v0 = acc120[idx + 0U];
+        const int64_t v1 = acc120[idx + 1U];
+        const int64_t v2 = acc120[idx + 2U];
+
+        const int64_t e0 = (v0 << 1) + v0;
+        const int64_t e1 = v1 << 2;
+        const int64_t e2 = (v2 << 2) + v2;
+
+        acc120[idx + 0U] = e0 + (e1 >> 2) - (e2 >> 3);
+        acc120[idx + 1U] = e1 + (e2 >> 2) - (e0 >> 3);
+        acc120[idx + 2U] = e2 + (e0 >> 2) - (e1 >> 3);
+    }
+
+    /* Step 3: Normalize to [-1.0f, +1.0f] and apply factorial Horner-Zavodiuk polynomial */
+    int64_t max_abs = 0LL;
+    for (size_t i = 0U; i < row_stride; ++i) {
+        const int64_t a = (acc120[i] < 0LL) ? -acc120[i] : acc120[i];
+        if (a > max_abs) max_abs = a;
+    }
+    if (max_abs <= 0LL) max_abs = 1LL;
+    const float inv_max = 1.0f / (float)max_abs;
+
+    for (size_t i = 0U; i < row_stride; ++i) {
+        const float x = (float)acc120[i] * inv_max;
+        const float x2 = x * x;
+        float v = x * (1.0f + x2 * (0.5f * (0.25f - x2 * (1.0f / 120.0f)))) +
+                  (x * (150.0f / 2048.0f));
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        out_120[i] = v;
     }
 }
+/* =====================================================================
+ * SUBSECTION 2B2 (2/2): SEMANTIC BASE & VECTORIZED 120D SYNTHESIS
+ * ===================================================================== */
 
 static inline int32_t zvd_sem_base_q10(int32_t x_q12, int32_t wave_q15, int32_t triad_step) {
     int32_t x = x_q12 >> 2;
@@ -973,10 +1121,7 @@ float zvd_enterprise_synthesis_120d(
     if (!collapsed_120 || !core || !out_vec_120) return 0.0f;
     zvd_ensure_luts();
 
-    alignas(64) int16_t wave120[ZVD_DIM_120];
-    for (int h = 0; h < ZVD_DIM_120; ++h) {
-        wave120[h] = zvd_icosa_wave_q15(h);
-    }
+    const int16_t * restrict wave120 = zvd_get_wave120_cached();
 
     int ang_a = (int)zvd_mod360_u32(core->angle_deg_a);
     int ang_b = (int)zvd_mod360_u32(core->angle_deg_b);
@@ -989,10 +1134,22 @@ float zvd_enterprise_synthesis_120d(
     int shift_a = (ang_a * 171) >> 12;
     int shift_b = (ang_b * 171) >> 10;
 
+#if defined(__cplusplus)
     alignas(64) int32_t ma_arr[ZVD_DIM_120];
     alignas(64) int32_t mb_arr[ZVD_DIM_120];
     alignas(64) int32_t triad_arr[ZVD_DIM_120];
     alignas(64) int32_t phase_diff_arr[ZVD_DIM_120];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(64) int32_t ma_arr[ZVD_DIM_120];
+    _Alignas(64) int32_t mb_arr[ZVD_DIM_120];
+    _Alignas(64) int32_t triad_arr[ZVD_DIM_120];
+    _Alignas(64) int32_t phase_diff_arr[ZVD_DIM_120];
+#else
+    int32_t ma_arr[ZVD_DIM_120];
+    int32_t mb_arr[ZVD_DIM_120];
+    int32_t triad_arr[ZVD_DIM_120];
+    int32_t phase_diff_arr[ZVD_DIM_120];
+#endif
 
     int m_idx = 0;
     int triad_step = 3;
@@ -1041,7 +1198,7 @@ float zvd_enterprise_synthesis_120d(
         xf = _mm512_min_ps(xf, v_pos_one);
         const __m512i raw_q12 = _mm512_cvtps_epi32(_mm512_mul_ps(xf, v_scale4096));
 
-        const __m256i w16 = _mm256_load_si256((const __m256i *)(const void *)(wave120 + i));
+        const __m256i w16 = _mm256_loadu_si256((const __m256i *)(const void *)(wave120 + i));
         const __m512i wave_q15 = _mm512_cvtepi16_epi32(w16);
 
         const __m512i x = _mm512_srai_epi32(raw_q12, 2);
@@ -1062,14 +1219,14 @@ float zvd_enterprise_synthesis_120d(
         );
         const __m512i poly = _mm512_srai_epi32(_mm512_mullo_epi32(x, d2), 10);
 
-        const __m512i triad_v = _mm512_load_si512((const __m512i *)(const void *)(triad_arr + i));
+        const __m512i triad_v = _mm512_loadu_si512((const __m512i *)(const void *)(triad_arr + i));
         const __m512i bridge = _mm512_mullo_epi32(w, _mm512_add_epi32(v_c150, triad_v));
         const __m512i sem_q10 = _mm512_add_epi32(_mm512_srai_epi32(poly, 4), _mm512_srai_epi32(bridge, 4));
         const __m512i sem_sh2 = _mm512_srai_epi32(sem_q10, 2);
 
-        const __m512i ma_v = _mm512_load_si512((const __m512i *)(const void *)(ma_arr + i));
-        const __m512i mb_v = _mm512_load_si512((const __m512i *)(const void *)(mb_arr + i));
-        const __m512i pdiff_v = _mm512_load_si512((const __m512i *)(const void *)(phase_diff_arr + i));
+        const __m512i ma_v = _mm512_loadu_si512((const __m512i *)(const void *)(ma_arr + i));
+        const __m512i mb_v = _mm512_loadu_si512((const __m512i *)(const void *)(mb_arr + i));
+        const __m512i pdiff_v = _mm512_loadu_si512((const __m512i *)(const void *)(phase_diff_arr + i));
 
         const __m512i rot_a_q12 = _mm512_add_epi32(
             _mm512_srai_epi32(
@@ -1098,10 +1255,18 @@ float zvd_enterprise_synthesis_120d(
         const __m512i even_sq = _mm512_mul_epi32(comb_q12, comb_q12);
         const __m512i odd_comb = _mm512_srli_epi64(comb_q12, 32);
         const __m512i odd_sq = _mm512_mul_epi32(odd_comb, odd_comb);
+#if defined(__cplusplus)
         alignas(64) int64_t sq_even_arr[8];
         alignas(64) int64_t sq_odd_arr[8];
-        _mm512_store_si512((__m512i *)(void *)sq_even_arr, even_sq);
-        _mm512_store_si512((__m512i *)(void *)sq_odd_arr, odd_sq);
+#elif defined(__GNUC__) || defined(__clang__)
+        _Alignas(64) int64_t sq_even_arr[8];
+        _Alignas(64) int64_t sq_odd_arr[8];
+#else
+        int64_t sq_even_arr[8];
+        int64_t sq_odd_arr[8];
+#endif
+        _mm512_storeu_si512((__m512i *)(void *)sq_even_arr, even_sq);
+        _mm512_storeu_si512((__m512i *)(void *)sq_odd_arr, odd_sq);
         for (int k = 0; k < 8; ++k) {
             energy_q12 += sq_even_arr[k] + sq_odd_arr[k];
         }
@@ -1167,14 +1332,14 @@ float zvd_enterprise_synthesis_120d(
         );
         const __m256i poly = _mm256_srai_epi32(_mm256_mullo_epi32(x, d2), 10);
 
-        const __m256i triad_v = _mm256_load_si256((const __m256i *)(const void *)(triad_arr + i));
+        const __m256i triad_v = _mm256_loadu_si256((const __m256i *)(const void *)(triad_arr + i));
         const __m256i bridge = _mm256_mullo_epi32(w, _mm256_add_epi32(v_c150, triad_v));
         const __m256i sem_q10 = _mm256_add_epi32(_mm256_srai_epi32(poly, 4), _mm256_srai_epi32(bridge, 4));
         const __m256i sem_sh2 = _mm256_srai_epi32(sem_q10, 2);
 
-        const __m256i ma_v = _mm256_load_si256((const __m256i *)(const void *)(ma_arr + i));
-        const __m256i mb_v = _mm256_load_si256((const __m256i *)(const void *)(mb_arr + i));
-        const __m256i pdiff_v = _mm256_load_si256((const __m256i *)(const void *)(phase_diff_arr + i));
+        const __m256i ma_v = _mm256_loadu_si256((const __m256i *)(const void *)(ma_arr + i));
+        const __m256i mb_v = _mm256_loadu_si256((const __m256i *)(const void *)(mb_arr + i));
+        const __m256i pdiff_v = _mm256_loadu_si256((const __m256i *)(const void *)(phase_diff_arr + i));
 
         const __m256i rot_a_q12 = _mm256_add_epi32(
             _mm256_srai_epi32(
@@ -1204,10 +1369,18 @@ float zvd_enterprise_synthesis_120d(
         const __m256i even_sq = _mm256_mul_epi32(comb_q12, comb_q12);
         const __m256i odd_comb = _mm256_srli_epi64(comb_q12, 32);
         const __m256i odd_sq = _mm256_mul_epi32(odd_comb, odd_comb);
+#if defined(__cplusplus)
         alignas(64) int64_t sq_even_arr[4];
         alignas(64) int64_t sq_odd_arr[4];
-        _mm256_store_si256((__m256i *)(void *)sq_even_arr, even_sq);
-        _mm256_store_si256((__m256i *)(void *)sq_odd_arr, odd_sq);
+#elif defined(__GNUC__) || defined(__clang__)
+        _Alignas(64) int64_t sq_even_arr[4];
+        _Alignas(64) int64_t sq_odd_arr[4];
+#else
+        int64_t sq_even_arr[4];
+        int64_t sq_odd_arr[4];
+#endif
+        _mm256_storeu_si256((__m256i *)(void *)sq_even_arr, even_sq);
+        _mm256_storeu_si256((__m256i *)(void *)sq_odd_arr, odd_sq);
         for (int k = 0; k < 4; ++k) {
             energy_q12 += sq_even_arr[k] + sq_odd_arr[k];
         }
