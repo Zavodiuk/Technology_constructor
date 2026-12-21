@@ -563,24 +563,113 @@ constexpr int8_t zvd_route_gl_invariant_i8(
 // =====================================================================
 // SECTION 3.2: MONOLITH V3 ROUTER (LGZ 3-4-5 64-BIT CASCADE) & WRAPPERS
 // =====================================================================
-inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
-    const ZVD_Monolith334& mono,
-    uint64_t root_hash64,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
-) noexcept {
-    (void)root_hash64;
+namespace ZvdSphericalDetail {
 
+inline uint64_t zvd_rotl64_u64(uint64_t v, unsigned r) noexcept {
+    return (v << r) | (v >> (64u - r));
+}
+
+inline void eval_monolith_body160_simd(
+    const uint8_t* __restrict__ f_ptr,
+    const uint8_t* __restrict__ v_ptr,
+    int64_t& acc_fx,
+    int64_t& acc_fy,
+    int64_t& acc_fz,
+    int64_t& acc_vx,
+    int64_t& acc_vy,
+    int64_t& acc_vz,
+    int64_t& face_energy,
+    int64_t& vertex_energy
+) noexcept {
+    static constexpr int64_t kSign20[20] = {
+         1LL,  1LL,  1LL,  1LL,  1LL,
+        -1LL, -1LL, -1LL, -1LL, -1LL,
+         1LL,  1LL,  1LL,  1LL,  1LL,
+        -1LL, -1LL, -1LL, -1LL, -1LL
+    };
     constexpr uint64_t kVac62Word64 = 0x3E3E3E3E3E3E3E3EULL;
 
-    const uint8_t* __restrict__ f_ptr = mono.face_packed;
-    const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
+#if defined(__AVX2__)
+    const __m256i v_vac62 = _mm256_set1_epi8(0x3E);
+    const __m256i v_c150  = _mm256_set1_epi64x(150LL);
 
-    int64_t acc_fx = 0LL, acc_fy = 0LL, acc_fz = 0LL;
-    int64_t acc_vx = 0LL, acc_vy = 0LL, acc_vz = 0LL;
-    int64_t face_energy = 0LL;
-    int64_t vertex_energy = 0LL;
+    for (size_t w = 0u; w < 20u; w += 4u) {
+        const __m256i fw4 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(f_ptr + (w << 3)));
+        const __m256i vw4 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(v_ptr + (w << 3)));
 
-    int32_t blk_sign = 1;
+        const __m256i cmp_f = _mm256_cmpeq_epi8(fw4, v_vac62);
+        const __m256i cmp_v = _mm256_cmpeq_epi8(vw4, v_vac62);
+        const unsigned mask_f = static_cast<unsigned>(_mm256_movemask_epi8(cmp_f));
+        const unsigned mask_v = static_cast<unsigned>(_mm256_movemask_epi8(cmp_v));
+        if ((mask_f == 0xFFFFFFFFu) && (mask_v == 0xFFFFFFFFu)) {
+            continue;
+        }
+
+        const __m256i fw_x2 = _mm256_slli_epi64(fw4, 1);
+        const __m256i fw_x3 = _mm256_add_epi64(fw_x2, fw4);
+        const __m256i vw_x4 = _mm256_slli_epi64(vw4, 2);
+        const __m256i xored = _mm256_xor_si256(fw4, vw4);
+        const __m256i xor_x4 = _mm256_slli_epi64(xored, 2);
+        const __m256i xor_x5 = _mm256_add_epi64(xor_x4, xored);
+
+        const __m256i mix4 = _mm256_add_epi64(
+            _mm256_add_epi64(_mm256_add_epi64(fw_x3, vw_x4), xor_x5),
+            v_c150
+        );
+
+        const __m256i r6_4 = _mm256_or_si256(
+            _mm256_slli_epi64(mix4, 6),
+            _mm256_srli_epi64(mix4, 58)
+        );
+        const __m256i fm4 = _mm256_xor_si256(fw4, mix4);
+        const __m256i r24_4 = _mm256_or_si256(
+            _mm256_slli_epi64(fm4, 24),
+            _mm256_srli_epi64(fm4, 40)
+        );
+        const __m256i vm4 = _mm256_xor_si256(vw4, mix4);
+        const __m256i r56_4 = _mm256_or_si256(
+            _mm256_slli_epi64(vm4, 56),
+            _mm256_srli_epi64(vm4, 8)
+        );
+
+        alignas(32) uint64_t r6_arr[4]{};
+        alignas(32) uint64_t r24_arr[4]{};
+        alignas(32) uint64_t r56_arr[4]{};
+        _mm256_store_si256(reinterpret_cast<__m256i*>(r6_arr), r6_4);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(r24_arr), r24_4);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(r56_arr), r56_4);
+
+        for (size_t lane = 0u; lane < 4u; ++lane) {
+            const uint64_t r6  = r6_arr[lane];
+            const uint64_t r24 = r24_arr[lane];
+            const uint64_t r56 = r56_arr[lane];
+
+            const int64_t s_mul = kSign20[w + lane];
+            const int64_t fx_lane = static_cast<int64_t>(static_cast<int16_t>(r6 & 0xFFFFULL));
+            const int64_t fy_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 16) & 0xFFFFULL));
+            const int64_t fz_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 32) & 0xFFFFULL));
+
+            const int64_t vx_lane = static_cast<int64_t>(static_cast<int16_t>(r24 & 0xFFFFULL));
+            const int64_t vy_lane = static_cast<int64_t>(static_cast<int16_t>((r24 >> 16) & 0xFFFFULL));
+            const int64_t vz_lane = static_cast<int64_t>(static_cast<int16_t>(r56 & 0xFFFFULL));
+
+            acc_fx += (fx_lane * s_mul) >> 4;
+            acc_fy += (fy_lane * s_mul) >> 4;
+            acc_fz += (fz_lane * s_mul) >> 4;
+
+            acc_vx += (vx_lane * s_mul) >> 4;
+            acc_vy += (vy_lane * s_mul) >> 4;
+            acc_vz += (vz_lane * s_mul) >> 4;
+
+            const uint64_t f_hi = ((r6 >> 48) ^ (r24 >> 48)) & 0xFFULL;
+            const uint64_t v_hi = ((r24 >> 32) ^ (r56 >> 48)) & 0xFFULL;
+            face_energy   += static_cast<int64_t>(f_hi) + 3LL;
+            vertex_energy += static_cast<int64_t>(v_hi) + 3LL;
+        }
+    }
+#else
     for (size_t w = 0u; w < 20u; ++w) {
         uint64_t fw = 0ULL;
         uint64_t vw = 0ULL;
@@ -588,18 +677,15 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         std::memcpy(&vw, v_ptr + (w << 3), sizeof(vw));
 
         if ((fw == kVac62Word64) && (vw == kVac62Word64)) {
-            if (((w + 1u) % 5u) == 0u) {
-                blk_sign = -blk_sign;
-            }
             continue;
         }
 
         const uint64_t mix = (3ULL * fw) + (4ULL * vw) + (5ULL * (fw ^ vw)) + 150ULL;
-        const uint64_t r6  = (mix << 6) | (mix >> 58);
-        const uint64_t r24 = ((fw ^ mix) << 24) | ((fw ^ mix) >> 40);
-        const uint64_t r56 = ((vw ^ mix) << 56) | ((vw ^ mix) >> 8);
+        const uint64_t r6  = zvd_rotl64_u64(mix, 6u);
+        const uint64_t r24 = zvd_rotl64_u64(fw ^ mix, 24u);
+        const uint64_t r56 = zvd_rotl64_u64(vw ^ mix, 56u);
 
-        const int64_t s_mul = static_cast<int64_t>(blk_sign);
+        const int64_t s_mul = kSign20[w];
         const int64_t fx_lane = static_cast<int64_t>(static_cast<int16_t>(r6 & 0xFFFFULL));
         const int64_t fy_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 16) & 0xFFFFULL));
         const int64_t fz_lane = static_cast<int64_t>(static_cast<int16_t>((r6 >> 32) & 0xFFFFULL));
@@ -620,11 +706,36 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         const uint64_t v_hi = ((r24 >> 32) ^ (r56 >> 48)) & 0xFFULL;
         face_energy   += static_cast<int64_t>(f_hi) + 3LL;
         vertex_energy += static_cast<int64_t>(v_hi) + 3LL;
-
-        if (((w + 1u) % 5u) == 0u) {
-            blk_sign = -blk_sign;
-        }
     }
+#endif
+}
+
+} // namespace ZvdSphericalDetail
+
+inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
+    const ZVD_Monolith334& mono,
+    uint64_t root_hash64,
+    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+) noexcept {
+    (void)root_hash64;
+
+    const uint8_t* __restrict__ f_ptr = mono.face_packed;
+    const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
+
+    int64_t acc_fx = 0LL, acc_fy = 0LL, acc_fz = 0LL;
+    int64_t acc_vx = 0LL, acc_vy = 0LL, acc_vz = 0LL;
+    int64_t face_energy = 0LL;
+    int64_t vertex_energy = 0LL;
+
+    ZvdSphericalDetail::eval_monolith_body160_simd(
+        f_ptr, v_ptr,
+        acc_fx, acc_fy, acc_fz,
+        acc_vx, acc_vy, acc_vz,
+        face_energy, vertex_energy
+    );
+
+    // After 20 words (4 blocks of 5 words: +1, -1, +1, -1), blk_sign is -1.
+    constexpr int64_t blk_sign = -1LL;
 
     // Tail bytes [160..166] (7 bytes): direct base-5 unpack around Vacuum-62
     for (size_t b = 160u; b < static_cast<size_t>(ZVD_SPHERE_TRIAD_BYTES); ++b) {
@@ -658,14 +769,13 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         const int64_t vy4 = vb << 2;
         const int64_t vz5 = (vc << 2) + vc;
 
-        const int64_t s_mul = static_cast<int64_t>(blk_sign);
-        acc_fx += fx3 * s_mul;
-        acc_fy += fy4 * s_mul;
-        acc_fz += fz5 * s_mul;
+        acc_fx += fx3 * blk_sign;
+        acc_fy += fy4 * blk_sign;
+        acc_fz += fz5 * blk_sign;
 
-        acc_vx += vx3 * s_mul;
-        acc_vy += vy4 * s_mul;
-        acc_vz += vz5 * s_mul;
+        acc_vx += vx3 * blk_sign;
+        acc_vy += vy4 * blk_sign;
+        acc_vz += vz5 * blk_sign;
 
         face_energy +=
             (fx3 < 0LL ? -fx3 : fx3) +
