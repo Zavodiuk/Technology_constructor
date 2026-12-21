@@ -14,7 +14,6 @@
 
 #define ZVD_NO_MAIN 1
 #define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,21 +23,34 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
 
+#if !defined(ZVD_NO_MAIN)
+#define ZVD_NO_MAIN 1
+#endif
+
+#if !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
+#define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
+#endif
+
 extern "C" {
-std::atomic<bool> g_zvd_global_shutdown{false};
+    std::atomic<bool> g_zvd_global_shutdown{false};
 }
 
 #include "13.12_zvd_datacenter_node_v28_lite.c"
 #include "13.12_zvd_spherical_router_v32.hpp"
 #include "13.12_zvd_nested_storage_codec_v32.hpp"
 #include "13.12_zvd_120_accelerator.hpp"
+#include "13.12_zvd_cognitive_theatre_v33.hpp"
 
 namespace {
 
@@ -50,7 +62,7 @@ inline double elapsed_sec(Clock::time_point t0, Clock::time_point t1) noexcept {
 
 inline void compiler_barrier_u64(uint64_t v) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : : "r"(v) : "memory");
+    asm volatile("" : "+r"(v) : : "memory");
 #else
     volatile uint64_t sink = v;
     (void)sink;
@@ -58,36 +70,31 @@ inline void compiler_barrier_u64(uint64_t v) noexcept {
 }
 
 inline const char* detect_isa_tier() noexcept {
-#if defined(__AVX512BW__) && defined(__AVX512VNNI__)
-    return "AVX-512 VNNI+BW";
+#if defined(__AVX512VNNI__) && defined(__AVX512VBMI__) && defined(__AVX512BW__)
+    return "AVX-512 VNNI+VBMI+BW";
 #elif defined(__AVX512BW__)
     return "AVX-512 BW";
 #elif defined(__AVX2__)
     return "AVX2";
 #else
-    return "SCALAR";
+    return "Scalar/Fallback";
 #endif
 }
 
-inline void print_architecture_passport() {
+inline void print_architecture_passport() noexcept {
+    int omp_max_t = 1;
 #if defined(_OPENMP)
-    const int max_threads = omp_get_max_threads();
-#else
-    const int max_threads = 1;
+    omp_max_t = omp_get_max_threads();
 #endif
-
-    std::printf("+======================================================================+\n");
-    std::printf("| ZVD-120D v13.12 OVERLAY & SILICON ROOFLINE EDITION                   |\n");
-    std::printf("| Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria       |\n");
-    std::printf("| Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.          |\n");
-    std::printf("+----------------------------------------------------------------------+\n");
-    std::printf("| ISA Profile    : %-51s |\n", detect_isa_tier());
-    std::printf("| OpenMP Max T   : %-51d |\n", max_threads);
-    std::printf("| CoreNode       : 13.12_zvd_datacenter_node_v28_lite.c        [READY] |\n");
-    std::printf("| Router 120D    : 13.12_zvd_spherical_router_v32.hpp          [READY] |\n");
-    std::printf("| Codec .zvd3    : 13.12_zvd_nested_storage_codec_v32.hpp      [READY] |\n");
-    std::printf("| Accel 120D     : 13.12_zvd_120_accelerator.hpp               [READY] |\n");
-    std::printf("+======================================================================+\n");
+    std::printf("========================================================================\n");
+    std::printf("| ISA Profile  : %-48s [OK] |\n", detect_isa_tier());
+    std::printf("| OpenMP Max T : %-48d [OK] |\n", omp_max_t);
+    std::printf("| CoreNode     : 13.12_zvd_datacenter_node_v28_lite.c           [READY] |\n");
+    std::printf("| Router 120D  : 13.12_zvd_spherical_router_v32.hpp             [READY] |\n");
+    std::printf("| Codec .zvd3  : 13.12_zvd_nested_storage_codec_v32.hpp         [READY] |\n");
+    std::printf("| Accel 120D   : 13.12_zvd_120_accelerator.hpp                  [READY] |\n");
+    std::printf("| Theatre 120D : 13.12_zvd_cognitive_theatre_v33.hpp           [READY] |\n");
+    std::printf("========================================================================\n");
     std::fflush(stdout);
 }
 
@@ -577,7 +584,7 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
 
 } // namespace
 // ============================================================================
-// SECTION 4: FULL 4-MODULE C120 MoE CASCADE (TOP-2 OF 120 EXPERTS)
+// SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (TOP-2 OF 120 EXPERTS)
 // ZVDM Stream -> CoreNode -> Spherical Router 120D -> .zvd3 Codec -> LGZ-4
 // ============================================================================
 
@@ -692,6 +699,20 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
         sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
                 static_cast<uint64_t>(coord.gl_invariant);
 
+        // 5th Module: Cognitive Theatre 120D Arbiter
+        const std::string_view prompt_view(
+            reinterpret_cast<const char*>(x_batch.data()),
+            std::min<std::size_t>(x_bytes, 512u)
+        );
+        const double stream_entropy = zvd_shannon_entropy(
+            reinterpret_cast<const uint8_t*>(prompt_view.data()),
+            prompt_view.size()
+        );
+        const int arbiter_verdict = zvd_ai_module_evaluate(
+            prompt_view, coord.gl_invariant, stream_entropy
+        );
+        sink ^= static_cast<uint64_t>(arbiter_verdict + 2);
+
         const bool enc_ok = zvd_nested_encode_macro_cell(
             reinterpret_cast<const uint8_t*>(&pkt.monolith),
             sizeof(pkt.monolith),
@@ -708,6 +729,13 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
             sink ^= e_ok ? 0ULL : 1ULL;
         }
         sink ^= static_cast<uint64_t>(y_moe[0]);
+
+        const std::string_view resp_view(
+            reinterpret_cast<const char*>(y_moe.data()),
+            std::min<std::size_t>(y_moe.size() * sizeof(int32_t), 256u)
+        );
+        const bool theatre_verified = zvd_ai_module_verify_response(prompt_view, resp_view);
+        sink ^= theatre_verified ? 0x10ULL : 0x20ULL;
 
         ok_flag = ok_flag && stream_ok && ingest_ok && enc_ok && experts_eval_ok;
     };
@@ -765,7 +793,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
 #endif
 
     std::printf("========================================================================\n");
-    std::printf("[SECTION 4: FULL 4-MODULE C120 MoE CASCADE (Top-2/120, B=%zu, %zux%zu)]\n",
+    std::printf("[SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (Top-2/120, B=%zu, %zux%zu)]\n",
                 batch, rows, cols);
     std::printf("  120-Expert Bank  : %.2f MiB (INT8) -> %.2f MiB (LGZ-4, %.2fx)\n",
                 res.bank_raw_mib, res.bank_packed_mib, res.bank_compression);
