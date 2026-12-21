@@ -736,8 +736,15 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
         sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
                 static_cast<uint64_t>(coord.gl_invariant);
 
-        // 5th Module: Cognitive Theatre 120D Arbiter (structured harmonic prompt)
-        prompt_buf[0] = static_cast<char>('A' + (pass_idx & 7u));
+        // 5th Module: Cognitive Theatre 120D Arbiter (alternating coherent / conflict phase)
+        const bool coherent_phase = ((pass_idx & 1u) == 0u);
+        for (std::size_t i = 0u; i < 256u; ++i) {
+            const char base_ch = static_cast<char>('A' + ((i + pass_idx) & 7u));
+            prompt_buf[i] = base_ch;
+            prompt_buf[i + 256u] = coherent_phase
+                ? base_ch
+                : static_cast<char>('Z' - ((i + pass_idx) & 7u));
+        }
         ++pass_idx;
         const std::string_view prompt_view(prompt_buf, 512u);
         const double stream_entropy = zvd_shannon_entropy(
