@@ -41,7 +41,6 @@ extern "C" {
 
 #include "13.12_zvd_120_accelerator.hpp"
 #include "13.12_zvd_spherical_router_v32.hpp"
-#include "13.12_zvd_codec_v31.hpp"
 
 #if !defined(ZVD_HAS_PIPELINE_CONTEXT)
 #define ZVD_HAS_PIPELINE_CONTEXT 1
