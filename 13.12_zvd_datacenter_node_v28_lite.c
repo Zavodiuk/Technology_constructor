@@ -2321,8 +2321,12 @@ uint8_t *zvd_codec345_decode_stream(
  * END OF SUBSECTION 3A2
  * ===================================================================== */
 /* =====================================================================
- * SUBSECTION 3B (1/2): ZVDO HUYGENS OPTICS & FRAME PACK/UNPACK
+ * SUBSECTION 3B (PART ONE): KIRCHHOFF-LGZ-HORNER ENTROPY & OPTICS
  * ===================================================================== */
+
+#ifndef ZVD_OPTIC_COMPRESS_ENTROPY_MAX
+#define ZVD_OPTIC_COMPRESS_ENTROPY_MAX 6.80
+#endif
 
 #if defined(__cplusplus)
 #define ZVD_ALIGN64 alignas(64)
@@ -2337,6 +2341,147 @@ static inline uint32_t zvd_mod120_u32(uint32_t x) {
         r -= 120U;
     }
     return r;
+}
+
+static inline double zvd_kirchhoff_lgz_horner_entropy(const uint8_t * restrict data, size_t len) {
+    if (!data || len == 0U) return 0.0;
+
+    const size_t sample_len = (len <= 512U) ? len : 512U;
+    size_t vac_count = 0U;
+    uint64_t i_in = 0ULL;
+    uint64_t i_out = 0ULL;
+    uint64_t grad_sum = 0ULL;
+    size_t i = 0U;
+
+#if defined(__AVX2__)
+    const __m256i v_128 = _mm256_set1_epi8((char)-128);
+    const __m256i v_0 = _mm256_setzero_si256();
+    const __m256i v_62 = _mm256_set1_epi8(62);
+    const __m256i v_63 = _mm256_set1_epi8(63);
+    const __m256i v_64 = _mm256_set1_epi8(64);
+
+    __m256i v_acc_in = _mm256_setzero_si256();
+    __m256i v_acc_out = _mm256_setzero_si256();
+    __m256i v_acc_grad = _mm256_setzero_si256();
+    uint8_t prev_tail = data[0];
+
+    for (; i + 32U <= sample_len; i += 32U) {
+        const __m256i cur = _mm256_loadu_si256((const __m256i *)(const void *)(data + i));
+
+        /* Vacuum 62-63-64 detector: {0, 62, 63, 64} */
+        const __m256i m0 = _mm256_cmpeq_epi8(cur, v_0);
+        const __m256i m62 = _mm256_cmpeq_epi8(cur, v_62);
+        const __m256i m63 = _mm256_cmpeq_epi8(cur, v_63);
+        const __m256i m64 = _mm256_cmpeq_epi8(cur, v_64);
+        const __m256i v_mask = _mm256_or_si256(
+            _mm256_or_si256(m0, m62),
+            _mm256_or_si256(m63, m64)
+        );
+        const uint32_t mov = (uint32_t)_mm256_movemask_epi8(v_mask);
+        if (mov != 0U) {
+#if defined(__GNUC__) || defined(__clang__)
+            vac_count += (size_t)__builtin_popcount(mov);
+#else
+            for (unsigned b = 0U; b < 32U; ++b) {
+                vac_count += (size_t)((mov >> b) & 1U);
+            }
+#endif
+        }
+
+        /* Kirchhoff currents at neutral node 128 */
+        const __m256i cur_in = _mm256_subs_epu8(cur, v_128);
+        const __m256i cur_out = _mm256_subs_epu8(v_128, cur);
+        v_acc_in = _mm256_add_epi64(v_acc_in, _mm256_sad_epu8(cur_in, v_0));
+        v_acc_out = _mm256_add_epi64(v_acc_out, _mm256_sad_epu8(cur_out, v_0));
+
+        /* Longitudinal gradient |b[i] - b[i-1]| without memcpy */
+        __m256i prev_v;
+        if (i == 0U) {
+            const __m256i hi_shift = _mm256_permute2x128_si256(cur, cur, 0x03);
+            const __m256i shifted = _mm256_alignr_epi8(cur, hi_shift, 15);
+            prev_v = _mm256_blend_epi32(cur, shifted, 0xFE);
+            /* Zero out lane-0 self-difference via lane-0 blend */
+            const __m256i lane0_mask = _mm256_setr_epi8(
+                0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+            prev_v = _mm256_blendv_epi8(cur, prev_v, lane0_mask);
+        } else {
+            prev_v = _mm256_loadu_si256((const __m256i *)(const void *)(data + i - 1U));
+        }
+        const __m256i g_hi = _mm256_max_epu8(cur, prev_v);
+        const __m256i g_lo = _mm256_min_epu8(cur, prev_v);
+        v_acc_grad = _mm256_add_epi64(v_acc_grad, _mm256_sad_epu8(_mm256_sub_epi8(g_hi, g_lo), v_0));
+        prev_tail = data[i + 31U];
+    }
+
+#if defined(__cplusplus)
+    alignas(32) uint64_t in_lanes[4];
+    alignas(32) uint64_t out_lanes[4];
+    alignas(32) uint64_t grad_lanes[4];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(32) uint64_t in_lanes[4];
+    _Alignas(32) uint64_t out_lanes[4];
+    _Alignas(32) uint64_t grad_lanes[4];
+#else
+    uint64_t in_lanes[4];
+    uint64_t out_lanes[4];
+    uint64_t grad_lanes[4];
+#endif
+    _mm256_storeu_si256((__m256i *)(void *)in_lanes, v_acc_in);
+    _mm256_storeu_si256((__m256i *)(void *)out_lanes, v_acc_out);
+    _mm256_storeu_si256((__m256i *)(void *)grad_lanes, v_acc_grad);
+    i_in += in_lanes[0] + in_lanes[1] + in_lanes[2] + in_lanes[3];
+    i_out += out_lanes[0] + out_lanes[1] + out_lanes[2] + out_lanes[3];
+    grad_sum += grad_lanes[0] + grad_lanes[1] + grad_lanes[2] + grad_lanes[3];
+
+    if (i > 0U && i < sample_len) {
+        const uint8_t cur_b = data[i];
+        grad_sum += (cur_b >= prev_tail) ? (uint64_t)(cur_b - prev_tail) : (uint64_t)(prev_tail - cur_b);
+    }
+#endif
+
+    for (; i < sample_len; ++i) {
+        const uint8_t b = data[i];
+        if (b == 0U || b == 62U || b == 63U || b == 64U) {
+            vac_count++;
+        }
+        if (b > 128U) {
+            i_in += (uint64_t)(b - 128U);
+        } else if (b < 128U) {
+            i_out += (uint64_t)(128U - b);
+        }
+        if (i > 0U) {
+            const uint8_t p = data[i - 1U];
+            grad_sum += (b >= p) ? (uint64_t)(b - p) : (uint64_t)(p - b);
+        }
+    }
+
+    if ((vac_count * 20U) >= sample_len) {
+        return 0.0;
+    }
+
+    const uint64_t i_total = i_in + i_out;
+    const uint64_t i_diff = (i_in >= i_out) ? (i_in - i_out) : (i_out - i_in);
+    const double k_imb = (double)i_diff / ((double)i_total + 1.0);
+
+    const double e3 = 3.0 * ((double)i_total / ((double)sample_len * 64.0));
+    const double grad_denom = (sample_len > 1U) ? ((double)(sample_len - 1U) * (256.0 / 3.0)) : (256.0 / 3.0);
+    const double e4 = 4.0 * ((double)grad_sum / grad_denom);
+
+    const double hyp = sqrt((e3 * e3) + (e4 * e4));
+    double h_norm = hyp / 5.0;
+    if (h_norm < 0.0) h_norm = 0.0;
+
+    double u = h_norm * (1.0 - (0.75 * k_imb));
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+
+    const double u2 = u * u;
+    const double poly = u * (1.0 + (u2 * 0.5 * (0.25 - (u2 / 120.0)))) + (u * (150.0 / 2048.0));
+    double ent = poly * 7.45;
+    if (ent < 0.0) ent = 0.0;
+    if (ent > 8.0) ent = 8.0;
+    return ent;
 }
 
 static uint64_t zvd_huygens_optic_channel_wave(uint16_t src_rack, uint16_t dst_rack, const char *passphrase) {
@@ -2376,6 +2521,9 @@ static uint64_t zvd_huygens_optic_channel_wave(uint16_t src_rack, uint16_t dst_r
     wave ^= wave >> 31;
     return wave;
 }
+/* =====================================================================
+ * SUBSECTION 3B (PART TWO): OPTIC FRAME PACK & UNPACK
+ * ===================================================================== */
 
 bool zvd_optic_frame_pack(
     uint16_t src_rack,
@@ -2397,18 +2545,19 @@ bool zvd_optic_frame_pack(
     const size_t hdr_sz = sizeof(ZVD_OpticDatacenterHeader);
     if (out_buf_cap < hdr_sz) return false;
 
-    size_t max_avail = out_buf_cap - hdr_sz;
+    const size_t max_avail = out_buf_cap - hdr_sz;
     if (max_avail == 0U && payload_len > 0U) return false;
 
     uint8_t *body_dst = out_buf + hdr_sz;
     uint32_t flags_and_len = 0U;
     size_t body_len = 0U;
 
-    double ent = (payload_len > 0U) ? zvd_shannon_entropy(payload, payload_len) : 0.0;
-    bool try_compress = (payload_len >= (ZVD_LZ4_MIN_MATCH + 2U)) && (ent < ZVD_ENTROPY_BYPASS_THRESHOLD);
+    const double ent = (payload_len > 0U) ? zvd_kirchhoff_lgz_horner_entropy(payload, payload_len) : 0.0;
+    const bool try_compress = (payload_len >= (ZVD_LZ4_MIN_MATCH + 2U)) &&
+                              (ent < ZVD_OPTIC_COMPRESS_ENTROPY_MAX);
 
     if (try_compress) {
-        size_t comp_sz = zvd_lz4_compress_block_stack(payload, payload_len, body_dst, max_avail);
+        const size_t comp_sz = zvd_lz4_compress_block_stack(payload, payload_len, body_dst, max_avail);
         if (comp_sz > 0U && comp_sz < payload_len) {
             body_len = comp_sz;
             flags_and_len = ZVD_OPTIC_FLAG_COMPRESSED | (uint32_t)body_len;
@@ -2424,12 +2573,12 @@ bool zvd_optic_frame_pack(
         flags_and_len = (uint32_t)body_len;
     }
 
-    uint64_t raw_hash = zvd_fast_hash64(payload, payload_len);
-    uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
-    uint64_t sealed_hash = raw_hash ^ channel_wave;
+    const uint64_t raw_hash = zvd_fast_hash64(payload, payload_len);
+    const uint64_t channel_wave = zvd_huygens_optic_channel_wave(src_rack, dst_rack, key);
+    const uint64_t sealed_hash = raw_hash ^ channel_wave;
 
     if (body_len > 0U) {
-        size_t block_idx = ((size_t)src_rack << 16) ^ (size_t)dst_rack ^ (body_len & 0xFFFFU);
+        const size_t block_idx = ((size_t)src_rack << 16) ^ (size_t)dst_rack ^ (body_len & 0xFFFFU);
         zvd_120d_moire_crypt_buffer(body_dst, body_len, key, block_idx, true);
     }
 
@@ -2474,8 +2623,8 @@ bool zvd_optic_frame_unpack(
     if (src_rack) *src_rack = hdr.source_rack_id;
     if (dst_rack) *dst_rack = hdr.target_rack_id;
 
-    bool is_compressed = (hdr.optic_payload_len & ZVD_OPTIC_FLAG_COMPRESSED) != 0U;
-    size_t body_len = (size_t)(hdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
+    const bool is_compressed = (hdr.optic_payload_len & ZVD_OPTIC_FLAG_COMPRESSED) != 0U;
+    const size_t body_len = (size_t)(hdr.optic_payload_len & ZVD_OPTIC_LEN_MASK);
 
     if (body_len > packet_size - hdr_sz) return false;
     if (body_len > (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES) return false;
@@ -2488,7 +2637,7 @@ bool zvd_optic_frame_unpack(
         memcpy(work_buf, body_src, body_len);
     }
 
-    size_t block_idx = ((size_t)hdr.source_rack_id << 16) ^ (size_t)hdr.target_rack_id ^ (body_len & 0xFFFFU);
+    const size_t block_idx = ((size_t)hdr.source_rack_id << 16) ^ (size_t)hdr.target_rack_id ^ (body_len & 0xFFFFU);
 
     if (body_len > 0U) {
         zvd_120d_moire_crypt_buffer(work_buf, body_len, key, block_idx, false);
@@ -2498,13 +2647,19 @@ bool zvd_optic_frame_unpack(
     if (body_len == 0U) {
         actual_len = 0U;
     } else if (is_compressed) {
-        ZVD_ALIGN64 uint8_t decomp_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
-        if (!zvd_lz4_decompress_block_safe(work_buf, body_len, decomp_buf, sizeof(decomp_buf), &actual_len)) {
-            return false;
-        }
-        if (actual_len > 0U) {
-            if (!out_payload || out_cap < actual_len) return false;
-            memcpy(out_payload, decomp_buf, actual_len);
+        if (out_payload != NULL && out_cap >= (size_t)ZVD_OPTIC_MAX_BLOCK_BYTES) {
+            if (!zvd_lz4_decompress_block_safe(work_buf, body_len, out_payload, out_cap, &actual_len)) {
+                return false;
+            }
+        } else {
+            ZVD_ALIGN64 uint8_t decomp_buf[ZVD_OPTIC_MAX_BLOCK_BYTES];
+            if (!zvd_lz4_decompress_block_safe(work_buf, body_len, decomp_buf, sizeof(decomp_buf), &actual_len)) {
+                return false;
+            }
+            if (actual_len > 0U) {
+                if (!out_payload || out_cap < actual_len) return false;
+                memcpy(out_payload, decomp_buf, actual_len);
+            }
         }
     } else {
         actual_len = body_len;
@@ -2514,16 +2669,16 @@ bool zvd_optic_frame_unpack(
         }
     }
 
-    uint64_t actual_hash = (actual_len > 0U) ? zvd_fast_hash64(out_payload, actual_len) : zvd_fast_hash64(NULL, 0U);
-    uint64_t channel_wave = zvd_huygens_optic_channel_wave(hdr.source_rack_id, hdr.target_rack_id, key);
-    bool hash_ok = ((actual_hash ^ channel_wave) == hdr.optical_channel_hash);
+    const uint64_t actual_hash = (actual_len > 0U) ? zvd_fast_hash64(out_payload, actual_len) : zvd_fast_hash64(NULL, 0U);
+    const uint64_t channel_wave = zvd_huygens_optic_channel_wave(hdr.source_rack_id, hdr.target_rack_id, key);
+    const bool hash_ok = ((actual_hash ^ channel_wave) == hdr.optical_channel_hash);
 
     if (payload_len) *payload_len = actual_len;
     if (bit_perfect) *bit_perfect = hash_ok;
     return true;
 }
 /* =====================================================================
- * SUBSECTION 3B (2/2): FACTORIAL ENTROPY, NODE INGEST & BATCH PROCESSOR
+ * SUBSECTION 3B (PART THREE): FACTORIAL ENTROPY, NODE INGEST & BATCH
  * ===================================================================== */
 
 static inline double zvd_factorial_horner_entropy(const uint8_t * restrict data, size_t len) {
@@ -2544,13 +2699,11 @@ static inline double zvd_factorial_horner_entropy(const uint8_t * restrict data,
     for (; i + 32U <= sample_len; i += 32U) {
         const __m256i cur = _mm256_loadu_si256((const __m256i *)(const void *)(data + i));
 
-        /* |b - 128| via unsigned max/min */
         const __m256i hi_c = _mm256_max_epu8(cur, v_128);
         const __m256i lo_c = _mm256_min_epu8(cur, v_128);
         const __m256i dev = _mm256_sub_epi8(hi_c, lo_c);
         v_acc_dev = _mm256_add_epi64(v_acc_dev, _mm256_sad_epu8(dev, v_zero));
 
-        /* |cur[k] - prev[k]| across 32-byte window including boundary */
         __m256i prev_v;
         if (i == 0U) {
             uint8_t shifted_bytes[32];
