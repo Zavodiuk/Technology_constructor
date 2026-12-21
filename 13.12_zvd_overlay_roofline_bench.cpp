@@ -14,6 +14,11 @@
 
 #define ZVD_NO_MAIN 1
 #define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
+// ============================================================================
+// SECTION 0: HEADERS, GUARD MACROS & ARCHITECTURE PASSPORT
+// ZVD-120D v13.12 Overlay Roofline & 5-Module C120 Cascade Benchmark
+// ============================================================================
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -50,6 +56,18 @@ extern "C" {
 #include "13.12_zvd_spherical_router_v32.hpp"
 #include "13.12_zvd_nested_storage_codec_v32.hpp"
 #include "13.12_zvd_120_accelerator.hpp"
+
+#if !defined(ZVD_HAS_PIPELINE_CONTEXT)
+#define ZVD_HAS_PIPELINE_CONTEXT 1
+struct ZvdPipelineContext {
+    std::string_view prompt{};
+    int8_t gl_invariant{0};
+    double entropy{0.0};
+    std::string routing_directive{};
+    uint8_t target_sector{0u};
+};
+#endif
+
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
 
 namespace {
