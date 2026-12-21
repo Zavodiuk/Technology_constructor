@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,16 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#if !defined(ZVD_NO_MAIN)
+#define ZVD_NO_MAIN 1
+#endif
+#if !defined(ZVD_DATACENTER_CORE_IMPL_INCLUDED)
+#define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
+#endif
+extern "C" {
+    std::atomic<bool> g_zvd_global_shutdown{false};
+}
+#include "13.12_zvd_datacenter_node_v28_lite.c"
 #include "13.12_zvd_120_accelerator.hpp"
 
 #if !defined(ZVD_HAS_PIPELINE_CONTEXT)
@@ -236,7 +247,6 @@ inline GgmlBenchResult run_ggml_24layer_bench(const PentaryBank24& bank,
     res.checksum = csum;
     return res;
 }
-
 struct ZvdBenchResult {
     bool ok{false};
     bool kirchhoff_ok{false};
