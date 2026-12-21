@@ -930,9 +930,39 @@ static inline const int16_t* zvd_get_wave120_cached(void) {
     }
 
     while (atomic_load_explicit(&s_wave_state, memory_order_acquire) != 2) {
-        /* Spin until initialization completes */
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
     }
     return s_wave120;
+}
+#endif
+
+#if defined(__AVX2__) && !(defined(__AVX512BW__) && defined(__AVX512F__))
+static inline void zvd_collapse_tail_96_119_avx2(
+    const uint8_t *row_ptr,
+    int phase_neg,
+    __m256i v_bias80,
+    __m256i *acc6,
+    __m256i *acc7
+) {
+    const __m128i raw16 = _mm_loadu_si128((const __m128i *)(const void *)(row_ptr + 96U));
+    const __m256i raw256 = _mm256_castsi128_si256(raw16);
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(raw256, v_bias80)) != -1) {
+        const __m128i centered16 = _mm_xor_si128(raw16, _mm256_castsi256_si128(v_bias80));
+        const __m256i v16 = _mm256_cvtepi8_epi16(centered16);
+        *acc6 = phase_neg ? _mm256_sub_epi16(*acc6, v16) : _mm256_add_epi16(*acc6, v16);
+    }
+
+    uint64_t tail8 = 0ULL;
+    memcpy(&tail8, row_ptr + 112U, 8U);
+    const __m128i raw8 = _mm_loadl_epi64((const __m128i *)(const void *)&tail8);
+    const __m256i raw8_256 = _mm256_castsi128_si256(raw8);
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(raw8_256, v_bias80)) != -1) {
+        const __m128i centered8 = _mm_xor_si128(raw8, _mm256_castsi256_si128(v_bias80));
+        const __m256i v8 = _mm256_cvtepi8_epi16(centered8);
+        *acc7 = phase_neg ? _mm256_sub_epi16(*acc7, v8) : _mm256_add_epi16(*acc7, v8);
+    }
 }
 #endif
 
@@ -968,7 +998,7 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         return;
     }
 
-    /* Step 1: Quantum-64 accumulation over full 120-byte rows */
+    /* Step 1: Register-resident Quantum-64 accumulation (64 + 56) */
     int64_t acc120[ZVD_DIM_120];
     memset(acc120, 0, sizeof(acc120));
 
@@ -983,63 +1013,124 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         const int phase_neg = (int)((((row_base >> 6U) * 7U) & 63U) & 1U);
 
 #if defined(__cplusplus)
-        alignas(64) int16_t q_acc[ZVD_DIM_120];
+        alignas(64) int16_t q_acc[128];
 #elif defined(__GNUC__) || defined(__clang__)
-        _Alignas(64) int16_t q_acc[ZVD_DIM_120];
+        _Alignas(64) int16_t q_acc[128];
 #else
-        int16_t q_acc[ZVD_DIM_120];
+        int16_t q_acc[128];
 #endif
         memset(q_acc, 0, sizeof(q_acc));
 
-#if defined(__AVX2__)
-        const __m256i v_zero80 = _mm256_set1_epi8((char)-128);
-        const __m256i v_bias80 = _mm256_set1_epi8((char)-128);
-#endif
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+        const __m512i v_bias80 = _mm512_set1_epi8((char)-128);
+        const __mmask64 mask56 = (1ULL << 56) - 1ULL;
+        const __m512i v_bias80_56 = _mm512_maskz_set1_epi8(mask56, (char)-128);
+
+        __m512i acc0 = _mm512_setzero_si512();
+        __m512i acc1 = _mm512_setzero_si512();
+        __m512i acc2 = _mm512_setzero_si512();
+        __m512i acc3 = _mm512_setzero_si512();
 
         for (size_t r = row_base; r < row_end; ++r) {
             const uint8_t *row_ptr = data + r * row_stride;
 
-#if defined(__AVX2__)
-            for (size_t blk = 0U; blk < 3U; ++blk) {
-                const __m256i raw = _mm256_loadu_si256(
-                    (const __m256i *)(const void *)(row_ptr + blk * 32U));
-                const __m256i cmp = _mm256_cmpeq_epi8(raw, v_zero80);
-                if (_mm256_movemask_epi8(cmp) == -1) {
-                    continue;
-                }
-                const __m256i centered = _mm256_xor_si256(raw, v_bias80);
-                const __m128i lo = _mm256_castsi256_si128(centered);
-                const __m128i hi = _mm256_extracti128_si256(centered, 1);
-                const __m256i v_lo = _mm256_cvtepi8_epi16(lo);
-                const __m256i v_hi = _mm256_cvtepi8_epi16(hi);
-
-                __m256i acc_lo = _mm256_loadu_si256(
-                    (const __m256i *)(const void *)(q_acc + blk * 32U));
-                __m256i acc_hi = _mm256_loadu_si256(
-                    (const __m256i *)(const void *)(q_acc + blk * 32U + 16U));
-
+            const __m512i raw0 = _mm512_loadu_si512((const __m512i *)(const void *)row_ptr);
+            if (_mm512_cmpeq_epi8_mask(raw0, v_bias80) != 0xFFFFFFFFFFFFFFFFULL) {
+                const __m512i c0 = _mm512_xor_si512(raw0, v_bias80);
+                const __m512i lo0 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(c0));
+                const __m512i hi0 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(c0, 1));
                 if (phase_neg) {
-                    acc_lo = _mm256_sub_epi16(acc_lo, v_lo);
-                    acc_hi = _mm256_sub_epi16(acc_hi, v_hi);
+                    acc0 = _mm512_sub_epi16(acc0, lo0);
+                    acc1 = _mm512_sub_epi16(acc1, hi0);
                 } else {
-                    acc_lo = _mm256_add_epi16(acc_lo, v_lo);
-                    acc_hi = _mm256_add_epi16(acc_hi, v_hi);
+                    acc0 = _mm512_add_epi16(acc0, lo0);
+                    acc1 = _mm512_add_epi16(acc1, hi0);
                 }
+            }
 
-                _mm256_storeu_si256((__m256i *)(void *)(q_acc + blk * 32U), acc_lo);
-                _mm256_storeu_si256((__m256i *)(void *)(q_acc + blk * 32U + 16U), acc_hi);
+            const __m512i raw1 = _mm512_maskz_loadu_epi8(mask56, row_ptr + 64U);
+            if (_mm512_cmpeq_epi8_mask(raw1, v_bias80_56) != 0xFFFFFFFFFFFFFFFFULL) {
+                const __m512i c1 = _mm512_xor_si512(raw1, v_bias80_56);
+                const __m512i lo1 = _mm512_cvtepi8_epi16(_mm512_castsi512_si256(c1));
+                const __m512i hi1 = _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(c1, 1));
+                if (phase_neg) {
+                    acc2 = _mm512_sub_epi16(acc2, lo1);
+                    acc3 = _mm512_sub_epi16(acc3, hi1);
+                } else {
+                    acc2 = _mm512_add_epi16(acc2, lo1);
+                    acc3 = _mm512_add_epi16(acc3, hi1);
+                }
             }
-            for (size_t c = 96U; c < row_stride; ++c) {
-                const int32_t s = (int32_t)(int8_t)(row_ptr[c] ^ 0x80U);
-                q_acc[c] = (int16_t)(phase_neg ? (q_acc[c] - s) : (q_acc[c] + s));
+        }
+
+        _mm512_store_si512((__m512i *)(void *)(q_acc + 0U), acc0);
+        _mm512_store_si512((__m512i *)(void *)(q_acc + 32U), acc1);
+        _mm512_store_si512((__m512i *)(void *)(q_acc + 64U), acc2);
+        _mm512_store_si512((__m512i *)(void *)(q_acc + 96U), acc3);
+#elif defined(__AVX2__)
+        const __m256i v_bias80 = _mm256_set1_epi8((char)-128);
+        __m256i acc0 = _mm256_setzero_si256();
+        __m256i acc1 = _mm256_setzero_si256();
+        __m256i acc2 = _mm256_setzero_si256();
+        __m256i acc3 = _mm256_setzero_si256();
+        __m256i acc4 = _mm256_setzero_si256();
+        __m256i acc5 = _mm256_setzero_si256();
+        __m256i acc6 = _mm256_setzero_si256();
+        __m256i acc7 = _mm256_setzero_si256();
+
+        for (size_t r = row_base; r < row_end; ++r) {
+            const uint8_t *row_ptr = data + r * row_stride;
+
+            {
+                const __m256i raw = _mm256_loadu_si256((const __m256i *)(const void *)(row_ptr + 0U));
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(raw, v_bias80)) != -1) {
+                    const __m256i c = _mm256_xor_si256(raw, v_bias80);
+                    const __m256i lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c));
+                    const __m256i hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(c, 1));
+                    acc0 = phase_neg ? _mm256_sub_epi16(acc0, lo) : _mm256_add_epi16(acc0, lo);
+                    acc1 = phase_neg ? _mm256_sub_epi16(acc1, hi) : _mm256_add_epi16(acc1, hi);
+                }
             }
+            {
+                const __m256i raw = _mm256_loadu_si256((const __m256i *)(const void *)(row_ptr + 32U));
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(raw, v_bias80)) != -1) {
+                    const __m256i c = _mm256_xor_si256(raw, v_bias80);
+                    const __m256i lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c));
+                    const __m256i hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(c, 1));
+                    acc2 = phase_neg ? _mm256_sub_epi16(acc2, lo) : _mm256_add_epi16(acc2, lo);
+                    acc3 = phase_neg ? _mm256_sub_epi16(acc3, hi) : _mm256_add_epi16(acc3, hi);
+                }
+            }
+            {
+                const __m256i raw = _mm256_loadu_si256((const __m256i *)(const void *)(row_ptr + 64U));
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(raw, v_bias80)) != -1) {
+                    const __m256i c = _mm256_xor_si256(raw, v_bias80);
+                    const __m256i lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c));
+                    const __m256i hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(c, 1));
+                    acc4 = phase_neg ? _mm256_sub_epi16(acc4, lo) : _mm256_add_epi16(acc4, lo);
+                    acc5 = phase_neg ? _mm256_sub_epi16(acc5, hi) : _mm256_add_epi16(acc5, hi);
+                }
+            }
+            zvd_collapse_tail_96_119_avx2(row_ptr, phase_neg, v_bias80, &acc6, &acc7);
+        }
+
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 0U), acc0);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 16U), acc1);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 32U), acc2);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 48U), acc3);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 64U), acc4);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 80U), acc5);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 96U), acc6);
+        _mm256_store_si256((__m256i *)(void *)(q_acc + 112U), acc7);
 #else
+        for (size_t r = row_base; r < row_end; ++r) {
+            const uint8_t *row_ptr = data + r * row_stride;
             for (size_t c = 0U; c < row_stride; ++c) {
                 const int32_t s = (int32_t)(int8_t)(row_ptr[c] ^ 0x80U);
                 q_acc[c] = (int16_t)(phase_neg ? (q_acc[c] - s) : (q_acc[c] + s));
             }
-#endif
         }
+#endif
 
         for (size_t c = 0U; c < row_stride; ++c) {
             acc120[c] += (int64_t)q_acc[c];
@@ -1073,7 +1164,7 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
         acc120[idx + 2U] = e2 + (e0 >> 2) - (e1 >> 3);
     }
 
-    /* Step 3: Normalize to [-1.0f, +1.0f] and apply factorial Horner-Zavodiuk polynomial */
+    /* Step 3: Normalize to [-1.0f, +1.0f] and apply vectorized factorial Horner-Zavodiuk polynomial */
     int64_t max_abs = 0LL;
     for (size_t i = 0U; i < row_stride; ++i) {
         const int64_t a = (acc120[i] < 0LL) ? -acc120[i] : acc120[i];
@@ -1082,6 +1173,65 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
     if (max_abs <= 0LL) max_abs = 1LL;
     const float inv_max = 1.0f / (float)max_abs;
 
+#if defined(__cplusplus)
+    alignas(64) float tmp_out[128];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(64) float tmp_out[128];
+#else
+    float tmp_out[128];
+#endif
+
+#if defined(__AVX512F__)
+    const __m512 v_inv_max = _mm512_set1_ps(inv_max);
+    const __m512 v_one = _mm512_set1_ps(1.0f);
+    const __m512 v_half = _mm512_set1_ps(0.5f);
+    const __m512 v_qtr = _mm512_set1_ps(0.25f);
+    const __m512 v_inv120 = _mm512_set1_ps(1.0f / 120.0f);
+    const __m512 v_bridge = _mm512_set1_ps(150.0f / 2048.0f);
+    const __m512 v_lo = _mm512_set1_ps(-1.0f);
+    const __m512 v_hi = _mm512_set1_ps(1.0f);
+
+    for (size_t i = 0U; i < 128U; i += 16U) {
+        float lane_in[16];
+        for (size_t k = 0U; k < 16U; ++k) {
+            lane_in[k] = (i + k < row_stride) ? (float)acc120[i + k] : 0.0f;
+        }
+        const __m512 x = _mm512_mul_ps(_mm512_loadu_ps(lane_in), v_inv_max);
+        const __m512 x2 = _mm512_mul_ps(x, x);
+        const __m512 inner = _mm512_sub_ps(v_qtr, _mm512_mul_ps(x2, v_inv120));
+        const __m512 poly = _mm512_add_ps(
+            _mm512_mul_ps(x, _mm512_add_ps(v_one, _mm512_mul_ps(v_half, _mm512_mul_ps(x2, inner)))),
+            _mm512_mul_ps(x, v_bridge)
+        );
+        const __m512 clamped = _mm512_min_ps(v_hi, _mm512_max_ps(v_lo, poly));
+        _mm512_store_ps(tmp_out + i, clamped);
+    }
+#elif defined(__AVX2__)
+    const __m256 v_inv_max = _mm256_set1_ps(inv_max);
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_half = _mm256_set1_ps(0.5f);
+    const __m256 v_qtr = _mm256_set1_ps(0.25f);
+    const __m256 v_inv120 = _mm256_set1_ps(1.0f / 120.0f);
+    const __m256 v_bridge = _mm256_set1_ps(150.0f / 2048.0f);
+    const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    const __m256 v_hi = _mm256_set1_ps(1.0f);
+
+    for (size_t i = 0U; i < 128U; i += 8U) {
+        float lane_in[8];
+        for (size_t k = 0U; k < 8U; ++k) {
+            lane_in[k] = (i + k < row_stride) ? (float)acc120[i + k] : 0.0f;
+        }
+        const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(lane_in), v_inv_max);
+        const __m256 x2 = _mm256_mul_ps(x, x);
+        const __m256 inner = _mm256_sub_ps(v_qtr, _mm256_mul_ps(x2, v_inv120));
+        const __m256 poly = _mm256_add_ps(
+            _mm256_mul_ps(x, _mm256_add_ps(v_one, _mm256_mul_ps(v_half, _mm256_mul_ps(x2, inner)))),
+            _mm256_mul_ps(x, v_bridge)
+        );
+        const __m256 clamped = _mm256_min_ps(v_hi, _mm256_max_ps(v_lo, poly));
+        _mm256_store_ps(tmp_out + i, clamped);
+    }
+#else
     for (size_t i = 0U; i < row_stride; ++i) {
         const float x = (float)acc120[i] * inv_max;
         const float x2 = x * x;
@@ -1089,8 +1239,11 @@ void zvd_stride_collapse_to_120(const uint8_t * restrict data, size_t len, float
                   (x * (150.0f / 2048.0f));
         if (v > 1.0f) v = 1.0f;
         if (v < -1.0f) v = -1.0f;
-        out_120[i] = v;
+        tmp_out[i] = v;
     }
+#endif
+
+    memcpy(out_120, tmp_out, row_stride * sizeof(float));
 }
 /* =====================================================================
  * SUBSECTION 2B2 (2/2): SEMANTIC BASE & VECTORIZED 120D SYNTHESIS
