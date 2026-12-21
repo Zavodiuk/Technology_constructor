@@ -30,9 +30,6 @@ extern "C" {
     std::atomic<bool> g_zvd_global_shutdown{false};
 }
 #include "13.12_zvd_datacenter_node_v28_lite.c"
-#if !defined(ZVD_HAS_DATACENTER_CORE)
-#define ZVD_HAS_DATACENTER_CORE 1
-#endif
 #include "13.12_zvd_120_accelerator.hpp"
 
 #if !defined(ZVD_HAS_PIPELINE_CONTEXT)
@@ -316,15 +313,18 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
     const int verdict = zvd_ai_module_evaluate(prompt, int8_t{1}, entropy);
     res.arbiter_verdict = verdict;
 
+#if defined(_OPENMP)
+    const int prev_threads = omp_get_max_threads();
+    omp_set_num_threads(n_threads);
+#else
+    (void)n_threads;
+#endif
+
     auto run_once = [&](uint64_t& sink) -> bool {
         bool ok = true;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(n_threads) reduction(&&:ok)
-#endif
         for (std::size_t l = 0u; l < n_layers; ++l) {
-            std::vector<int32_t> y_local(batch * rows, 0);
             const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                zvd_layers[l], x_i8.data(), batch, y_local.data());
+                zvd_layers[l], x_i8.data(), batch, y_i32.data());
             ok = ok && e_ok;
         }
         sink ^= static_cast<uint64_t>(y_i32[0]) ^ static_cast<uint64_t>(ok ? 1u : 0u);
@@ -343,6 +343,10 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
     }
     const auto t1 = Clock::now();
     compiler_barrier_u64(sink);
+
+#if defined(_OPENMP)
+    omp_set_num_threads(prev_threads);
+#endif
 
     const std::string_view resp_view(
         reinterpret_cast<const char*>(y_i32.data()),
@@ -364,7 +368,6 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
 }
 
 } // namespace
-
 int main() {
     const PentaryBank24 bank = load_pentary_bank_24("qwen25_24layers_pentary.bin");
     std::printf("========================================================================\n");
