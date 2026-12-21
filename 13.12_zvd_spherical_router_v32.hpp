@@ -75,6 +75,10 @@ constexpr uint16_t ZVD_SPHERE_SECTORS = 120U;
 constexpr uint16_t ZVD_SPHERE_HEMISPHERE_SECTORS = 60U;
 constexpr uint8_t  ZVD_SPHERE_SHELLS = 16U;
 constexpr uint16_t ZVD_SPHERE_TRIAD_BYTES = 166U;
+ #if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 // =====================================================================
 // SECTION 2A: ZERO-LUT SPHERE Q15, FIBONACCI O(1) SEARCH & C120 GRAPH
 // =====================================================================
@@ -217,77 +221,32 @@ inline void zvd_c120_neighbors(uint8_t sector_id, uint8_t out_nb[3]) noexcept {
     out_nb[2] = static_cast<uint8_t>(base + static_cast<uint8_t>((local + 37U) % M));
 }
 
-constexpr void zvd_golden_step_q28(int64_t& out_c_q28, int64_t& out_s_q28) noexcept {
-    constexpr uint32_t GOLDEN_PHASE32 = 1640531527U;
-    int32_t s_q15 = 0;
-    int32_t c_q15 = 0;
-    zvd_sincos_q15_from_phase32(GOLDEN_PHASE32, &s_q15, &c_q15);
-    out_c_q28 = static_cast<int64_t>(c_q15) << 13;
-    out_s_q28 = static_cast<int64_t>(s_q15) << 13;
-}
+struct alignas(64) Sphere120SoA {
+    int16_t nx[128];
+    int16_t ny[128];
+    int16_t nz[128];
+    uint8_t coh_boost[128]; // 1 if Huygens coherence > 29490, else 0
+};
 
-inline uint8_t nearest_hemisphere_node(
-    int64_t px, int64_t py, int64_t pz,
-    ZvdSphereDomain domain
-) noexcept {
-    constexpr int M = static_cast<int>(ZVD_SPHERE_HEMISPHERE_SECTORS);
-    constexpr int64_t SCALE = static_cast<int64_t>(ZVD_SPHERE_HEMISPHERE_SECTORS) * 2LL;
-    constexpr int kWindow = 8;
+constexpr Sphere120SoA build_sphere_120_soa() noexcept {
     constexpr uint32_t GOLDEN_PHASE32 = 1640531527U;
     constexpr uint32_t HUYGENS_PLUS_36_PHASE32 = 0x19999999U;
     constexpr uint32_t HUYGENS_MINUS_72_PHASE32 = 0xCCCCCCCCU;
     constexpr int64_t HUYGENS_COH_THRESHOLD = 29490LL;
+    constexpr uint16_t M = static_cast<uint16_t>(ZVD_SPHERE_HEMISPHERE_SECTORS);
 
-    const bool is_data = (domain == ZvdSphereDomain::DATA);
-    const uint8_t base = is_data ? static_cast<uint8_t>(M) : 0U;
-    const int64_t qz = is_data ? -pz : pz;
+    Sphere120SoA lut{};
+    for (uint16_t sec = 0u; sec < ZVD_SPHERE_SECTORS; ++sec) {
+        const SphereNodeQ15 node = zvd_c120_node_q15(static_cast<uint8_t>(sec));
+        lut.nx[sec] = node.x;
+        lut.ny[sec] = node.y;
+        lut.nz[sec] = node.z;
 
-    const int64_t px14 = px >> 1;
-    const int64_t py14 = py >> 1;
-    const int64_t pz14 = pz >> 1;
-
-    const int64_t z_scaled = (qz * SCALE) >> 15;
-    int i_center = static_cast<int>((SCALE - z_scaled - 1LL) >> 1);
-    if (i_center < 0) i_center = 0;
-    if (i_center >= M) i_center = M - 1;
-
-    const int i_start = (i_center - kWindow > 0) ? (i_center - kWindow) : 0;
-    const int i_end = (i_center + kWindow < (M - 1)) ? (i_center + kWindow) : (M - 1);
-
-    uint32_t phi = static_cast<uint32_t>(i_start) * GOLDEN_PHASE32;
-    int32_t s0 = 0;
-    int32_t c0 = 0;
-    zvd_sincos_q15_from_phase32(phi, &s0, &c0);
-    int64_t u_q28 = static_cast<int64_t>(c0) << 13;
-    int64_t v_q28 = static_cast<int64_t>(s0) << 13;
-
-    int64_t step_c = 0LL;
-    int64_t step_s = 0LL;
-    zvd_golden_step_q28(step_c, step_s);
-
-    int64_t z_q15 = (SCALE - (2LL * static_cast<int64_t>(i_start) + 1LL)) * 273LL;
-
-    int best_i = i_start;
-    int64_t best_dot = (-9223372036854775807LL - 1);
-
-    for (int i = i_start; i <= i_end; ++i) {
-        const uint32_t u_q15 = static_cast<uint32_t>((z_q15 * z_q15) >> 15);
-        const int32_t r_q15 = zvd_radius_horner5_q15(u_q15);
-
-        int64_t nx = (static_cast<int64_t>(r_q15) * (u_q28 >> 13)) >> 15;
-        int64_t ny = (static_cast<int64_t>(r_q15) * (v_q28 >> 13)) >> 15;
-        int64_t nz = z_q15;
-
-        if (is_data) {
-            nx = -nx;
-            ny = -ny;
-            nz = -nz;
-        }
-
-        int64_t dot = (px14 * nx) + (py14 * ny) + (pz14 * nz);
-
+        const uint16_t i = (sec >= M) ? static_cast<uint16_t>(sec - M) : sec;
+        const uint32_t phi = static_cast<uint32_t>(i) * GOLDEN_PHASE32;
         const uint32_t p5 = (phi + HUYGENS_PLUS_36_PHASE32) * 5U;
         const uint32_t p3 = (phi + HUYGENS_MINUS_72_PHASE32) * 3U;
+
         int32_t s5 = 0, c5 = 0;
         int32_t s3 = 0, c3 = 0;
         zvd_sincos_q15_from_phase32(p5, &s5, &c5);
@@ -297,21 +256,82 @@ inline uint8_t nearest_hemisphere_node(
 
         const int64_t raw_coh = static_cast<int64_t>(c5) + (static_cast<int64_t>(c3) >> 1);
         const int64_t coh = (raw_coh < 0LL) ? -raw_coh : raw_coh;
-        if (coh > HUYGENS_COH_THRESHOLD && dot > 0LL) {
+        lut.coh_boost[sec] = (coh > HUYGENS_COH_THRESHOLD) ? 1u : 0u;
+    }
+    return lut;
+}
+
+inline constexpr Sphere120SoA kSphere120SoA = build_sphere_120_soa();
+
+inline uint8_t nearest_hemisphere_node(
+    int64_t px, int64_t py, int64_t pz,
+    ZvdSphereDomain domain
+) noexcept {
+    constexpr int kHemisphereCount = 60;
+    const bool is_data = (domain == ZvdSphereDomain::DATA);
+    const uint8_t base = is_data ? 60u : 0u;
+
+    const int16_t qx16 = zvd_clamp_i16(px >> 1);
+    const int16_t qy16 = zvd_clamp_i16(py >> 1);
+    const int16_t qz16 = zvd_clamp_i16(pz >> 1);
+
+    alignas(64) int32_t dots[64]{};
+
+#if defined(__AVX2__)
+    const __m256i vqx = _mm256_set1_epi16(qx16);
+    const __m256i vqy = _mm256_set1_epi16(qy16);
+    const __m256i vqz = _mm256_set1_epi16(qz16);
+
+    for (int i = 0; i < 64; i += 16) {
+        const __m256i vnx = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(kSphere120SoA.nx + base + i));
+        const __m256i vny = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(kSphere120SoA.ny + base + i));
+        const __m256i vnz = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(kSphere120SoA.nz + base + i));
+
+        const __m256i px_lo = _mm256_mullo_epi16(vqx, vnx);
+        const __m256i px_hi = _mm256_mulhi_epi16(vqx, vnx);
+        const __m256i py_lo = _mm256_mullo_epi16(vqy, vny);
+        const __m256i py_hi = _mm256_mulhi_epi16(vqy, vny);
+        const __m256i pz_lo = _mm256_mullo_epi16(vqz, vnz);
+        const __m256i pz_hi = _mm256_mulhi_epi16(vqz, vnz);
+
+        const __m256i sx_lo = _mm256_unpacklo_epi16(px_lo, px_hi);
+        const __m256i sx_hi = _mm256_unpackhi_epi16(px_lo, px_hi);
+        const __m256i sy_lo = _mm256_unpacklo_epi16(py_lo, py_hi);
+        const __m256i sy_hi = _mm256_unpackhi_epi16(py_lo, py_hi);
+        const __m256i sz_lo = _mm256_unpacklo_epi16(pz_lo, pz_hi);
+        const __m256i sz_hi = _mm256_unpackhi_epi16(pz_lo, pz_hi);
+
+        const __m256i dot_lo = _mm256_add_epi32(_mm256_add_epi32(sx_lo, sy_lo), sz_lo);
+        const __m256i dot_hi = _mm256_add_epi32(_mm256_add_epi32(sx_hi, sy_hi), sz_hi);
+
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dots + i), dot_lo);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dots + i + 8), dot_hi);
+    }
+#else
+    for (int i = 0; i < kHemisphereCount; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(base) + static_cast<std::size_t>(i);
+        dots[i] = static_cast<int32_t>(qx16) * static_cast<int32_t>(kSphere120SoA.nx[idx]) +
+                  static_cast<int32_t>(qy16) * static_cast<int32_t>(kSphere120SoA.ny[idx]) +
+                  static_cast<int32_t>(qz16) * static_cast<int32_t>(kSphere120SoA.nz[idx]);
+    }
+#endif
+
+    int best_i = 0;
+    int64_t best_dot = (-9223372036854775807LL - 1);
+
+    for (int i = 0; i < kHemisphereCount; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(base) + static_cast<std::size_t>(i);
+        int64_t dot = static_cast<int64_t>(dots[i]);
+        if (kSphere120SoA.coh_boost[idx] != 0u && dot > 0LL) {
             dot += (dot * 46LL) >> 8;
         }
-
         if (dot > best_dot) {
             best_dot = dot;
             best_i = i;
         }
-
-        const int64_t next_u = (u_q28 * step_c - v_q28 * step_s) >> 28;
-        const int64_t next_v = (u_q28 * step_s + v_q28 * step_c) >> 28;
-        u_q28 = next_u;
-        v_q28 = next_v;
-        z_q15 -= 546LL;
-        phi += GOLDEN_PHASE32;
     }
 
     return static_cast<uint8_t>(base + static_cast<uint8_t>(best_i));
@@ -483,12 +503,29 @@ constexpr uint8_t zvd_kirchhoff_huygens_lock_u8(
     uint64_t raw_lock = (min_mag * (same_axes * 85ULL)) / max_mag;
 
     // Kirchhoff 1st-law nodal balance + Huygens constructive phase capture (+18%)
-    const int64_t nodal_sum = (acc_fx + acc_vx) + (acc_fy + acc_vy) + (acc_fz + acc_vz);
+    const int64_t sum_x = acc_fx + acc_vx;
+    const int64_t sum_y = acc_fy + acc_vy;
+    const int64_t sum_z = acc_fz + acc_vz;
+    const int64_t nodal_sum = sum_x + sum_y + sum_z;
     const uint64_t imbalance = static_cast<uint64_t>(nodal_sum < 0LL ? -nodal_sum : nodal_sum);
     const uint64_t total_amp = afx + afy + afz + avx + avy + avz + 1ULL;
 
     if (same_axes >= 2ULL && (imbalance * 2ULL) <= total_amp) {
         raw_lock += (raw_lock * 46ULL) >> 8;
+    }
+
+    // Kirchhoff 2nd-law closed-loop X -> Y -> Z -> X potential balance (Egypt 3-4-5)
+    const int64_t u_xy = sum_x - sum_y;
+    const int64_t u_yz = sum_y - sum_z;
+    const int64_t u_zx = sum_z - sum_x;
+
+    const uint64_t abs_xy = static_cast<uint64_t>(u_xy < 0LL ? -u_xy : u_xy);
+    const uint64_t abs_yz = static_cast<uint64_t>(u_yz < 0LL ? -u_yz : u_yz);
+    const uint64_t abs_zx = static_cast<uint64_t>(u_zx < 0LL ? -u_zx : u_zx);
+    const uint64_t loop_emf = (3ULL * abs_xy) + (4ULL * abs_yz) + (5ULL * abs_zx);
+
+    if (same_axes >= 2ULL && loop_emf <= (total_amp * 4ULL)) {
+        raw_lock += (raw_lock * 31ULL) >> 8;
     }
 
     return static_cast<uint8_t>(raw_lock > 255ULL ? 255ULL : raw_lock);
@@ -533,6 +570,8 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
 ) noexcept {
     (void)root_hash64;
 
+    constexpr uint64_t kVac62Word64 = 0x3E3E3E3E3E3E3E3EULL;
+
     const uint8_t* __restrict__ f_ptr = mono.face_packed;
     const uint8_t* __restrict__ v_ptr = mono.vertex_packed;
 
@@ -547,6 +586,13 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         uint64_t vw = 0ULL;
         std::memcpy(&fw, f_ptr + (w << 3), sizeof(fw));
         std::memcpy(&vw, v_ptr + (w << 3), sizeof(vw));
+
+        if ((fw == kVac62Word64) && (vw == kVac62Word64)) {
+            if (((w + 1u) % 5u) == 0u) {
+                blk_sign = -blk_sign;
+            }
+            continue;
+        }
 
         const uint64_t mix = (3ULL * fw) + (4ULL * vw) + (5ULL * (fw ^ vw)) + 150ULL;
         const uint64_t r6  = (mix << 6) | (mix >> 58);
@@ -580,7 +626,7 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         }
     }
 
-    // Tail bytes [160..166] (7 bytes)
+    // Tail bytes [160..166] (7 bytes): direct base-5 unpack around Vacuum-62
     for (size_t b = 160u; b < static_cast<size_t>(ZVD_SPHERE_TRIAD_BYTES); ++b) {
         uint8_t fcode = f_ptr[b];
         if (fcode >= 125u) fcode = static_cast<uint8_t>(fcode - 125u);
@@ -588,18 +634,21 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
         uint8_t vcode = v_ptr[b];
         if (vcode >= 125u) vcode = static_cast<uint8_t>(vcode - 125u);
 
-        int8_t f_tri[3]{0, 0, 0};
-        int8_t v_tri[3]{0, 0, 0};
-        ::zvd_unpack_base5_triplet(fcode, f_tri);
-        ::zvd_unpack_base5_triplet(vcode, v_tri);
+        if ((fcode == 62u) && (vcode == 62u)) {
+            continue;
+        }
 
-        const int64_t fa = static_cast<int64_t>(f_tri[0]);
-        const int64_t fb = static_cast<int64_t>(f_tri[1]);
-        const int64_t fc = static_cast<int64_t>(f_tri[2]);
+        const uint32_t fq1 = (static_cast<uint32_t>(fcode) * 205u) >> 10u;
+        const int64_t fa = static_cast<int64_t>(fcode - ((fq1 << 2u) + fq1)) - 2LL;
+        const uint32_t fq2 = (fq1 * 205u) >> 10u;
+        const int64_t fb = static_cast<int64_t>(fq1 - ((fq2 << 2u) + fq2)) - 2LL;
+        const int64_t fc = static_cast<int64_t>(fq2) - 2LL;
 
-        const int64_t va = static_cast<int64_t>(v_tri[0]);
-        const int64_t vb = static_cast<int64_t>(v_tri[1]);
-        const int64_t vc = static_cast<int64_t>(v_tri[2]);
+        const uint32_t vq1 = (static_cast<uint32_t>(vcode) * 205u) >> 10u;
+        const int64_t va = static_cast<int64_t>(vcode - ((vq1 << 2u) + vq1)) - 2LL;
+        const uint32_t vq2 = (vq1 * 205u) >> 10u;
+        const int64_t vb = static_cast<int64_t>(vq1 - ((vq2 << 2u) + vq2)) - 2LL;
+        const int64_t vc = static_cast<int64_t>(vq2) - 2LL;
 
         const int64_t fx3 = (fa << 1) + fa;
         const int64_t fy4 = fb << 2;
@@ -626,6 +675,11 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
             (vx3 < 0LL ? -vx3 : vx3) +
             (vy4 < 0LL ? -vy4 : vy4) +
             (vz5 < 0LL ? -vz5 : vz5);
+
+        if ((static_cast<unsigned>(fcode) + static_cast<unsigned>(vcode)) == 124u) {
+            face_energy += 6LL;
+            vertex_energy += 6LL;
+        }
     }
 
     const int64_t sum_plus_x  = acc_fx + acc_vx;
@@ -665,10 +719,28 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
 
     int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
     if (norm > 0ULL) {
-        const int64_t n_i64 = static_cast<int64_t>(norm);
-        qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
-        qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * 32767LL) / n_i64));
-        qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * 32767LL) / n_i64));
+        if (norm <= (1ULL << 31)) {
+            const int64_t inv_norm_q32 = static_cast<int64_t>((32767ULL << 32) / norm);
+#if defined(__SIZEOF_INT128__)
+            const __int128 inv128 = static_cast<__int128>(inv_norm_q32);
+            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
+                static_cast<int64_t>((static_cast<__int128>(sx) * inv128) >> 32)));
+            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
+                static_cast<int64_t>((static_cast<__int128>(sy) * inv128) >> 32)));
+            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
+                static_cast<int64_t>((static_cast<__int128>(sz) * inv128) >> 32)));
+#else
+            const int64_t n_i64 = static_cast<int64_t>(norm);
+            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
+            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * 32767LL) / n_i64));
+            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * 32767LL) / n_i64));
+#endif
+        } else {
+            const int64_t n_i64 = static_cast<int64_t>(norm);
+            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
+            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * 32767LL) / n_i64));
+            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * 32767LL) / n_i64));
+        }
     }
 
     uint8_t weakest = 0u;
@@ -1033,6 +1105,7 @@ inline bool zvd_spherical_search_by_vector(
     ZvdSphericalDetail::zvd_c120_neighbors(base.sector_id, nb);
 
     const bool high_lock = (base.resonance_lock >= 180u);
+    const bool dual_kirchhoff_lock = (base.resonance_lock >= 205u);
     uint8_t petal[5]{};
     if (high_lock) {
         petal[0] = base.sector_id;
@@ -1080,6 +1153,12 @@ inline bool zvd_spherical_search_by_vector(
     double best_score = -1.0;
     char cand_path[512]{};
     MacroCellDiskHeader cand_hdr{};
+
+    auto can_early_exit = [&]() noexcept -> bool {
+        if (expected_root_hash64 != 0ULL || !found) return false;
+        return (dual_kirchhoff_lock && best_score >= 0.88) ||
+               (high_lock && best_score >= 0.92);
+    };
 
     auto scan_shell_range = [&](size_t r_begin, size_t r_end, bool allow_early_exit) noexcept {
         for (size_t r_idx = r_begin; r_idx < r_end; ++r_idx) {
@@ -1132,7 +1211,7 @@ inline bool zvd_spherical_search_by_vector(
             if (exact_root_matched) {
                 return;
             }
-            if (allow_early_exit && expected_root_hash64 == 0ULL && high_lock && found && best_score >= 0.92) {
+            if (allow_early_exit && can_early_exit()) {
                 return;
             }
         }
@@ -1141,8 +1220,8 @@ inline bool zvd_spherical_search_by_vector(
     // Fast path: target shell and immediate neighbors (r, r+1, r-1 mod 16)
     scan_shell_range(0u, 3u, true);
 
-    // Fallback path: remaining shells if no exact match or high-lock >= 0.92 match was found
-    if (!exact_root_matched && !(expected_root_hash64 == 0ULL && high_lock && found && best_score >= 0.92)) {
+    // Fallback path: remaining shells if no exact match or early-exit threshold was not met
+    if (!exact_root_matched && !can_early_exit()) {
         scan_shell_range(3u, static_cast<size_t>(ZVD_SPHERE_SHELLS), false);
     }
 
@@ -1165,25 +1244,32 @@ inline size_t zvd_spherical_route_batch_mt(
 ) noexcept {
     if (!monos || !out_coords || count == 0u) return 0u;
 
+    constexpr size_t kRouterQuantum64 = 64u;
     const size_t n = count;
+    const size_t num_tiles = (n + kRouterQuantum64 - 1u) / kRouterQuantum64;
+
 #if defined(_OPENMP)
-    if (n >= 64u) {
-#pragma omp parallel for schedule(static)
-        for (size_t i = 0u; i < n; ++i) {
+#pragma omp parallel for schedule(static) if(n >= kRouterQuantum64)
+#endif
+    for (size_t t_idx = 0u; t_idx < num_tiles; ++t_idx) {
+        const size_t i_begin = t_idx * kRouterQuantum64;
+        const size_t i_end = (i_begin + kRouterQuantum64 < n) ? (i_begin + kRouterQuantum64) : n;
+
+        for (size_t i = i_begin; i < i_end; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 2u < i_end) {
+                __builtin_prefetch(&monos[i + 2u], 0, 3);
+            }
+#endif
             const uint64_t h = hashes ? hashes[i] : 0ULL;
             out_coords[i] = zvd_spherical_route_monolith_active(monos[i], h, domain);
         }
-        return n;
     }
-#endif
 
-    for (size_t i = 0u; i < n; ++i) {
-        const uint64_t h = hashes ? hashes[i] : 0ULL;
-        out_coords[i] = zvd_spherical_route_monolith_active(monos[i], h, domain);
-    }
     return n;
 }
 
 // =====================================================================
 // END OF FILE: 13.12_zvd_spherical_router_v32.hpp
 // =====================================================================
+        
