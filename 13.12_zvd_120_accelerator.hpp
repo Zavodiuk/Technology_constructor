@@ -1550,19 +1550,21 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx512_4x(const ZvdLgz4Matrix& mat,
     }
 }
 // ============================================================================
-// SECTION 3.2.A.2 (PART TWO): AVX2 2-ROW EVALUATOR & NAMESPACE CLOSE
+// SECTION 3.2.A.2 (PART ONE): AVX-512 2-ROW EVALUATOR
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
 
-#elif defined(__AVX2__)
-ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
-                                          const ZvdLgz4Tile& tile,
-                                          std::size_t lr0,
-                                          std::size_t words_per_row,
-                                          const uint8_t* x_t,
-                                          int32_t* dst_row0_64,
-                                          int32_t* dst_row1_64) noexcept {
+namespace zvd::accel120::detail {
+
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+ZVD_ALWAYS_INLINE void eval_2rows_avx512_4x(const ZvdLgz4Matrix& mat,
+                                            const ZvdLgz4Tile& tile,
+                                            std::size_t lr0,
+                                            std::size_t words_per_row,
+                                            const uint8_t* x_t,
+                                            int32_t* dst_row0_64,
+                                            int32_t* dst_row1_64) noexcept {
     const std::size_t lr1 = lr0 + 1u;
     const std::size_t cols = mat.cols;
     const std::size_t q_offsets_sz = tile.row_quad_offsets.size();
@@ -1586,30 +1588,30 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
 
     std::size_t nz_idx0 = 0u;
     std::size_t nz_idx1 = 0u;
-    std::size_t pairs_since_flush_0 = 0u;
-    std::size_t pairs_since_flush_1 = 0u;
 
-    __m256i vacc32_0[4][2]{
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
+    __m512i vacc32_0[4]{
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
     };
-    __m256i acc16_0[4]{
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
+    __m512i vacc32_1[4]{
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
+        _mm512_setzero_si512(), _mm512_setzero_si512(),
     };
 
-    __m256i vacc32_1[4][2]{
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-    };
-    __m256i acc16_1[4]{
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-    };
+    const __m512i v_two = _mm512_set1_epi8(2);
+    const __m512i v_one = _mm512_set1_epi8(1);
+    const __m512i v_qmask = _mm512_set1_epi8(0x03);
+    const __m512i v_lo16_mask = _mm512_set1_epi16(0x00FF);
+#if defined(__AVX512VBMI2__)
+    const __m512i perm_idx = _mm512_setr_epi32(
+        0x00000000, 0x01010101, 0x02020202, 0x03030303,
+        0x04040404, 0x05050505, 0x06060606, 0x07070707,
+        0x08080808, 0x09090909, 0x0A0A0A0A, 0x0B0B0B0B,
+        0x0C0C0C0C, 0x0D0D0D0D, 0x0E0E0E0E, 0x0F0F0F0F);
+    const __m512i mul_shifts = _mm512_set1_epi32(0x01041040);
+    const __m512i mul_lo16 = _mm512_and_si512(mul_shifts, v_lo16_mask);
+    const __m512i mul_hi16 = _mm512_srli_epi16(mul_shifts, 8);
+#endif
 
     for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
         const std::size_t col_base = w_idx << 6u;
@@ -1630,88 +1632,135 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
             continue;
         }
 
-        int16_t w_word0[64]{};
-        int16_t w_word1[64]{};
+        alignas(64) int8_t w_word0[64]{};
+        alignas(64) int8_t w_word1[64]{};
 
-        uint64_t m_work0 = mask0;
-        while (m_work0 != 0ULL) {
-            const int pop = std::popcount(m_work0);
-            if ((nz_idx0 & 3u) == 0u && (nz_idx0 >> 2u) < q_avail0 && pop >= 4) {
-                const uint8_t qb = q_ptr0[nz_idx0 >> 2u];
-                nz_idx0 += 4u;
-                int16_t w_grp[4]{0, 0, 0, 0};
-                canon::unpack_quad4_weights(qb, w_grp);
-                for (std::size_t k = 0u; k < 4u; ++k) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
-                    m_work0 &= (m_work0 - 1ULL);
-                    w_word0[bit_pos] = w_grp[k];
+        const int pop0 = std::popcount(mask0);
+        if (pop0 > 0) {
+#if defined(__AVX512VBMI2__)
+            const std::size_t q_byte_off0 = nz_idx0 >> 2u;
+            if ((nz_idx0 & 3u) == 0u && (q_byte_off0 + 16u) <= q_avail0) {
+                const __m128i raw16 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(q_ptr0 + q_byte_off0));
+                const __m512i bcast = _mm512_permutexvar_epi8(
+                    perm_idx, _mm512_castsi128_si512(raw16));
+                const __m512i lo16 = _mm512_mullo_epi16(
+                    _mm512_and_si512(bcast, v_lo16_mask), mul_lo16);
+                const __m512i hi16 = _mm512_mullo_epi16(
+                    _mm512_srli_epi16(bcast, 8), mul_hi16);
+                const __m512i shifted = _mm512_or_si512(
+                    _mm512_srli_epi16(lo16, 6),
+                    _mm512_slli_epi16(_mm512_srli_epi16(hi16, 6), 8));
+                const __m512i q_lanes = _mm512_and_si512(shifted, v_qmask);
+                const __m512i vw = _mm512_add_epi8(
+                    _mm512_sub_epi8(q_lanes, v_two),
+                    _mm512_and_si512(_mm512_srli_epi16(q_lanes, 1), v_one));
+                const __m512i expanded = _mm512_maskz_expand_epi8(mask0, vw);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(w_word0), expanded);
+                nz_idx0 += static_cast<std::size_t>(pop0);
+            } else
+#endif
+            {
+                uint64_t m_work0 = mask0;
+                while (m_work0 != 0ULL) {
+                    const int p = std::popcount(m_work0);
+                    if ((nz_idx0 & 3u) == 0u && (nz_idx0 >> 2u) < q_avail0 && p >= 4) {
+                        const uint8_t qb = q_ptr0[nz_idx0 >> 2u];
+                        nz_idx0 += 4u;
+                        int16_t w_grp[4]{0, 0, 0, 0};
+                        canon::unpack_quad4_weights(qb, w_grp);
+                        for (std::size_t k = 0u; k < 4u; ++k) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
+                            m_work0 &= (m_work0 - 1ULL);
+                            w_word0[bit_pos] = static_cast<int8_t>(w_grp[k]);
+                        }
+                    } else {
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
+                        m_work0 &= (m_work0 - 1ULL);
+                        w_word0[bit_pos] = static_cast<int8_t>(canon::quad_to_weight(
+                            canon::unpack_quad_at(q_ptr0, q_avail0, nz_idx0++)));
+                    }
                 }
-            } else {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
-                m_work0 &= (m_work0 - 1ULL);
-                w_word0[bit_pos] = canon::quad_to_weight(
-                    canon::unpack_quad_at(q_ptr0, q_avail0, nz_idx0++));
             }
         }
 
-        uint64_t m_work1 = mask1;
-        while (m_work1 != 0ULL) {
-            const int pop = std::popcount(m_work1);
-            if ((nz_idx1 & 3u) == 0u && (nz_idx1 >> 2u) < q_avail1 && pop >= 4) {
-                const uint8_t qb = q_ptr1[nz_idx1 >> 2u];
-                nz_idx1 += 4u;
-                int16_t w_grp[4]{0, 0, 0, 0};
-                canon::unpack_quad4_weights(qb, w_grp);
-                for (std::size_t k = 0u; k < 4u; ++k) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
-                    m_work1 &= (m_work1 - 1ULL);
-                    w_word1[bit_pos] = w_grp[k];
+        const int pop1 = std::popcount(mask1);
+        if (pop1 > 0) {
+#if defined(__AVX512VBMI2__)
+            const std::size_t q_byte_off1 = nz_idx1 >> 2u;
+            if ((nz_idx1 & 3u) == 0u && (q_byte_off1 + 16u) <= q_avail1) {
+                const __m128i raw16 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(q_ptr1 + q_byte_off1));
+                const __m512i bcast = _mm512_permutexvar_epi8(
+                    perm_idx, _mm512_castsi128_si512(raw16));
+                const __m512i lo16 = _mm512_mullo_epi16(
+                    _mm512_and_si512(bcast, v_lo16_mask), mul_lo16);
+                const __m512i hi16 = _mm512_mullo_epi16(
+                    _mm512_srli_epi16(bcast, 8), mul_hi16);
+                const __m512i shifted = _mm512_or_si512(
+                    _mm512_srli_epi16(lo16, 6),
+                    _mm512_slli_epi16(_mm512_srli_epi16(hi16, 6), 8));
+                const __m512i q_lanes = _mm512_and_si512(shifted, v_qmask);
+                const __m512i vw = _mm512_add_epi8(
+                    _mm512_sub_epi8(q_lanes, v_two),
+                    _mm512_and_si512(_mm512_srli_epi16(q_lanes, 1), v_one));
+                const __m512i expanded = _mm512_maskz_expand_epi8(mask1, vw);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(w_word1), expanded);
+                nz_idx1 += static_cast<std::size_t>(pop1);
+            } else
+#endif
+            {
+                uint64_t m_work1 = mask1;
+                while (m_work1 != 0ULL) {
+                    const int p = std::popcount(m_work1);
+                    if ((nz_idx1 & 3u) == 0u && (nz_idx1 >> 2u) < q_avail1 && p >= 4) {
+                        const uint8_t qb = q_ptr1[nz_idx1 >> 2u];
+                        nz_idx1 += 4u;
+                        int16_t w_grp[4]{0, 0, 0, 0};
+                        canon::unpack_quad4_weights(qb, w_grp);
+                        for (std::size_t k = 0u; k < 4u; ++k) {
+                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
+                            m_work1 &= (m_work1 - 1ULL);
+                            w_word1[bit_pos] = static_cast<int8_t>(w_grp[k]);
+                        }
+                    } else {
+                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
+                        m_work1 &= (m_work1 - 1ULL);
+                        w_word1[bit_pos] = static_cast<int8_t>(canon::quad_to_weight(
+                            canon::unpack_quad_at(q_ptr1, q_avail1, nz_idx1++)));
+                    }
                 }
-            } else {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
-                m_work1 &= (m_work1 - 1ULL);
-                w_word1[bit_pos] = canon::quad_to_weight(
-                    canon::unpack_quad_at(q_ptr1, q_avail1, nz_idx1++));
             }
         }
 
         while (union_mask != 0ULL) {
-            const int pop = std::popcount(union_mask);
-            if (pop >= 2) {
-                const unsigned b0 = static_cast<unsigned>(std::countr_zero(union_mask));
-                union_mask &= (union_mask - 1ULL);
-                const unsigned b1 = static_cast<unsigned>(std::countr_zero(union_mask));
-                union_mask &= (union_mask - 1ULL);
+            const int n_valid = std::min(std::popcount(union_mask), 4);
+            std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
+            int16_t w0_grp[4]{0, 0, 0, 0};
+            int16_t w1_grp[4]{0, 0, 0, 0};
 
-                const std::size_t col0 = col_base + static_cast<std::size_t>(b0);
-                const std::size_t col1 = col_base + static_cast<std::size_t>(b1);
-
-                eval_col_pair_avx2(x_t, col0, col1,
-                                   make_weight_pair_u16(w_word0[b0], w_word0[b1]),
-                                   acc16_0, vacc32_0, pairs_since_flush_0);
-                eval_col_pair_avx2(x_t, col0, col1,
-                                   make_weight_pair_u16(w_word1[b0], w_word1[b1]),
-                                   acc16_1, vacc32_1, pairs_since_flush_1);
-            } else {
-                const unsigned b_last = static_cast<unsigned>(std::countr_zero(union_mask));
+            for (int m = 0; m < n_valid; ++m) {
+                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(union_mask));
                 union_mask &= (union_mask - 1ULL);
-                const std::size_t col_last = col_base + static_cast<std::size_t>(b_last);
-
-                eval_col_pair_avx2(x_t, col_last, col_last,
-                                   make_weight_pair_u16(w_word0[b_last], 0),
-                                   acc16_0, vacc32_0, pairs_since_flush_0);
-                eval_col_pair_avx2(x_t, col_last, col_last,
-                                   make_weight_pair_u16(w_word1[b_last], 0),
-                                   acc16_1, vacc32_1, pairs_since_flush_1);
+                cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
+                w0_grp[m] = static_cast<int16_t>(w_word0[bit_pos]);
+                w1_grp[m] = static_cast<int16_t>(w_word1[bit_pos]);
             }
-        }
-    }
+            for (int m = n_valid; m < 4; ++m) {
+                cols_grp[m] = cols_grp[0];
+                w0_grp[m] = 0;
+                w1_grp[m] = 0;
+            }
 
-    if (pairs_since_flush_0 > 0u) {
-        flush_i16_to_i32_avx2(acc16_0, vacc32_0, pairs_since_flush_0);
-    }
-    if (pairs_since_flush_1 > 0u) {
-        flush_i16_to_i32_avx2(acc16_1, vacc32_1, pairs_since_flush_1);
+            eval_col_quad_avx512(
+                x_t, cols_grp,
+                make_weight_quad_u32(w0_grp[0], w0_grp[1], w0_grp[2], w0_grp[3]),
+                vacc32_0);
+            eval_col_quad_avx512(
+                x_t, cols_grp,
+                make_weight_quad_u32(w1_grp[0], w1_grp[1], w1_grp[2], w1_grp[3]),
+                vacc32_1);
+        }
     }
 
     const int32_t k_sum0 = (lr0 < tile.row_kirchhoff_sums.size())
@@ -1720,26 +1769,38 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix& mat,
     const int32_t k_sum1 = (lr1 < tile.row_kirchhoff_sums.size())
         ? tile.row_kirchhoff_sums[lr1]
         : 0;
-    const __m256i v_corr0 = _mm256_set1_epi32(canon::kirchhoff_bias_corr(k_sum0));
-    const __m256i v_corr1 = _mm256_set1_epi32(canon::kirchhoff_bias_corr(k_sum1));
+    const __m512i v_corr0 = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum0));
+    const __m512i v_corr1 = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum1));
 
-    for (std::size_t q = 0u; q < 4u; ++q) {
-        vacc32_0[q][0] = _mm256_sub_epi32(vacc32_0[q][0], v_corr0);
-        vacc32_0[q][1] = _mm256_sub_epi32(vacc32_0[q][1], v_corr0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row0_64 + q * 16u + 0u), vacc32_0[q][0]);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row0_64 + q * 16u + 8u), vacc32_0[q][1]);
+    for (std::size_t m = 0u; m < 4u; ++m) {
+        vacc32_0[m] = _mm512_sub_epi32(vacc32_0[m], v_corr0);
+        vacc32_1[m] = _mm512_sub_epi32(vacc32_1[m], v_corr1);
+    }
 
-        vacc32_1[q][0] = _mm256_sub_epi32(vacc32_1[q][0], v_corr1);
-        vacc32_1[q][1] = _mm256_sub_epi32(vacc32_1[q][1], v_corr1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row1_64 + q * 16u + 0u), vacc32_1[q][0]);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row1_64 + q * 16u + 8u), vacc32_1[q][1]);
+    for (int lane = 0; lane < 4; ++lane) {
+        const __m128i g0_0 = _mm512_extracti32x4_epi32(vacc32_0[0], lane);
+        const __m128i g0_1 = _mm512_extracti32x4_epi32(vacc32_0[1], lane);
+        const __m128i g0_2 = _mm512_extracti32x4_epi32(vacc32_0[2], lane);
+        const __m128i g0_3 = _mm512_extracti32x4_epi32(vacc32_0[3], lane);
+
+        int32_t* dst0 = dst_row0_64 + static_cast<std::size_t>(lane) * 16u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 0u), g0_0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 4u), g0_1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 8u), g0_2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 12u), g0_3);
+
+        const __m128i g1_0 = _mm512_extracti32x4_epi32(vacc32_1[0], lane);
+        const __m128i g1_1 = _mm512_extracti32x4_epi32(vacc32_1[1], lane);
+        const __m128i g1_2 = _mm512_extracti32x4_epi32(vacc32_1[2], lane);
+        const __m128i g1_3 = _mm512_extracti32x4_epi32(vacc32_1[3], lane);
+
+        int32_t* dst1 = dst_row1_64 + static_cast<std::size_t>(lane) * 16u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 0u), g1_0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 4u), g1_1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 8u), g1_2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 12u), g1_3);
     }
 }
-#endif
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 3.2.A.2 ===
 // ============================================================================
 // ============================================================================
 // SECTION 3.2b: BRANCHLESS ZERO-BIAS SIMD KERNEL - TILE DISPATCH & 16X16 L1D FLUSH
@@ -1818,22 +1879,16 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
         lr = tile.row_count;
     }
 #elif defined(__AVX2__)
-    if (lane_count == kBatchTile) {
-        for (; lr + 1u < tile.row_count; lr += 2u) {
-            const bool z0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
-            const bool z1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
-            if (z0 && z1) continue;
-            if (z0) eval_row_avx2_64(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
-            else if (z1) eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-            else eval_2rows_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
-        }
-        if (lr < tile.row_count && tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
+    if (lane_count == kBatchTile && tile.row_quad_offsets.size() > tile.row_count) {
+        for (; lr < tile.row_count; ++lr) {
+            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
+                continue;
+            }
             eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
         }
-        lr = tile.row_count;
     }
 #endif
-  
+
     for (; lr < tile.row_count; ++lr) {
         const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
         const std::size_t q_start = tile.row_quad_offsets[lr];
