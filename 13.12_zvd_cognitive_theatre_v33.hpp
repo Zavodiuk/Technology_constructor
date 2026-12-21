@@ -457,297 +457,275 @@ inline std::array<FederatedLomonosovBranch, ZVD_LOMONOSOV_BRANCHES>& get_lomonos
     static std::array<FederatedLomonosovBranch, ZVD_LOMONOSOV_BRANCHES> forest{};
     return forest;
 }
-// =====================================================================
-// 4. 12-MASK PYTHAGOREAN ARBITER, 60x60 COUNTER-ROTATING MOIRE &
-//    HUYGENS C120 GEODESIC SYNTHESIS
-// =====================================================================
+// ============================================================================
+// SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (TOP-2 OF 120 EXPERTS)
+// ZVDM Stream -> CoreNode -> Spherical Router 120D -> .zvd3 Codec -> LGZ-4
+// ============================================================================
 
-struct ArbitrationResult {
-    int verdict{0};
-    std::string_view routing_directive{};
-    uint8_t target_sector{0u};
-    uint8_t resonance_lock{0u};
-    size_t branch_idx{0u};
+namespace {
+
+struct MoeCascadeResult {
+    bool experts_pack_ok = false;
+    bool cascade_ok = false;
+
+    double bank_raw_mib = 0.0;
+    double bank_packed_mib = 0.0;
+    double bank_compression = 1.0;
+
+    double pipeline_bw_1t_mibps = 0.0;
+    double pipeline_bw_4t_mibps = 0.0;
+
+    double moe_eff_gops_1t = 0.0;
+    double moe_eff_gops_4t = 0.0;
+
+    double moe_latency_1t_ms = 0.0;
+    double moe_latency_4t_ms = 0.0;
+
+    double moe_speedup_1t = 0.0;
+    double moe_speedup_4t = 0.0;
+
+    std::size_t theatre_fast_passes = 0u;
+    std::size_t theatre_deep_passes = 0u;
+    std::size_t theatre_veto_passes = 0u;
 };
 
-class ZvdCognitiveTheatre120D {
-private:
-    alignas(64) std::array<float, ZVD_DIM_120> collapsed_120_{};
-    alignas(64) std::array<int8_t, ZVD_DIM_120> synth_120_{};
-    ZvdSupremeMonolith1000B monolith_{};
-    ZVD_BiCore120D bicore_{};
+inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x4096,
+                                              std::size_t rows,
+                                              std::size_t cols,
+                                              std::size_t batch,
+                                              const std::vector<int8_t>& x_batch) {
+    MoeCascadeResult res{};
 
-    void collapse_prompt_fallback(std::string_view prompt) noexcept {
-        collapsed_120_.fill(0.0f);
-        if (prompt.empty()) {
-            return;
-        }
-        const auto* bytes = reinterpret_cast<const uint8_t*>(prompt.data());
-        const size_t len = prompt.size();
-        size_t pos = 0u;
-        int deg = 0;
+    constexpr std::size_t kExperts = 120u;
+    constexpr std::size_t kActiveExperts = 2u;
 
-        for (int i = 0; i < ZVD_DIM_120; ++i) {
-            const uint8_t b = bytes[pos];
-            const int32_t s_q15 = ZvdTheatreMath::sin_q15_from_deg(deg);
-            const float norm_b = (static_cast<float>(b) - 127.5f) / 127.5f;
-            const float wave_f = static_cast<float>(s_q15) / 32768.0f;
-            collapsed_120_[i] = std::clamp((norm_b * 0.75f) + (wave_f * 0.25f), -1.0f, 1.0f);
+    std::vector<zvd::accel120::ZvdLgz4Matrix> experts(kExperts);
+    std::vector<std::size_t> expert_packed_bytes(kExperts, 0u);
+    bool all_experts_ok = true;
 
-            ++pos;
-            if (pos >= len) {
-                pos = 0u;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(&&:all_experts_ok)
+#endif
+    for (std::size_t e = 0u; e < kExperts; ++e) {
+        std::vector<int8_t> w_e;
+        fill_lgz4_weights(rows, cols, 0xA5A50000ULL + static_cast<uint64_t>(e) * 977ULL, w_e);
+        const bool e_pack_ok = pack_trits_to_lgz4(w_e, rows, cols, experts[e]);
+        const bool e_k_ok = e_pack_ok && zvd::accel120::verify_lgz4_kirchhoff(experts[e]);
+
+        std::size_t p_bytes = experts[e].total_packed_bytes;
+        if (p_bytes == 0u) {
+            for (const auto& t : experts[e].tiles) {
+                p_bytes += t.quad_bytes.size() +
+                           t.nz_masks.size() * sizeof(uint64_t) +
+                           t.row_quad_offsets.size() * sizeof(std::size_t) +
+                           t.row_kirchhoff_sums.size() * sizeof(int32_t);
             }
-            deg += 3;
-            if (deg >= 360) {
-                deg -= 360;
-            }
         }
+        expert_packed_bytes[e] = p_bytes;
+        all_experts_ok = all_experts_ok && e_pack_ok && e_k_ok;
     }
+    res.experts_pack_ok = all_experts_ok;
 
-public:
-    explicit ZvdCognitiveTheatre120D(int tid = 0) noexcept {
-        monolith_.init_default();
-        zvd_bicore_init(&bicore_, tid, 3);
+    const std::size_t bank_raw_bytes = kExperts * rows * cols;
+    std::size_t bank_packed_bytes = 0u;
+    for (std::size_t e = 0u; e < kExperts; ++e) {
+        bank_packed_bytes += expert_packed_bytes[e];
     }
+    if (bank_packed_bytes == 0u) bank_packed_bytes = 1u;
 
-    ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
-        ArbitrationResult res{};
-        const uint64_t prompt_hash = ZvdTheatreMath::fast_hash64(prompt);
-        res.target_sector = static_cast<uint8_t>(
-            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(prompt_hash))
+    res.bank_raw_mib = static_cast<double>(bank_raw_bytes) / (1024.0 * 1024.0);
+    res.bank_packed_mib = static_cast<double>(bank_packed_bytes) / (1024.0 * 1024.0);
+    res.bank_compression = static_cast<double>(bank_raw_bytes) /
+                           static_cast<double>(bank_packed_bytes);
+
+    ZVD_BiCore120D core;
+    zvd_bicore_init(&core, 1, 1);
+
+    const std::size_t x_bytes = batch * cols;
+    std::vector<uint8_t> wire_buf(x_bytes + (1ULL << 18));
+    auto macro_cell = std::make_unique<MacroCellWorkspace>();
+    std::vector<int32_t> y_moe(batch * rows, 0);
+
+    const double ops_active_per_rep = static_cast<double>(kActiveExperts) *
+                                      static_cast<double>(batch) *
+                                      static_cast<double>(rows) *
+                                      static_cast<double>(cols) * 2.0;
+    const double ops_equiv_120x_per_rep = ops_active_per_rep *
+                                         (static_cast<double>(kExperts) /
+                                          static_cast<double>(kActiveExperts));
+
+    std::size_t fast_cnt = 0u;
+    std::size_t deep_cnt = 0u;
+    std::size_t veto_cnt = 0u;
+
+    alignas(64) char prompt_buf[512]{};
+    for (std::size_t i = 0u; i < 512u; ++i) {
+        prompt_buf[i] = static_cast<char>('A' + ((i * 3u + (i >> 3)) % 12u));
+    }
+    std::size_t pass_idx = 0u;
+
+    auto run_cascade_pass = [&](uint64_t& sink, bool& ok_flag, std::size_t& active_passes) {
+        size_t wire_len = 0u;
+        const bool stream_ok = zvd_optic_stream_pack(
+            0u, 1u,
+            reinterpret_cast<const uint8_t*>(x_batch.data()), x_bytes,
+            "zvd-overlay-bench",
+            wire_buf.data(), wire_buf.size(), &wire_len,
+            nullptr);
+        sink ^= static_cast<uint64_t>(stream_ok ? wire_len : 1u);
+
+        ZVD_DatacenterPacket pkt{};
+        const bool ingest_ok = zvd_node_ingest_monolith_only(
+            reinterpret_cast<const uint8_t*>(x_batch.data()), cols, &core, &pkt);
+        sink ^= pkt.fast_hash64 ^ (ingest_ok ? 0ULL : 1ULL);
+
+        const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
+            pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
+        const std::size_t id0 = static_cast<std::size_t>(coord.sector_id) % kExperts;
+        const std::size_t id1 = (id0 + 60u) % kExperts; // Antipodal hemisphere dual expert
+        const std::size_t active_ids[kActiveExperts] = {id0, id1};
+        sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
+                static_cast<uint64_t>(coord.gl_invariant);
+
+        // 5th Module: Cognitive Theatre 120D Arbiter (alternating coherent / conflict phase)
+        const bool coherent_phase = ((pass_idx & 1u) == 0u);
+        for (std::size_t i = 0u; i < 256u; ++i) {
+            const char base_ch = static_cast<char>('A' + ((i + pass_idx) & 7u));
+            prompt_buf[i] = base_ch;
+            prompt_buf[i + 256u] = coherent_phase
+                ? base_ch
+                : static_cast<char>('Z' - ((i + pass_idx) & 7u));
+        }
+        ++pass_idx;
+        const std::string_view prompt_view(prompt_buf, 512u);
+        const double stream_entropy = zvd_shannon_entropy(
+            reinterpret_cast<const uint8_t*>(prompt_view.data()),
+            prompt_view.size()
         );
+        const int8_t phase_gl_inv = coherent_phase ? int8_t{1} : int8_t{-2};
+        const int arbiter_verdict = zvd_ai_module_evaluate(
+            prompt_view, phase_gl_inv, stream_entropy
+        );
+        sink ^= static_cast<uint64_t>(arbiter_verdict + 2);
 
-        const double entropy_limit = ZvdTheatreConfig::get_cached_entropy_limit();
-        if (!std::isfinite(entropy) || entropy > entropy_limit) {
-            res.verdict = -1;
-            res.routing_directive = "THEATRE_Q16_ENTROPY_VETO";
-            return res;
-        }
-        const bool gl_extreme = (gl_invariant == -2);
+        const bool enc_ok = zvd_nested_encode_macro_cell(
+            reinterpret_cast<const uint8_t*>(&pkt.monolith),
+            sizeof(pkt.monolith),
+            "zvd-overlay-bench",
+            ZvdCodecTopologyMode::STELLA_8_VERT,
+            *macro_cell);
+        sink ^= enc_ok ? 0ULL : 1ULL;
 
-        // Stage 1: Prompt collapse + 120D synthesis + Huygens C120 spherical routing
-#if defined(ZVD_HAS_DATACENTER_CORE)
-        if (!prompt.empty()) {
-            ::zvd_stride_collapse_to_120(
-                reinterpret_cast<const uint8_t*>(prompt.data()),
-                prompt.size(),
-                collapsed_120_.data()
-            );
+        std::size_t dynamic_experts = kActiveExperts;
+        if (arbiter_verdict > 0) {
+            dynamic_experts = 1u;
+            ++fast_cnt;
+        } else if (arbiter_verdict < 0) {
+            dynamic_experts = 0u;
+            ++veto_cnt;
         } else {
-            collapsed_120_.fill(0.0f);
+            ++deep_cnt;
         }
+
+        bool experts_eval_ok = true;
+        for (std::size_t k = 0u; k < dynamic_experts; ++k) {
+            const bool e_ok = zvd::accel120::eval_lgz4_batch(
+                experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
+            experts_eval_ok = experts_eval_ok && e_ok;
+            sink ^= e_ok ? 0ULL : 1ULL;
+        }
+        if (dynamic_experts > 0u) {
+            ++active_passes;
+        }
+        sink ^= static_cast<uint64_t>(y_moe[0]);
+
+        const std::string_view resp_view(
+            reinterpret_cast<const char*>(y_moe.data()),
+            std::min<std::size_t>(y_moe.size() * sizeof(int32_t), 256u)
+        );
+        const bool theatre_verified = zvd_ai_module_verify_response(prompt_view, resp_view);
+        sink ^= theatre_verified ? 0x10ULL : 0x20ULL;
+
+        ok_flag = ok_flag && stream_ok && ingest_ok && enc_ok && experts_eval_ok;
+    };
+
+    bool cascade_all_ok = res.experts_pack_ok;
+
+    auto eval_cascade = [&](int nthreads,
+                              int reps,
+                              double& out_bw_mibps,
+                              double& out_lat_ms,
+                              double& out_speedup) -> double {
+        const int safe_reps = (reps > 0) ? reps : 1;
+#if defined(_OPENMP)
+        omp_set_num_threads(nthreads);
 #else
-        collapse_prompt_fallback(prompt);
+        (void)nthreads;
+#endif
+        uint64_t sink = 0ULL;
+        std::size_t warmup_active = 0u;
+        std::size_t active_passes = 0u;
+
+        // Warmup pass
+        run_cascade_pass(sink, cascade_all_ok, warmup_active);
+        compiler_barrier_u64(sink ^ static_cast<uint64_t>(warmup_active));
+
+        const auto t0 = Clock::now();
+        for (int rep = 0; rep < safe_reps; ++rep) {
+            run_cascade_pass(sink, cascade_all_ok, active_passes);
+        }
+        const auto t1 = Clock::now();
+        compiler_barrier_u64(sink);
+
+        const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
+        const std::size_t counted_passes = std::max<std::size_t>(1u, active_passes);
+        const double total_ops_equiv_120x = ops_equiv_120x_per_rep *
+                                            static_cast<double>(counted_passes);
+        const double total_x_mib = (static_cast<double>(counted_passes) * static_cast<double>(x_bytes)) /
+                                   (1024.0 * 1024.0);
+
+        out_bw_mibps = total_x_mib / dt_sec;
+        out_lat_ms = (dt_sec / static_cast<double>(safe_reps)) * 1e3;
+
+        const double base_gops = (nthreads == 1) ? base_1024x4096.gops_1t : base_1024x4096.gops_4t;
+        const double est_120x_int8_sec = (total_ops_equiv_120x / 1e9) / std::max(1e-6, base_gops);
+        out_speedup = est_120x_int8_sec / dt_sec;
+
+        return (total_ops_equiv_120x / dt_sec) / 1e9;
+    };
+
+    res.moe_eff_gops_1t = eval_cascade(1, 2, res.pipeline_bw_1t_mibps,
+                                       res.moe_latency_1t_ms, res.moe_speedup_1t);
+    res.moe_eff_gops_4t = eval_cascade(4, 4, res.pipeline_bw_4t_mibps,
+                                       res.moe_latency_4t_ms, res.moe_speedup_4t);
+    res.cascade_ok = cascade_all_ok;
+    res.theatre_fast_passes = fast_cnt;
+    res.theatre_deep_passes = deep_cnt;
+    res.theatre_veto_passes = veto_cnt;
+
+#if defined(_OPENMP)
+    omp_set_num_threads(4);
 #endif
 
-        uint8_t res_lock = 0u;
-        (void)zvd_enterprise_synthesis_120d(
-            collapsed_120_.data(),
-            &bicore_,
-            synth_120_.data(),
-            &res_lock
-        );
-        res.resonance_lock = res_lock;
+    std::printf("========================================================================\n");
+    std::printf("[SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (Top-2/120, B=%zu, %zux%zu)]\n",
+                batch, rows, cols);
+    std::printf("  120-Expert Bank  : %.2f MiB (INT8) -> %.2f MiB (LGZ-4, %.2fx)\n",
+                res.bank_raw_mib, res.bank_packed_mib, res.bank_compression);
+    std::printf("  Pipeline Bus 1T/4T: %7.1f / %7.1f MiB/s | Lat 1T/4T: %6.2f / %6.2f ms\n",
+                res.pipeline_bw_1t_mibps, res.pipeline_bw_4t_mibps,
+                res.moe_latency_1t_ms, res.moe_latency_4t_ms);
+    std::printf("  C120 MoE Eff 1T/4T: %7.2f / %7.2f GOPS | Speedup vs 120x INT8: %.2fx / %.2fx\n",
+                res.moe_eff_gops_1t, res.moe_eff_gops_4t,
+                res.moe_speedup_1t, res.moe_speedup_4t);
+    std::printf("  Theatre Arbiter  : Fast(1E)=%zu | Deep(2E)=%zu | Veto(0E)=%zu [ACTIVE]\n",
+                res.theatre_fast_passes, res.theatre_deep_passes, res.theatre_veto_passes);
+    std::fflush(stdout);
 
-#if defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        const auto coord = ::zvd_spherical_route_120d_fast(
-            synth_120_.data(),
-            prompt_hash,
-            res_lock,
-            gl_invariant,
-            ZvdSphereDomain::AUTO
-        );
-        res.target_sector = static_cast<uint8_t>(
-            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(coord.sector_id))
-        );
-        res.resonance_lock = coord.resonance_lock;
-#endif
+    return res;
+}
 
-        // Stage 2: 12 orthogonal Pythagorean masks -> 4 Rashomon groups -> Captain
-        int8_t mask_trits[12]{};
-        int mask_idx = 0;
-        int deg_cursor = bicore_.angle_deg_a;
-
-        for (int i = 0; i < ZVD_DIM_120; i += 10) {
-            int32_t acc_a = 0;
-            int32_t acc_b = 0;
-            for (int lane = 0; lane < 5; ++lane) {
-                const int32_t v_a = static_cast<int32_t>(synth_120_[i + lane]);
-                const int32_t v_b = static_cast<int32_t>(synth_120_[i + 5 + lane]);
-                const int32_t s_a = ZvdTheatreMath::sin_q15_from_deg(deg_cursor + lane * 3);
-                const int32_t s_b = ZvdTheatreMath::sin_q15_from_deg(deg_cursor + (lane + 5) * 3);
-                acc_a += (v_a * s_a) >> 12;
-                acc_b += (v_b * s_b) >> 12;
-            }
-
-            const int64_t bridge = ZvdTheatreMath::factorial_bridge_q10(
-                acc_a - acc_b,
-                ZvdTheatreMath::sin_q15_from_deg(deg_cursor),
-                bicore_.step_deg
-            );
-            const int32_t mask_score = acc_a + acc_b + static_cast<int32_t>(bridge >> 10);
-
-            if (mask_score > 12) {
-                mask_trits[mask_idx] = 1;
-            } else if (mask_score < -12) {
-                mask_trits[mask_idx] = -1;
-            } else {
-                mask_trits[mask_idx] = 0;
-            }
-
-            ++mask_idx;
-            if (mask_idx >= 12) {
-                mask_idx = 0;
-            }
-            deg_cursor += 6;
-            if (deg_cursor >= 360) {
-                deg_cursor -= 360;
-            }
-        }
-
-        int8_t group_trits[4]{};
-        for (int g = 0; g < 4; ++g) {
-            const int base = g * 3;
-            const int32_t a = static_cast<int32_t>(mask_trits[base]);
-            const int32_t b = static_cast<int32_t>(mask_trits[base + 1]);
-            const int32_t c = static_cast<int32_t>(mask_trits[base + 2]);
-            const int64_t pyth345 = ((3LL * a) + (4LL * b) + (5LL * c)) * 6554LL;
-            const int32_t g_val = static_cast<int32_t>(pyth345 >> 16);
-
-            if (g_val > 0) {
-                group_trits[g] = 1;
-            } else if (g_val < 0) {
-                group_trits[g] = -1;
-            } else {
-                group_trits[g] = 0;
-            }
-        }
-
-        const int64_t cap_num = ((3LL * static_cast<int64_t>(group_trits[0])) +
-                                 (4LL * static_cast<int64_t>(group_trits[1])) +
-                                 (5LL * static_cast<int64_t>(group_trits[2])) +
-                                 (2LL * static_cast<int64_t>(group_trits[3]))) * 6554LL;
-        const int32_t cap_val = static_cast<int32_t>(cap_num >> 16);
-        const int8_t captain_trit = static_cast<int8_t>(
-            (cap_val > 0) ? 1 : ((cap_val < 0) ? -1 : 0)
-        );
-
-        // Stage 3: 60x60 counter-rotating Moire via Prosthaphaeresis & 62-63-64 Triad (Zero-LUT)
-        constexpr int64_t kTriad62_63_64 = (62LL + 63LL + 64LL) * 689LL + 133LL; // 2*cos(6 deg) in Q16
-        const int32_t cos_diff = ZvdTheatreMath::cos_q15_from_deg(bicore_.angle_deg_a - bicore_.angle_deg_b);
-        const int sum_deg0 = bicore_.angle_deg_a + bicore_.angle_deg_b;
-        int32_t c_prev = ZvdTheatreMath::cos_q15_from_deg(sum_deg0);
-        int32_t c_curr = ZvdTheatreMath::cos_q15_from_deg(sum_deg0 + 6);
-
-        int coincidence_nodes = 0;
-        int conflict_nodes = 0;
-        uint32_t tension_sum_q8 = 0u;
-        uint32_t k_sq = 0u; // Newton incremental square: (k+1)^2 = k^2 + 2*k + 1
-
-        for (uint32_t k = 0u; k < 60u; ++k) {
-            const int f_val = static_cast<int>(synth_120_[k]);
-            const int v_val = static_cast<int>(synth_120_[60u + k]);
-
-            const int32_t moire_q15 = (cos_diff - c_prev) >> 1;
-
-            const int32_t prod = static_cast<int32_t>(f_val) * static_cast<int32_t>(v_val);
-            if (prod >= 0 && moire_q15 >= 0) {
-                ++coincidence_nodes;
-                monolith_.face_phase_sync[k] = static_cast<uint8_t>(
-                    std::min<unsigned>(255u, static_cast<unsigned>(monolith_.face_phase_sync[k]) + 1u)
-                );
-                monolith_.vertex_phase_sync[k] = static_cast<uint8_t>(
-                    std::min<unsigned>(255u, static_cast<unsigned>(monolith_.vertex_phase_sync[k]) + 1u)
-                );
-            } else if (prod < 0) {
-                ++conflict_nodes;
-            }
-
-            const uint32_t w_f = monolith_.face_weight[k];
-            const uint32_t w_v = monolith_.vertex_weight[k];
-            const int32_t abs_diff = (f_val >= v_val) ? (f_val - v_val) : (v_val - f_val);
-            const uint32_t abs_moire = static_cast<uint32_t>((moire_q15 >= 0) ? moire_q15 : -moire_q15);
-
-            const uint32_t t_f_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_f) >> 20;
-            const uint32_t t_v_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_v) >> 20;
-            const uint16_t t_f = static_cast<uint16_t>(std::min<uint32_t>(t_f_u32, 8192u));
-            const uint16_t t_v = static_cast<uint16_t>(std::min<uint32_t>(t_v_u32, 8192u));
-
-            monolith_.face_tension[k] = t_f;
-            monolith_.vertex_tension[k] = t_v;
-            monolith_.face_residual[k] = static_cast<int8_t>(std::clamp(f_val, -127, 127));
-            monolith_.vertex_residual[k] = static_cast<int8_t>(std::clamp(v_val, -127, 127));
-            monolith_.face_bruns[k] = static_cast<int16_t>(
-                std::clamp<uint32_t>(k_sq, 0u, 32767u)
-            );
-            monolith_.vertex_bruns[k] = static_cast<int16_t>(
-                std::clamp<int32_t>(static_cast<int32_t>(moire_q15) >> 2, -32768, 32767)
-            );
-
-            tension_sum_q8 += static_cast<uint32_t>(t_f);
-
-            k_sq += (k << 1u) + 1u;
-            const int32_t c_next = static_cast<int32_t>(((kTriad62_63_64 * c_curr) >> 16) - c_prev);
-            c_prev = c_curr;
-            c_curr = std::clamp<int32_t>(c_next, -32768, 32767);
-        }
-
-        const uint32_t avg_tension_q8 = (tension_sum_q8 * 1093u) >> 16;
-
-        // Stage 4: Federated Lomonosov Tree consultation & verdict
-        res.branch_idx = compute_lomonosov_branch_idx(
-            group_trits[0], group_trits[1], group_trits[2], group_trits[3]
-        );
-        auto& forest = get_lomonosov_forest();
-        auto& branch = forest[res.branch_idx];
-
-        const bool quarantined = branch.is_quarantined();
-        const int32_t bias_q15 = branch.get_bias_q15();
-        const int32_t guided_score = (static_cast<int32_t>(captain_trit) * 16384) + (bias_q15 >> 2);
-
-        if (quarantined || gl_extreme) {
-            res.verdict = 0;
-            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 3200u) {
-            res.verdict = 1;
-            res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else {
-            res.verdict = 0;
-            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 3200u || res.resonance_lock > 210u) {
-                res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-            } else {
-                res.routing_directive = "THEATRE_DEEP_COT";
-            }
-        }
-
-        const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
-        branch.record_outcome(delta_q16, false);
-
-        return res;
-    }
-
-    void record_verification_feedback(size_t branch_idx, bool verified_ok) noexcept {
-        if (branch_idx >= ZVD_LOMONOSOV_BRANCHES) {
-            return;
-        }
-        auto& forest = get_lomonosov_forest();
-        const size_t sector60 = static_cast<size_t>(
-            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(branch_idx))
-        ) & 63u;
-        if (verified_ok) {
-            forest[branch_idx].record_outcome(8192, false);
-            if (sector60 < 60u) {
-                monolith_.apply_feedback(sector60, 256);
-            }
-        } else {
-            forest[branch_idx].record_outcome(-16384, true);
-            if (sector60 < 60u) {
-                monolith_.apply_feedback(sector60, -512);
-            }
-        }
-    }
-};
+} // namespace
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
