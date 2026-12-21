@@ -28,7 +28,7 @@
 #endif
 extern "C" {
     std::atomic<bool> g_zvd_global_shutdown{false};
-
+}
 #include "13.12_zvd_datacenter_node_v28_lite.c"
 #if !defined(ZVD_HAS_DATACENTER_CORE)
 #define ZVD_HAS_DATACENTER_CORE 1
