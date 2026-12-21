@@ -1636,7 +1636,7 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
 
     std::size_t lr = 0u;
 #if defined(__AVX512BW__) && defined(__AVX512F__)
-    if (lane_count == kBatchTile) {
+        if (lane_count > 0u && tile.row_quad_offsets.size() > tile.row_count) {
         for (; lr + 1u < tile.row_count; lr += 2u) {
             const bool z0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
             const bool z1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
