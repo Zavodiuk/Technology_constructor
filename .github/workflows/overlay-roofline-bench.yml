@@ -33,7 +33,7 @@ jobs:
               fi
             done
           fi
-          g++ -O3 -march=native $ISA_FLAGS -fopenmp -std=c++20 \
+          g++ -O3 -g1 -march=native $ISA_FLAGS -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -pedantic -pthread \
             13.12_zvd_overlay_roofline_bench.cpp -o ./zvd_120_overlay_bench
 
@@ -41,6 +41,7 @@ jobs:
         run: |
           set -o pipefail
           ulimit -s unlimited || true
-          ./zvd_120_overlay_bench | tee overlay_bench.log
+          export OMP_STACKSIZE=32M
+          stdbuf -oL ./zvd_120_overlay_bench | tee overlay_bench.log
           grep -q "ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=1" overlay_bench.log
           
