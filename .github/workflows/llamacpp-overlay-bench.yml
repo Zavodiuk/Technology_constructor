@@ -47,7 +47,7 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build third_party/llama.cpp/build --target ggml -j"$(nproc)"
 
-      - name: Extract All 24 Layers of Qwen/Qwen2.5-0.5B
+      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B
         run: |
           pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'EOF'
@@ -56,8 +56,8 @@ jobs:
           from huggingface_hub import hf_hub_download
           from safetensors import safe_open
 
-          path = hf_hub_download("Qwen/Qwen2.5-0.5B", "model.safetensors")
-          num_layers = 24
+          path = hf_hub_download("Qwen/Qwen2.5-1.5B", "model.safetensors")
+          num_layers = 28
           all_q = []
           cos_sims = []
           rows = 0
@@ -80,13 +80,13 @@ jobs:
                   all_q.append(q_blocks.reshape(rows, cols))
 
           stacked_q = np.stack(all_q, axis=0)
-          with open("qwen25_24layers_pentary.bin", "wb") as out:
+          with open("qwen25_layers_pentary.bin", "wb") as out:
               out.write(np.array([num_layers, rows, cols], dtype=np.uint32).tobytes())
               out.write(stacked_q.tobytes())
 
           total_mib = (stacked_q.nbytes + 12) / (1024.0 * 1024.0)
           mean_cos = float(np.mean(cos_sims))
-          print(f"[REAL LLM 24-LAYER BANK] Qwen2.5-0.5B ({num_layers}x{rows}x{cols}) | Size: {total_mib:.2f} MiB | Mean Cosine Sim: {mean_cos:.5f}")
+          print(f"[REAL LLM 28-LAYER BANK] Qwen2.5-1.5B ({num_layers}x{rows}x{cols}) | Size: {total_mib:.2f} MiB | Mean Cosine Sim: {mean_cos:.5f}")
           EOF
 
       - name: Compile ZVD-120D vs llama.cpp Duel Benchmark
