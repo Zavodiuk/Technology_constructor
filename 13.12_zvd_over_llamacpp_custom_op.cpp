@@ -458,7 +458,7 @@ inline ZvdOverGgmlResult run_zvd_over_ggml_graph(const PentaryBank& bank,
         layer_ctxs[l].stats = &stats;
     }
 
-    const std::size_t ctx_mem = (x_elems + n_layers * y_elems) * sizeof(float) +
+    const std::size_t ctx_mem = (x_elems + n_layers * x_elems) * sizeof(float) +
                                 n_layers * 1024u + (1ULL << 23);
     ggml_init_params params{};
     params.mem_size = ctx_mem;
