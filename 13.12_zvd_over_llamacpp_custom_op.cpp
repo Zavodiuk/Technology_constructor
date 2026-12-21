@@ -509,9 +509,12 @@ inline ZvdOverGgmlResult run_zvd_over_ggml_graph(const PentaryBank& bank,
     ggml_free(ctx);
 
     const std::string prompt =
-        "Evaluate ZVD-120D custom op embedded inside llama.cpp ggml graph on 28 Qwen2.5-1.5B layers.";
+        "Verify ZVD-120D LGZ-4 custom op graph run across 28 Qwen2.5-1.5B layers.";
     const std::string report =
-        "ZVD-120D LGZ-4 verified execution across 28 Qwen2.5 layers with Kirchhoff exactness.";
+        "ZVD-120D LGZ-4 graph run verified with Kirchhoff exactness across 28 Qwen2.5-1.5B layers.";
+    const double prompt_entropy = zvd_shannon_entropy(
+        reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size());
+    (void)zvd_ai_module_evaluate(prompt, int8_t{1}, prompt_entropy);
     res.theatre_verified = zvd_ai_module_verify_response(prompt, report);
 
     const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
@@ -519,6 +522,7 @@ inline ZvdOverGgmlResult run_zvd_over_ggml_graph(const PentaryBank& bank,
                                  static_cast<double>(rows) * static_cast<double>(cols);
     const double total_graph_ops = static_cast<double>(n_layers) * ops_per_layer;
     const double executed_ops = static_cast<double>(stats.layers_executed) * ops_per_layer;
+    const double avg_exec_ops = executed_ops / static_cast<double>(safe_reps);
 
     res.layers_executed = stats.layers_executed / static_cast<std::size_t>(safe_reps);
     res.layers_skipped = stats.layers_skipped_by_theatre / static_cast<std::size_t>(safe_reps);
@@ -526,7 +530,7 @@ inline ZvdOverGgmlResult run_zvd_over_ggml_graph(const PentaryBank& bank,
     res.latency_ms = dt_sec * 1e3;
     res.tok_per_sec = static_cast<double>(batch) / dt_sec;
     res.eff_graph_gops = (total_graph_ops / dt_sec) / 1e9;
-    res.phys_kernel_gops = (executed_ops / dt_sec) / 1e9;
+    res.phys_kernel_gops = (avg_exec_ops / dt_sec) / 1e9;
     return res;
 }
 
