@@ -212,12 +212,35 @@ bool verify_exact_match(const std::vector<int32_t>& a, const std::vector<int32_t
     return true;
 }
 
+bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
+                        std::size_t rows,
+                        std::size_t cols,
+                        zvd::accel120::ZvdLgz4Matrix& out_mat) {
+    const std::size_t total = rows * cols;
+    const std::size_t packed_bytes = (total + 2u) / 3u;
+    std::vector<uint8_t> packed_b5(packed_bytes, 0u);
+
+    for (std::size_t i = 0u; i < total; i += 3u) {
+        const int d0 = static_cast<int>(w[i + 0u]);
+        const int d1 = (i + 1u < total) ? static_cast<int>(w[i + 1u]) : 0;
+        const int d2 = (i + 2u < total) ? static_cast<int>(w[i + 2u]) : 0;
+
+        const uint32_t t0 = static_cast<uint32_t>(d0 + 2);
+        const uint32_t t1 = static_cast<uint32_t>(d1 + 2);
+        const uint32_t t2 = static_cast<uint32_t>(d2 + 2);
+        packed_b5[i / 3u] = static_cast<uint8_t>(t0 + 5u * t1 + 25u * t2);
+    }
+
+    return zvd::accel120::pack_matrix_base5_to_lgz4(
+        packed_b5.data(), packed_b5.size(), rows, cols, out_mat);
+}
+
 struct OverlayResult {
     bool exact_ok = false;
+    bool pack_ok = false;
     double bus_compression = 1.0;
     double exec_gops_1t = 0.0;
     double exec_gops_4t = 0.0;
-    double eff_gops_1t = 0.0;
     double eff_gops_4t = 0.0;
     double moe_eff_gops_1t = 0.0;
     double moe_eff_gops_4t = 0.0;
@@ -234,8 +257,8 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
                               const std::vector<int8_t>& x_batch) {
     OverlayResult res{};
 
-    zvd::accel120::ZvdLgz4Matrix lgz_mat =
-        zvd::accel120::pack_matrix_base5_to_lgz4(w_row_major.data(), rows, cols);
+    zvd::accel120::ZvdLgz4Matrix lgz_mat{};
+    res.pack_ok = pack_trits_to_lgz4(w_row_major, rows, cols, lgz_mat);
 
     const std::size_t raw_bytes = rows * cols;
     std::size_t packed_bytes = 0u;
@@ -256,12 +279,14 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 #else
         (void)nthreads;
 #endif
+        bool eval_ok = true;
         const auto t0 = Clock::now();
         for (int rep = 0; rep < reps; ++rep) {
-            zvd::accel120::eval_lgz4_batch(lgz_mat, x_batch.data(), batch, y_overlay.data());
+            eval_ok = eval_ok && zvd::accel120::eval_lgz4_batch(
+                lgz_mat, x_batch.data(), batch, y_overlay.data());
         }
         const auto t1 = Clock::now();
-        compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]));
+        compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]) ^ (eval_ok ? 0ULL : 1ULL));
         const double dt = std::max(1e-9, elapsed_sec(t0, t1));
         const double ops = static_cast<double>(reps) * static_cast<double>(batch) *
                            static_cast<double>(rows) * static_cast<double>(cols) * 2.0;
@@ -270,19 +295,18 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 
     res.exec_gops_1t = eval_overlay(1, 2);
     res.exec_gops_4t = eval_overlay(4, 4);
-    res.exact_ok = verify_exact_match(base.y_ref, y_overlay);
-    res.eff_gops_1t = res.exec_gops_1t * res.bus_compression;
+    res.exact_ok = res.pack_ok && verify_exact_match(base.y_ref, y_overlay);
     res.eff_gops_4t = res.exec_gops_4t * res.bus_compression;
 
     // 8 experts for Top-2 MoE routing
-    constexpr std::size_t kExperts = 8U;
-    constexpr std::size_t kActiveExperts = 2U;
+    constexpr std::size_t kExperts = 8u;
+    constexpr std::size_t kActiveExperts = 2u;
 
     std::vector<zvd::accel120::ZvdLgz4Matrix> experts(kExperts);
-    for (std::size_t e = 0; e < kExperts; ++e) {
+    for (std::size_t e = 0u; e < kExperts; ++e) {
         std::vector<int8_t> w_e;
         fill_lgz4_weights(rows, cols, 0xA5A50000ULL + e * 977ULL, w_e);
-        experts[e] = zvd::accel120::pack_matrix_base5_to_lgz4(w_e.data(), rows, cols);
+        (void)pack_trits_to_lgz4(w_e, rows, cols, experts[e]);
     }
 
     ZVD_BiCore120D core;
@@ -290,7 +314,7 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 
     const std::size_t x_bytes = batch * cols;
     std::vector<uint8_t> wire_buf(x_bytes + (1ULL << 18));
-    auto macro_ws = std::make_unique<MacroCellWorkspace>();
+    auto macro_cell = std::make_unique<MacroCellWorkspace>();
     std::vector<int32_t> y_moe(batch * rows, 0);
 
     const int reps_moe = 4;
@@ -309,36 +333,43 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
         uint64_t cascade_sink = 0ULL;
         const auto t0_moe = Clock::now();
         for (int rep = 0; rep < reps_moe; ++rep) {
-            size_t wire_len = 0U;
-            const bool pack_ok = zvd_optic_stream_pack(
-                0U, 1U,
+            // 1. ZVDM stream pack (9 args)
+            size_t wire_len = 0u;
+            const bool stream_ok = zvd_optic_stream_pack(
+                0u, 1u,
                 reinterpret_cast<const uint8_t*>(x_batch.data()), x_bytes,
                 "zvd-overlay-bench",
-                wire_buf.data(), wire_buf.size(), &wire_len, nullptr);
-            cascade_sink ^= static_cast<uint64_t>(pack_ok ? wire_len : 1U);
+                wire_buf.data(), wire_buf.size(), &wire_len,
+                nullptr);
+            cascade_sink ^= static_cast<uint64_t>(stream_ok ? wire_len : 1u);
 
+            // 2. CoreNode ingest
             ZVD_DatacenterPacket pkt{};
             const bool ingest_ok = zvd_node_ingest_monolith_only(
                 reinterpret_cast<const uint8_t*>(x_batch.data()), cols, &core, &pkt);
             cascade_sink ^= pkt.fast_hash64 ^ (ingest_ok ? 0ULL : 1ULL);
 
+            // 3. Spherical Router 120D
             const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, pkt.fast_hash64);
             const std::size_t active_ids[kActiveExperts] = {
                 static_cast<std::size_t>(coord.sector_id) % kExperts,
-                (static_cast<std::size_t>(coord.sector_id) + 3U) % kExperts
+                (static_cast<std::size_t>(coord.sector_id) + 3u) % kExperts
             };
 
+            // 4. Nested Storage Codec (.zvd3) macro-cell encode (5 args)
             const bool enc_ok = zvd_nested_encode_macro_cell(
                 reinterpret_cast<const uint8_t*>(&pkt.monolith),
                 sizeof(pkt.monolith),
                 "zvd-overlay-bench",
                 ZvdCodecTopologyMode::STELLA_8_VERT,
-                *macro_ws);
-            cascade_sink ^= static_cast<uint64_t>(enc_ok ? macro_ws->payload_used : 1U);
+                *macro_cell);
+            cascade_sink ^= enc_ok ? 0ULL : 1ULL;
 
-            for (std::size_t k = 0; k < kActiveExperts; ++k) {
-                zvd::accel120::eval_lgz4_batch(
+            // 5. Active Top-2 experts evaluation
+            for (std::size_t k = 0u; k < kActiveExperts; ++k) {
+                const bool e_ok = zvd::accel120::eval_lgz4_batch(
                     experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
+                cascade_sink ^= e_ok ? 0ULL : 1ULL;
             }
             cascade_sink ^= static_cast<uint64_t>(y_moe[0]);
         }
@@ -363,9 +394,9 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
         ? (res.exec_gops_4t / roof.l1_peak_4t_gops) * 100.0
         : 0.0;
 
-    std::printf("[SECTION 3] Overlay BusComp=%.2fx | Exec 1T/4T=%.2f/%.2f GOPS | Eff 1T/4T=%.2f/%.2f GOPS | EXACT=%d\n",
-                res.bus_compression, res.exec_gops_1t, res.exec_gops_4t,
-                res.eff_gops_1t, res.eff_gops_4t, res.exact_ok ? 1 : 0);
+    std::printf("[SECTION 3] Overlay BusComp=%.2fx | Exec 1T/4T=%.2f/%.2f GOPS | Eff 4T=%.2f GOPS | EXACT=%d\n",
+                res.bus_compression, res.exec_gops_1t, res.exec_gops_4t, res.eff_gops_4t,
+                res.exact_ok ? 1 : 0);
     std::printf("[SECTION 3] MoE (Top-2/8) Eff 1T/4T=%.2f/%.2f GOPS | Speedup 1T/4T=%.2fx/%.2fx | L1 Util=%.1f%%\n",
                 res.moe_eff_gops_1t, res.moe_eff_gops_4t, res.moe_speedup_1t, res.moe_speedup_4t, util_pct);
     return res;
@@ -374,9 +405,9 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 } // namespace
 
 int main() {
-    constexpr std::size_t kRows = 1024U;
-    constexpr std::size_t kCols = 4096U;
-    constexpr std::size_t kBatch = 64U;
+    constexpr std::size_t kRows = 1024u;
+    constexpr std::size_t kCols = 4096u;
+    constexpr std::size_t kBatch = 64u;
 
     const RooflineMetrics roof = calibrate_silicon_roofline();
 
@@ -384,8 +415,8 @@ int main() {
     fill_lgz4_weights(kRows, kCols, 0x1312C0DEULL, w_row_major);
 
     std::vector<int8_t> x_batch(kBatch * kCols);
-    for (std::size_t i = 0; i < x_batch.size(); ++i) {
-        x_batch[i] = static_cast<int8_t>(((i * 29U + 7U) & 0x3FU) - 32);
+    for (std::size_t i = 0u; i < x_batch.size(); ++i) {
+        x_batch[i] = static_cast<int8_t>(((i * 29u + 7u) & 0x3Fu) - 32);
     }
 
     const BaselineResult base = run_baseline_int8(kRows, kCols, kBatch, w_row_major, x_batch);
