@@ -1,11 +1,21 @@
 // ============================================================================
-// 13.12_zvd_overlay_roofline_bench.cpp (PART ONE)
-// ZVD-120D Overlay & Empirical Silicon Roofline Benchmark
+// SECTION 0: FILE HEADER, INCLUDES & COMPILER INTRINSICS
+// ZVD-120D OVERLAY & EMPIRICAL SILICON ROOFLINE BENCHMARK
+// File:      13.12_zvd_overlay_roofline_bench.cpp
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Methodology (Vladimir Zavodiuk):
+//   - Unified C++20 & OpenMP roofline harness consolidating ZVDM transport,
+//     CoreNode v28_lite ingestion, Spherical Router 120D active dispatch,
+//     Nested Storage Codec (.zvd3) macro-cell encoding, and LGZ-4 /
+//     62-63-64 resonance acceleration under -Wall -Wextra -Werror -pedantic.
 // ============================================================================
 
 #define ZVD_NO_MAIN 1
 #define ZVD_DATACENTER_CORE_IMPL_INCLUDED 1
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -15,6 +25,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <immintrin.h>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -46,165 +57,384 @@ inline void compiler_barrier_u64(uint64_t v) noexcept {
 #endif
 }
 
+inline const char* detect_isa_tier() noexcept {
+#if defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    return "AVX-512 VNNI+BW";
+#elif defined(__AVX512BW__)
+    return "AVX-512 BW";
+#elif defined(__AVX2__)
+    return "AVX2";
+#else
+    return "SCALAR";
+#endif
+}
+
+inline void print_architecture_passport() {
+#if defined(_OPENMP)
+    const int max_threads = omp_get_max_threads();
+#else
+    const int max_threads = 1;
+#endif
+
+    std::printf("+======================================================================+\n");
+    std::printf("| ZVD-120D v13.12 OVERLAY & SILICON ROOFLINE EDITION                   |\n");
+    std::printf("| Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria       |\n");
+    std::printf("| Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.          |\n");
+    std::printf("+----------------------------------------------------------------------+\n");
+    std::printf("| ISA Profile    : %-51s |\n", detect_isa_tier());
+    std::printf("| OpenMP Max T   : %-51d |\n", max_threads);
+    std::printf("| CoreNode       : 13.12_zvd_datacenter_node_v28_lite.c        [READY] |\n");
+    std::printf("| Router 120D    : 13.12_zvd_spherical_router_v32.hpp          [READY] |\n");
+    std::printf("| Codec .zvd3    : 13.12_zvd_nested_storage_codec_v32.hpp      [READY] |\n");
+    std::printf("| Accel 120D     : 13.12_zvd_120_accelerator.hpp               [READY] |\n");
+    std::printf("+======================================================================+\n");
+    std::fflush(stdout);
+}
+
+} // namespace
+// ============================================================================
+// SECTION 1: EMPIRICAL SILICON ROOFLINE CALIBRATION
+// Streaming DRAM Bandwidth & Per-Thread L1d VNNI/Dot-Product Ceilings
+// ============================================================================
+
+namespace {
+
 struct RooflineMetrics {
     double ram_bw_gbps = 0.0;
     double l1_peak_1t_gops = 0.0;
     double l1_peak_4t_gops = 0.0;
+    double ridge_point_ops_per_byte = 0.0; // l1_peak_4t_gops / ram_bw_gbps
 };
 
-RooflineMetrics calibrate_silicon_roofline() {
+inline RooflineMetrics calibrate_silicon_roofline() {
     RooflineMetrics m{};
 
-    // 1. Streaming RAM bandwidth ceiling (64 MiB > L3)
+    // 1. Streaming RAM bandwidth ceiling (64 MiB > L3, stride 64B)
     constexpr std::size_t kStreamBytes = 64ULL * 1024ULL * 1024ULL;
     std::vector<uint8_t> stream_buf(kStreamBytes);
-    for (std::size_t i = 0; i < kStreamBytes; ++i) {
+    for (std::size_t i = 0u; i < kStreamBytes; ++i) {
         stream_buf[i] = static_cast<uint8_t>((i * 1315423911ULL) >> 24);
     }
 
-    uint64_t acc_ram = 0;
-    const auto t0_ram = Clock::now();
-    for (int rep = 0; rep < 4; ++rep) {
-        uint64_t local_sum = 0;
+    auto stream_pass = [&]() -> uint64_t {
+        uint64_t total = 0ULL;
 #if defined(_OPENMP)
-#pragma omp parallel for reduction(+:local_sum) schedule(static)
+#pragma omp parallel for reduction(+:total) schedule(static)
 #endif
-        for (std::size_t i = 0; i < kStreamBytes; i += 64) {
-            local_sum += stream_buf[i];
+        for (std::size_t i = 0u; i < kStreamBytes; i += 64u) {
+            total += static_cast<uint64_t>(stream_buf[i]);
         }
-        acc_ram ^= local_sum;
+        return total;
+    };
+
+    // Warmup pass
+    compiler_barrier_u64(stream_pass());
+
+    constexpr int kRamReps = 4;
+    uint64_t acc_ram = 0ULL;
+    const auto t0_ram = Clock::now();
+    for (int rep = 0; rep < kRamReps; ++rep) {
+        acc_ram ^= stream_pass();
     }
     const auto t1_ram = Clock::now();
     compiler_barrier_u64(acc_ram);
-    const double dt_ram = std::max(1e-9, elapsed_sec(t0_ram, t1_ram));
-    m.ram_bw_gbps = (static_cast<double>(kStreamBytes) * 4.0) / (dt_ram * 1e9);
 
-    // 2. L1d compute ceiling (16 KiB working set, 1T and 4T)
+    const double dt_ram = std::max(1e-9, elapsed_sec(t0_ram, t1_ram));
+    m.ram_bw_gbps = (static_cast<double>(kStreamBytes) * static_cast<double>(kRamReps)) /
+                    (dt_ram * 1e9);
+
+    // 2. Per-thread L1d compute ceiling (16 KiB per thread, 1T and 4T)
     constexpr std::size_t kL1Bytes = 16ULL * 1024ULL;
-    alignas(64) uint8_t a_l1[kL1Bytes];
-    alignas(64) int8_t b_l1[kL1Bytes];
-    for (std::size_t i = 0; i < kL1Bytes; ++i) {
-        a_l1[i] = static_cast<uint8_t>((i * 73U + 19U) & 0x7FU);
-        b_l1[i] = static_cast<int8_t>(((i % 4U) == 0U) ? 0 : (((i % 2U) == 0U) ? 1 : -1));
-    }
+    constexpr int kL1Iters = 4000;
 
     auto run_l1_kernel = [&](int nthreads, int iters) -> double {
-        uint64_t sink = 0;
+        uint64_t sink = 0ULL;
         const auto t0 = Clock::now();
 #if defined(_OPENMP)
 #pragma omp parallel num_threads(nthreads) reduction(+:sink)
 #endif
         {
-            int64_t sum = 0;
+            alignas(64) uint8_t a_l1[kL1Bytes];
+            alignas(64) int8_t b_l1[kL1Bytes];
+
 #if defined(_OPENMP)
-#pragma omp for schedule(static)
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
 #endif
+            const uint32_t seed_base = static_cast<uint32_t>(tid + 1) * 2654435761U;
+            for (std::size_t i = 0u; i < kL1Bytes; ++i) {
+                const uint32_t h = seed_base ^ static_cast<uint32_t>(i * 73U + 19U);
+                a_l1[i] = static_cast<uint8_t>(h & 0x7FU);
+                const int mod = static_cast<int>((h >> 7) & 3U);
+                b_l1[i] = static_cast<int8_t>((mod == 0) ? 0 : ((mod == 1) ? 1 : -1));
+            }
+
+            int64_t local_sum = 0;
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
             for (int it = 0; it < iters; ++it) {
-                for (std::size_t i = 0; i < kL1Bytes; i += 64) {
-                    int32_t dot = 0;
-                    for (std::size_t k = 0; k < 64; k += 4) {
-                        dot += static_cast<int32_t>(a_l1[i + k + 0]) * b_l1[i + k + 0];
-                        dot += static_cast<int32_t>(a_l1[i + k + 1]) * b_l1[i + k + 1];
-                        dot += static_cast<int32_t>(a_l1[i + k + 2]) * b_l1[i + k + 2];
-                        dot += static_cast<int32_t>(a_l1[i + k + 3]) * b_l1[i + k + 3];
-                    }
-                    sum += dot;
+                __m512i acc0 = _mm512_setzero_si512();
+                __m512i acc1 = _mm512_setzero_si512();
+                __m512i acc2 = _mm512_setzero_si512();
+                __m512i acc3 = _mm512_setzero_si512();
+                for (std::size_t i = 0u; i < kL1Bytes; i += 256u) {
+                    const __m512i a0 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 0u));
+                    const __m512i b0 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 0u));
+                    acc0 = _mm512_dpbusd_epi32(acc0, a0, b0);
+
+                    const __m512i a1 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 64u));
+                    const __m512i b1 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 64u));
+                    acc1 = _mm512_dpbusd_epi32(acc1, a1, b1);
+
+                    const __m512i a2 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 128u));
+                    const __m512i b2 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 128u));
+                    acc2 = _mm512_dpbusd_epi32(acc2, a2, b2);
+
+                    const __m512i a3 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 192u));
+                    const __m512i b3 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 192u));
+                    acc3 = _mm512_dpbusd_epi32(acc3, a3, b3);
+                }
+                const __m512i sum01 = _mm512_add_epi32(acc0, acc1);
+                const __m512i sum23 = _mm512_add_epi32(acc2, acc3);
+                const __m512i total_v = _mm512_add_epi32(sum01, sum23);
+                local_sum += static_cast<int64_t>(_mm512_reduce_add_epi32(total_v));
+            }
+#elif defined(__AVX512BW__)
+            const __m512i ones16 = _mm512_set1_epi16(1);
+            for (int it = 0; it < iters; ++it) {
+                __m512i acc0 = _mm512_setzero_si512();
+                __m512i acc1 = _mm512_setzero_si512();
+                for (std::size_t i = 0u; i < kL1Bytes; i += 128u) {
+                    const __m512i a0 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 0u));
+                    const __m512i b0 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 0u));
+                    const __m512i p0 = _mm512_maddubs_epi16(a0, b0);
+                    acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(p0, ones16));
+
+                    const __m512i a1 = _mm512_load_si512(reinterpret_cast<const void*>(a_l1 + i + 64u));
+                    const __m512i b1 = _mm512_load_si512(reinterpret_cast<const void*>(b_l1 + i + 64u));
+                    const __m512i p1 = _mm512_maddubs_epi16(a1, b1);
+                    acc1 = _mm512_add_epi32(acc1, _mm512_madd_epi16(p1, ones16));
+                }
+                const __m512i total_v = _mm512_add_epi32(acc0, acc1);
+                local_sum += static_cast<int64_t>(_mm512_reduce_add_epi32(total_v));
+            }
+#elif defined(__AVX2__)
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            for (int it = 0; it < iters; ++it) {
+                __m256i acc0 = _mm256_setzero_si256();
+                __m256i acc1 = _mm256_setzero_si256();
+                for (std::size_t i = 0u; i < kL1Bytes; i += 64u) {
+                    const __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a_l1 + i + 0u));
+                    const __m256i b0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b_l1 + i + 0u));
+                    const __m256i p0 = _mm256_maddubs_epi16(a0, b0);
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones16));
+
+                    const __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a_l1 + i + 32u));
+                    const __m256i b1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(b_l1 + i + 32u));
+                    const __m256i p1 = _mm256_maddubs_epi16(a1, b1);
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones16));
+                }
+                const __m256i total_v = _mm256_add_epi32(acc0, acc1);
+                alignas(32) int32_t lanes[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), total_v);
+                for (int lane = 0; lane < 8; ++lane) {
+                    local_sum += static_cast<int64_t>(lanes[lane]);
                 }
             }
-            sink += static_cast<uint64_t>(sum);
+#else
+            for (int it = 0; it < iters; ++it) {
+                int32_t dot = 0;
+                for (std::size_t i = 0u; i < kL1Bytes; i += 64u) {
+                    for (std::size_t k = 0u; k < 64u; k += 4u) {
+                        dot += static_cast<int32_t>(a_l1[i + k + 0u]) * static_cast<int32_t>(b_l1[i + k + 0u]);
+                        dot += static_cast<int32_t>(a_l1[i + k + 1u]) * static_cast<int32_t>(b_l1[i + k + 1u]);
+                        dot += static_cast<int32_t>(a_l1[i + k + 2u]) * static_cast<int32_t>(b_l1[i + k + 2u]);
+                        dot += static_cast<int32_t>(a_l1[i + k + 3u]) * static_cast<int32_t>(b_l1[i + k + 3u]);
+                    }
+                }
+                local_sum += static_cast<int64_t>(dot);
+            }
+#endif
+            sink += static_cast<uint64_t>(local_sum);
         }
         const auto t1 = Clock::now();
         compiler_barrier_u64(sink);
+
         const double dt = std::max(1e-9, elapsed_sec(t0, t1));
-        const double total_ops = static_cast<double>(iters) * static_cast<double>(kL1Bytes) * 2.0;
+        const double total_ops = static_cast<double>(nthreads) *
+                                 static_cast<double>(iters) *
+                                 static_cast<double>(kL1Bytes) * 2.0;
         return (total_ops / dt) / 1e9;
     };
 
-    m.l1_peak_1t_gops = run_l1_kernel(1, 2000);
-    m.l1_peak_4t_gops = run_l1_kernel(4, 2000);
+    m.l1_peak_1t_gops = run_l1_kernel(1, kL1Iters);
+    m.l1_peak_4t_gops = run_l1_kernel(4, kL1Iters);
+    m.ridge_point_ops_per_byte = (m.ram_bw_gbps > 0.0)
+        ? (m.l1_peak_4t_gops / m.ram_bw_gbps)
+        : 0.0;
 
-    std::printf("[SECTION 1] Silicon Roofline: RAM=%.2f GB/s | L1 Peak 1T=%.2f GOPS | 4T=%.2f GOPS\n",
-                m.ram_bw_gbps, m.l1_peak_1t_gops, m.l1_peak_4t_gops);
+    std::printf("[SECTION 1] Silicon Roofline: RAM=%.2f GB/s | L1 VNNI Peak 1T=%.2f / 4T=%.2f GOPS | Ridge=%.2f OPS/B\n",
+                m.ram_bw_gbps, m.l1_peak_1t_gops, m.l1_peak_4t_gops, m.ridge_point_ops_per_byte);
+    std::fflush(stdout);
     return m;
 }
+
+} // namespace
+// ============================================================================
+// SECTION 2: DENSE INT8 BASELINE & WORKLOAD GENERATORS
+// Deterministic Pentary/Activation Generators & OpenMP Reference GEMM
+// ============================================================================
+
+namespace {
+
+struct WorkloadProfile {
+    const char* tag;
+    std::size_t rows;
+    std::size_t cols;
+    std::size_t batch;
+    int base_reps_1t;
+    int base_reps_4t;
+    int overlay_reps_1t;
+    int overlay_reps_4t;
+    uint64_t seed;
+};
 
 struct BaselineResult {
     double gops_1t = 0.0;
     double gops_4t = 0.0;
+    double latency_1t_ms = 0.0;
+    double latency_4t_ms = 0.0;
+    double bus_mib = 0.0;
     std::vector<int32_t> y_ref;
 };
 
-void fill_lgz4_weights(std::size_t rows, std::size_t cols, uint64_t seed, std::vector<int8_t>& w) {
-    w.resize(rows * cols);
-    uint64_t state = seed ? seed : 0x9E3779B97F4A7C15ULL;
-    for (std::size_t i = 0; i < w.size(); ++i) {
+inline void fill_lgz4_weights(std::size_t rows,
+                               std::size_t cols,
+                               uint64_t seed,
+                               std::vector<int8_t>& w) {
+    const std::size_t total = rows * cols;
+    w.resize(total);
+
+    uint64_t state = (seed != 0ULL) ? seed : 0x9E3779B97F4A7C15ULL;
+    constexpr int8_t kPentaryVals[4] = {-2, -1, 1, 2};
+
+    for (std::size_t i = 0u; i < total; ++i) {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
-        const uint64_t r = (state * 0x2545F4914F6CDD1DULL) % 100ULL;
-        if (r < 60ULL) {
+        const uint64_t mixed = state * 0x2545F4914F6CDD1DULL;
+        const uint64_t bucket = mixed % 100ULL;
+        if (bucket < 60ULL) {
             w[i] = 0;
         } else {
-            const int8_t vals[4] = {-2, -1, 1, 2};
-            w[i] = vals[(state >> 56) & 3ULL];
+            const std::size_t idx = static_cast<std::size_t>((mixed >> 56) & 3ULL);
+            w[i] = kPentaryVals[idx];
         }
     }
 }
 
-BaselineResult run_baseline_int8(std::size_t rows,
-                                 std::size_t cols,
-                                 std::size_t batch,
-                                 const std::vector<int8_t>& w_row_major,
-                                 const std::vector<int8_t>& x_batch) {
+inline void fill_activations_int8(std::size_t batch,
+                                  std::size_t cols,
+                                  uint64_t seed,
+                                  std::vector<int8_t>& x_batch) {
+    const std::size_t total = batch * cols;
+    x_batch.resize(total);
+
+    uint64_t state = (seed != 0ULL) ? seed : 0xD1B54A32D192ED03ULL;
+    for (std::size_t i = 0u; i < total; ++i) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        const uint64_t mixed = state * 0x2545F4914F6CDD1DULL;
+        const int v = static_cast<int>(mixed & 0x3FULL) - 32;
+        x_batch[i] = static_cast<int8_t>(v);
+    }
+}
+
+inline BaselineResult run_baseline_int8(const WorkloadProfile& prof,
+                                        const std::vector<int8_t>& w_row_major,
+                                        const std::vector<int8_t>& x_batch) {
     BaselineResult res{};
+    const std::size_t rows = prof.rows;
+    const std::size_t cols = prof.cols;
+    const std::size_t batch = prof.batch;
+
+    res.bus_mib = (static_cast<double>(rows) * static_cast<double>(cols)) /
+                  (1024.0 * 1024.0);
     res.y_ref.assign(batch * rows, 0);
     std::vector<int32_t> y_4t(batch * rows, 0);
 
+    const double single_pass_ops = static_cast<double>(batch) *
+                                   static_cast<double>(rows) *
+                                   static_cast<double>(cols) * 2.0;
+
     auto eval_gemm = [&](int nthreads, int reps, std::vector<int32_t>& out_y) -> double {
-        const auto t0 = Clock::now();
-        for (int rep = 0; rep < reps; ++rep) {
+        const int safe_reps = (reps > 0) ? reps : 1;
+
+        auto pass_once = [&]() {
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(nthreads) schedule(static)
+#pragma omp parallel for collapse(2) num_threads(nthreads) schedule(static)
+#else
+            (void)nthreads;
 #endif
-            for (std::size_t b = 0; b < batch; ++b) {
-                const int8_t* x_ptr = x_batch.data() + b * cols;
-                int32_t* y_ptr = out_y.data() + b * rows;
-                for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t b = 0u; b < batch; ++b) {
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    const int8_t* x_ptr = x_batch.data() + b * cols;
                     const int8_t* w_ptr = w_row_major.data() + r * cols;
                     int32_t acc = 0;
-                    for (std::size_t c = 0; c < cols; ++c) {
-                        acc += static_cast<int32_t>(x_ptr[c]) * static_cast<int32_t>(w_ptr[c]);
+                    for (std::size_t c = 0u; c < cols; ++c) {
+                        acc += static_cast<int32_t>(x_ptr[c]) *
+                               static_cast<int32_t>(w_ptr[c]);
                     }
-                    y_ptr[r] = acc;
+                    out_y[b * rows + r] = acc;
                 }
             }
+        };
+
+        // Warmup pass
+        pass_once();
+        compiler_barrier_u64(static_cast<uint64_t>(out_y[0]));
+
+        const auto t0 = Clock::now();
+        for (int rep = 0; rep < safe_reps; ++rep) {
+            pass_once();
         }
         const auto t1 = Clock::now();
         compiler_barrier_u64(static_cast<uint64_t>(out_y[0]));
-        const double dt = std::max(1e-9, elapsed_sec(t0, t1));
-        const double ops = static_cast<double>(reps) * static_cast<double>(batch) *
-                           static_cast<double>(rows) * static_cast<double>(cols) * 2.0;
-        return (ops / dt) / 1e9;
+
+        const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
+        const double total_ops = single_pass_ops * static_cast<double>(safe_reps);
+        const double avg_pass_sec = dt_sec / static_cast<double>(safe_reps);
+
+        if (nthreads == 1) {
+            res.latency_1t_ms = avg_pass_sec * 1e3;
+        } else {
+            res.latency_4t_ms = avg_pass_sec * 1e3;
+        }
+        return (total_ops / dt_sec) / 1e9;
     };
 
-    res.gops_1t = eval_gemm(1, 2, res.y_ref);
-    res.gops_4t = eval_gemm(4, 4, y_4t);
+    res.gops_1t = eval_gemm(1, prof.base_reps_1t, res.y_ref);
+    res.gops_4t = eval_gemm(4, prof.base_reps_4t, y_4t);
 
-    const double bus_mib = (static_cast<double>(rows) * static_cast<double>(cols)) / (1024.0 * 1024.0);
-    std::printf("[SECTION 2] Baseline INT8 (B=%zu, %zux%zu): 1T=%.2f GOPS | 4T=%.2f GOPS | Bus=%.2f MiB/pass\n",
-                batch, rows, cols, res.gops_1t, res.gops_4t, bus_mib);
+#if defined(_OPENMP)
+    omp_set_num_threads(4);
+#endif
+
     return res;
 }
 
 } // namespace
 // ============================================================================
-// 13.12_zvd_overlay_roofline_bench.cpp (PART TWO)
-// Overlay Evaluation, Full 4-Module MoE Cascade (1T/4T), Summary & Entrypoint
+// SECTION 3: SINGLE-LAYER ZVD LGZ-4 OVERLAY & DUAL-METRIC COMPARISON
+// Direct Pentary Packing, Kirchhoff Verification, 1T/4T Roofline Evaluation
 // ============================================================================
 
 namespace {
 
-bool verify_exact_match(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+inline bool verify_exact_match(const std::vector<int32_t>& a,
+                               const std::vector<int32_t>& b) {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0u; i < a.size(); ++i) {
         if (a[i] != b[i]) return false;
@@ -212,39 +442,47 @@ bool verify_exact_match(const std::vector<int32_t>& a, const std::vector<int32_t
     return true;
 }
 
-bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
-                        std::size_t rows,
-                        std::size_t cols,
-                        zvd::accel120::ZvdLgz4Matrix& out_mat) {
+inline bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
+                               std::size_t rows,
+                               std::size_t cols,
+                               zvd::accel120::ZvdLgz4Matrix& out_mat) {
     if (w.size() < rows * cols) return false;
     return zvd::accel120::pack_matrix_lgz4(w.data(), rows, cols, out_mat);
 }
 
-struct OverlayResult {
-    bool exact_ok = false;
-    bool bit_exact_ok = false;
-    bool gold_exact_ok = false;
+struct ProfileOverlayResult {
     bool pack_ok = false;
     bool kirchhoff_ok = false;
-    bool experts_pack_ok = false;
+    bool bit_exact_ok = false;
+    bool gold_exact_ok = false;
+    bool exact_ok = false;
+
     double bus_compression = 1.0;
+    double packed_mib = 0.0;
+
     double exec_gops_1t = 0.0;
     double exec_gops_4t = 0.0;
+    double eff_gops_1t = 0.0;
     double eff_gops_4t = 0.0;
-    double moe_eff_gops_1t = 0.0;
-    double moe_eff_gops_4t = 0.0;
-    double moe_speedup_1t = 0.0;
-    double moe_speedup_4t = 0.0;
+
+    double latency_1t_ms = 0.0;
+    double latency_4t_ms = 0.0;
+
+    double wall_speedup_1t = 0.0; // exec_gops_1t / base.gops_1t
+    double wall_speedup_4t = 0.0; // exec_gops_4t / base.gops_4t
+    double l1_util_4t_pct = 0.0;  // (exec_gops_4t / roof.l1_peak_4t_gops) * 100.0
 };
 
-OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
-                              const BaselineResult& base,
-                              std::size_t rows,
-                              std::size_t cols,
-                              std::size_t batch,
-                              const std::vector<int8_t>& w_row_major,
-                              const std::vector<int8_t>& x_batch) {
-    OverlayResult res{};
+inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
+                                                const RooflineMetrics& roof,
+                                                const BaselineResult& base,
+                                                const std::vector<int8_t>& w_row_major,
+                                                const std::vector<int8_t>& x_batch) {
+    ProfileOverlayResult res{};
+
+    const std::size_t rows = prof.rows;
+    const std::size_t cols = prof.cols;
+    const std::size_t batch = prof.batch;
 
     zvd::accel120::ZvdLgz4Matrix lgz_mat{};
     res.pack_ok = pack_trits_to_lgz4(w_row_major, rows, cols, lgz_mat);
@@ -262,41 +500,113 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
     }
     if (packed_bytes == 0u) packed_bytes = 1u;
 
+    res.packed_mib = static_cast<double>(packed_bytes) / (1024.0 * 1024.0);
     res.bus_compression = (lgz_mat.ratio_vs_int8 > 0.0)
         ? lgz_mat.ratio_vs_int8
         : (static_cast<double>(raw_bytes) / static_cast<double>(packed_bytes));
 
+    const double single_pass_ops = static_cast<double>(batch) *
+                                   static_cast<double>(rows) *
+                                   static_cast<double>(cols) * 2.0;
+
     std::vector<int32_t> y_overlay(batch * rows, 0);
 
-    auto eval_overlay = [&](int nthreads, int reps) -> double {
+    auto eval_overlay = [&](int nthreads, int reps, double& out_lat_ms) -> double {
+        const int safe_reps = (reps > 0) ? reps : 1;
 #if defined(_OPENMP)
         omp_set_num_threads(nthreads);
 #else
         (void)nthreads;
 #endif
         bool eval_ok = true;
+
+        // Warmup pass
+        eval_ok = eval_ok && zvd::accel120::eval_lgz4_batch(
+            lgz_mat, x_batch.data(), batch, y_overlay.data());
+        compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]) ^ (eval_ok ? 0ULL : 1ULL));
+
         const auto t0 = Clock::now();
-        for (int rep = 0; rep < reps; ++rep) {
+        for (int rep = 0; rep < safe_reps; ++rep) {
             eval_ok = eval_ok && zvd::accel120::eval_lgz4_batch(
                 lgz_mat, x_batch.data(), batch, y_overlay.data());
         }
         const auto t1 = Clock::now();
         compiler_barrier_u64(static_cast<uint64_t>(y_overlay[0]) ^ (eval_ok ? 0ULL : 1ULL));
-        const double dt = std::max(1e-9, elapsed_sec(t0, t1));
-        const double ops = static_cast<double>(reps) * static_cast<double>(batch) *
-                           static_cast<double>(rows) * static_cast<double>(cols) * 2.0;
-        return (ops / dt) / 1e9;
+
+        const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
+        const double total_ops = single_pass_ops * static_cast<double>(safe_reps);
+        out_lat_ms = (dt_sec / static_cast<double>(safe_reps)) * 1e3;
+        return (total_ops / dt_sec) / 1e9;
     };
 
-    res.exec_gops_1t = eval_overlay(1, 2);
-    res.exec_gops_4t = eval_overlay(4, 4);
+    res.exec_gops_1t = eval_overlay(1, prof.overlay_reps_1t, res.latency_1t_ms);
+    res.exec_gops_4t = eval_overlay(4, prof.overlay_reps_4t, res.latency_4t_ms);
+
+#if defined(_OPENMP)
+    omp_set_num_threads(4);
+#endif
+
     res.bit_exact_ok = verify_exact_match(base.y_ref, y_overlay);
-    res.gold_exact_ok = zvd::accel120::verify_lgz4_batch_exact(
+    res.gold_exact_ok = res.pack_ok && zvd::accel120::verify_lgz4_batch_exact(
         w_row_major.data(), x_batch.data(), y_overlay.data(), batch, cols, rows);
     res.exact_ok = res.pack_ok && res.kirchhoff_ok && res.bit_exact_ok && res.gold_exact_ok;
+
+    res.eff_gops_1t = res.exec_gops_1t * res.bus_compression;
     res.eff_gops_4t = res.exec_gops_4t * res.bus_compression;
 
-    // 8 experts for Top-2 MoE routing
+    res.wall_speedup_1t = (base.gops_1t > 0.0) ? (res.exec_gops_1t / base.gops_1t) : 0.0;
+    res.wall_speedup_4t = (base.gops_4t > 0.0) ? (res.exec_gops_4t / base.gops_4t) : 0.0;
+    res.l1_util_4t_pct = (roof.l1_peak_4t_gops > 0.0)
+        ? (res.exec_gops_4t / roof.l1_peak_4t_gops) * 100.0
+        : 0.0;
+
+    std::printf("------------------------------------------------------------------------\n");
+    std::printf("[%s] Bus: %.2f MiB -> %.2f MiB (%.2fx) | L1 Util 4T=%.1f%%\n",
+                prof.tag, base.bus_mib, res.packed_mib, res.bus_compression, res.l1_util_4t_pct);
+    std::printf("  Dense INT8   1T/4T: %7.2f / %7.2f GOPS | Lat 1T/4T: %6.2f / %6.2f ms\n",
+                base.gops_1t, base.gops_4t, base.latency_1t_ms, base.latency_4t_ms);
+    std::printf("  ZVD Overlay  1T/4T: %7.2f / %7.2f GOPS (Exec) | %7.2f / %7.2f GOPS (Eff)\n",
+                res.exec_gops_1t, res.exec_gops_4t, res.eff_gops_1t, res.eff_gops_4t);
+    std::printf("  Wall-Speedup 1T/4T: %6.2fx / %6.2fx | Lat 1T/4T: %6.2f / %6.2f ms | EXACT=%s\n",
+                res.wall_speedup_1t, res.wall_speedup_4t, res.latency_1t_ms, res.latency_4t_ms,
+                res.exact_ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+
+    return res;
+}
+
+} // namespace
+// ============================================================================
+// SECTION 4: FULL 4-MODULE MoE CASCADE (TOP-2 OF 8 EXPERTS)
+// ZVDM Stream -> CoreNode -> Spherical Router 120D -> .zvd3 Codec -> LGZ-4
+// ============================================================================
+
+namespace {
+
+struct MoeCascadeResult {
+    bool experts_pack_ok = false;
+    bool cascade_ok = false;
+
+    double pipeline_bw_1t_mibps = 0.0;
+    double pipeline_bw_4t_mibps = 0.0;
+
+    double moe_eff_gops_1t = 0.0;
+    double moe_eff_gops_4t = 0.0;
+
+    double moe_latency_1t_ms = 0.0;
+    double moe_latency_4t_ms = 0.0;
+
+    double moe_speedup_1t = 0.0;
+    double moe_speedup_4t = 0.0;
+};
+
+inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x4096,
+                                              std::size_t rows,
+                                              std::size_t cols,
+                                              std::size_t batch,
+                                              const std::vector<int8_t>& x_batch) {
+    MoeCascadeResult res{};
+
     constexpr std::size_t kExperts = 8u;
     constexpr std::size_t kActiveExperts = 2u;
 
@@ -319,130 +629,215 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
     auto macro_cell = std::make_unique<MacroCellWorkspace>();
     std::vector<int32_t> y_moe(batch * rows, 0);
 
-    const int reps_moe = 4;
-    const double ops_active = static_cast<double>(reps_moe) *
-                              static_cast<double>(kActiveExperts) *
-                              static_cast<double>(batch) * static_cast<double>(rows) *
-                              static_cast<double>(cols) * 2.0;
-    const double ops_equiv_8x = ops_active *
-                                (static_cast<double>(kExperts) / static_cast<double>(kActiveExperts));
+    const double ops_active_per_rep = static_cast<double>(kActiveExperts) *
+                                      static_cast<double>(batch) *
+                                      static_cast<double>(rows) *
+                                      static_cast<double>(cols) * 2.0;
+    const double ops_equiv_8x_per_rep = ops_active_per_rep *
+                                        (static_cast<double>(kExperts) /
+                                         static_cast<double>(kActiveExperts));
 
-    auto run_moe_cascade = [&](int nthreads, double& out_speedup) -> double {
+    auto run_cascade_pass = [&](uint64_t& sink, bool& ok_flag) {
+        size_t wire_len = 0u;
+        const bool stream_ok = zvd_optic_stream_pack(
+            0u, 1u,
+            reinterpret_cast<const uint8_t*>(x_batch.data()), x_bytes,
+            "zvd-overlay-bench",
+            wire_buf.data(), wire_buf.size(), &wire_len,
+            nullptr);
+        sink ^= static_cast<uint64_t>(stream_ok ? wire_len : 1u);
+
+        ZVD_DatacenterPacket pkt{};
+        const bool ingest_ok = zvd_node_ingest_monolith_only(
+            reinterpret_cast<const uint8_t*>(x_batch.data()), cols, &core, &pkt);
+        sink ^= pkt.fast_hash64 ^ (ingest_ok ? 0ULL : 1ULL);
+
+        const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
+            pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
+        const std::size_t active_ids[kActiveExperts] = {
+            static_cast<std::size_t>(coord.sector_id) % kExperts,
+            (static_cast<std::size_t>(coord.sector_id) + 3u) % kExperts
+        };
+        sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
+                static_cast<uint64_t>(coord.gl_invariant);
+
+        const bool enc_ok = zvd_nested_encode_macro_cell(
+            reinterpret_cast<const uint8_t*>(&pkt.monolith),
+            sizeof(pkt.monolith),
+            "zvd-overlay-bench",
+            ZvdCodecTopologyMode::STELLA_8_VERT,
+            *macro_cell);
+        sink ^= enc_ok ? 0ULL : 1ULL;
+
+        bool experts_eval_ok = true;
+        for (std::size_t k = 0u; k < kActiveExperts; ++k) {
+            const bool e_ok = zvd::accel120::eval_lgz4_batch(
+                experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
+            experts_eval_ok = experts_eval_ok && e_ok;
+            sink ^= e_ok ? 0ULL : 1ULL;
+        }
+        sink ^= static_cast<uint64_t>(y_moe[0]);
+
+        ok_flag = ok_flag && stream_ok && ingest_ok && enc_ok && experts_eval_ok;
+    };
+
+    bool cascade_all_ok = res.experts_pack_ok;
+
+    auto eval_cascade = [&](int nthreads,
+                              int reps,
+                              double& out_bw_mibps,
+                              double& out_lat_ms,
+                              double& out_speedup) -> double {
+        const int safe_reps = (reps > 0) ? reps : 1;
 #if defined(_OPENMP)
         omp_set_num_threads(nthreads);
 #else
         (void)nthreads;
 #endif
-        uint64_t cascade_sink = 0ULL;
-        const auto t0_moe = Clock::now();
-        for (int rep = 0; rep < reps_moe; ++rep) {
-            // 1. ZVDM stream pack (9 args)
-            size_t wire_len = 0u;
-            const bool stream_ok = zvd_optic_stream_pack(
-                0u, 1u,
-                reinterpret_cast<const uint8_t*>(x_batch.data()), x_bytes,
-                "zvd-overlay-bench",
-                wire_buf.data(), wire_buf.size(), &wire_len,
-                nullptr);
-            cascade_sink ^= static_cast<uint64_t>(stream_ok ? wire_len : 1u);
+        uint64_t sink = 0ULL;
 
-            // 2. CoreNode ingest
-            ZVD_DatacenterPacket pkt{};
-            const bool ingest_ok = zvd_node_ingest_monolith_only(
-                reinterpret_cast<const uint8_t*>(x_batch.data()), cols, &core, &pkt);
-            cascade_sink ^= pkt.fast_hash64 ^ (ingest_ok ? 0ULL : 1ULL);
+        // Warmup pass
+        run_cascade_pass(sink, cascade_all_ok);
+        compiler_barrier_u64(sink);
 
-            // 3. Spherical Router 120D
-            const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
-                pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
-            const std::size_t active_ids[kActiveExperts] = {
-                static_cast<std::size_t>(coord.sector_id) % kExperts,
-                (static_cast<std::size_t>(coord.sector_id) + 3u) % kExperts
-            };
-            cascade_sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
-                            static_cast<uint64_t>(coord.gl_invariant);
-
-            // 4. Nested Storage Codec (.zvd3) macro-cell encode (5 args)
-            const bool enc_ok = zvd_nested_encode_macro_cell(
-                reinterpret_cast<const uint8_t*>(&pkt.monolith),
-                sizeof(pkt.monolith),
-                "zvd-overlay-bench",
-                ZvdCodecTopologyMode::STELLA_8_VERT,
-                *macro_cell);
-            cascade_sink ^= enc_ok ? 0ULL : 1ULL;
-
-            // 5. Active Top-2 experts evaluation
-            for (std::size_t k = 0u; k < kActiveExperts; ++k) {
-                const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                    experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
-                cascade_sink ^= e_ok ? 0ULL : 1ULL;
-            }
-            cascade_sink ^= static_cast<uint64_t>(y_moe[0]);
+        const auto t0 = Clock::now();
+        for (int rep = 0; rep < safe_reps; ++rep) {
+            run_cascade_pass(sink, cascade_all_ok);
         }
-        const auto t1_moe = Clock::now();
-        compiler_barrier_u64(cascade_sink);
-        const double dt_moe = std::max(1e-9, elapsed_sec(t0_moe, t1_moe));
+        const auto t1 = Clock::now();
+        compiler_barrier_u64(sink);
 
-        const double base_gops = (nthreads == 1) ? base.gops_1t : base.gops_4t;
-        const double est_8x_int8_sec = (ops_equiv_8x / 1e9) / std::max(1e-6, base_gops);
-        out_speedup = est_8x_int8_sec / dt_moe;
-        return (ops_equiv_8x / dt_moe) / 1e9;
+        const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1));
+        const double total_ops_equiv_8x = ops_equiv_8x_per_rep * static_cast<double>(safe_reps);
+        const double total_x_mib = (static_cast<double>(safe_reps) * static_cast<double>(x_bytes)) /
+                                   (1024.0 * 1024.0);
+
+        out_bw_mibps = total_x_mib / dt_sec;
+        out_lat_ms = (dt_sec / static_cast<double>(safe_reps)) * 1e3;
+
+        const double base_gops = (nthreads == 1) ? base_1024x4096.gops_1t : base_1024x4096.gops_4t;
+        const double est_8x_int8_sec = (total_ops_equiv_8x / 1e9) / std::max(1e-6, base_gops);
+        out_speedup = est_8x_int8_sec / dt_sec;
+
+        return (total_ops_equiv_8x / dt_sec) / 1e9;
     };
 
-    res.moe_eff_gops_1t = run_moe_cascade(1, res.moe_speedup_1t);
-    res.moe_eff_gops_4t = run_moe_cascade(4, res.moe_speedup_4t);
+    res.moe_eff_gops_1t = eval_cascade(1, 2, res.pipeline_bw_1t_mibps,
+                                       res.moe_latency_1t_ms, res.moe_speedup_1t);
+    res.moe_eff_gops_4t = eval_cascade(4, 4, res.pipeline_bw_4t_mibps,
+                                       res.moe_latency_4t_ms, res.moe_speedup_4t);
+    res.cascade_ok = cascade_all_ok;
 
 #if defined(_OPENMP)
     omp_set_num_threads(4);
 #endif
 
-    const double util_pct = (roof.l1_peak_4t_gops > 0.0)
-        ? (res.exec_gops_4t / roof.l1_peak_4t_gops) * 100.0
-        : 0.0;
+    std::printf("========================================================================\n");
+    std::printf("[SECTION 4: FULL 4-MODULE MoE CASCADE (Top-2/8, B=%zu, %zux%zu)]\n",
+                batch, rows, cols);
+    std::printf("  Pipeline Bus 1T/4T: %7.1f / %7.1f MiB/s | Lat 1T/4T: %6.2f / %6.2f ms\n",
+                res.pipeline_bw_1t_mibps, res.pipeline_bw_4t_mibps,
+                res.moe_latency_1t_ms, res.moe_latency_4t_ms);
+    std::printf("  MoE Eff      1T/4T: %7.2f / %7.2f GOPS | Speedup vs 8x INT8: %.2fx / %.2fx\n",
+                res.moe_eff_gops_1t, res.moe_eff_gops_4t,
+                res.moe_speedup_1t, res.moe_speedup_4t);
+    std::fflush(stdout);
 
-    std::printf("[SECTION 3] Overlay BusComp=%.2fx | Exec 1T/4T=%.2f/%.2f GOPS | Eff 4T=%.2f GOPS | EXACT=%d\n",
-                res.bus_compression, res.exec_gops_1t, res.exec_gops_4t, res.eff_gops_4t,
-                res.exact_ok ? 1 : 0);
-    std::printf("[SECTION 3] MoE (Top-2/8) Eff 1T/4T=%.2f/%.2f GOPS | Speedup 1T/4T=%.2fx/%.2fx | L1 Util=%.1f%%\n",
-                res.moe_eff_gops_1t, res.moe_eff_gops_4t, res.moe_speedup_1t, res.moe_speedup_4t, util_pct);
     return res;
 }
 
 } // namespace
+// ============================================================================
+// SECTION 5: FINAL VERIFICATION GATES, SUMMARY & ENTRYPOINT main()
+// Multi-Profile LLM Benchmarks (A/B/C), 4-Module MoE Cascade & CI Gates
+// ============================================================================
 
 int main() {
-    constexpr std::size_t kRows = 1024u;
-    constexpr std::size_t kCols = 4096u;
-    constexpr std::size_t kBatch = 64u;
+    print_architecture_passport();
 
     const RooflineMetrics roof = calibrate_silicon_roofline();
 
-    std::vector<int8_t> w_row_major;
-    fill_lgz4_weights(kRows, kCols, 0x1312C0DEULL, w_row_major);
+    // Profile A: Prefill 1024x4096, B=64 (also reused for 4-module MoE cascade)
+    const WorkloadProfile prof_a{
+        "PROFILE A: Prefill 1024x4096 B=64",
+        1024u, 4096u, 64u,
+        2, 4,
+        4, 8,
+        0x1312C0DEULL
+    };
+    std::vector<int8_t> w_a;
+    std::vector<int8_t> x_a;
+    fill_lgz4_weights(prof_a.rows, prof_a.cols, prof_a.seed, w_a);
+    fill_activations_int8(prof_a.batch, prof_a.cols, prof_a.seed ^ 0xA5A5A5A5A5A5A5A5ULL, x_a);
+    const BaselineResult base_a = run_baseline_int8(prof_a, w_a, x_a);
+    const ProfileOverlayResult ov_a = run_profile_overlay(prof_a, roof, base_a, w_a, x_a);
 
-    std::vector<int8_t> x_batch(kBatch * kCols);
-    for (std::size_t i = 0u; i < x_batch.size(); ++i) {
-        x_batch[i] = static_cast<int8_t>(((i * 29u + 7u) & 0x3Fu) - 32);
-    }
+    // Profile B: Large FFN 4096x11008, B=64
+    const WorkloadProfile prof_b{
+        "PROFILE B: Large FFN 4096x11008 B=64",
+        4096u, 11008u, 64u,
+        1, 2,
+        2, 4,
+        0x1312FF11ULL
+    };
+    std::vector<int8_t> w_b;
+    std::vector<int8_t> x_b;
+    fill_lgz4_weights(prof_b.rows, prof_b.cols, prof_b.seed, w_b);
+    fill_activations_int8(prof_b.batch, prof_b.cols, prof_b.seed ^ 0x5A5A5A5A5A5A5A5AULL, x_b);
+    const BaselineResult base_b = run_baseline_int8(prof_b, w_b, x_b);
+    const ProfileOverlayResult ov_b = run_profile_overlay(prof_b, roof, base_b, w_b, x_b);
 
-    const BaselineResult base = run_baseline_int8(kRows, kCols, kBatch, w_row_major, x_batch);
-    const OverlayResult ov = run_zvd_overlay(roof, base, kRows, kCols, kBatch, w_row_major, x_batch);
+    // Profile C: Decode Token 4096x11008, B=1
+    const WorkloadProfile prof_c{
+        "PROFILE C: Decode Token 4096x11008 B=1",
+        4096u, 11008u, 1u,
+        4, 8,
+        16, 32,
+        0x1312DEC1ULL
+    };
+    std::vector<int8_t> w_c;
+    std::vector<int8_t> x_c;
+    fill_lgz4_weights(prof_c.rows, prof_c.cols, prof_c.seed, w_c);
+    fill_activations_int8(prof_c.batch, prof_c.cols, prof_c.seed ^ 0x3C3C3C3C3C3C3C3CULL, x_c);
+    const BaselineResult base_c = run_baseline_int8(prof_c, w_c, x_c);
+    const ProfileOverlayResult ov_c = run_profile_overlay(prof_c, roof, base_c, w_c, x_c);
+
+    // Full 4-module MoE cascade on Profile A geometry
+    const MoeCascadeResult moe = run_moe_cascade_bench(
+        base_a, prof_a.rows, prof_a.cols, prof_a.batch, x_a);
 
 #if defined(_OPENMP)
     omp_set_num_threads(omp_get_max_threads());
 #endif
 
-    const bool speedup_gate = (ov.moe_speedup_4t > 1.5);
-    const bool all_passed = ov.exact_ok && ov.experts_pack_ok && speedup_gate;
+    const bool all_kirchhoff_ok = ov_a.kirchhoff_ok && ov_b.kirchhoff_ok && ov_c.kirchhoff_ok;
+    const bool all_bit_exact_ok = ov_a.bit_exact_ok && ov_b.bit_exact_ok && ov_c.bit_exact_ok;
+    const bool all_gold_exact_ok = ov_a.gold_exact_ok && ov_b.gold_exact_ok && ov_c.gold_exact_ok;
+    const bool wall_speedup_gate = (ov_a.wall_speedup_4t > 2.0) &&
+                                   (ov_b.wall_speedup_4t > 2.0) &&
+                                   (ov_c.wall_speedup_4t > 1.5);
+    const bool moe_speedup_gate = moe.cascade_ok &&
+                                  moe.experts_pack_ok &&
+                                  (moe.moe_speedup_4t > 1.5);
+    const bool all_passed = all_kirchhoff_ok &&
+                            all_bit_exact_ok &&
+                            all_gold_exact_ok &&
+                            wall_speedup_gate &&
+                            moe_speedup_gate;
 
-    std::printf("[SECTION 4] KIRCHHOFF=%s | BIT_EXACT=%s | GOLD_EXACT=%s | EXPERTS_PACK=%s | MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
-                ov.kirchhoff_ok ? "PASS" : "FAIL",
-                ov.bit_exact_ok ? "PASS" : "FAIL",
-                ov.gold_exact_ok ? "PASS" : "FAIL",
-                ov.experts_pack_ok ? "PASS" : "FAIL",
-                ov.moe_speedup_1t,
-                ov.moe_speedup_4t,
-                speedup_gate ? "PASS" : "FAIL");
+    std::printf("========================================================================\n");
+    std::printf("[SECTION 5] KIRCHHOFF=%s | BIT_EXACT=%s | GOLD_EXACT=%s | EXPERTS_PACK=%s\n",
+                all_kirchhoff_ok ? "PASS" : "FAIL",
+                all_bit_exact_ok ? "PASS" : "FAIL",
+                all_gold_exact_ok ? "PASS" : "FAIL",
+                moe.experts_pack_ok ? "PASS" : "FAIL");
+    std::printf("[SECTION 5] WALL_SPEEDUP_4T: A=%.2fx | B=%.2fx | C(B=1)=%.2fx (gate: %s)\n",
+                ov_a.wall_speedup_4t, ov_b.wall_speedup_4t, ov_c.wall_speedup_4t,
+                wall_speedup_gate ? "PASS" : "FAIL");
+    std::printf("[SECTION 5] MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
+                moe.moe_speedup_1t, moe.moe_speedup_4t,
+                moe_speedup_gate ? "PASS" : "FAIL");
+    std::printf("========================================================================\n");
     std::printf("ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=%d\n", all_passed ? 1 : 0);
     std::fflush(stdout);
 
