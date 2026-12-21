@@ -632,6 +632,10 @@ struct MoeCascadeResult {
 
     double moe_speedup_1t = 0.0;
     double moe_speedup_4t = 0.0;
+
+    std::size_t theatre_fast_passes = 0u;
+    std::size_t theatre_deep_passes = 0u;
+    std::size_t theatre_veto_passes = 0u;
 };
 
 inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x4096,
@@ -699,6 +703,10 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
                                          (static_cast<double>(kExperts) /
                                           static_cast<double>(kActiveExperts));
 
+    std::size_t fast_cnt = 0u;
+    std::size_t deep_cnt = 0u;
+    std::size_t veto_cnt = 0u;
+
     auto run_cascade_pass = [&](uint64_t& sink, bool& ok_flag) {
         size_t wire_len = 0u;
         const bool stream_ok = zvd_optic_stream_pack(
@@ -744,8 +752,19 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
             *macro_cell);
         sink ^= enc_ok ? 0ULL : 1ULL;
 
+        std::size_t dynamic_experts = kActiveExperts;
+        if (arbiter_verdict > 0) {
+            dynamic_experts = 1u;
+            ++fast_cnt;
+        } else if (arbiter_verdict < 0) {
+            dynamic_experts = 0u;
+            ++veto_cnt;
+        } else {
+            ++deep_cnt;
+        }
+
         bool experts_eval_ok = true;
-        for (std::size_t k = 0u; k < kActiveExperts; ++k) {
+        for (std::size_t k = 0u; k < dynamic_experts; ++k) {
             const bool e_ok = zvd::accel120::eval_lgz4_batch(
                 experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
             experts_eval_ok = experts_eval_ok && e_ok;
@@ -810,6 +829,9 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     res.moe_eff_gops_4t = eval_cascade(4, 4, res.pipeline_bw_4t_mibps,
                                        res.moe_latency_4t_ms, res.moe_speedup_4t);
     res.cascade_ok = cascade_all_ok;
+    res.theatre_fast_passes = fast_cnt;
+    res.theatre_deep_passes = deep_cnt;
+    res.theatre_veto_passes = veto_cnt;
 
 #if defined(_OPENMP)
     omp_set_num_threads(4);
@@ -826,6 +848,8 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     std::printf("  C120 MoE Eff 1T/4T: %7.2f / %7.2f GOPS | Speedup vs 120x INT8: %.2fx / %.2fx\n",
                 res.moe_eff_gops_1t, res.moe_eff_gops_4t,
                 res.moe_speedup_1t, res.moe_speedup_4t);
+    std::printf("  Theatre Arbiter  : Fast(1E)=%zu | Deep(2E)=%zu | Veto(0E)=%zu [ACTIVE]\n",
+                res.theatre_fast_passes, res.theatre_deep_passes, res.theatre_veto_passes);
     std::fflush(stdout);
 
     return res;
