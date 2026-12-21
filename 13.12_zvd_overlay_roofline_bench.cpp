@@ -607,7 +607,7 @@ inline ProfileOverlayResult run_profile_overlay(const WorkloadProfile& prof,
 
 } // namespace
 // ============================================================================
-// SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (TOP-2 OF 120 EXPERTS)
+// SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (4x3 TRIAD 3-4-5)
 // ZVDM Stream -> CoreNode -> Spherical Router 120D -> .zvd3 Codec -> LGZ-4
 // ============================================================================
 
@@ -646,7 +646,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     MoeCascadeResult res{};
 
     constexpr std::size_t kExperts = 120u;
-    constexpr std::size_t kActiveExperts = 2u;
+    constexpr std::size_t kTriadSize = 3u;
 
     std::vector<zvd::accel120::ZvdLgz4Matrix> experts(kExperts);
     std::vector<std::size_t> expert_packed_bytes(kExperts, 0u);
@@ -691,17 +691,20 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     zvd_bicore_init(&core, 1, 1);
 
     const std::size_t x_bytes = batch * cols;
+    const std::size_t y_elems = batch * rows;
     std::vector<uint8_t> wire_buf(x_bytes + (1ULL << 18));
     auto macro_cell = std::make_unique<MacroCellWorkspace>();
-    std::vector<int32_t> y_moe(batch * rows, 0);
+    std::vector<int32_t> y_decisive(y_elems, 0);
+    std::vector<int32_t> y_aux(y_elems, 0);
+    std::vector<int32_t> y_moe(y_elems, 0);
 
-    const double ops_active_per_rep = static_cast<double>(kActiveExperts) *
-                                      static_cast<double>(batch) *
-                                      static_cast<double>(rows) *
-                                      static_cast<double>(cols) * 2.0;
-    const double ops_equiv_120x_per_rep = ops_active_per_rep *
+    const double ops_triad_per_rep = static_cast<double>(kTriadSize) *
+                                     static_cast<double>(batch) *
+                                     static_cast<double>(rows) *
+                                     static_cast<double>(cols) * 2.0;
+    const double ops_equiv_120x_per_rep = ops_triad_per_rep *
                                          (static_cast<double>(kExperts) /
-                                          static_cast<double>(kActiveExperts));
+                                          static_cast<double>(kTriadSize));
 
     std::size_t fast_cnt = 0u;
     std::size_t deep_cnt = 0u;
@@ -730,9 +733,13 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
 
         const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
             pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
-        const std::size_t id0 = static_cast<std::size_t>(coord.sector_id) % kExperts;
-        const std::size_t id1 = (id0 + 60u) % kExperts; // Antipodal hemisphere dual expert
-        const std::size_t active_ids[kActiveExperts] = {id0, id1};
+        const std::size_t sec120 = static_cast<std::size_t>(coord.sector_id) % kExperts;
+        const std::size_t group4 = sec120 & 3u;                   // 4 группы по 30 экспертов
+        const std::size_t triad10 = (sec120 >> 2) % 10u;          // 10 триад по 3 эксперта в группе
+        const std::size_t triad_base = group4 * 30u + triad10 * 3u;
+        const std::size_t id_lead0 = triad_base + 0u;             // Вес 3
+        const std::size_t id_lead1 = triad_base + 1u;             // Вес 4
+        const std::size_t id_decisive2 = triad_base + 2u;         // Каждый 3-й: Решающий Арбитр (вес 5)
         sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
                 static_cast<uint64_t>(coord.gl_invariant);
 
@@ -751,8 +758,9 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
             reinterpret_cast<const uint8_t*>(prompt_view.data()),
             prompt_view.size()
         );
+        const int8_t phase_gl_inv = coherent_phase ? int8_t{1} : int8_t{-2};
         const int arbiter_verdict = zvd_ai_module_evaluate(
-            prompt_view, coord.gl_invariant, stream_entropy
+            prompt_view, phase_gl_inv, stream_entropy
         );
         sink ^= static_cast<uint64_t>(arbiter_verdict + 2);
 
@@ -764,24 +772,47 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
             *macro_cell);
         sink ^= enc_ok ? 0ULL : 1ULL;
 
-        std::size_t dynamic_experts = kActiveExperts;
-        if (arbiter_verdict > 0) {
-            dynamic_experts = 1u;
-            ++fast_cnt;
-        } else if (arbiter_verdict < 0) {
-            dynamic_experts = 0u;
+        bool experts_eval_ok = true;
+        std::size_t dynamic_experts = 0u;
+
+        if (arbiter_verdict < 0) {
             ++veto_cnt;
         } else {
-            ++deep_cnt;
+            experts_eval_ok = zvd::accel120::eval_lgz4_batch(
+                experts[id_decisive2], x_batch.data(), batch, y_decisive.data());
+            sink ^= experts_eval_ok ? 0ULL : 1ULL;
+            dynamic_experts = 1u;
+
+            const int64_t decisive_sig = static_cast<int64_t>(y_decisive[0]);
+            const bool decisive_confirms = coherent_phase ||
+                                           (arbiter_verdict > 0 && decisive_sig != 0LL);
+
+            if (decisive_confirms) {
+                std::memcpy(y_moe.data(), y_decisive.data(), y_elems * sizeof(int32_t));
+                ++fast_cnt;
+            } else {
+                const bool ok0 = zvd::accel120::eval_lgz4_batch(
+                    experts[id_lead0], x_batch.data(), batch, y_aux.data());
+                sink ^= ok0 ? 0ULL : 1ULL;
+
+                std::vector<int32_t> y_lead1(y_elems, 0);
+                const bool ok1 = zvd::accel120::eval_lgz4_batch(
+                    experts[id_lead1], x_batch.data(), batch, y_lead1.data());
+                sink ^= ok1 ? 0ULL : 1ULL;
+
+                experts_eval_ok = experts_eval_ok && ok0 && ok1;
+                dynamic_experts = kTriadSize;
+
+                for (std::size_t idx = 0u; idx < y_elems; ++idx) {
+                    const int64_t weighted = 3LL * static_cast<int64_t>(y_aux[idx]) +
+                                             4LL * static_cast<int64_t>(y_lead1[idx]) +
+                                             5LL * static_cast<int64_t>(y_decisive[idx]);
+                    y_moe[idx] = static_cast<int32_t>((weighted * 5461LL) >> 16);
+                }
+                ++deep_cnt;
+            }
         }
 
-        bool experts_eval_ok = true;
-        for (std::size_t k = 0u; k < dynamic_experts; ++k) {
-            const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                experts[active_ids[k]], x_batch.data(), batch, y_moe.data());
-            experts_eval_ok = experts_eval_ok && e_ok;
-            sink ^= e_ok ? 0ULL : 1ULL;
-        }
         if (dynamic_experts > 0u) {
             ++active_passes;
         }
@@ -856,7 +887,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
 #endif
 
     std::printf("========================================================================\n");
-    std::printf("[SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (Top-2/120, B=%zu, %zux%zu)]\n",
+    std::printf("[SECTION 4: FULL 5-MODULE C120 MoE + THEATRE CASCADE (4x3 Triad 3-4-5, B=%zu, %zux%zu)]\n",
                 batch, rows, cols);
     std::printf("  120-Expert Bank  : %.2f MiB (INT8) -> %.2f MiB (LGZ-4, %.2fx)\n",
                 res.bank_raw_mib, res.bank_packed_mib, res.bank_compression);
@@ -866,7 +897,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
     std::printf("  C120 MoE Eff 1T/4T: %7.2f / %7.2f GOPS | Speedup vs 120x INT8: %.2fx / %.2fx\n",
                 res.moe_eff_gops_1t, res.moe_eff_gops_4t,
                 res.moe_speedup_1t, res.moe_speedup_4t);
-    std::printf("  Theatre Arbiter  : Fast(1E)=%zu | Deep(2E)=%zu | Veto(0E)=%zu [ACTIVE]\n",
+    std::printf("  Theatre Arbiter  : Decisive(1E)=%zu | Triad345(3E)=%zu | Veto(0E)=%zu [ACTIVE]\n",
                 res.theatre_fast_passes, res.theatre_deep_passes, res.theatre_veto_passes);
     std::fflush(stdout);
 
