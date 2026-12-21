@@ -720,21 +720,10 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
     if (norm > 0ULL) {
         if (norm <= (1ULL << 31)) {
-            const int64_t inv_norm_q32 = static_cast<int64_t>((32767ULL << 32) / norm);
-#if defined(__SIZEOF_INT128__)
-            const __int128 inv128 = static_cast<__int128>(inv_norm_q32);
-            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
-                static_cast<int64_t>((static_cast<__int128>(sx) * inv128) >> 32)));
-            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
-                static_cast<int64_t>((static_cast<__int128>(sy) * inv128) >> 32)));
-            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16(
-                static_cast<int64_t>((static_cast<__int128>(sz) * inv128) >> 32)));
-#else
-            const int64_t n_i64 = static_cast<int64_t>(norm);
-            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
-            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * 32767LL) / n_i64));
-            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * 32767LL) / n_i64));
-#endif
+            const int64_t inv_norm_q31 = static_cast<int64_t>((32767ULL << 31) / norm);
+            qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * inv_norm_q31) >> 31));
+            qy = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sy * inv_norm_q31) >> 31));
+            qz = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sz * inv_norm_q31) >> 31));
         } else {
             const int64_t n_i64 = static_cast<int64_t>(norm);
             qx = static_cast<int64_t>(ZvdSphericalDetail::zvd_clamp_i16((sx * 32767LL) / n_i64));
