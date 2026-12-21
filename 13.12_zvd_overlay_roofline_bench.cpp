@@ -216,19 +216,22 @@ bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
                         std::size_t rows,
                         std::size_t cols,
                         zvd::accel120::ZvdLgz4Matrix& out_mat) {
-    const std::size_t total = rows * cols;
-    const std::size_t packed_bytes = (total + 2u) / 3u;
-    std::vector<uint8_t> packed_b5(packed_bytes, 0u);
+    const std::size_t row_b5_bytes = (cols + 2u) / 3u;
+    std::vector<uint8_t> packed_b5(rows * row_b5_bytes, 0u);
 
-    for (std::size_t i = 0u; i < total; i += 3u) {
-        const int d0 = static_cast<int>(w[i + 0u]);
-        const int d1 = (i + 1u < total) ? static_cast<int>(w[i + 1u]) : 0;
-        const int d2 = (i + 2u < total) ? static_cast<int>(w[i + 2u]) : 0;
+    for (std::size_t r = 0u; r < rows; ++r) {
+        const int8_t* w_row = w.data() + r * cols;
+        uint8_t* dst_row = packed_b5.data() + r * row_b5_bytes;
+        for (std::size_t c = 0u, p = 0u; c < cols; c += 3u, ++p) {
+            const int d0 = static_cast<int>(w_row[c + 0u]);
+            const int d1 = (c + 1u < cols) ? static_cast<int>(w_row[c + 1u]) : 0;
+            const int d2 = (c + 2u < cols) ? static_cast<int>(w_row[c + 2u]) : 0;
 
-        const uint32_t t0 = static_cast<uint32_t>(d0 + 2);
-        const uint32_t t1 = static_cast<uint32_t>(d1 + 2);
-        const uint32_t t2 = static_cast<uint32_t>(d2 + 2);
-        packed_b5[i / 3u] = static_cast<uint8_t>(t0 + 5u * t1 + 25u * t2);
+            const uint32_t t0 = static_cast<uint32_t>(d0 + 2);
+            const uint32_t t1 = static_cast<uint32_t>(d1 + 2);
+            const uint32_t t2 = static_cast<uint32_t>(d2 + 2);
+            dst_row[p] = static_cast<uint8_t>(t0 + 5u * t1 + 25u * t2);
+        }
     }
 
     return zvd::accel120::pack_matrix_base5_to_lgz4(
@@ -435,6 +438,8 @@ int main() {
                 ov.moe_speedup_4t,
                 speedup_gate ? "PASS" : "FAIL");
     std::printf("ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=%d\n", all_passed ? 1 : 0);
+    std::fflush(stdout);
 
     return all_passed ? 0 : 1;
 }
+
