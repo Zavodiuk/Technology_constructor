@@ -1474,68 +1474,71 @@ void zvd_project_120d_to_dual_cube(const int8_t * restrict vec_120, ZVD_TetraCub
     if (!vec_120 || !out_cube) return;
     zvd_ensure_luts();
 
-    alignas(64) int16_t wave120[ZVD_DIM_120];
-    for (int h = 0; h < ZVD_DIM_120; ++h) {
-        wave120[h] = zvd_icosa_wave_q15(h);
-    }
+    const int16_t * restrict wave120 = zvd_get_wave120_cached();
 
-    int cell = 0;
-    int32_t x_sq = 0;
-    for (int x = 0; x < ZVD_CUBE; x++) {
-        int32_t y_sq = 0;
-        for (int y = 0; y < ZVD_CUBE; y++) {
-            int32_t z_sq = 0;
-            for (int z = 0; z < ZVD_CUBE; z++) {
-                if (cell <= (ZVD_CELLS_PER_LAYER - 4)) {
-                    /* Newton finite-difference polynomials in Q8 without multiplications or modulos */
-                    int32_t hyper_q8 = (x_sq - y_sq) << 4;
-                    int32_t x3 = (x_sq << 1) + x_sq;
-                    int32_t y4 = y_sq << 2;
-                    int32_t z5 = (z_sq << 2) + z_sq;
-                    int32_t ellip_q8 = (x3 + y4 + z5) << 3;
+    /* Flat Base-5 unroll over 5^3 = 125 nodes (500 cells), zero tables */
+    for (uint32_t c = 0U; c < 125U; ++c) {
+        const uint32_t q1 = (c * 205U) >> 10U;
+        const int32_t z = (int32_t)(c - ((q1 << 2U) + q1));
+        const uint32_t q2 = (c * 164U) >> 12U;
+        const int32_t y = (int32_t)(q1 - ((q2 << 2U) + q2));
+        const int32_t x = (int32_t)q2;
 
-                    /* Branchless 4-face unroll stepped by 4! = 24 */
-                    uint32_t ucell = (uint32_t)cell;
-                    uint32_t q120 = (ucell * 2185U) >> 18;
-                    int idx0 = (int)(ucell - (q120 * 120U));
-                    if (idx0 >= ZVD_DIM_120) idx0 -= ZVD_DIM_120;
-                    int idx1 = idx0 + ZVD_FACT_4;
-                    if (idx1 >= ZVD_DIM_120) idx1 -= ZVD_DIM_120;
-                    int idx2 = idx1 + ZVD_FACT_4;
-                    if (idx2 >= ZVD_DIM_120) idx2 -= ZVD_DIM_120;
-                    int idx3 = idx2 + ZVD_FACT_4;
-                    if (idx3 >= ZVD_DIM_120) idx3 -= ZVD_DIM_120;
+        const int32_t x_sq = x * x;
+        const int32_t y_sq = y * y;
+        const int32_t z_sq = z * z;
 
-                    int8_t f_tmp[4];
-                    int8_t v_tmp[4];
+        const int32_t hyper_q8 = (x_sq - y_sq) << 4;
+        const int32_t x3 = (x_sq << 1) + x_sq;
+        const int32_t y4 = y_sq << 2;
+        const int32_t z5 = (z_sq << 2) + z_sq;
+        const int32_t ellip_q8 = (x3 + y4 + z5) << 3;
 
-                    zvd_project_face_branchless(
-                        (int32_t)vec_120[idx0], (int32_t)wave120[idx0],
-                        hyper_q8, ellip_q8, &f_tmp[0], &v_tmp[0]
-                    );
-                    zvd_project_face_branchless(
-                        (int32_t)vec_120[idx1], (int32_t)wave120[idx1],
-                        hyper_q8, ellip_q8, &f_tmp[1], &v_tmp[1]
-                    );
-                    zvd_project_face_branchless(
-                        (int32_t)vec_120[idx2], (int32_t)wave120[idx2],
-                        hyper_q8, ellip_q8, &f_tmp[2], &v_tmp[2]
-                    );
-                    zvd_project_face_branchless(
-                        (int32_t)vec_120[idx3], (int32_t)wave120[idx3],
-                        hyper_q8, ellip_q8, &f_tmp[3], &v_tmp[3]
-                    );
+        const uint32_t cell = c * 4U;
+        uint32_t q120 = (cell * 2185U) >> 18U;
+        int idx0 = (int)(cell - (q120 * 120U));
+        if (idx0 >= ZVD_DIM_120) idx0 -= ZVD_DIM_120;
+        int idx1 = idx0 + ZVD_FACT_4;
+        if (idx1 >= ZVD_DIM_120) idx1 -= ZVD_DIM_120;
+        int idx2 = idx1 + ZVD_FACT_4;
+        if (idx2 >= ZVD_DIM_120) idx2 -= ZVD_DIM_120;
+        int idx3 = idx2 + ZVD_FACT_4;
+        if (idx3 >= ZVD_DIM_120) idx3 -= ZVD_DIM_120;
 
-                    memcpy(&out_cube->face_data[cell], f_tmp, 4U);
-                    memcpy(&out_cube->vertex_data[cell], v_tmp, 4U);
-                    cell += 4;
-                }
-
-                z_sq += (z << 1) + 1;
-            }
-            y_sq += (y << 1) + 1;
+        const uint32_t nz = (uint32_t)(
+            (int32_t)vec_120[idx0] |
+            (int32_t)vec_120[idx1] |
+            (int32_t)vec_120[idx2] |
+            (int32_t)vec_120[idx3]
+        );
+        if (nz == 0U) {
+            memset(&out_cube->face_data[cell], 0, 4U);
+            memset(&out_cube->vertex_data[cell], 0, 4U);
+            continue;
         }
-        x_sq += (x << 1) + 1;
+
+        int8_t f_tmp[4];
+        int8_t v_tmp[4];
+
+        zvd_project_face_branchless(
+            (int32_t)vec_120[idx0], (int32_t)wave120[idx0],
+            hyper_q8, ellip_q8, &f_tmp[0], &v_tmp[0]
+        );
+        zvd_project_face_branchless(
+            (int32_t)vec_120[idx1], (int32_t)wave120[idx1],
+            hyper_q8, ellip_q8, &f_tmp[1], &v_tmp[1]
+        );
+        zvd_project_face_branchless(
+            (int32_t)vec_120[idx2], (int32_t)wave120[idx2],
+            hyper_q8, ellip_q8, &f_tmp[2], &v_tmp[2]
+        );
+        zvd_project_face_branchless(
+            (int32_t)vec_120[idx3], (int32_t)wave120[idx3],
+            hyper_q8, ellip_q8, &f_tmp[3], &v_tmp[3]
+        );
+
+        memcpy(&out_cube->face_data[cell], f_tmp, 4U);
+        memcpy(&out_cube->vertex_data[cell], v_tmp, 4U);
     }
 }
 
@@ -1580,7 +1583,44 @@ float zvd_verify_dual_symmetry(const ZVD_TetraCube120D * restrict cube) {
     if (!cube) return 0.0f;
 
     int64_t agree = 0LL;
-    for (int i = 0; i < ZVD_CELLS_PER_LAYER; i++) {
+    int i = 0;
+
+#if defined(__AVX2__)
+    const __m256i v_one = _mm256_set1_epi8(1);
+    const __m256i v_w4 = _mm256_set1_epi8(4);
+    const __m256i v_w3 = _mm256_set1_epi8(3);
+    const __m256i v_zero = _mm256_setzero_si256();
+    __m256i v_acc = _mm256_setzero_si256();
+
+    for (; i + 32 <= ZVD_CELLS_PER_LAYER; i += 32) {
+        const __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)(cube->face_data + i));
+        const __m256i vv = _mm256_loadu_si256((const __m256i *)(const void *)(cube->vertex_data + i));
+
+        const __m256i hi = _mm256_max_epi8(vf, vv);
+        const __m256i lo = _mm256_min_epi8(vf, vv);
+        const __m256i diff = _mm256_sub_epi8(hi, lo);
+
+        const __m256i eq0 = _mm256_cmpeq_epi8(diff, v_zero);
+        const __m256i eq1 = _mm256_cmpeq_epi8(diff, v_one);
+        const __m256i term = _mm256_or_si256(
+            _mm256_and_si256(eq0, v_w4),
+            _mm256_and_si256(eq1, v_w3)
+        );
+        v_acc = _mm256_add_epi64(v_acc, _mm256_sad_epu8(term, v_zero));
+    }
+
+#if defined(__cplusplus)
+    alignas(32) uint64_t lanes[4];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(32) uint64_t lanes[4];
+#else
+    uint64_t lanes[4];
+#endif
+    _mm256_storeu_si256((__m256i *)(void *)lanes, v_acc);
+    agree += (int64_t)(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+#endif
+
+    for (; i < ZVD_CELLS_PER_LAYER; i++) {
         int f = (int)cube->face_data[i];
         int v = (int)cube->vertex_data[i];
         int diff = (f >= v) ? (f - v) : (v - f);
@@ -1604,8 +1644,65 @@ void zvd_rashomon_audit_120d(const int8_t * restrict state_120, ZVD_RashomonAudi
     int max_v = -128;
     int64_t sum = 0LL;
     int64_t sum_sq = 0LL;
+    int i = 0;
 
-    for (int i = 0; i < ZVD_DIM_120; i++) {
+#if defined(__AVX2__)
+    __m256i v_min = _mm256_set1_epi8(127);
+    __m256i v_max = _mm256_set1_epi8(-128);
+    __m256i v_sum32 = _mm256_setzero_si256();
+    __m256i v_sumsq64 = _mm256_setzero_si256();
+    const __m256i v_one16 = _mm256_set1_epi16(1);
+
+    for (; i + 16 <= ZVD_DIM_120; i += 16) {
+        const __m128i raw16 = _mm_loadu_si128((const __m128i *)(const void *)(state_120 + i));
+        const __m256i v16 = _mm256_cvtepi8_epi16(raw16);
+
+        const __m256i raw256 = _mm256_broadcastsi128_si256(raw16);
+        v_min = _mm256_min_epi8(v_min, raw256);
+        v_max = _mm256_max_epi8(v_max, raw256);
+
+        v_sum32 = _mm256_add_epi32(v_sum32, _mm256_madd_epi16(v16, v_one16));
+
+        const __m256i sq32 = _mm256_madd_epi16(v16, v16);
+        const __m256i sq_lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sq32));
+        const __m256i sq_hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sq32, 1));
+        v_sumsq64 = _mm256_add_epi64(v_sumsq64, _mm256_add_epi64(sq_lo, sq_hi));
+    }
+
+#if defined(__cplusplus)
+    alignas(32) int8_t min_lanes[32];
+    alignas(32) int8_t max_lanes[32];
+    alignas(32) int32_t sum_lanes[8];
+    alignas(32) int64_t sq_lanes[4];
+#elif defined(__GNUC__) || defined(__clang__)
+    _Alignas(32) int8_t min_lanes[32];
+    _Alignas(32) int8_t max_lanes[32];
+    _Alignas(32) int32_t sum_lanes[8];
+    _Alignas(32) int64_t sq_lanes[4];
+#else
+    int8_t min_lanes[32];
+    int8_t max_lanes[32];
+    int32_t sum_lanes[8];
+    int64_t sq_lanes[4];
+#endif
+    _mm256_storeu_si256((__m256i *)(void *)min_lanes, v_min);
+    _mm256_storeu_si256((__m256i *)(void *)max_lanes, v_max);
+    _mm256_storeu_si256((__m256i *)(void *)sum_lanes, v_sum32);
+    _mm256_storeu_si256((__m256i *)(void *)sq_lanes, v_sumsq64);
+
+    for (int k = 0; k < 16; ++k) {
+        if ((int)min_lanes[k] < min_v) min_v = (int)min_lanes[k];
+        if ((int)max_lanes[k] > max_v) max_v = (int)max_lanes[k];
+    }
+    for (int k = 0; k < 8; ++k) {
+        sum += (int64_t)sum_lanes[k];
+    }
+    for (int k = 0; k < 4; ++k) {
+        sum_sq += sq_lanes[k];
+    }
+#endif
+
+    for (; i < ZVD_DIM_120; i++) {
         int v = (int)state_120[i];
         if (v < min_v) min_v = v;
         if (v > max_v) max_v = v;
@@ -1757,7 +1854,7 @@ void zvd_bicore_init_from_key(ZVD_BiCore120D * restrict core, int tid, const cha
 }
 
 /* === END OF SUBSECTION 3A1 === */
- /* =====================================================================
+/* =====================================================================
  * SUBSECTION 3.1: 64-BIT LUKASIEWICZ-GODEL-ZAVODUK WAVE PIPELINE
  * ===================================================================== */
 
@@ -1919,70 +2016,97 @@ static inline void zvd_wave64_crypt_span_fast(
     uint64_t span_seed,
     bool encrypt
 ) {
-    uint64_t acc_l = sched->acc_l_init ^ span_seed;
-    uint64_t acc_r = sched->acc_r_init ^ zvd_rotl64(span_seed, 23U);
+    if (!buf || len == 0U || !sched) return;
 
-    size_t full_rows = len >> 4;
-    size_t body_aligned = full_rows << 4;
-    size_t rem = len - body_aligned;
+    /* Mask-63 initialization across 4 parallel 128-bit wave lanes */
+    uint64_t al0 = sched->acc_l_init ^ span_seed;
+    uint64_t ar0 = sched->acc_r_init ^ zvd_rotl64(span_seed, 23U);
+    uint64_t al1 = al0 ^ zvd_rotl64(sched->wave_step_l, 13U);
+    uint64_t ar1 = ar0 + zvd_rotr64(sched->wave_step_r, 17U);
+    uint64_t al2 = al0 + zvd_rotl64(sched->wave_step_r, 29U);
+    uint64_t ar2 = ar0 ^ zvd_rotr64(sched->wave_step_l, 31U);
+    uint64_t al3 = al0 ^ zvd_rotl64(span_seed, 41U);
+    uint64_t ar3 = ar0 + zvd_rotr64(span_seed, 47U);
 
-    if (encrypt) {
-        size_t r = 0U;
-        for (; r + 1U < full_rows; r += 2U) {
-            uint8_t *p0 = buf + (r << 4);
-            uint8_t *p1 = p0 + 16U;
-            uint64_t l0 = zvd_load_u64_le(p0);
-            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
-            zvd_wave64_encrypt_row(&l0, &r0, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p0, l0);
-            zvd_store_u64_le(p0 + 8U, r0);
+    const size_t full_q64 = len >> 6;
+    const size_t body64 = full_q64 << 6;
+    const size_t rem64 = len - body64;
 
-            uint64_t l1 = zvd_load_u64_le(p1);
-            uint64_t r1 = zvd_load_u64_le(p1 + 8U);
-            zvd_wave64_encrypt_row(&l1, &r1, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p1, l1);
-            zvd_store_u64_le(p1 + 8U, r1);
+    for (size_t q = 0U; q < full_q64; ++q) {
+        uint8_t *p = buf + (q << 6);
+
+#if defined(__GNUC__) || defined(__clang__)
+        if (q + 1U < full_q64) {
+            __builtin_prefetch(p + 64U, 1, 3);
         }
-        for (; r < full_rows; r++) {
-            uint8_t *p0 = buf + (r << 4);
-            uint64_t l0 = zvd_load_u64_le(p0);
-            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
-            zvd_wave64_encrypt_row(&l0, &r0, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p0, l0);
-            zvd_store_u64_le(p0 + 8U, r0);
-        }
+#endif
 
-        if (rem > 0U) {
-            zvd_wave64_tail_crypt_decrypt(buf + body_aligned, rem, acc_l, acc_r, true);
-        }
-    } else {
-        size_t r = 0U;
-        for (; r + 1U < full_rows; r += 2U) {
-            uint8_t *p0 = buf + (r << 4);
-            uint8_t *p1 = p0 + 16U;
-            uint64_t l0 = zvd_load_u64_le(p0);
-            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
-            zvd_wave64_decrypt_row(&l0, &r0, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p0, l0);
-            zvd_store_u64_le(p0 + 8U, r0);
+        uint64_t l0 = zvd_load_u64_le(p + 0U);
+        uint64_t r0 = zvd_load_u64_le(p + 8U);
+        uint64_t l1 = zvd_load_u64_le(p + 16U);
+        uint64_t r1 = zvd_load_u64_le(p + 24U);
+        uint64_t l2 = zvd_load_u64_le(p + 32U);
+        uint64_t r2 = zvd_load_u64_le(p + 40U);
+        uint64_t l3 = zvd_load_u64_le(p + 48U);
+        uint64_t r3 = zvd_load_u64_le(p + 56U);
 
-            uint64_t l1 = zvd_load_u64_le(p1);
-            uint64_t r1 = zvd_load_u64_le(p1 + 8U);
-            zvd_wave64_decrypt_row(&l1, &r1, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p1, l1);
-            zvd_store_u64_le(p1 + 8U, r1);
-        }
-        for (; r < full_rows; r++) {
-            uint8_t *p0 = buf + (r << 4);
-            uint64_t l0 = zvd_load_u64_le(p0);
-            uint64_t r0 = zvd_load_u64_le(p0 + 8U);
-            zvd_wave64_decrypt_row(&l0, &r0, &acc_l, &acc_r, sched);
-            zvd_store_u64_le(p0, l0);
-            zvd_store_u64_le(p0 + 8U, r0);
+        /* Cross-resonance exchange in Z_64 (identical for encrypt & decrypt) */
+        const uint64_t cross02 = zvd_rotl64(al0 ^ ar2, 19U);
+        const uint64_t cross13 = zvd_rotl64(al1 + ar3, 23U);
+        al0 ^= cross13;
+        ar2 += cross02;
+        al1 += cross02;
+        ar3 ^= cross13;
+
+        if (encrypt) {
+            zvd_wave64_encrypt_row(&l0, &r0, &al0, &ar0, sched);
+            zvd_wave64_encrypt_row(&l1, &r1, &al1, &ar1, sched);
+            zvd_wave64_encrypt_row(&l2, &r2, &al2, &ar2, sched);
+            zvd_wave64_encrypt_row(&l3, &r3, &al3, &ar3, sched);
+        } else {
+            zvd_wave64_decrypt_row(&l0, &r0, &al0, &ar0, sched);
+            zvd_wave64_decrypt_row(&l1, &r1, &al1, &ar1, sched);
+            zvd_wave64_decrypt_row(&l2, &r2, &al2, &ar2, sched);
+            zvd_wave64_decrypt_row(&l3, &r3, &al3, &ar3, sched);
         }
 
-        if (rem > 0U) {
-            zvd_wave64_tail_crypt_decrypt(buf + body_aligned, rem, acc_l, acc_r, false);
+        zvd_store_u64_le(p + 0U, l0);
+        zvd_store_u64_le(p + 8U, r0);
+        zvd_store_u64_le(p + 16U, l1);
+        zvd_store_u64_le(p + 24U, r1);
+        zvd_store_u64_le(p + 32U, l2);
+        zvd_store_u64_le(p + 40U, r2);
+        zvd_store_u64_le(p + 48U, l3);
+        zvd_store_u64_le(p + 56U, r3);
+    }
+
+    if (rem64 > 0U) {
+        const uint64_t acc_l = al0 ^ al1 ^ al2 ^ al3;
+        const uint64_t acc_r = ar0 + ar1 + ar2 + ar3;
+
+        uint8_t *tail_p = buf + body64;
+        const size_t rem_rows = rem64 >> 4;
+        uint64_t row_al = acc_l;
+        uint64_t row_ar = acc_r;
+
+        for (size_t r = 0U; r < rem_rows; ++r) {
+            uint8_t *rp = tail_p + (r << 4);
+            uint64_t rl = zvd_load_u64_le(rp + 0U);
+            uint64_t rr = zvd_load_u64_le(rp + 8U);
+            if (encrypt) {
+                zvd_wave64_encrypt_row(&rl, &rr, &row_al, &row_ar, sched);
+            } else {
+                zvd_wave64_decrypt_row(&rl, &rr, &row_al, &row_ar, sched);
+            }
+            zvd_store_u64_le(rp + 0U, rl);
+            zvd_store_u64_le(rp + 8U, rr);
+        }
+
+        const size_t byte_rem = rem64 & 15U;
+        if (byte_rem > 0U) {
+            zvd_wave64_tail_crypt_decrypt(
+                tail_p + (rem_rows << 4), byte_rem, row_al, row_ar, encrypt
+            );
         }
     }
 }
