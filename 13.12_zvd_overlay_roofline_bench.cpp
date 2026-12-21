@@ -206,7 +206,7 @@ namespace {
 
 bool verify_exact_match(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
     if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
+    for (std::size_t i = 0u; i < a.size(); ++i) {
         if (a[i] != b[i]) return false;
     }
     return true;
@@ -216,6 +216,8 @@ bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
                         std::size_t rows,
                         std::size_t cols,
                         zvd::accel120::ZvdLgz4Matrix& out_mat) {
+    if (w.size() < rows * cols) return false;
+
     const std::size_t row_b5_bytes = (cols + 2u) / 3u;
     std::vector<uint8_t> packed_b5(rows * row_b5_bytes, 0u);
 
@@ -230,17 +232,19 @@ bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
             const uint32_t t0 = static_cast<uint32_t>(d0 + 2);
             const uint32_t t1 = static_cast<uint32_t>(d1 + 2);
             const uint32_t t2 = static_cast<uint32_t>(d2 + 2);
-            dst_row[p] = static_cast<uint8_t>(t0 + 5u * t1 + 25u * t2);
+            dst_row[p] = static_cast<uint8_t>(25u * t0 + 5u * t1 + t2);
         }
     }
 
     return zvd::accel120::pack_matrix_base5_to_lgz4(
-        packed_b5.data(), packed_b5.size(), rows, cols, out_mat);
+        packed_b5.data(), rows, cols, row_b5_bytes, out_mat);
 }
 
 struct OverlayResult {
     bool exact_ok = false;
     bool pack_ok = false;
+    bool kirchhoff_ok = false;
+    bool experts_pack_ok = false;
     double bus_compression = 1.0;
     double exec_gops_1t = 0.0;
     double exec_gops_4t = 0.0;
@@ -262,17 +266,23 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 
     zvd::accel120::ZvdLgz4Matrix lgz_mat{};
     res.pack_ok = pack_trits_to_lgz4(w_row_major, rows, cols, lgz_mat);
+    res.kirchhoff_ok = res.pack_ok && zvd::accel120::verify_lgz4_kirchhoff(lgz_mat);
 
     const std::size_t raw_bytes = rows * cols;
-    std::size_t packed_bytes = 0u;
-    for (const auto& t : lgz_mat.tiles) {
-        packed_bytes += t.quad_bytes.size() +
-                        t.nz_masks.size() * sizeof(uint64_t) +
-                        t.row_quad_offsets.size() * sizeof(uint32_t) +
-                        t.row_kirchhoff_sums.size() * sizeof(int32_t);
+    std::size_t packed_bytes = lgz_mat.total_packed_bytes;
+    if (packed_bytes == 0u) {
+        for (const auto& t : lgz_mat.tiles) {
+            packed_bytes += t.quad_bytes.size() +
+                            t.nz_masks.size() * sizeof(uint64_t) +
+                            t.row_quad_offsets.size() * sizeof(std::size_t) +
+                            t.row_kirchhoff_sums.size() * sizeof(int32_t);
+        }
     }
     if (packed_bytes == 0u) packed_bytes = 1u;
-    res.bus_compression = static_cast<double>(raw_bytes) / static_cast<double>(packed_bytes);
+
+    res.bus_compression = (lgz_mat.ratio_vs_int8 > 0.0)
+        ? lgz_mat.ratio_vs_int8
+        : (static_cast<double>(raw_bytes) / static_cast<double>(packed_bytes));
 
     std::vector<int32_t> y_overlay(batch * rows, 0);
 
@@ -298,7 +308,7 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 
     res.exec_gops_1t = eval_overlay(1, 2);
     res.exec_gops_4t = eval_overlay(4, 4);
-    res.exact_ok = res.pack_ok && verify_exact_match(base.y_ref, y_overlay);
+    res.exact_ok = res.pack_ok && res.kirchhoff_ok && verify_exact_match(base.y_ref, y_overlay);
     res.eff_gops_4t = res.exec_gops_4t * res.bus_compression;
 
     // 8 experts for Top-2 MoE routing
@@ -306,11 +316,15 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
     constexpr std::size_t kActiveExperts = 2u;
 
     std::vector<zvd::accel120::ZvdLgz4Matrix> experts(kExperts);
+    bool all_experts_ok = true;
     for (std::size_t e = 0u; e < kExperts; ++e) {
         std::vector<int8_t> w_e;
-        fill_lgz4_weights(rows, cols, 0xA5A50000ULL + e * 977ULL, w_e);
-        (void)pack_trits_to_lgz4(w_e, rows, cols, experts[e]);
+        fill_lgz4_weights(rows, cols, 0xA5A50000ULL + static_cast<uint64_t>(e) * 977ULL, w_e);
+        const bool e_pack_ok = pack_trits_to_lgz4(w_e, rows, cols, experts[e]);
+        const bool e_k_ok = e_pack_ok && zvd::accel120::verify_lgz4_kirchhoff(experts[e]);
+        all_experts_ok = all_experts_ok && e_pack_ok && e_k_ok;
     }
+    res.experts_pack_ok = all_experts_ok;
 
     ZVD_BiCore120D core;
     zvd_bicore_init(&core, 1, 1);
@@ -325,7 +339,8 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
                               static_cast<double>(kActiveExperts) *
                               static_cast<double>(batch) * static_cast<double>(rows) *
                               static_cast<double>(cols) * 2.0;
-    const double ops_equiv_8x = ops_active * (static_cast<double>(kExperts) / static_cast<double>(kActiveExperts));
+    const double ops_equiv_8x = ops_active *
+                                (static_cast<double>(kExperts) / static_cast<double>(kActiveExperts));
 
     auto run_moe_cascade = [&](int nthreads, double& out_speedup) -> double {
 #if defined(_OPENMP)
@@ -353,11 +368,14 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
             cascade_sink ^= pkt.fast_hash64 ^ (ingest_ok ? 0ULL : 1ULL);
 
             // 3. Spherical Router 120D
-            const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(pkt.monolith, pkt.fast_hash64);
+            const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
+                pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
             const std::size_t active_ids[kActiveExperts] = {
                 static_cast<std::size_t>(coord.sector_id) % kExperts,
                 (static_cast<std::size_t>(coord.sector_id) + 3u) % kExperts
             };
+            cascade_sink ^= static_cast<uint64_t>(coord.resonance_lock) ^
+                            static_cast<uint64_t>(coord.gl_invariant);
 
             // 4. Nested Storage Codec (.zvd3) macro-cell encode (5 args)
             const bool enc_ok = zvd_nested_encode_macro_cell(
@@ -430,10 +448,11 @@ int main() {
 #endif
 
     const bool speedup_gate = (ov.moe_speedup_4t > 1.5);
-    const bool all_passed = ov.exact_ok && speedup_gate;
+    const bool all_passed = ov.exact_ok && ov.experts_pack_ok && speedup_gate;
 
-    std::printf("[SECTION 4] EXACT=%s | MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
+    std::printf("[SECTION 4] EXACT=%s | EXPERTS_PACK=%s | MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
                 ov.exact_ok ? "PASS" : "FAIL",
+                ov.experts_pack_ok ? "PASS" : "FAIL",
                 ov.moe_speedup_1t,
                 ov.moe_speedup_4t,
                 speedup_gate ? "PASS" : "FAIL");
