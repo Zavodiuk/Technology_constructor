@@ -1,0 +1,44 @@
+name: ZVD-120D Overlay & Silicon Roofline Benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 13.12_zvd_overlay_roofline_bench.cpp
+      - .github/workflows/overlay-roofline-bench.yml
+
+permissions:
+  contents: read
+
+jobs:
+  overlay-roofline-bench-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show CPU & Compiler Info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
+          g++ --version
+
+      - name: Compile ZVD-120D Overlay Roofline Benchmark
+        run: |
+          ISA_FLAGS=""
+          if grep -q "avx512f" /proc/cpuinfo && grep -q "avx512bw" /proc/cpuinfo; then
+            ISA_FLAGS="-mavx512f -mavx512bw"
+            for f in avx512vnni avx512vbmi avx512vbmi2; do
+              if grep -qw "$f" /proc/cpuinfo; then
+                ISA_FLAGS="$ISA_FLAGS -m$f"
+              fi
+            done
+          fi
+          g++ -O3 -march=native $ISA_FLAGS -fopenmp -std=c++20 \
+            -Wall -Wextra -Werror -pedantic -pthread \
+            13.12_zvd_overlay_roofline_bench.cpp -o ./zvd_120_overlay_bench
+
+      - name: Run Overlay & Roofline Benchmark
+        run: |
+          ./zvd_120_overlay_bench | tee overlay_bench.log
+          grep -q "ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=1" overlay_bench.log
+          
