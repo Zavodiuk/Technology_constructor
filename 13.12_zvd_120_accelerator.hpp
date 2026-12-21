@@ -1820,24 +1820,36 @@ inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
     std::size_t lr = 0u;
 #if defined(__AVX512BW__) && defined(__AVX512F__)
     if (lane_count == kBatchTile) {
-        for (; lr < tile.row_count; ++lr) {
-            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
-                continue; // Vacuum-62 zero-row skip
-            }
+        for (; lr + 1u < tile.row_count; lr += 2u) {
+            const bool z0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
+            const bool z1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
+            if (z0 && z1) continue;
+            if (z0) eval_row_avx512_4x(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
+            else if (z1) eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            else eval_2rows_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
+        }
+        if (lr < tile.row_count && tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
             eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
         }
+        lr = tile.row_count;
     }
 #elif defined(__AVX2__)
     if (lane_count == kBatchTile) {
-        for (; lr < tile.row_count; ++lr) {
-            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
-                continue;
-            }
+        for (; lr + 1u < tile.row_count; lr += 2u) {
+            const bool z0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
+            const bool z1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
+            if (z0 && z1) continue;
+            if (z0) eval_row_avx2_64(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
+            else if (z1) eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
+            else eval_2rows_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
+        }
+        if (lr < tile.row_count && tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
             eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
         }
+        lr = tile.row_count;
     }
 #endif
-
+  
     for (; lr < tile.row_count; ++lr) {
         const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
         const std::size_t q_start = tile.row_quad_offsets[lr];
