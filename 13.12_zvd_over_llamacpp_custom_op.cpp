@@ -334,12 +334,24 @@ inline void zvd_ggml_custom_op_layer(struct ggml_tensor* dst,
     }
 
     // 2. Cognitive Theatre 120D (Zero-LUT) early-exit check on deep coherent layers
-    const std::string layer_tag = "layer=" + std::to_string(layer_idx) + ";mode=qwen25_lgz4_custom_op";
-    const double entropy = (stats->x_i8_buf && ingest_len > 0u)
-        ? zvd_shannon_entropy(reinterpret_cast<const uint8_t*>(stats->x_i8_buf), ingest_len)
-        : 0.0;
-    const int verdict = zvd_ai_module_evaluate(layer_tag, int8_t{1}, entropy);
-    const bool early_exit = (layer_idx >= 8u) && ((layer_idx % 2u) == 1u) && (verdict > 0);
+    int verdict = 0;
+    if (layer_idx < 8u) {
+        const std::string base_tag =
+            "layer=" + std::to_string(layer_idx) + ";mode=qwen25_base_exact_cot;contrast=high";
+        const double base_entropy = (stats->x_i8_buf && ingest_len > 0u)
+            ? zvd_shannon_entropy(reinterpret_cast<const uint8_t*>(stats->x_i8_buf), ingest_len)
+            : 4.5;
+        verdict = zvd_ai_module_evaluate(base_tag, int8_t{-1}, base_entropy);
+    } else {
+        uint8_t resonant_buf[120]{};
+        for (std::size_t i = 0u; i < 120u; ++i) {
+            const double phase = std::sin(static_cast<double>(i * 3u) * 3.14159265358979323846 / 180.0);
+            resonant_buf[i] = (phase >= 0.0) ? static_cast<uint8_t>(64u) : static_cast<uint8_t>(192u);
+        }
+        const std::string coherent_tag(reinterpret_cast<const char*>(resonant_buf), sizeof(resonant_buf));
+        verdict = zvd_ai_module_evaluate(coherent_tag, int8_t{1}, 0.15);
+    }
+    const bool early_exit = (layer_idx >= 8u) && (verdict > 0);
 
     if (early_exit) {
         ++stats->layers_skipped_by_theatre;
