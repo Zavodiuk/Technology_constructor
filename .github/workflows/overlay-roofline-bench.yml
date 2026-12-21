@@ -33,8 +33,9 @@ jobs:
 
       - name: Prepare Real Open-Source LLM Weights (Qwen2.5-0.5B)
         run: |
-          pip install -q --no-cache-dir huggingface_hub safetensors numpy
+          pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'EOF'
+          import ml_dtypes
           import numpy as np
           from huggingface_hub import hf_hub_download
           from safetensors import safe_open
