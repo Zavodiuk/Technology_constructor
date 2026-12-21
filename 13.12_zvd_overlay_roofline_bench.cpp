@@ -217,31 +217,13 @@ bool pack_trits_to_lgz4(const std::vector<int8_t>& w,
                         std::size_t cols,
                         zvd::accel120::ZvdLgz4Matrix& out_mat) {
     if (w.size() < rows * cols) return false;
-
-    const std::size_t row_b5_bytes = (cols + 2u) / 3u;
-    std::vector<uint8_t> packed_b5(rows * row_b5_bytes, 0u);
-
-    for (std::size_t r = 0u; r < rows; ++r) {
-        const int8_t* w_row = w.data() + r * cols;
-        uint8_t* dst_row = packed_b5.data() + r * row_b5_bytes;
-        for (std::size_t c = 0u, p = 0u; c < cols; c += 3u, ++p) {
-            const int d0 = static_cast<int>(w_row[c + 0u]);
-            const int d1 = (c + 1u < cols) ? static_cast<int>(w_row[c + 1u]) : 0;
-            const int d2 = (c + 2u < cols) ? static_cast<int>(w_row[c + 2u]) : 0;
-
-            const uint32_t t0 = static_cast<uint32_t>(d0 + 2);
-            const uint32_t t1 = static_cast<uint32_t>(d1 + 2);
-            const uint32_t t2 = static_cast<uint32_t>(d2 + 2);
-            dst_row[p] = static_cast<uint8_t>(25u * t0 + 5u * t1 + t2);
-        }
-    }
-
-    return zvd::accel120::pack_matrix_base5_to_lgz4(
-        packed_b5.data(), rows, cols, row_b5_bytes, out_mat);
+    return zvd::accel120::pack_matrix_lgz4(w.data(), rows, cols, out_mat);
 }
 
 struct OverlayResult {
     bool exact_ok = false;
+    bool bit_exact_ok = false;
+    bool gold_exact_ok = false;
     bool pack_ok = false;
     bool kirchhoff_ok = false;
     bool experts_pack_ok = false;
@@ -308,7 +290,10 @@ OverlayResult run_zvd_overlay(const RooflineMetrics& roof,
 
     res.exec_gops_1t = eval_overlay(1, 2);
     res.exec_gops_4t = eval_overlay(4, 4);
-    res.exact_ok = res.pack_ok && res.kirchhoff_ok && verify_exact_match(base.y_ref, y_overlay);
+    res.bit_exact_ok = verify_exact_match(base.y_ref, y_overlay);
+    res.gold_exact_ok = zvd::accel120::verify_lgz4_batch_exact(
+        w_row_major.data(), x_batch.data(), y_overlay.data(), batch, cols, rows);
+    res.exact_ok = res.pack_ok && res.kirchhoff_ok && res.bit_exact_ok && res.gold_exact_ok;
     res.eff_gops_4t = res.exec_gops_4t * res.bus_compression;
 
     // 8 experts for Top-2 MoE routing
@@ -450,8 +435,10 @@ int main() {
     const bool speedup_gate = (ov.moe_speedup_4t > 1.5);
     const bool all_passed = ov.exact_ok && ov.experts_pack_ok && speedup_gate;
 
-    std::printf("[SECTION 4] EXACT=%s | EXPERTS_PACK=%s | MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
-                ov.exact_ok ? "PASS" : "FAIL",
+    std::printf("[SECTION 4] KIRCHHOFF=%s | BIT_EXACT=%s | GOLD_EXACT=%s | EXPERTS_PACK=%s | MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >1.5x: %s)\n",
+                ov.kirchhoff_ok ? "PASS" : "FAIL",
+                ov.bit_exact_ok ? "PASS" : "FAIL",
+                ov.gold_exact_ok ? "PASS" : "FAIL",
                 ov.experts_pack_ok ? "PASS" : "FAIL",
                 ov.moe_speedup_1t,
                 ov.moe_speedup_4t,
@@ -461,4 +448,3 @@ int main() {
 
     return all_passed ? 0 : 1;
 }
-
