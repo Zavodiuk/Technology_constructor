@@ -783,7 +783,7 @@ inline MoeCascadeResult run_moe_cascade_bench(const BaselineResult& base_1024x40
 } // namespace
 // ============================================================================
 // SECTION 5: FINAL VERIFICATION GATES, SUMMARY & ENTRYPOINT main()
-// Multi-Profile LLM Benchmarks (A/B/C), 4-Module C120 MoE Cascade & CI Gates
+// Multi-Profile LLM Benchmarks (A/B/C/D), 4-Module C120 MoE Cascade & CI Gates
 // ============================================================================
 
 int main() {
@@ -836,6 +836,26 @@ int main() {
     const BaselineResult base_c = run_baseline_int8(prof_c, w_c, x_c);
     const ProfileOverlayResult ov_c = run_profile_overlay(prof_c, roof, base_c, w_c, x_c);
 
+    // Dynamic Batch Sweep: B = 16 (Quantum), 60 (Hemisphere), 120 (Full Sphere)
+    const std::size_t sweep_b[3] = {16u, 60u, 120u};
+    const char* sweep_names[3] = {
+        "PROFILE D1: Quantum Batch 4096x11008 B=16",
+        "PROFILE D2: Hemisphere Batch 4096x11008 B=60",
+        "PROFILE D3: Sphere Batch 4096x11008 B=120"
+    };
+    bool sweep_ok = true;
+    for (int i = 0; i < 3; ++i) {
+        const WorkloadProfile p_dyn{
+            sweep_names[i], 4096u, 11008u, sweep_b[i], 1, 2, 2, 4,
+            0x1312D000ULL + static_cast<uint64_t>(i)
+        };
+        std::vector<int8_t> x_dyn;
+        fill_activations_int8(p_dyn.batch, p_dyn.cols, p_dyn.seed ^ 0x7777ULL, x_dyn);
+        const auto b_dyn = run_baseline_int8(p_dyn, w_b, x_dyn);
+        const auto o_dyn = run_profile_overlay(p_dyn, roof, b_dyn, w_b, x_dyn);
+        sweep_ok = sweep_ok && o_dyn.exact_ok;
+    }
+
     // Full 4-module C120 MoE cascade on Profile A geometry
     const MoeCascadeResult moe = run_moe_cascade_bench(
         base_a, prof_a.rows, prof_a.cols, prof_a.batch, x_a);
@@ -849,7 +869,8 @@ int main() {
     const bool all_gold_exact_ok = ov_a.gold_exact_ok && ov_b.gold_exact_ok && ov_c.gold_exact_ok;
     const bool wall_speedup_gate = (ov_a.wall_speedup_4t > 1.05) &&
                                    (ov_b.wall_speedup_4t > 2.20) &&
-                                   ov_c.exact_ok;
+                                   ov_c.exact_ok &&
+                                   sweep_ok;
     const bool moe_speedup_gate = moe.cascade_ok &&
                                   moe.experts_pack_ok &&
                                   (moe.moe_speedup_4t > 10.0);
@@ -865,8 +886,9 @@ int main() {
                 all_bit_exact_ok ? "PASS" : "FAIL",
                 all_gold_exact_ok ? "PASS" : "FAIL",
                 moe.experts_pack_ok ? "PASS" : "FAIL");
-    std::printf("[SECTION 5] WALL_SPEEDUP_4T: A=%.2fx (>1.05x) | B=%.2fx (>2.20x) | C(B=1)=%.2fx [EXACT] (gate: %s)\n",
+    std::printf("[SECTION 5] WALL_SPEEDUP_4T: A=%.2fx (>1.05x) | B=%.2fx (>2.20x) | C(B=1)=%.2fx [EXACT] | SWEEP=%s (gate: %s)\n",
                 ov_a.wall_speedup_4t, ov_b.wall_speedup_4t, ov_c.wall_speedup_4t,
+                sweep_ok ? "PASS" : "FAIL",
                 wall_speedup_gate ? "PASS" : "FAIL");
     std::printf("[SECTION 5] C120_MoE_SPEEDUP_1T_4T=%.2fx/%.2fx (gate >10.0x: %s)\n",
                 moe.moe_speedup_1t, moe.moe_speedup_4t,
