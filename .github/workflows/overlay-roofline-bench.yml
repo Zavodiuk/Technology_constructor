@@ -39,6 +39,8 @@ jobs:
 
       - name: Run Overlay & Roofline Benchmark
         run: |
+          set -o pipefail
+          ulimit -s unlimited || true
           ./zvd_120_overlay_bench | tee overlay_bench.log
           grep -q "ALL_13_12_OVERLAY_ROOFLINE_GATES_PASSED=1" overlay_bench.log
           
