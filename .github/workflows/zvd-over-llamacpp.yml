@@ -191,6 +191,15 @@ jobs:
 
       - name: Compile ZVD Over llama.cpp Custom Op Benchmark (ARM64)
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libsimde-dev
+          mkdir -p arm_shim
+          cat << 'EOF' > arm_shim/immintrin.h
+          #pragma once
+          #define SIMDE_ENABLE_NATIVE_ALIASES
+          #include <simde/x86/avx2.h>
+          #include <simde/x86/avx512.h>
+          EOF
+
           GGML_LIBS=()
           while IFS= read -r -d '' lib; do
             GGML_LIBS+=("$lib")
@@ -198,6 +207,7 @@ jobs:
 
           g++ -O3 -march=native -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -pedantic -pthread \
+            -Iarm_shim \
             -Ithird_party/llama.cpp/ggml/include \
             -Ithird_party/llama.cpp/ggml/src \
             13.12_zvd_over_llamacpp_custom_op.cpp \
