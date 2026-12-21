@@ -1,7 +1,11 @@
 // ============================================================================
 // 13.12_zvd_llamacpp_overlay_bench.cpp
 // Head-to-Head Platform Benchmark: Official llama.cpp (ggml Q8_0) vs ZVD-120D
-// Overlay (LGZ-4 + Cognitive Theatre 120D) on 24 Qwen2.5-0.5B layers.
+// Overlay (LGZ-4 + Cognitive Theatre 120D) on 28 Qwen2.5-1.5B layers.
+// ============================================================================
+
+// ============================================================================
+// SECTION 0: HEADERS, GUARD MACROS & PLATFORM INCLUDES
 // ============================================================================
 
 #include <algorithm>
@@ -35,7 +39,6 @@ extern "C" {
 #endif
 #include "13.12_zvd_120_accelerator.hpp"
 
-
 #if !defined(ZVD_HAS_PIPELINE_CONTEXT)
 #define ZVD_HAS_PIPELINE_CONTEXT 1
 struct ZvdPipelineContext {
@@ -66,16 +69,23 @@ inline void compiler_barrier_u64(uint64_t v) noexcept {
 #endif
 }
 
-struct PentaryBank24 {
-    uint32_t num_layers{24u};
-    uint32_t rows{896u};
-    uint32_t cols{4864u};
+} // namespace
+// ============================================================================
+// SECTION 1: 28-LAYER PENTARY WEIGHT BANK LOADER (Qwen2.5-1.5B)
+// ============================================================================
+
+namespace {
+
+struct PentaryBank {
+    uint32_t num_layers{28u};
+    uint32_t rows{1536u};
+    uint32_t cols{8960u};
     bool loaded_from_disk{false};
     std::vector<int8_t> weights; // [num_layers * rows * cols]
 };
 
-inline PentaryBank24 load_pentary_bank_24(const char* path) {
-    PentaryBank24 bank{};
+inline PentaryBank load_pentary_bank(const char* path) {
+    PentaryBank bank{};
     if (path) {
         std::FILE* fp = std::fopen(path, "rb");
         if (fp) {
@@ -104,7 +114,7 @@ inline PentaryBank24 load_pentary_bank_24(const char* path) {
         }
     }
 
-    // Safe deterministic fallback if qwen25_24layers_pentary.bin is absent
+    // Safe deterministic fallback if qwen25_layers_pentary.bin is absent
     const std::size_t total_elems = static_cast<std::size_t>(bank.num_layers) *
                                     static_cast<std::size_t>(bank.rows) *
                                     static_cast<std::size_t>(bank.cols);
@@ -125,6 +135,13 @@ inline PentaryBank24 load_pentary_bank_24(const char* path) {
     return bank;
 }
 
+} // namespace
+// ============================================================================
+// SECTION 2: OFFICIAL LLAMA.CPP (GGML Q8_0) MULTILAYER BASELINE
+// ============================================================================
+
+namespace {
+
 struct GgmlBenchResult {
     bool ok{false};
     double weights_mib{0.0};
@@ -134,10 +151,10 @@ struct GgmlBenchResult {
     float checksum{0.0f};
 };
 
-inline GgmlBenchResult run_ggml_24layer_bench(const PentaryBank24& bank,
-                                              std::size_t batch,
-                                              int n_threads,
-                                              int reps) {
+inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
+                                                 std::size_t batch,
+                                                 int n_threads,
+                                                 int reps) {
     GgmlBenchResult res{};
     const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
     const std::size_t rows = static_cast<std::size_t>(bank.rows);
@@ -181,7 +198,7 @@ inline GgmlBenchResult run_ggml_24layer_bench(const PentaryBank24& bank,
     }
 
     const std::size_t tensor_overhead = n_layers * 512u + 65536u;
-    const std::size_t graph_overhead = n_layers * 8192u + (1ULL << 22);
+    const std::size_t graph_overhead = n_layers * 8192u + (1ULL << 24);
     const std::size_t ctx_mem = weights_bytes +
                                 (x_elems + n_layers * y_elems) * sizeof(float) +
                                 tensor_overhead + graph_overhead;
@@ -251,6 +268,14 @@ inline GgmlBenchResult run_ggml_24layer_bench(const PentaryBank24& bank,
     res.checksum = csum;
     return res;
 }
+
+} // namespace
+// ============================================================================
+// SECTION 3: ZVD-120D LGZ-4 + COGNITIVE THEATRE HYBRID RUNNER (NO BARRIERS)
+// ============================================================================
+
+namespace {
+
 struct ZvdBenchResult {
     bool ok{false};
     bool kirchhoff_ok{false};
@@ -265,22 +290,23 @@ struct ZvdBenchResult {
     uint64_t sink{0ULL};
 };
 
-inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
-                                            std::size_t batch,
-                                            int n_threads,
-                                            int reps) {
+inline ZvdBenchResult run_zvd_multilayer_bench(const PentaryBank& bank,
+                                                 std::size_t batch,
+                                                 int n_threads,
+                                                 int reps) {
     ZvdBenchResult res{};
     const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
     const std::size_t rows = static_cast<std::size_t>(bank.rows);
     const std::size_t cols = static_cast<std::size_t>(bank.cols);
     const std::size_t layer_elems = rows * cols;
+    const int safe_threads = (n_threads > 0) ? n_threads : 1;
 
     std::vector<zvd::accel120::ZvdLgz4Matrix> zvd_layers(n_layers);
     bool all_kirchhoff = true;
     std::size_t total_packed_bytes = 0u;
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) reduction(&&:all_kirchhoff) reduction(+:total_packed_bytes)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) reduction(&&:all_kirchhoff) reduction(+:total_packed_bytes)
 #endif
     for (std::size_t l = 0u; l < n_layers; ++l) {
         const int8_t* w_ptr = bank.weights.data() + l * layer_elems;
@@ -311,27 +337,35 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
 
     // Cognitive Theatre 120D arbitration on prompt
     const std::string prompt =
-        "Evaluate 24-layer Qwen2.5-0.5B pentary LGZ-4 execution against ggml Q8_0 baseline.";
+        "Evaluate 28-layer Qwen2.5-1.5B pentary LGZ-4 execution against ggml Q8_0 baseline.";
     const double entropy = zvd_shannon_entropy(
         reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size());
     const int verdict = zvd_ai_module_evaluate(prompt, int8_t{1}, entropy);
     res.arbiter_verdict = verdict;
 
-#if defined(_OPENMP)
-    const int prev_threads = omp_get_max_threads();
-    omp_set_num_threads(n_threads);
-#else
-    (void)n_threads;
-#endif
+    // Pre-allocate per-thread output buffers to avoid heap allocations in the hot loop
+    std::vector<std::vector<int32_t>> thread_y_bufs(
+        static_cast<std::size_t>(safe_threads),
+        std::vector<int32_t>(batch * rows, 0)
+    );
 
     auto run_once = [&](uint64_t& sink) -> bool {
         bool ok = true;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) reduction(&&:ok)
+#endif
         for (std::size_t l = 0u; l < n_layers; ++l) {
+#if defined(_OPENMP)
+            const std::size_t tid = static_cast<std::size_t>(omp_get_thread_num()) % thread_y_bufs.size();
+#else
+            const std::size_t tid = 0u;
+#endif
+            auto& y_local = thread_y_bufs[tid];
             const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                zvd_layers[l], x_i8.data(), batch, y_i32.data());
+                zvd_layers[l], x_i8.data(), batch, y_local.data());
             ok = ok && e_ok;
         }
-        sink ^= static_cast<uint64_t>(y_i32[0]) ^ static_cast<uint64_t>(ok ? 1u : 0u);
+        sink ^= static_cast<uint64_t>(thread_y_bufs[0][0]) ^ static_cast<uint64_t>(ok ? 1u : 0u);
         return ok;
     };
 
@@ -347,10 +381,6 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
     }
     const auto t1 = Clock::now();
     compiler_barrier_u64(sink);
-
-#if defined(_OPENMP)
-    omp_set_num_threads(prev_threads);
-#endif
 
     const std::string_view resp_view(
         reinterpret_cast<const char*>(y_i32.data()),
@@ -372,10 +402,15 @@ inline ZvdBenchResult run_zvd_24layer_bench(const PentaryBank24& bank,
 }
 
 } // namespace
+// ============================================================================
+// SECTION 4: ENTRYPOINT, HEAD-TO-HEAD DUEL & CI GATES
+// ============================================================================
+
 int main() {
-    const PentaryBank24 bank = load_pentary_bank_24("qwen25_24layers_pentary.bin");
+    const PentaryBank bank = load_pentary_bank("qwen25_layers_pentary.bin");
     std::printf("========================================================================\n");
-    std::printf("ZVD-120D vs llama.cpp (ggml Q8_0) — 24-Layer Qwen2.5-0.5B Duel (%s)\n",
+    std::printf("ZVD-120D vs llama.cpp (ggml Q8_0) — %u-Layer Qwen2.5-1.5B Duel (%s)\n",
+                bank.num_layers,
                 bank.loaded_from_disk ? "REAL WEIGHTS" : "FALLBACK");
     std::printf("Dimensions: %u layers x %u x %u (Pentary {-2..+2})\n",
                 bank.num_layers, bank.rows, bank.cols);
@@ -386,8 +421,8 @@ int main() {
 
     for (std::size_t b_idx = 0u; b_idx < 2u; ++b_idx) {
         const std::size_t batch = batches[b_idx];
-        const GgmlBenchResult ggml_res = run_ggml_24layer_bench(bank, batch, 4, 2);
-        const ZvdBenchResult zvd_res = run_zvd_24layer_bench(bank, batch, 4, 3);
+        const GgmlBenchResult ggml_res = run_ggml_multilayer_bench(bank, batch, 4, 2);
+        const ZvdBenchResult zvd_res = run_zvd_multilayer_bench(bank, batch, 4, 3);
 
         const double speedup = zvd_res.latency_ms > 0.0
             ? (ggml_res.latency_ms / zvd_res.latency_ms)
