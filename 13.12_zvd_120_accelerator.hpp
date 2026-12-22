@@ -2129,17 +2129,145 @@ inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
 
 // === END OF SECTION 4.1a.2 ===
 // ============================================================================
-// SECTION 4.1b: BATCH DRIVER - ZERO-MALLOC TLS, PARALLEL TRANSPOSE & OPENMP
+// SECTION 4.1b: BATCH DRIVER - PRETRANSPOSED VNNI BATCH, 1.5 MiB STACK FAST-PATH & DUAL-BATCH TILE REUSE
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
 // Methodology (Vladimir Zavodiuk):
-//   - Zero-malloc 64-byte aligned TLS buffer (with 512 KiB stack fast-path).
-//   - Smart OpenMP threshold (rows * cols * batch_size >= 131072u) with unified
-//     ptrdiff_t collapse(2) dispatch over transposed LGZ-4 tiles.
+//   - Reusable 64-byte aligned pretransposed VNNI batch buffer (ZvdTransposedBatchVNNI).
+//   - 1.5 MiB stack fast-path + zero-malloc TLS fallback in eval_lgz4_batch.
+//   - Weight-tile-outer / batch-tile-inner OpenMP scheduling so mat.tiles[t_i]
+//     stays hot in L1d/L2 across all batch tiles.
 // ============================================================================
 
 namespace zvd::accel120 {
+
+struct ZvdTransposedBatchVNNI {
+    std::size_t batch_size{0u};
+    std::size_t cols{0u};
+    std::size_t num_batch_tiles{0u};
+    std::vector<uint8_t> data; // 64-byte aligned offset via ptr
+    const uint8_t* ptr{nullptr};
+};
+
+inline bool prepare_transposed_batch_vnni(const int8_t* x_batch,
+                                          std::size_t batch_size,
+                                          std::size_t cols,
+                                          ZvdTransposedBatchVNNI& out_xt) noexcept {
+    try {
+        out_xt.batch_size = batch_size;
+        out_xt.cols = cols;
+        out_xt.num_batch_tiles = 0u;
+        out_xt.ptr = nullptr;
+
+        if (batch_size < kBatchQuarter || cols == 0u) {
+            return (batch_size == 0u || cols == 0u || x_batch != nullptr);
+        }
+        if (!x_batch) {
+            return false;
+        }
+
+        const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
+        const std::size_t tile_stride = cols * kBatchTile;
+        const std::size_t total_bytes = num_batch_tiles * tile_stride;
+        const std::size_t tail_pad = 4u * kBatchTile;
+        const std::size_t needed = total_bytes + 64u + tail_pad;
+
+        if (out_xt.data.size() < needed) {
+            out_xt.data.resize(needed);
+        }
+        std::memset(out_xt.data.data(), 0, needed);
+
+        const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(out_xt.data.data());
+        const std::uintptr_t aligned_addr =
+            (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
+        uint8_t* xt_base = reinterpret_cast<uint8_t*>(aligned_addr);
+
+        const bool use_omp =
+            (num_batch_tiles >= 2u) && ((cols * batch_size) >= 65536u);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(use_omp)
+#endif
+        for (std::ptrdiff_t b_tile_idx = 0;
+             b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
+             ++b_tile_idx) {
+            const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
+            const std::size_t b_begin = bt * kBatchTile;
+            const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
+            const std::size_t lane_count = b_end - b_begin;
+            uint8_t* x_t_slice = xt_base + bt * tile_stride;
+
+            detail::transpose_batch_slice_u8_vnni(
+                x_batch, b_begin, lane_count, cols, x_t_slice);
+        }
+
+        out_xt.num_batch_tiles = num_batch_tiles;
+        out_xt.ptr = xt_base;
+        return true;
+    } catch (...) {
+        out_xt.num_batch_tiles = 0u;
+        out_xt.ptr = nullptr;
+        return false;
+    }
+}
+
+inline bool eval_lgz4_batch_pretransposed(const ZvdLgz4Matrix& mat,
+                                          const ZvdTransposedBatchVNNI& xt,
+                                          int32_t* y_batch) noexcept {
+    try {
+        if (xt.ptr == nullptr || xt.cols != mat.cols ||
+            xt.batch_size < kBatchQuarter || y_batch == nullptr) {
+            return false;
+        }
+        if (mat.rows == 0u || mat.cols == 0u || mat.tiles.empty()) {
+            return false;
+        }
+
+        const std::size_t batch_size = xt.batch_size;
+        const std::size_t cols = mat.cols;
+        const std::size_t rows = mat.rows;
+        const std::size_t num_row_tiles = mat.tiles.size();
+        const std::size_t num_batch_tiles =
+            (xt.num_batch_tiles > 0u)
+                ? xt.num_batch_tiles
+                : ((batch_size + kBatchTile - 1u) / kBatchTile);
+        const std::size_t tile_stride = cols * kBatchTile;
+
+        std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
+
+        const bool use_omp = (rows * cols * batch_size) >= 131072u;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(use_omp)
+#endif
+        for (std::ptrdiff_t t_i = 0;
+             t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
+             ++t_i) {
+            const std::size_t t_idx = static_cast<std::size_t>(t_i);
+            const auto& row_tile = mat.tiles[t_idx];
+
+            for (std::size_t bt = 0u; bt < num_batch_tiles; ++bt) {
+                const std::size_t b_begin = bt * kBatchTile;
+                const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
+                const std::size_t lane_count = b_end - b_begin;
+                const uint8_t* x_t_slice = xt.ptr + bt * tile_stride;
+
+                detail::eval_tile_transposed_slice(
+                    mat,
+                    row_tile,
+                    x_t_slice,
+                    b_begin,
+                    lane_count,
+                    y_batch);
+            }
+        }
+
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                             const int8_t* x_batch,
@@ -2170,19 +2298,22 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
         std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
 
         const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
-        const std::size_t total_xt_bytes = num_batch_tiles * cols * kBatchTile;
+        const std::size_t tile_stride = cols * kBatchTile;
+        const std::size_t total_xt_bytes = num_batch_tiles * tile_stride;
+        const std::size_t tail_pad = 4u * kBatchTile;
 
-        constexpr std::size_t kStackCapBytes = 524288u; // 512 KiB = 8192 * 64B
-        alignas(64) uint8_t x_t_stack[kStackCapBytes];
+        constexpr std::size_t kStackCapBytes = 1572864u; // 1.5 MiB stack fast-path
+        alignas(64) uint8_t x_t_stack[kStackCapBytes + 256u];
         static thread_local std::vector<uint8_t> x_t_tls_raw;
         uint8_t* x_t_all = x_t_stack;
-        if (total_xt_bytes > kStackCapBytes) {
-            const std::size_t needed = total_xt_bytes + 64u;
+        if ((total_xt_bytes + tail_pad) > kStackCapBytes) {
+            const std::size_t needed = total_xt_bytes + 64u + tail_pad;
             if (x_t_tls_raw.size() < needed) {
                 x_t_tls_raw.resize(needed);
             }
             const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(x_t_tls_raw.data());
-            const std::uintptr_t aligned_addr = (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
+            const std::uintptr_t aligned_addr =
+                (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
             x_t_all = reinterpret_cast<uint8_t*>(aligned_addr);
         }
 
@@ -2211,49 +2342,43 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
         }
 
 #if defined(_OPENMP)
-#pragma omp parallel if(use_omp)
+#pragma omp parallel for schedule(static) if(num_batch_tiles >= 2u && (cols * batch_size) >= 65536u)
 #endif
-        {
+        for (std::ptrdiff_t b_tile_idx = 0;
+             b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
+             ++b_tile_idx) {
+            const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
+            const std::size_t b_begin = bt * kBatchTile;
+            const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
+            const std::size_t lane_count = b_end - b_begin;
+            uint8_t* x_t_slice = x_t_all + bt * tile_stride;
+
+            detail::transpose_batch_slice_u8_vnni(
+                x_batch, b_begin, lane_count, cols, x_t_slice);
+        }
+
 #if defined(_OPENMP)
-#pragma omp for schedule(static)
+#pragma omp parallel for schedule(static) if(use_omp)
 #endif
-            for (std::ptrdiff_t b_tile_idx = 0;
-                 b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
-                 ++b_tile_idx) {
-                const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
+        for (std::ptrdiff_t t_i = 0;
+             t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
+             ++t_i) {
+            const std::size_t t_idx = static_cast<std::size_t>(t_i);
+            const auto& row_tile = mat.tiles[t_idx];
+
+            for (std::size_t bt = 0u; bt < num_batch_tiles; ++bt) {
                 const std::size_t b_begin = bt * kBatchTile;
                 const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
                 const std::size_t lane_count = b_end - b_begin;
-                uint8_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
+                const uint8_t* x_t_slice = x_t_all + bt * tile_stride;
 
-                detail::transpose_batch_slice_u8_vnni(
-                    x_batch, b_begin, lane_count, cols, x_t_slice);
-            }
-
-#if defined(_OPENMP)
-#pragma omp for collapse(2) schedule(static)
-#endif
-            for (std::ptrdiff_t b_tile_idx = 0;
-                 b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
-                 ++b_tile_idx) {
-                for (std::ptrdiff_t t_i = 0;
-                     t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
-                     ++t_i) {
-                    const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
-                    const std::size_t t_idx = static_cast<std::size_t>(t_i);
-                    const std::size_t b_begin = bt * kBatchTile;
-                    const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
-                    const std::size_t lane_count = b_end - b_begin;
-                    const uint8_t* x_t_slice = x_t_all + bt * cols * kBatchTile;
-
-                    detail::eval_tile_transposed_slice(
-                        mat,
-                        mat.tiles[t_idx],
-                        x_t_slice,
-                        b_begin,
-                        lane_count,
-                        y_batch);
-                }
+                detail::eval_tile_transposed_slice(
+                    mat,
+                    row_tile,
+                    x_t_slice,
+                    b_begin,
+                    lane_count,
+                    y_batch);
             }
         }
 
