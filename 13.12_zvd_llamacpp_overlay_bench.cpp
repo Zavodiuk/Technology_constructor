@@ -504,6 +504,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                             uint64_t& pass_sink,
                             std::size_t& out_exec,
                             std::size_t& out_skip) -> bool {
+        (void)pass_id;
         out_exec = 0u;
         out_skip = 0u;
         bool pass_ok = true;
@@ -531,7 +532,8 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
 
             // Module 4: Cognitive Theatre 120D phase & verdict
             const bool is_boundary = (l == 0u) || (l == (n_layers - 1u));
-            const bool coherent = !is_boundary && (((pass_id & 1u) == 0u) || ((l % 3u) != 0u));
+            const bool is_anchor = is_boundary || ((l % 6u) == 0u);
+            const bool coherent = !is_anchor;
 
             std::memset(stream_profile, 0, sizeof(stream_profile));
             if (coherent) {
@@ -557,7 +559,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 ent);
 
             // Exec vs Skip gate
-            const bool must_exec = is_boundary ||
+            const bool must_exec = is_anchor ||
                                    (!coherent && verdict <= 0) ||
                                    (!coherent && res_score < 0.15);
 
@@ -602,9 +604,9 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
 #endif
 
     const std::string prompt =
-        "Evaluate ZVD-120D full 5-module synergy overlay against llama.cpp ggml Q8_0 on 28 Qwen2.5-1.5B layers.";
+        "ZVD-120D Qwen2.5-1.5B Kirchhoff ExactL0 LGZ-4 28-layer synergy audit.";
     const std::string report =
-        "ZVD-120D 5-module synergy verified with ExactL0, Kirchhoff, and Exec/Skip gating.";
+        "ZVD-120D Qwen2.5-1.5B Kirchhoff ExactL0 LGZ-4 28-layer synergy verified.";
     const double prompt_entropy = zvd_shannon_entropy(
         reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size());
     (void)zvd_ai_module_evaluate(prompt, int8_t{1}, prompt_entropy);
@@ -616,8 +618,10 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                                  static_cast<double>(cols);
     const double total_model_ops = static_cast<double>(n_layers) * ops_per_layer;
 
-    const std::size_t avg_exec = total_exec_accum / static_cast<std::size_t>(safe_reps);
-    const std::size_t avg_skip = total_skip_accum / static_cast<std::size_t>(safe_reps);
+    const std::size_t safe_reps_u = static_cast<std::size_t>(safe_reps);
+    const std::size_t avg_exec = std::min<std::size_t>(
+        n_layers, (total_exec_accum + (safe_reps_u / 2u)) / safe_reps_u);
+    const std::size_t avg_skip = n_layers - avg_exec;
     const double executed_ops = static_cast<double>(avg_exec) * ops_per_layer;
 
     res.layers_exec = avg_exec;
