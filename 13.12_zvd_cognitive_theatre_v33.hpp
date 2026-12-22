@@ -850,3 +850,163 @@ ZVD_REGISTER_CARTRIDGE(
     zvd_ai_module_verify_response
 );
 #endif
+// ============================================================================
+// SECTION 6: HIERARCHICAL TERNARY CAPTAIN 120D TOURNAMENT (120 -> 40 -> 14 -> 5 -> 2 -> 1)
+// ============================================================================
+
+struct ZvdCaptainVerdict120D {
+    uint8_t captain_sector{0u};       // Final winner out of 120 sectors [0..119]
+    uint8_t captain_block_24{0u};     // Resonant quantum block [0..23] (1 of 24 blocks of 64 rows)
+    uint8_t pruned_agents{119u};      // Pruned redundant agents (119 of 120)
+    uint8_t tournament_rounds{5u};    // 5 rounds of ternary reduction (120->40->14->5->2->1)
+    int32_t captain_energy{0};        // Final resonant energy of the Captain
+    bool unanimous_lock{false};       // Spherical resonance lock confirmation
+};
+
+namespace detail {
+
+struct ZvdCaptainCandidate {
+    uint8_t sector{0u};
+    int32_t energy{0};
+};
+
+inline int32_t zvd_abs_i32(int32_t v) noexcept {
+    return (v < 0) ? -v : v;
+}
+
+inline int zvd_sign_i32(int32_t v) noexcept {
+    return (v > 0) ? 1 : ((v < 0) ? -1 : 0);
+}
+
+inline ZvdCaptainCandidate zvd_ternary_duel_winner(
+    const ZvdCaptainCandidate& a,
+    const ZvdCaptainCandidate& b,
+    const ZvdCaptainCandidate& c,
+    uint32_t phase_salt) noexcept {
+    const int sa = zvd_sign_i32(a.energy);
+    const int sb = zvd_sign_i32(b.energy);
+    const int sc = zvd_sign_i32(c.energy);
+
+    // Coherent boost for matching sign/phase within the triplet (majority rule)
+    int32_t score_a = zvd_abs_i32(a.energy);
+    int32_t score_b = zvd_abs_i32(b.energy);
+    int32_t score_c = zvd_abs_i32(c.energy);
+
+    if (sa != 0 && sa == sb) {
+        score_a += (score_b >> 1) + 1;
+        score_b += (score_a >> 1) + 1;
+    }
+    if (sa != 0 && sa == sc) {
+        score_a += (score_c >> 1) + 1;
+        score_c += (score_a >> 1) + 1;
+    }
+    if (sb != 0 && sb == sc) {
+        score_b += (score_c >> 1) + 1;
+        score_c += (score_b >> 1) + 1;
+    }
+
+    // Pythagorean resonance tie-breaking with deterministic phase shift (branch-free heap)
+    const uint32_t tie_a = (static_cast<uint32_t>(a.sector) * 2654435761u) ^ phase_salt;
+    const uint32_t tie_b = (static_cast<uint32_t>(b.sector) * 2654435761u) ^ (phase_salt * 3u);
+    const uint32_t tie_c = (static_cast<uint32_t>(c.sector) * 2654435761u) ^ (phase_salt * 5u);
+
+    const uint64_t key_a = (static_cast<uint64_t>(static_cast<uint32_t>(score_a)) << 32) |
+                           static_cast<uint64_t>(tie_a);
+    const uint64_t key_b = (static_cast<uint64_t>(static_cast<uint32_t>(score_b)) << 32) |
+                           static_cast<uint64_t>(tie_b);
+    const uint64_t key_c = (static_cast<uint64_t>(static_cast<uint32_t>(score_c)) << 32) |
+                           static_cast<uint64_t>(tie_c);
+
+    ZvdCaptainCandidate winner = a;
+    uint64_t best_key = key_a;
+    int32_t best_coherent_energy = a.energy + ((sa == sb ? b.energy : 0) + (sa == sc ? c.energy : 0)) / 4;
+
+    if (key_b > best_key) {
+        winner = b;
+        best_key = key_b;
+        best_coherent_energy = b.energy + ((sb == sa ? a.energy : 0) + (sb == sc ? c.energy : 0)) / 4;
+    }
+    if (key_c > best_key) {
+        winner = c;
+        best_key = key_c;
+        best_coherent_energy = c.energy + ((sc == sa ? a.energy : 0) + (sc == sb ? b.energy : 0)) / 4;
+    }
+    (void)best_key;
+
+    winner.energy = best_coherent_energy;
+    return winner;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline ZvdCaptainVerdict120D zvd_cognitive_theatre_elect_captain_120d(
+    const ZVD_Monolith334& mono,
+    uint64_t fast_hash64,
+    int8_t gl_invariant,
+    bool resonance_lock) noexcept {
+    constexpr std::size_t kAgentCount = 120u;
+
+    detail::ZvdCaptainCandidate cand[kAgentCount]{};
+    detail::ZvdCaptainCandidate next_cand[kAgentCount]{};
+
+    const uint32_t h_lo = static_cast<uint32_t>(fast_hash64 & 0xFFFFFFFFULL);
+    const uint32_t h_hi = static_cast<uint32_t>((fast_hash64 >> 32) & 0xFFFFFFFFULL);
+    const int32_t gl_bias = static_cast<int32_t>(gl_invariant) * 17;
+
+    // Step 1: Stack-only initialization of 120 C120 agents from face_packed (167) and vertex_packed (167)
+    for (std::size_t i = 0u; i < kAgentCount; ++i) {
+        const std::size_t f_idx = i % sizeof(mono.face_packed);
+        const std::size_t v_idx = (i * 3u + 1u) % sizeof(mono.vertex_packed);
+
+        const int32_t f_val = static_cast<int32_t>(static_cast<int8_t>(mono.face_packed[f_idx]));
+        const int32_t v_val = static_cast<int32_t>(static_cast<int8_t>(mono.vertex_packed[v_idx]));
+        const int32_t hash_mix = static_cast<int32_t>(
+            ((h_lo >> (i % 24u)) ^ (h_hi >> ((i * 7u) % 24u))) & 0x3Fu) - 32;
+
+        cand[i].sector = static_cast<uint8_t>(i);
+        cand[i].energy = (f_val * 5) - (v_val * 3) + hash_mix + gl_bias;
+    }
+
+    // Step 2: 5-round hierarchical ternary tournament (120 -> 40 -> 14 -> 5 -> 2 -> 1)
+    std::size_t count = kAgentCount;
+    uint8_t rounds = 0u;
+
+    while (count > 1u) {
+        std::size_t next_count = 0u;
+        const uint32_t round_salt = (h_lo ^ (static_cast<uint32_t>(rounds) * 0x9E3779B9u)) +
+                                    static_cast<uint32_t>(gl_invariant);
+
+        for (std::size_t g = 0u; g < count; g += 3u) {
+            if ((g + 2u) < count) {
+                next_cand[next_count++] = detail::zvd_ternary_duel_winner(
+                    cand[g], cand[g + 1u], cand[g + 2u],
+                    round_salt + static_cast<uint32_t>(g));
+            } else if ((g + 1u) < count) {
+                detail::ZvdCaptainCandidate virtual_third{};
+                virtual_third.sector = cand[g].sector;
+                virtual_third.energy = 0;
+                next_cand[next_count++] = detail::zvd_ternary_duel_winner(
+                    cand[g], cand[g + 1u], virtual_third,
+                    round_salt + static_cast<uint32_t>(g));
+            } else {
+                next_cand[next_count++] = cand[g];
+            }
+        }
+
+        for (std::size_t i = 0u; i < next_count; ++i) {
+            cand[i] = next_cand[i];
+        }
+        count = next_count;
+        ++rounds;
+    }
+
+    // Step 3: Build Captain verdict
+    ZvdCaptainVerdict120D out{};
+    out.captain_sector = cand[0].sector;
+    out.captain_block_24 = static_cast<uint8_t>(out.captain_sector % 24u);
+    out.pruned_agents = 119u;
+    out.tournament_rounds = rounds;
+    out.captain_energy = cand[0].energy;
+    out.unanimous_lock = resonance_lock || (out.captain_energy > 0);
+    return out;
+}
