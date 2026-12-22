@@ -46,9 +46,7 @@
 #include <zlib.h>
 #include <zstd.h>
 
-extern "C" {
-    std::atomic<bool> g_zvd_global_shutdown{false};
-}
+#include "13.12_zvd_datacenter_node_v28_lite.c"
 
 #include "13.12_zvd_datacenter_node_v28_lite.c"
 #include "13.12_zvd_spherical_router_v32.hpp"
