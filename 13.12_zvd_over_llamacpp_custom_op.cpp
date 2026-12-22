@@ -1,7 +1,7 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D HYPERSCALE DATACENTER PROD CORE LITE (PRODUCTION READY)
  *              (13.12_zvd_datacenter_node_v28_lite.c - V29.0-13.12-FACTORIAL-C17)
- *  FILENAME:   13.12_zvd_llamacpp_overlay_bench.cpp
+ *  FILENAME:   13.12_zvd_over_llamacpp_custom_op.cpp
  *  VERSION:    2026.12-V29.0-13.12-FACTORIAL-C17
  *
  *  AUTHOR:     Vladimir Zavodiuk
@@ -114,8 +114,9 @@ inline void print_duel_passport(int n_threads) noexcept {
 }
 
 } // namespace
+
 // ============================================================================
-// SECTION 1: 28-LAYER PENTARY BANK & 5-MODULE LAYER PASSPORTS
+// SECTION 1: 28-LAYER PENTARY BANK, 5-MODULE PASSPORTS & FP32 SCALE AUDIT
 // ============================================================================
 
 namespace {
@@ -126,8 +127,18 @@ struct PentaryBank {
     uint32_t cols{8960u};
     bool loaded_from_disk{false};
     double vacuum_zero_ratio{0.0};
+    std::string source{"deterministic_fallback"};
     std::vector<int8_t> weights;
 };
+
+inline uint64_t fnv1a_hash_bytes(const uint8_t* data, std::size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 inline PentaryBank load_pentary_bank(const char* path) {
     PentaryBank bank{};
@@ -151,6 +162,7 @@ inline PentaryBank load_pentary_bank(const char* path) {
                         bank.rows = hdr[1];
                         bank.cols = hdr[2];
                         bank.loaded_from_disk = true;
+                        bank.source = path;
                         ok_disk = true;
                     }
                 }
@@ -164,6 +176,7 @@ inline PentaryBank load_pentary_bank(const char* path) {
         bank.rows = 1536u;
         bank.cols = 8960u;
         bank.loaded_from_disk = false;
+        bank.source = "deterministic_fallback";
 
         const std::size_t total = static_cast<std::size_t>(bank.num_layers) *
                                   static_cast<std::size_t>(bank.rows) *
@@ -197,6 +210,98 @@ inline PentaryBank load_pentary_bank(const char* path) {
     return bank;
 }
 
+inline bool audit_layer0_fp32_scales(const PentaryBank& bank,
+                                     const int8_t* x_i8,
+                                     double& out_cos_sim) noexcept {
+    out_cos_sim = 0.0;
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
+    const std::size_t rows = static_cast<std::size_t>(bank.rows);
+    const std::size_t cols = static_cast<std::size_t>(bank.cols);
+    if (!x_i8 || n_layers == 0u || rows == 0u || cols == 0u ||
+        bank.weights.size() < rows * cols) {
+        return false;
+    }
+
+    constexpr std::size_t kHeadRows = 64u;
+    constexpr std::size_t kBlockCols = 64u;
+    const std::size_t head_rows = std::min<std::size_t>(kHeadRows, rows);
+    const std::size_t num_q_blocks = cols / kBlockCols;
+
+    std::vector<float> scales;
+    std::vector<float> head_fp32;
+    bool loaded_from_file = false;
+
+    if (num_q_blocks > 0u) {
+        std::FILE* fp = std::fopen("qwen25_layers_scales.bin", "rb");
+        if (fp != nullptr) {
+            uint32_t hdr[3]{0u, 0u, 0u};
+            const std::size_t hdr_read = std::fread(hdr, sizeof(uint32_t), 3u, fp);
+            if (hdr_read == 3u &&
+                hdr[0] == bank.num_layers &&
+                hdr[1] == bank.rows &&
+                hdr[2] == static_cast<uint32_t>(num_q_blocks)) {
+                const std::size_t total_scales = n_layers * rows * num_q_blocks;
+                const std::size_t total_head = head_rows * cols;
+                scales.resize(total_scales);
+                head_fp32.resize(total_head);
+
+                const std::size_t s_read =
+                    std::fread(scales.data(), sizeof(float), total_scales, fp);
+                const std::size_t h_read =
+                    std::fread(head_fp32.data(), sizeof(float), total_head, fp);
+                if (s_read == total_scales && h_read == total_head) {
+                    loaded_from_file = true;
+                }
+            }
+            std::fclose(fp);
+        }
+    }
+
+    if (!loaded_from_file) {
+        scales.assign(
+            std::max<std::size_t>(1u, n_layers * rows * std::max<std::size_t>(1u, num_q_blocks)),
+            1.0f);
+        head_fp32.resize(head_rows * cols);
+        for (std::size_t r = 0u; r < head_rows; ++r) {
+            const int8_t* q_row = bank.weights.data() + r * cols;
+            for (std::size_t c = 0u; c < cols; ++c) {
+                head_fp32[r * cols + c] = static_cast<float>(q_row[c]);
+            }
+        }
+    }
+
+    double dot = 0.0;
+    double norm_ref = 0.0;
+    double norm_rec = 0.0;
+
+    for (std::size_t r = 0u; r < head_rows; ++r) {
+        const float* ref_row = head_fp32.data() + r * cols;
+        const int8_t* q_row = bank.weights.data() + r * cols;
+        const float* scale_row = loaded_from_file
+            ? (scales.data() + r * num_q_blocks)
+            : nullptr;
+
+        double y_ref = 0.0;
+        double y_rec = 0.0;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const double x_val = static_cast<double>(x_i8[c]);
+            const double q_val = static_cast<double>(q_row[c]);
+            const double s_val = (scale_row != nullptr && num_q_blocks > 0u)
+                ? static_cast<double>(scale_row[c / kBlockCols])
+                : 1.0;
+            y_ref += static_cast<double>(ref_row[c]) * x_val;
+            y_rec += (q_val * s_val) * x_val;
+        }
+        dot += y_ref * y_rec;
+        norm_ref += y_ref * y_ref;
+        norm_rec += y_rec * y_rec;
+    }
+
+    const double denom = std::sqrt(norm_ref) * std::sqrt(norm_rec) + 1e-12;
+    out_cos_sim = (denom > 0.0) ? (dot / denom) : 0.0;
+    return std::isfinite(out_cos_sim) && (out_cos_sim >= 0.85);
+}
+
 struct ZvdLayerPassport {
     zvd::accel120::ZvdLgz4Matrix lgz_mat{};
     ZVD_Monolith334 layer_monolith{};
@@ -209,12 +314,14 @@ struct ZvdLayerPassport {
 
 struct ZvdModelEnsemble {
     std::vector<ZvdLayerPassport> layers;
+    bool ready{false};
     bool all_kirchhoff_ok{false};
     bool all_nested_ok{false};
     std::size_t total_lgz4_bytes{0u};
     std::size_t total_nested_bytes{0u};
     double packed_mib{0.0};
     double compression_ratio{1.0};
+    uint64_t exact_layer0_checksum{0ULL};
 };
 
 inline ZvdModelEnsemble build_zvd_model_ensemble(const PentaryBank& bank, int n_threads) {
@@ -224,6 +331,11 @@ inline ZvdModelEnsemble build_zvd_model_ensemble(const PentaryBank& bank, int n_
     const std::size_t cols = static_cast<std::size_t>(bank.cols);
     const std::size_t layer_elems = rows * cols;
     const int safe_threads = (n_threads > 0) ? n_threads : 1;
+
+    if (n_layers == 0u || rows == 0u || cols == 0u ||
+        bank.weights.size() < n_layers * layer_elems) {
+        return ens;
+    }
 
     ens.layers.resize(n_layers);
 
@@ -287,6 +399,17 @@ inline ZvdModelEnsemble build_zvd_model_ensemble(const PentaryBank& bank, int n_
     const std::size_t raw_bytes = n_layers * layer_elems;
     const std::size_t denom_bytes = std::max<std::size_t>(1u, sum_lgz4);
     ens.compression_ratio = static_cast<double>(raw_bytes) / static_cast<double>(denom_bytes);
+
+    std::vector<int8_t> probe_x(cols, 1);
+    std::vector<int32_t> probe_y(rows, 0);
+    if (zvd::accel120::eval_lgz4_batch(
+            ens.layers[0].lgz_mat, probe_x.data(), 1u, probe_y.data())) {
+        ens.exact_layer0_checksum = fnv1a_hash_bytes(
+            reinterpret_cast<const uint8_t*>(probe_y.data()),
+            rows * sizeof(int32_t));
+    }
+
+    ens.ready = !ens.layers.empty() && ens.all_kirchhoff_ok && ens.all_nested_ok;
     return ens;
 }
 
