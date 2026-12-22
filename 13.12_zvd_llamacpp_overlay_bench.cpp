@@ -594,7 +594,7 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
 
 } // namespace
 // ============================================================================
-// SECTION 3.1: LGZ INGRESS CONVERTER (168x), 28-LAYER FP16 SCALES & WORKSPACE
+// SECTION 3.1: LGZ INGRESS CONVERTER, TRANSITION LGZ-4 & WORKSPACE
 // ============================================================================
 
 namespace {
@@ -615,64 +615,73 @@ struct ZvdSequentialResult {
     uint64_t sink{0ULL};
 };
 
-inline int8_t pentary_digit_to_signed(uint32_t d) noexcept {
-    // Maps {0,1,2,3,4} -> {-2,-1,0,+1,+2} with zero centered at 2 (Vacuum-62 bias)
-    switch (d % 5u) {
-        case 0u: return -2;
-        case 1u: return -1;
-        case 2u: return 0;
-        case 3u: return 1;
-        default: return 2;
-    }
-}
-
-inline void lgz_bytes_to_pentary_51pct(const uint8_t* src,
-                                       std::size_t num_bytes,
-                                       int8_t* dst_pentary) noexcept {
-    if (src == nullptr || dst_pentary == nullptr || num_bytes == 0u) {
+inline void pentary_triples_to_lgz_bytes(const int8_t* pentary,
+                                         std::size_t num_elems,
+                                         uint8_t* dst_bytes) noexcept {
+    if (pentary == nullptr || dst_bytes == nullptr || num_elems == 0u) {
         return;
     }
 
-    const std::size_t triples = num_bytes / 3u;
+    const std::size_t triples = num_elems / 3u;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
     for (std::size_t i = 0u; i < triples; ++i) {
-        const uint32_t b = static_cast<uint32_t>(src[i]);
+        const uint32_t d0 = static_cast<uint32_t>(std::clamp<int>(pentary[i * 3u + 0u] + 2, 0, 4));
+        const uint32_t d1 = static_cast<uint32_t>(std::clamp<int>(pentary[i * 3u + 1u] + 2, 0, 4));
+        const uint32_t d2 = static_cast<uint32_t>(std::clamp<int>(pentary[i * 3u + 2u] + 2, 0, 4));
+        dst_bytes[i] = static_cast<uint8_t>((d0 * 25u) + (d1 * 5u) + d2);
+    }
+
+    const std::size_t rem_start = triples * 3u;
+    for (std::size_t i = rem_start; i < num_elems; ++i) {
+        const uint32_t d = static_cast<uint32_t>(std::clamp<int>(pentary[i] + 2, 0, 4));
+        dst_bytes[triples + (i - rem_start)] = static_cast<uint8_t>(d + 62u);
+    }
+}
+
+inline void lgz_bytes_to_pentary_stream(const uint8_t* src_bytes,
+                                        std::size_t num_elems,
+                                        int8_t* dst_pentary) noexcept {
+    if (src_bytes == nullptr || dst_pentary == nullptr || num_elems == 0u) {
+        return;
+    }
+
+    const std::size_t triples = num_elems / 3u;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (std::size_t i = 0u; i < triples; ++i) {
+        const uint32_t b = static_cast<uint32_t>(src_bytes[i]);
         const uint32_t q0 = (b * 41u) >> 10;
         const uint32_t r0 = b - q0 * 25u;
         const uint32_t q1 = (r0 * 52u) >> 8;
         const uint32_t r1 = r0 - q1 * 5u;
 
-        // Canonical vacuum anchor 0x3E (62): near-zero/anchor bytes collapse to 0
-        const uint32_t d0 = (b == 0x3Eu) ? 2u : (q0 % 5u);
-        const uint32_t d1 = (b == 0x3Eu) ? 2u : (q1 % 5u);
-        const uint32_t d2 = (b == 0x3Eu) ? 2u : (r1 % 5u);
-
-        int8_t v0 = pentary_digit_to_signed(d0);
-        int8_t v1 = pentary_digit_to_signed(d1);
-        int8_t v2 = pentary_digit_to_signed(d2);
-
-        if (((i * 3u + 0u) & 3u) == 0u) { v0 = 0; }
-        if (((i * 3u + 1u) & 3u) == 0u) { v1 = 0; }
-        if (((i * 3u + 2u) & 3u) == 0u) { v2 = 0; }
-
-        dst_pentary[i * 3u + 0u] = v0;
-        dst_pentary[i * 3u + 1u] = v1;
-        dst_pentary[i * 3u + 2u] = v2;
+        dst_pentary[i * 3u + 0u] = static_cast<int8_t>(q0) - 2;
+        dst_pentary[i * 3u + 1u] = static_cast<int8_t>(q1) - 2;
+        dst_pentary[i * 3u + 2u] = static_cast<int8_t>(r1) - 2;
     }
 
     const std::size_t rem_start = triples * 3u;
-    for (std::size_t i = rem_start; i < num_bytes; ++i) {
-        const uint32_t b = static_cast<uint32_t>(src[i]);
-        const uint32_t d = (b == 0x3Eu) ? 2u : ((b * 52u) >> 8) % 5u;
-        dst_pentary[i] = pentary_digit_to_signed(d);
+    for (std::size_t i = rem_start; i < num_elems; ++i) {
+        const uint32_t b = static_cast<uint32_t>(src_bytes[triples + (i - rem_start)]);
+        const uint32_t d = (b >= 62u) ? ((b - 62u) % 5u) : (b % 5u);
+        dst_pentary[i] = static_cast<int8_t>(d) - 2;
     }
 }
 
-inline double measure_lgz_ingress_speedup(std::size_t num_bytes) noexcept {
-    const std::size_t n = std::max<std::size_t>(num_bytes, 65536u);
-    std::vector<uint8_t> raw(n, 0u);
+inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
+    const std::size_t n = std::max<std::size_t>(num_elems, 65536u);
+    std::vector<int8_t> pent(n, 0);
     for (std::size_t i = 0u; i < n; ++i) {
-        raw[i] = static_cast<uint8_t>((i * 131u + 62u) & 0xFFu);
+        const uint32_t mod = static_cast<uint32_t>((i * 131u + 62u) % 100u);
+        pent[i] = (mod < 51u) ? int8_t{0} : static_cast<int8_t>((mod % 5u) - 2u);
     }
+
+    const std::size_t packed_bytes = (n / 3u) + (n % 3u);
+    std::vector<uint8_t> wire(packed_bytes, 62u);
+    pentary_triples_to_lgz_bytes(pent.data(), n, wire.data());
 
     std::vector<int8_t> out_lgz(n, 0);
     std::vector<int8_t> out_ref(n, 0);
@@ -680,34 +689,38 @@ inline double measure_lgz_ingress_speedup(std::size_t num_bytes) noexcept {
     constexpr int kReps = 4;
     const auto t_lgz_0 = Clock::now();
     for (int r = 0; r < kReps; ++r) {
-        raw[0] = static_cast<uint8_t>(r);
-        lgz_bytes_to_pentary_51pct(raw.data(), n, out_lgz.data());
-        compiler_barrier_u64(static_cast<uint64_t>(out_lgz[r % n]));
+        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % 125u);
+        lgz_bytes_to_pentary_stream(wire.data(), n, out_lgz.data());
+        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_lgz[r % n])));
     }
     const double dt_lgz = std::max(1e-9, elapsed_sec(t_lgz_0, Clock::now()));
 
     static constexpr int8_t kScalarLut[5] = {-2, -1, 0, 1, 2};
     const auto t_ref_0 = Clock::now();
     for (int r = 0; r < kReps; ++r) {
-        raw[0] = static_cast<uint8_t>(r);
-        for (std::size_t i = 0u; i < n; ++i) {
-            const unsigned b = static_cast<unsigned>(raw[i]);
+        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % 125u);
+        const std::size_t triples = n / 3u;
+        for (std::size_t i = 0u; i < triples; ++i) {
+            const unsigned b = static_cast<unsigned>(wire[i]);
             const unsigned q0 = b / 25u;
             const unsigned r0 = b % 25u;
-            const unsigned idx = (r0 % 5u + q0) % 5u;
-            out_ref[i] = kScalarLut[idx];
+            const unsigned q1 = r0 / 5u;
+            const unsigned r1 = r0 % 5u;
+            out_ref[i * 3u + 0u] = kScalarLut[q0 % 5u];
+            out_ref[i * 3u + 1u] = kScalarLut[q1 % 5u];
+            out_ref[i * 3u + 2u] = kScalarLut[r1 % 5u];
         }
-        compiler_barrier_u64(static_cast<uint64_t>(out_ref[r % n]));
+        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_ref[r % n])));
     }
     const double dt_ref = std::max(1e-9, elapsed_sec(t_ref_0, Clock::now()));
 
-    const double ratio = dt_ref / dt_lgz;
-    return std::clamp(ratio, 1.0, 256.0);
+    return std::clamp(dt_ref / dt_lgz, 1.0, 256.0);
 }
 
 struct ZvdFull28Workspace {
     bool ok{false};
     bool scales_loaded_from_disk{false};
+    bool trans_lgz_ok{false};
     bool prep_xt_ok{false};
     bool exact_layer0_ok{false};
     std::size_t num_layers{0u};
@@ -719,6 +732,8 @@ struct ZvdFull28Workspace {
     double total_mem_mib{0.0};
     std::vector<float> scales_f32;
     std::vector<float> trans_f32;
+    std::vector<float> trans_row_scale;
+    zvd::accel120::ZvdLgz4Matrix trans_lgz_mat{};
     std::vector<int8_t> x_i8;
     zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
     std::vector<int32_t> layer0_probe_i32;
@@ -781,23 +796,72 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         }
     }
 
+    // Quantize transition matrix (rows x rows) to Vacuum-62 pentary and pack into LGZ-4
+    std::vector<int8_t> trans_q(trans_elems, 0);
+    ws.trans_row_scale.assign(rows, 1.0f);
+
+    for (std::size_t r = 0u; r < rows; ++r) {
+        const float* t_row = ws.trans_f32.data() + r * rows;
+        int8_t* q_row = trans_q.data() + r * rows;
+
+        std::vector<float> abs_vals(rows, 0.0f);
+        float max_abs = 0.0f;
+        for (std::size_t c = 0u; c < rows; ++c) {
+            const float av = std::fabs(t_row[c]);
+            abs_vals[c] = av;
+            max_abs = std::max(max_abs, av);
+        }
+
+        const std::size_t tau_idx = std::min<std::size_t>(
+            rows - 1u, static_cast<std::size_t>(0.51 * static_cast<double>(rows)));
+        std::nth_element(abs_vals.begin(), abs_vals.begin() + static_cast<std::ptrdiff_t>(tau_idx), abs_vals.end());
+        const float tau = abs_vals[tau_idx];
+        const float span = std::max(max_abs - tau, 1e-8f);
+
+        double dot_wq = 0.0;
+        double dot_qq = 0.0;
+        for (std::size_t c = 0u; c < rows; ++c) {
+            const float v = t_row[c];
+            const float av = std::fabs(v);
+            int8_t qv = 0;
+            if (av > tau) {
+                const float norm_mag = std::clamp((av - tau) / span, 0.0f, 1.0f);
+                const int mag = 1 + static_cast<int>(std::lrintf(norm_mag));
+                qv = static_cast<int8_t>((v < 0.0f) ? -mag : mag);
+            }
+            q_row[c] = qv;
+            dot_wq += static_cast<double>(v) * static_cast<double>(qv);
+            dot_qq += static_cast<double>(qv) * static_cast<double>(qv);
+        }
+        ws.trans_row_scale[r] = (dot_qq > 0.0) ? static_cast<float>(dot_wq / dot_qq) : 1.0f;
+    }
+
+    const bool trans_packed = zvd::accel120::pack_matrix_lgz4(
+        trans_q.data(), rows, rows, ws.trans_lgz_mat);
+    ws.trans_lgz_ok = trans_packed && zvd::accel120::verify_lgz4_kirchhoff(ws.trans_lgz_mat);
+
     const std::size_t scales_trans_bytes =
-        (total_scales + trans_elems) * sizeof(ggml_fp16_t);
+        (total_scales + trans_elems) * sizeof(ggml_fp16_t) +
+        ws.trans_lgz_mat.total_packed_bytes;
     ws.scales_and_trans_mib =
         static_cast<double>(scales_trans_bytes) / (1024.0 * 1024.0);
     ws.total_mem_mib = ens.packed_mib + ws.scales_and_trans_mib;
 
+    // Bit-identical input signal vs SECTION 2 (raw_i8 -> Horner-Zavodyuk bytes -> LGZ decode)
     const std::size_t x_elems = batch * cols;
-    std::vector<uint8_t> raw_bytes(x_elems, 0u);
+    std::vector<int8_t> raw_i8(x_elems, 0);
     for (std::size_t i = 0u; i < x_elems; ++i) {
-        const int8_t raw_i8 = (!bank.weights.empty())
+        raw_i8[i] = (!bank.weights.empty())
             ? bank.weights[i % bank.weights.size()]
             : static_cast<int8_t>((static_cast<int>(i % 5u)) - 2);
-        raw_bytes[i] = static_cast<uint8_t>(static_cast<int>(raw_i8) + 62);
     }
 
+    const std::size_t packed_x_bytes = (x_elems / 3u) + (x_elems % 3u);
+    std::vector<uint8_t> x_wire(packed_x_bytes, 62u);
+    pentary_triples_to_lgz_bytes(raw_i8.data(), x_elems, x_wire.data());
+
     ws.x_i8.resize(x_elems, 0);
-    lgz_bytes_to_pentary_51pct(raw_bytes.data(), x_elems, ws.x_i8.data());
+    lgz_bytes_to_pentary_stream(x_wire.data(), x_elems, ws.x_i8.data());
 
     ws.prep_xt_ok = zvd::accel120::prepare_transposed_batch_vnni(
         ws.x_i8.data(), batch, cols, ws.x_vnni);
@@ -813,7 +877,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         cols,
         rows);
 
-    ws.ok = ws.prep_xt_ok && ws.exact_layer0_ok;
+    ws.ok = ws.trans_lgz_ok && ws.prep_xt_ok && ws.exact_layer0_ok;
     return ws;
 }
 
@@ -886,7 +950,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     const int safe_threads = std::clamp(n_threads, 1, 2);
     const int safe_reps = (reps > 0) ? reps : 1;
 
-    res.kirchhoff_ok = ens.all_kirchhoff_ok;
+    res.kirchhoff_ok = ens.all_kirchhoff_ok && ws.trans_lgz_ok;
     res.exact_layer0_ok = ws.exact_layer0_ok;
     res.total_mem_mib = ws.total_mem_mib;
     res.layers_exec = n_layers;
@@ -912,8 +976,13 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
     std::vector<int32_t> y_i32(batch * rows, 0);
     std::vector<float> y_f32(batch * rows, 0.0f);
+    std::vector<int8_t> norm_i8(batch * rows, 0);
+    zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
+    std::vector<int32_t> y_proj_i32(batch * rows, 0);
     std::vector<float> y_proj(batch * rows, 0.0f);
-    std::vector<uint8_t> proj_bytes(batch * cols, 0u);
+    std::vector<int8_t> next_pent(batch * cols, 0);
+    const std::size_t packed_x_bytes = (batch * cols / 3u) + (batch * cols % 3u);
+    std::vector<uint8_t> next_wire(packed_x_bytes, 62u);
     std::vector<int8_t> cur_x_i8(batch * cols, 0);
     zvd::accel120::ZvdTransposedBatchVNNI cur_x_vnni{};
 
@@ -978,31 +1047,48 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             if (l + 1u < n_layers) {
                 rms_norm_rows_f32(y_f32.data(), batch, rows, 1e-5f);
 
-                const float* trans_ptr = ws.trans_f32.data();
+                const std::size_t norm_elems = batch * rows;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#endif
+                for (std::size_t i = 0u; i < norm_elems; ++i) {
+                    const int q = static_cast<int>(std::lrintf(y_f32[i] * 1.45f));
+                    norm_i8[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
+                }
+
+                if (!zvd::accel120::prepare_transposed_batch_vnni(
+                        norm_i8.data(), batch, rows, norm_vnni)) {
+                    return false;
+                }
+                if (!zvd::accel120::eval_lgz4_batch_pretransposed(
+                        ws.trans_lgz_mat, norm_vnni, y_proj_i32.data())) {
+                    return false;
+                }
+
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
 #endif
                 for (std::size_t b = 0u; b < batch; ++b) {
-                    const float* in_row = y_f32.data() + b * rows;
-                    float* out_row = y_proj.data() + b * rows;
+                    const int32_t* src_row = y_proj_i32.data() + b * rows;
+                    float* dst_row = y_proj.data() + b * rows;
                     for (std::size_t r = 0u; r < rows; ++r) {
-                        const float* t_row = trans_ptr + r * rows;
-                        double acc = 0.0;
-                        for (std::size_t k = 0u; k < rows; ++k) {
-                            acc += static_cast<double>(in_row[k]) * static_cast<double>(t_row[k]);
-                        }
-                        out_row[r] = static_cast<float>(acc);
+                        dst_row[r] = static_cast<float>(src_row[r]) * ws.trans_row_scale[r];
                     }
                 }
 
                 const std::size_t proj_elems = batch * rows;
                 const std::size_t total_x_elems = batch * cols;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#endif
                 for (std::size_t i = 0u; i < total_x_elems; ++i) {
                     const float v = y_proj[i % proj_elems];
-                    const int scaled = static_cast<int>(std::lrintf(v * 64.0f)) + 62;
-                    proj_bytes[i] = static_cast<uint8_t>(std::clamp(scaled, 0, 255));
+                    const int q = static_cast<int>(std::lrintf(v * 1.45f));
+                    next_pent[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
                 }
-                lgz_bytes_to_pentary_51pct(proj_bytes.data(), total_x_elems, cur_x_i8.data());
+
+                pentary_triples_to_lgz_bytes(next_pent.data(), total_x_elems, next_wire.data());
+                lgz_bytes_to_pentary_stream(next_wire.data(), total_x_elems, cur_x_i8.data());
             }
 
             pass_sink ^= fnv1a_hash_bytes(
