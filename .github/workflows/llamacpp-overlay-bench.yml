@@ -82,6 +82,7 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build third_party/llama.cpp/build --target ggml -j"$(nproc)"
+
       - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
         run: |
           set -euo pipefail
@@ -107,17 +108,24 @@ jobs:
                   rows, cols = w.shape
                   w_blocks = w.reshape(-1, 64)
 
-                  max_abs = np.max(np.abs(w_blocks), axis=1, keepdims=True)
-                  scale = np.where(max_abs > 1e-8, max_abs / 2.25, 1.0)
-                  norm_w = w_blocks / scale
+                  abs_w = np.abs(w_blocks)
+                  tau = np.quantile(abs_w, 0.60, axis=1, keepdims=True)
+                  max_abs = np.max(abs_w, axis=1, keepdims=True)
 
-                  q_blocks = np.where(
-                      np.abs(norm_w) < 0.42,
+                  active = abs_w > tau
+                  span = np.maximum(max_abs - tau, 1e-8)
+                  mag = np.where(
+                      active,
+                      1.0 + np.round(np.clip((abs_w - tau) / span, 0.0, 1.0)),
                       0.0,
-                      np.clip(np.round(norm_w), -2.0, 2.0),
-                  ).astype(np.int8)
+                  )
+                  q_blocks = (np.sign(w_blocks) * mag).astype(np.int8)
 
-                  w_rec = q_blocks.astype(np.float32) * scale
+                  w_rec = np.where(
+                      q_blocks == 0,
+                      0.0,
+                      np.sign(q_blocks) * (tau + (np.abs(q_blocks) - 1.0) * span),
+                  )
                   denom = np.linalg.norm(w_blocks) * np.linalg.norm(w_rec) + 1e-12
                   cos_sim = float(np.sum(w_blocks * w_rec) / denom)
                   zero_ratio = float(np.mean(q_blocks == 0))
