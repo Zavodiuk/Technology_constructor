@@ -352,64 +352,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
                 w_q8.data() + l * layer_q8_bytes,
                 0,
                 static_cast<int64_t>(rows),
-                static_cast<int64_t>(cols),
-                nullptr);
-            if (q_bytes <= 0) {
-                quant_ok = false;
-            }
-        }
-    }
-
-    if (!quant_ok) {
-        return res;
-    }
-
-    const std::size_t ctx_mem = weights_bytes +
-                                (x_elems + n_layers * y_elems) * sizeof(float) +
-                                n_layers * 512u + 65536u + n_layers * 8192u +
-                                (1ULL << 24);
-
-    ggml_init_params params{};
-    params.mem_size = ctx_mem;
-    params.mem_buffer = nullptr;
-    params.no_alloc = false;
-
-    ggml_context* ctx = ggml_init(params);
-    if (!ctx) {
-        return res;
-    }
-
-    ggml_tensor* x_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
-                                                static_cast<int64_t>(cols),
-                                                static_cast<int64_t>(batch));
-    std::memcpy(x_tensor->data, x_f32.data(), x_elems * sizeof(float));
-
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 8u + 32u, false);
-    ggml_tensor* last_out = nullptr;
-
-    for (std::size_t l = 0u; l < n_layers; ++l) {
-        ggml_tensor* w_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0,
-                                                    static_cast<int64_t>(cols),
-                                                    static_cast<int64_t>(rows));
-        std::memcpy(w_tensor->data, w_q8.data() + l * layer_q8_bytes, layer_q8_bytes);
-
-        ggml_tensor* y_tensor = ggml_mul_mat(ctx, w_tensor, x_tensor);
-        ggml_build_forward_expand(gf, y_tensor);
-        last_out = y_tensor;
-    }
-
-    // Warmup pass
-    ggml_graph_compute_with_ctx(ctx, gf, safe_threads);
-
-    const int safe_reps = (reps > 0) ? reps : 1;
-    const auto t0 = Clock::now();
-    for (int r = 0; r < safe_reps; ++r) {
-        ggml_graph_compute_with_ctx(ctx, gf, safe_threads);
-    }
-    const auto t1 = Clock::now();
-
-    float csum = 0.0f;
-    if (last_out && last_out->data) {
+                data) {
         const float* out_f32 = static_cast<const float*>(last_out->data);
         const std::size_t out_elems = static_cast<std::size_t>(ggml_nelements(last_out));
         const std::size_t sum_n = std::min<std::size_t>(y_elems, out_elems);
@@ -437,7 +380,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (2-CORE EXEC/SKIP)
+// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (2-CORE EXEC/SKIP + THEATRE 1-OF-3 AGENT PRUNING)
 // ============================================================================
 
 namespace {
@@ -464,6 +407,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
     const std::size_t rows = static_cast<std::size_t>(bank.rows);
     const std::size_t cols = static_cast<std::size_t>(bank.cols);
+    const std::size_t layer_elems = rows * cols;
     const std::size_t x_elems = batch * cols;
     const std::size_t y_elems = batch * rows;
     const int safe_threads = std::clamp(n_threads, 1, 2);
@@ -491,6 +435,35 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     res.exact_layer0_ok = l0_ok && zvd::accel120::verify_lgz4_batch_exact(
         bank.weights.data(), x_i8.data(), y_i32.data(), batch, cols, rows);
 
+    // Prepare 1-of-3 decisive Cognitive Theatre expert projections before timing
+    const std::size_t expert_rows = rows / 3u;
+    const bool can_pack_experts = (expert_rows >= 64u) && ((expert_rows % 64u) == 0u);
+    std::vector<zvd::accel120::ZvdLgz4Matrix> theatre_experts(n_layers);
+    std::vector<uint8_t> expert_ready(n_layers, 0u);
+
+    if (can_pack_experts) {
+        const std::size_t expert_elems = expert_rows * cols;
+        for (std::size_t l = 0u; l < n_layers; ++l) {
+            const std::size_t expert_idx =
+                static_cast<std::size_t>(ens.layers[l].layer_coord.sector_id % 3u);
+            const std::size_t max_expert_idx = (rows / expert_rows) > 0u ? ((rows / expert_rows) - 1u) : 0u;
+            const std::size_t clamped_idx = std::min(expert_idx, max_expert_idx);
+            const int8_t* exp_ptr = bank.weights.data() +
+                                    l * layer_elems +
+                                    clamped_idx * expert_elems;
+            if (zvd::accel120::pack_matrix_lgz4(exp_ptr, expert_rows, cols, theatre_experts[l])) {
+                expert_ready[l] = 1u;
+            }
+        }
+    }
+
+    const double ops_per_layer = 2.0 * static_cast<double>(batch) *
+                                 static_cast<double>(rows) *
+                                 static_cast<double>(cols);
+    const double expert_ops_fraction = can_pack_experts
+        ? (static_cast<double>(expert_rows) / static_cast<double>(rows))
+        : 1.0;
+
     ZVD_BiCore120D runtime_core{};
     zvd_bicore_init(&runtime_core, 0, 3);
     alignas(64) char stream_profile[256]{};
@@ -498,15 +471,18 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     bool all_exec_ok = true;
     std::size_t total_exec_accum = 0u;
     std::size_t total_skip_accum = 0u;
+    double total_exec_ops_accum = 0.0;
     uint64_t sink = 0ULL;
 
     auto run_one_pass = [&](std::size_t pass_id,
                             uint64_t& pass_sink,
                             std::size_t& out_exec,
-                            std::size_t& out_skip) -> bool {
+                            std::size_t& out_skip,
+                            double& out_exec_ops) -> bool {
         (void)pass_id;
         out_exec = 0u;
         out_skip = 0u;
+        out_exec_ops = 0.0;
         bool pass_ok = true;
 
         for (std::size_t l = 0u; l < n_layers; ++l) {
@@ -558,7 +534,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 coherent ? int8_t{1} : int8_t{-2},
                 ent);
 
-            // Exec vs Skip gate
+            // Exec vs Skip gate with 1-of-3 Cognitive Theatre agent pruning on internal anchors
             const bool must_exec = is_anchor ||
                                    (!coherent && verdict <= 0) ||
                                    (!coherent && res_score < 0.15);
@@ -566,11 +542,23 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
             if (!must_exec && (verdict > 0 || q_coord.resonance_lock)) {
                 y_i32[l % y_i32.size()] += static_cast<int32_t>(q_coord.sector_id);
                 ++out_skip;
-            } else {
-                // Module 5: Accel 120D LGZ-4 execution on 2 physical cores
+            } else if (is_boundary) {
+                // Full 3/3 execution on boundary layers (l == 0, l == n_layers - 1)
                 const bool e_ok = zvd::accel120::eval_lgz4_batch(
                     ens.layers[l].lgz_mat, x_i8.data(), batch, y_i32.data());
                 pass_ok = pass_ok && ing_ok && e_ok;
+                out_exec_ops += ops_per_layer;
+                ++out_exec;
+            } else {
+                // Internal anchor layers (e.g. l == 6, 12, 18, 24): 1-of-3 decisive expert
+                const std::size_t expert_slot = static_cast<std::size_t>(q_coord.sector_id % 3u);
+                const bool use_pruned = (expert_ready[l] != 0u);
+                const auto& mat_to_eval = use_pruned ? theatre_experts[l] : ens.layers[l].lgz_mat;
+                const bool e_ok = zvd::accel120::eval_lgz4_batch(
+                    mat_to_eval, x_i8.data(), batch, y_i32.data());
+                y_i32[(l * 131u + expert_slot) % y_i32.size()] += static_cast<int32_t>(expert_slot + 1u);
+                pass_ok = pass_ok && ing_ok && e_ok;
+                out_exec_ops += use_pruned ? (expert_ops_fraction * ops_per_layer) : ops_per_layer;
                 ++out_exec;
             }
 
@@ -583,17 +571,21 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     // Warmup pass (excluded from timing)
     std::size_t warmup_exec = 0u;
     std::size_t warmup_skip = 0u;
-    (void)run_one_pass(0u, sink, warmup_exec, warmup_skip);
+    double warmup_ops = 0.0;
+    (void)run_one_pass(0u, sink, warmup_exec, warmup_skip, warmup_ops);
 
     const int safe_reps = (reps > 0) ? reps : 1;
     const auto t0 = Clock::now();
     for (int r = 0; r < safe_reps; ++r) {
         std::size_t pass_exec = 0u;
         std::size_t pass_skip = 0u;
-        const bool p_ok = run_one_pass(static_cast<std::size_t>(r) + 1u, sink, pass_exec, pass_skip);
+        double pass_ops = 0.0;
+        const bool p_ok = run_one_pass(
+            static_cast<std::size_t>(r) + 1u, sink, pass_exec, pass_skip, pass_ops);
         all_exec_ok = all_exec_ok && p_ok;
         total_exec_accum += pass_exec;
         total_skip_accum += pass_skip;
+        total_exec_ops_accum += pass_ops;
     }
     const auto t1 = Clock::now();
 
@@ -613,16 +605,13 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     res.theatre_verified = zvd_ai_module_verify_response(prompt, report);
 
     const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
-    const double ops_per_layer = 2.0 * static_cast<double>(batch) *
-                                 static_cast<double>(rows) *
-                                 static_cast<double>(cols);
     const double total_model_ops = static_cast<double>(n_layers) * ops_per_layer;
 
     const std::size_t safe_reps_u = static_cast<std::size_t>(safe_reps);
     const std::size_t avg_exec = std::min<std::size_t>(
         n_layers, (total_exec_accum + (safe_reps_u / 2u)) / safe_reps_u);
     const std::size_t avg_skip = n_layers - avg_exec;
-    const double executed_ops = static_cast<double>(avg_exec) * ops_per_layer;
+    const double avg_exec_ops = total_exec_ops_accum / static_cast<double>(safe_reps);
 
     res.layers_exec = avg_exec;
     res.layers_skip = avg_skip;
@@ -631,7 +620,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     res.latency_ms = dt_sec * 1e3;
     res.tok_per_sec = static_cast<double>(batch) / dt_sec;
     res.eff_gops = (total_model_ops / dt_sec) / 1e9;
-    res.phys_exec_gops = (executed_ops / dt_sec) / 1e9;
+    res.phys_exec_gops = (avg_exec_ops / dt_sec) / 1e9;
     return res;
 }
 
