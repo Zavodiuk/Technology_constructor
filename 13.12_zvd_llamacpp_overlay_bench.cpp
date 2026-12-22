@@ -437,7 +437,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (2-CORE EXEC/SKIP + THEATRE 1-OF-3 AGENT PRUNING)
+// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (2-CORE EXEC/SKIP + CAPTAIN 120D 1-OF-24 QUANTUM PRUNING)
 // ============================================================================
 
 namespace {
@@ -492,24 +492,28 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     res.exact_layer0_ok = l0_ok && zvd::accel120::verify_lgz4_batch_exact(
         bank.weights.data(), x_i8.data(), y_i32.data(), batch, cols, rows);
 
-    // Prepare 1-of-3 decisive Cognitive Theatre expert projections before timing
-    const std::size_t expert_rows = rows / 3u;
-    const bool can_pack_experts = (expert_rows >= 64u) && ((expert_rows % 64u) == 0u);
-    std::vector<zvd::accel120::ZvdLgz4Matrix> theatre_experts(n_layers);
-    std::vector<uint8_t> expert_ready(n_layers, 0u);
+    // Prepare 1-of-24 Captain 120D quantum blocks (64 rows) before timing
+    constexpr std::size_t kCaptainRows = 64u;
+    const bool can_pack_quanta = (rows >= kCaptainRows) && ((rows % kCaptainRows) == 0u);
+    const std::size_t quantum_count = can_pack_quanta ? (rows / kCaptainRows) : 1u;
+    std::vector<zvd::accel120::ZvdLgz4Matrix> captain_quanta(n_layers);
+    std::vector<uint8_t> quantum_ready(n_layers, 0u);
 
-    if (can_pack_experts) {
-        const std::size_t expert_elems = expert_rows * cols;
+    if (can_pack_quanta) {
+        const std::size_t quantum_elems = kCaptainRows * cols;
         for (std::size_t l = 0u; l < n_layers; ++l) {
-            const std::size_t expert_idx =
-                static_cast<std::size_t>(ens.layers[l].layer_coord.sector_id % 3u);
-            const std::size_t max_expert_idx = (rows / expert_rows) > 0u ? ((rows / expert_rows) - 1u) : 0u;
-            const std::size_t clamped_idx = std::min(expert_idx, max_expert_idx);
-            const int8_t* exp_ptr = bank.weights.data() +
-                                    l * layer_elems +
-                                    clamped_idx * expert_elems;
-            if (zvd::accel120::pack_matrix_lgz4(exp_ptr, expert_rows, cols, theatre_experts[l])) {
-                expert_ready[l] = 1u;
+            const ZvdCaptainVerdict120D layer_cap = zvd_cognitive_theatre_elect_captain_120d(
+                ens.layers[l].layer_monolith,
+                ens.layers[l].layer_hash64,
+                ens.layers[l].layer_coord.gl_invariant,
+                ens.layers[l].layer_coord.resonance_lock);
+            const std::size_t q_idx =
+                static_cast<std::size_t>(layer_cap.captain_block_24) % quantum_count;
+            const int8_t* q_ptr = bank.weights.data() +
+                                  l * layer_elems +
+                                  q_idx * quantum_elems;
+            if (zvd::accel120::pack_matrix_lgz4(q_ptr, kCaptainRows, cols, captain_quanta[l])) {
+                quantum_ready[l] = 1u;
             }
         }
     }
@@ -517,8 +521,8 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     const double ops_per_layer = 2.0 * static_cast<double>(batch) *
                                  static_cast<double>(rows) *
                                  static_cast<double>(cols);
-    const double expert_ops_fraction = can_pack_experts
-        ? (static_cast<double>(expert_rows) / static_cast<double>(rows))
+    const double captain_ops_fraction = can_pack_quanta
+        ? (static_cast<double>(kCaptainRows) / static_cast<double>(rows))
         : 1.0;
 
     ZVD_BiCore120D runtime_core{};
@@ -563,7 +567,13 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 q_pkt.monolith,
                 q_coord.gl_invariant);
 
-            // Module 4: Cognitive Theatre 120D phase & verdict
+            // Module 4: Cognitive Theatre 120D phase, Captain 120D election & verdict
+            const ZvdCaptainVerdict120D cap = zvd_cognitive_theatre_elect_captain_120d(
+                q_pkt.monolith,
+                q_pkt.fast_hash64,
+                q_coord.gl_invariant,
+                q_coord.resonance_lock);
+
             const bool is_boundary = (l == 0u) || (l == (n_layers - 1u));
             const bool is_anchor = is_boundary || ((l % 6u) == 0u);
             const bool coherent = !is_anchor;
@@ -591,13 +601,13 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 coherent ? int8_t{1} : int8_t{-2},
                 ent);
 
-            // Exec vs Skip gate with 1-of-3 Cognitive Theatre agent pruning on internal anchors
+            // Exec vs Skip gate with 1-of-24 Captain 120D quantum pruning on internal anchors
             const bool must_exec = is_anchor ||
                                    (!coherent && verdict <= 0) ||
                                    (!coherent && res_score < 0.15);
 
-            if (!must_exec && (verdict > 0 || q_coord.resonance_lock)) {
-                y_i32[l % y_i32.size()] += static_cast<int32_t>(q_coord.sector_id);
+            if (!must_exec && (verdict > 0 || q_coord.resonance_lock || cap.unanimous_lock)) {
+                y_i32[l % y_i32.size()] += static_cast<int32_t>(cap.captain_sector);
                 ++out_skip;
             } else if (is_boundary) {
                 // Full 3/3 execution on boundary layers (l == 0, l == n_layers - 1)
@@ -607,19 +617,21 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 out_exec_ops += ops_per_layer;
                 ++out_exec;
             } else {
-                // Internal anchor layers (e.g. l == 6, 12, 18, 24): 1-of-3 decisive expert
-                const std::size_t expert_slot = static_cast<std::size_t>(q_coord.sector_id % 3u);
-                const bool use_pruned = (expert_ready[l] != 0u);
-                const auto& mat_to_eval = use_pruned ? theatre_experts[l] : ens.layers[l].lgz_mat;
+                // Internal anchor layers (e.g. l == 6, 12, 18, 24): 1-of-24 Captain quantum block
+                const bool use_quantum = (quantum_ready[l] != 0u);
+                const auto& mat_to_eval = use_quantum ? captain_quanta[l] : ens.layers[l].lgz_mat;
                 const bool e_ok = zvd::accel120::eval_lgz4_batch(
                     mat_to_eval, x_i8.data(), batch, y_i32.data());
-                y_i32[(l * 131u + expert_slot) % y_i32.size()] += static_cast<int32_t>(expert_slot + 1u);
+                y_i32[(l * 131u + cap.captain_block_24) % y_i32.size()] +=
+                    static_cast<int32_t>(cap.captain_block_24 + 1u);
                 pass_ok = pass_ok && ing_ok && e_ok;
-                out_exec_ops += use_pruned ? (expert_ops_fraction * ops_per_layer) : ops_per_layer;
+                out_exec_ops += use_quantum ? (captain_ops_fraction * ops_per_layer) : ops_per_layer;
                 ++out_exec;
             }
 
-            pass_sink ^= q_pkt.fast_hash64 ^ static_cast<uint64_t>(y_i32[0]);
+            pass_sink ^= q_pkt.fast_hash64 ^
+                         static_cast<uint64_t>(cap.captain_sector) ^
+                         static_cast<uint64_t>(y_i32[0]);
         }
 
         return pass_ok;
