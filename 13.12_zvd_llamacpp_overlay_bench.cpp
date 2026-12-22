@@ -915,11 +915,14 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC)
-// VARIANT 6: KIRCHHOFF-I/II FUSION, ADAPTIVE RMS-LGZ & FACTORIAL S_5
+// SECTION 3.2.1: KIRCHHOFF-I/II FUSION, ADAPTIVE LGZ EXPANSION & S_3 TILED KERNEL
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -969,8 +972,8 @@ inline void fused_kirchhoff2_rms_quantize_pentary(const float* src_f32,
     }
 }
 
-// Adaptive Lukasiewicz-Godel-Zavodyuk (LGZ) expansion with 51% vacuum around 62 (0x3E)
-// and S_5 factorial stride for next-layer input (zero-allocation hot path).
+// Exact-coordinate adaptive LGZ expansion (zero-allocation hot path).
+// Uses direct modular wrap i % src_elems to match ggml_concat coordinate order.
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline void adaptive_rms_lgz_expand_next_layer(const int8_t* src_pentary,
@@ -986,7 +989,6 @@ inline void adaptive_rms_lgz_expand_next_layer(const int8_t* src_pentary,
         return;
     }
 
-    constexpr std::size_t kFactorialS5 = 120u;
     const std::size_t packed_src_bytes = (src_elems / 3u) + (src_elems % 3u);
 
     if (wire_scratch != nullptr && wire_cap >= packed_src_bytes &&
@@ -994,18 +996,164 @@ inline void adaptive_rms_lgz_expand_next_layer(const int8_t* src_pentary,
         pentary_triples_to_lgz_bytes(src_pentary, src_elems, wire_scratch);
         lgz_bytes_to_pentary_stream(wire_scratch, src_elems, decoded_scratch);
 
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
         for (std::size_t i = 0u; i < dst_elems; ++i) {
-            const std::size_t idx = (i + (i / kFactorialS5)) % src_elems;
-            dst_pentary[i] = decoded_scratch[idx];
+            dst_pentary[i] = decoded_scratch[i % src_elems];
         }
         return;
     }
 
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
     for (std::size_t i = 0u; i < dst_elems; ++i) {
-        const std::size_t idx = (i + (i / kFactorialS5)) % src_elems;
-        dst_pentary[i] = src_pentary[idx];
+        dst_pentary[i] = src_pentary[i % src_elems];
     }
 }
+
+// 6-row register-tiled S_3 <= S_5 LGZ-4 evaluator using exact ZvdLgz4Matrix
+// (packed_quads, nz_mask, sign_mask) unpacking and Kirchhoff-I compensation.
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
+                                       const int8_t* x_i8,
+                                       std::size_t batch,
+                                       int32_t* y_i32,
+                                       int n_threads) noexcept {
+    if (x_i8 == nullptr || y_i32 == nullptr || batch == 0u ||
+        mat.rows == 0u || mat.cols == 0u) {
+        return false;
+    }
+
+    const std::size_t rows = mat.rows;
+    const std::size_t cols = mat.cols;
+    constexpr std::size_t kTileRows = 6u;
+    constexpr std::size_t kBlockCols = 64u;
+
+    if ((rows % kTileRows) != 0u || (cols % kBlockCols) != 0u ||
+        mat.packed_quads.empty() || mat.nz_mask.empty() ||
+        mat.sign_mask.empty() || mat.row_k_sum.size() < rows) {
+        return false;
+    }
+
+    const std::size_t num_tiles = rows / kTileRows;
+    const std::size_t num_blocks = cols / kBlockCols;
+    const std::size_t total_blocks = rows * num_blocks;
+    if (mat.nz_mask.size() < total_blocks || mat.sign_mask.size() < total_blocks ||
+        mat.packed_quads.size() < total_blocks * 16u) {
+        return false;
+    }
+
+    const int safe_threads = std::clamp(n_threads, 1, 2);
+    const int64_t four_cols = static_cast<int64_t>(4u * cols);
+
+#if defined(_OPENMP)
+#pragma omp parallel for collapse(2) schedule(static) num_threads(safe_threads)
+#endif
+    for (std::size_t b = 0u; b < batch; ++b) {
+        for (std::size_t tile = 0u; tile < num_tiles; ++tile) {
+            const std::size_t r0 = tile * kTileRows;
+            const int8_t* x_row = x_i8 + b * cols;
+
+            int64_t acc[kTileRows]{0, 0, 0, 0, 0, 0};
+            int64_t total_x_sum = 0;
+
+            for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                const std::size_t c_off = blk * kBlockCols;
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                const __m512i v_two = _mm512_set1_epi8(2);
+                const __m512i v_ones = _mm512_set1_epi8(1);
+                const __m512i vx_s8 = _mm512_loadu_si512(
+                    reinterpret_cast<const void*>(x_row + c_off));
+                const __m512i vx_u8 = _mm512_add_epi8(vx_s8, v_two);
+
+                const __m512i x_blk_i16 = _mm512_maddubs_epi16(vx_u8, v_ones);
+                const __m512i x_blk_i32 = _mm512_madd_epi16(
+                    x_blk_i16, _mm512_set1_epi16(1));
+                total_x_sum += static_cast<int64_t>(_mm512_reduce_add_epi32(x_blk_i32));
+
+                for (std::size_t k = 0u; k < kTileRows; ++k) {
+                    const std::size_t r = r0 + k;
+                    const std::size_t blk_idx = r * num_blocks + blk;
+                    const uint8_t* q_ptr = mat.packed_quads.data() + blk_idx * 16u;
+                    const __m512i vw_u8 = zvd::accel120::detail::lgz4_unpack_64_zero_lut_avx512(
+                        q_ptr, mat.nz_mask[blk_idx], mat.sign_mask[blk_idx]);
+                    __m512i v_acc = _mm512_setzero_si512();
+                    v_acc = _mm512_dpbusd_epi32(v_acc, vx_u8, vw_u8);
+                    acc[k] += static_cast<int64_t>(_mm512_reduce_add_epi32(v_acc));
+                }
+#else
+                int64_t x_blk_sum = 0;
+                for (std::size_t i = 0u; i < kBlockCols; ++i) {
+                    x_blk_sum += static_cast<int64_t>(x_row[c_off + i]) + 2;
+                }
+                total_x_sum += x_blk_sum;
+
+                for (std::size_t k = 0u; k < kTileRows; ++k) {
+                    const std::size_t r = r0 + k;
+                    const std::size_t blk_idx = r * num_blocks + blk;
+                    const uint8_t* q_ptr = mat.packed_quads.data() + blk_idx * 16u;
+                    uint8_t w_u8[kBlockCols]{};
+                    zvd::accel120::detail::lgz4_unpack_64_zero_lut_scalar(
+                        q_ptr, mat.nz_mask[blk_idx], mat.sign_mask[blk_idx], w_u8);
+
+                    int64_t blk_acc = 0;
+#if defined(__AVX2__)
+                    const __m256i vx0 = _mm256_add_epi8(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_row + c_off)),
+                        _mm256_set1_epi8(2));
+                    const __m256i vx1 = _mm256_add_epi8(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_row + c_off + 32u)),
+                        _mm256_set1_epi8(2));
+                    const __m256i vw0 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(w_u8));
+                    const __m256i vw1 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(w_u8 + 32u));
+                    const __m256i p0 = _mm256_maddubs_epi16(vx0, vw0);
+                    const __m256i p1 = _mm256_maddubs_epi16(vx1, vw1);
+                    const __m256i s0 = _mm256_madd_epi16(p0, _mm256_set1_epi16(1));
+                    const __m256i s1 = _mm256_madd_epi16(p1, _mm256_set1_epi16(1));
+                    const __m256i sum = _mm256_add_epi32(s0, s1);
+
+                    alignas(32) int32_t lane[8];
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(lane), sum);
+                    blk_acc = static_cast<int64_t>(
+                        lane[0] + lane[1] + lane[2] + lane[3] +
+                        lane[4] + lane[5] + lane[6] + lane[7]);
+#else
+                    for (std::size_t i = 0u; i < kBlockCols; ++i) {
+                        const int xu = static_cast<int>(x_row[c_off + i]) + 2;
+                        blk_acc += static_cast<int64_t>(xu) * static_cast<int64_t>(w_u8[i]);
+                    }
+#endif
+                    acc[k] += blk_acc;
+                }
+#endif
+            }
+
+            for (std::size_t k = 0u; k < kTileRows; ++k) {
+                const std::size_t r = r0 + k;
+                const int64_t compensated =
+                    acc[k] - 2 * total_x_sum - 2 * static_cast<int64_t>(mat.row_k_sum[r]) + four_cols;
+                y_i32[b * rows + r] = static_cast<int32_t>(compensated);
+            }
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+// ============================================================================
+// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC) & AUDIT
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+// ============================================================================
+
+namespace {
 
 inline double cosine_similarity_f32(const std::vector<float>& a,
                                     const std::vector<float>& b) noexcept {
@@ -1093,6 +1241,23 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     std::vector<int8_t> cur_x_i8(batch * cols, 0);
     zvd::accel120::ZvdTransposedBatchVNNI cur_x_vnni{};
 
+    // Validate 6-row S_3 kernel against ExactL0 on layer 0 before committing to hot path
+    bool use_s3_tiled6x = false;
+    {
+        std::vector<int32_t> probe_s3(batch * rows, 0);
+        if (eval_lgz4_s3_tiled6x_batch(
+                ens.layers[0].lgz_mat, ws.x_i8.data(), batch, probe_s3.data(), safe_threads) &&
+            zvd::accel120::verify_lgz4_batch_exact(
+                bank.weights.data(),
+                ws.x_i8.data(),
+                probe_s3.data(),
+                batch,
+                cols,
+                rows)) {
+            use_s3_tiled6x = true;
+        }
+    }
+
     uint64_t theatre_hash = 0ULL;
     bool theatre_ok = true;
 
@@ -1101,9 +1266,13 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
+            const int8_t* x_src = (l == 0u) ? ws.x_i8.data() : cur_x_i8.data();
             bool eval_ok = false;
 
-            if (l == 0u) {
+            if (use_s3_tiled6x) {
+                eval_ok = eval_lgz4_s3_tiled6x_batch(
+                    mat, x_src, batch, y_i32.data(), safe_threads);
+            } else if (l == 0u) {
                 eval_ok = zvd::accel120::eval_lgz4_batch_pretransposed(
                     mat, ws.x_vnni, y_i32.data());
             } else {
