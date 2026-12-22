@@ -1,4 +1,98 @@
-  - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0) run: |
+name: ZVD-120D vs llama.cpp Overlay Duel
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  OMP_NUM_THREADS: 2
+  OMP_PROC_BIND: close
+  OMP_PLACES: cores
+  ZVD_BENCH_THREADS: 2
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_llamacpp_overlay_bench.cpp'
+      - '13.12_zvd_120_accelerator.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '.github/workflows/llamacpp-overlay-bench.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_llamacpp_overlay_bench.cpp'
+      - '13.12_zvd_120_accelerator.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '.github/workflows/llamacpp-overlay-bench.yml'
+  workflow_dispatch:
+    inputs:
+      runner_target:
+        description: 'Target runner: cloud (ubuntu-latest) or local machine (self-hosted)'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
+
+permissions:
+  contents: read
+
+jobs:
+  llamacpp-overlay-duel:
+    runs-on: ${{ github.event.inputs.runner_target || 'ubuntu-latest' }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Strong CPU & 2-Core Silicon Gate
+        run: |
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|MHz|L1d|L2|L3|Flags" || true
+          g++ --version
+          cmake --version
+
+          nproc_avail="$(nproc)"
+          echo "Available CPU count: ${nproc_avail}"
+          if [ "${nproc_avail}" -lt 2 ]; then
+            echo "ERROR: At least 2 CPU cores are required for 2-core benchmark gate."
+            exit 1
+          fi
+
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if ! echo "${flags_line}" | grep -qw "avx2"; then
+            echo "ERROR: AVX2 is required."
+            exit 1
+          fi
+
+      - name: Build Official llama.cpp Core (ggml)
+        run: |
+          set -euo pipefail
+          LLAMA_SRC="/tmp/llama.cpp"
+          LLAMA_BUILD="/tmp/llama_build"
+          rm -rf "${LLAMA_SRC}" "${LLAMA_BUILD}"
+
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${LLAMA_SRC}"
+          cmake -S "${LLAMA_SRC}" -B "${LLAMA_BUILD}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DGGML_OPENMP=ON \
+            -DGGML_NATIVE=ON
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target ggml ggml-base ggml-cpu
+
+          mkdir -p /tmp/ggml_inc /tmp/ggml_lib
+          cp -r "${LLAMA_SRC}/ggml/include/"* /tmp/ggml_inc/
+          find "${LLAMA_BUILD}" -name "libggml*.a" -exec cp -f {} /tmp/ggml_lib/ \;
+          ls -lh /tmp/ggml_lib/
+
+      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
+        run: |
           set -euo pipefail
           pip install -q --no-cache-dir huggingface_hub safetensors numpy
           python3 - << 'PY'
@@ -102,4 +196,64 @@
               print(f"[EXPORT] {p}: {mib:.2f} MiB")
           print(f"[AUDIT] Vacuum zero ratio: {zero_ratio_pct:.2f}% | Mean Cosine Sim: {mean_cos_sim:.6f}")
           PY
+
+      - name: Compile ZVD-120D vs llama.cpp Benchmark
+        run: |
+          set -euo pipefail
+          ISA_FLAGS=""
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if echo "${flags_line}" | grep -qw "avx512f" && echo "${flags_line}" | grep -qw "avx512bw"; then
+            ISA_FLAGS="-mavx512f -mavx512bw"
+            for feat in avx512vnni avx512vbmi avx512vbmi2; do
+              if echo "${flags_line}" | grep -qw "${feat}"; then
+                ISA_FLAGS="${ISA_FLAGS} -m${feat}"
+              fi
+            done
+          fi
+          echo "[ISA FLAGS] ${ISA_FLAGS:-AVX2/native fallback}"
+
+          GGML_LIBS="$(ls /tmp/ggml_lib/libggml*.a 2>/dev/null | tr '\n' ' ')"
+          if [ -z "${GGML_LIBS}" ]; then
+            echo "ERROR: No static libggml*.a found in /tmp/ggml_lib"
+            exit 1
+          fi
+
+          g++ -std=c++20 -O3 -march=native ${ISA_FLAGS} -fopenmp \
+            -Wall -Wextra -Werror -pedantic -pthread \
+            -I. -I/tmp/ggml_inc \
+            -DZVD_HAS_QR_VAULT_V35=0 \
+            13.12_zvd_llamacpp_overlay_bench.cpp \
+            -Wl,--start-group ${GGML_LIBS} -Wl,--end-group \
+            -lm -o ./zvd_llamacpp_duel
+
+      - name: Run ZVD-120D vs llama.cpp Duel (2-Core Isolated)
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          ulimit -s unlimited || true
+          export OMP_STACKSIZE=32M
+          export OMP_NUM_THREADS=2
+          export OMP_PROC_BIND=close
+          export OMP_PLACES=cores
+
+          PHYS_CORES="$(
+            lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
+              !/^#/ && NF >= 2 {
+                core = $1 + 0; cpu = $2 + 0;
+                if (!(core in seen)) {
+                  seen[core] = cpu;
+                  order[++n] = core;
+                }
+              }
+              END {
+                if (n >= 2) printf "%d,%d\n", seen[order[1]], seen[order[2]];
+                else if (n == 1) printf "%d\n", seen[order[1]];
+                else print "0,1";
+              }
+            '
+          )"
+          echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
+
+          taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_llamacpp_duel | tee duel_output.log
+          grep -q "ALL_13_12_LLAMACPP_DUEL_GATES_PASSED=1" duel_output.log
           
