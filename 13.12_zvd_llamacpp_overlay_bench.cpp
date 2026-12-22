@@ -950,115 +950,156 @@ int main() {
     constexpr int kZvdTimedReps = 10;
     constexpr int kGgmlTimedReps = 3;
 
-    const char* env_threads = std::getenv("ZVD_BENCH_THREADS");
-    int bench_threads = 2;
-    if (env_threads && env_threads[0] != '\0') {
-        bench_threads = std::clamp(std::atoi(env_threads), 1, 2);
-    }
+    const int max_bench_threads = get_bench_threads();
+    print_duel_passport(max_bench_threads);
 
-    PentaryBank bank{};
-    std::string bank_source = "synthetic_fallback";
-    if (load_pentary_bank_from_file("qwen25_layers_pentary.bin", bank)) {
-        bank_source = "qwen25_layers_pentary.bin (REAL Qwen2.5-1.5B)";
-    } else {
-        bank = build_synthetic_pentary_bank(28, 1536, 8960);
-    }
+    const PentaryBank bank = load_pentary_bank("qwen25_layers_pentary.bin");
 
-    ZvdModelEnsemble ens{};
-    const bool ens_ok = build_zvd_model_ensemble(bank, ens);
+    const auto t_ens0 = Clock::now();
+    const ZvdModelEnsemble ens = build_zvd_model_ensemble(bank, max_bench_threads);
+    const double ens_sec = std::max(1e-9, elapsed_sec(t_ens0, Clock::now()));
 
-    std::printf("================================================================\n");
-    std::printf("ZVD-120D FULL 5-MODULE OVERLAY vs OFFICIAL llama.cpp (ggml)\n");
-    std::printf("================================================================\n");
-    std::printf("Bank Source     : %s\n", bank_source.c_str());
-    std::printf("Dimensions      : layers=%d rows=%d cols=%d | ensemble_ok=%s\n",
-                bank.num_layers, bank.rows, bank.cols, ens_ok ? "YES" : "NO");
-    std::printf("Threads         : 1T (baseline) and %dT (2-core gate)\n", bench_threads);
-    std::printf("Timed Reps      : ZVD-120D=%d | llama.cpp(ggml)=%d\n\n",
-                kZvdTimedReps, kGgmlTimedReps);
+    const double num_layers_d = static_cast<double>(bank.num_layers);
+    const double rows_d = static_cast<double>(bank.rows);
+    const double cols_d = static_cast<double>(bank.cols);
+    const std::size_t row_q8_bytes = ggml_row_size(GGML_TYPE_Q8_0, static_cast<int64_t>(bank.cols));
 
-    const std::size_t batches[3]{32u, 64u, 128u};
-    bool all_gates_ok = ens_ok;
+    const double raw_int8_bytes = num_layers_d * rows_d * cols_d;
+    const double ggml_q8_bytes = num_layers_d * rows_d * static_cast<double>(row_q8_bytes);
+
+    const double raw_int8_mib = raw_int8_bytes / (1024.0 * 1024.0);
+    const double ggml_q8_mib = ggml_q8_bytes / (1024.0 * 1024.0);
+    const double zvd_packed_mib = ens.packed_mib;
+
+    const double ratio_vs_q8 = ggml_q8_mib / std::max(1e-9, zvd_packed_mib);
+    const double ratio_vs_int8 = ens.compression_ratio;
+    const double savings_vs_q8_pct = (1.0 - (zvd_packed_mib / std::max(1e-9, ggml_q8_mib))) * 100.0;
+    const double savings_vs_int8_pct = (1.0 - (zvd_packed_mib / std::max(1e-9, raw_int8_mib))) * 100.0;
+    const double pack_throughput_mbps = (raw_int8_bytes / 1e6) / ens_sec;
+
+    std::printf("\n[STAGE 1: DATA COMPRESSION & 5-MODULE PACKING]\n");
+    std::printf("  Bank Source           : %s (%u x %u x %u)\n",
+                bank.loaded_from_disk ? "qwen25_layers_pentary.bin" : "deterministic_fallback",
+                bank.num_layers, bank.rows, bank.cols);
+    std::printf("  Vacuum-62 Zero Ratio  : %.2f%%\n", bank.vacuum_zero_ratio * 100.0);
+    std::printf("  Raw INT8 Size         : %.2f MiB\n", raw_int8_mib);
+    std::printf("  llama.cpp Q8_0 Size   : %.2f MiB\n", ggml_q8_mib);
+    std::printf("  ZVD LGZ-4 Packed Size : %.2f MiB\n", zvd_packed_mib);
+    std::printf("  Compression vs Q8_0   : %.2fx (%.2f%% memory saved)\n", ratio_vs_q8, savings_vs_q8_pct);
+    std::printf("  Compression vs INT8   : %.2fx (%.2f%% memory saved)\n", ratio_vs_int8, savings_vs_int8_pct);
+    std::printf("  Nested .zvd3 Metadata : %zu bytes (all_nested_ok=%s)\n",
+                ens.total_nested_bytes, ens.all_nested_ok ? "PASS" : "FAIL");
+    std::printf("  Kirchhoff Check (28L) : %s\n", ens.all_kirchhoff_ok ? "PASS" : "FAIL");
+    std::printf("  Packing Throughput    : %.2f MB/s (%.2f ms total)\n",
+                pack_throughput_mbps, ens_sec * 1e3);
+
+    constexpr std::size_t kBatches[3] = {64u, 120u, 128u};
+
+    bool all_runs_ok = ens.all_kirchhoff_ok && ens.all_nested_ok;
     bool all_exact_l0 = true;
     bool all_scale_audit = true;
-    bool all_theatre = true;
+    bool all_verified = true;
 
-    double best_zvd_eff_gops = 0.0;
-    double best_zvd_phys_gops = 0.0;
-    double best_ggml_gops = 0.0;
-    double best_speedup = 0.0;
+    double sum_ggml_1t_gops = 0.0;
+    double sum_ggml_2t_gops = 0.0;
+    double sum_zvd_1t_gops = 0.0;
+    double sum_zvd_2t_gops = 0.0;
+
+    double max_zvd_1t_gops = 0.0;
+    double max_zvd_2t_gops = 0.0;
+    double best_speedup_1t = 0.0;
+    double best_speedup_2t = 0.0;
+    double sum_speedup_1t = 0.0;
+    double sum_speedup_2t = 0.0;
     double best_fp32_cosine_sim = 0.0;
-    uint64_t global_sink = 0ULL;
 
-    for (std::size_t b_idx = 0u; b_idx < 3u; ++b_idx) {
-        const std::size_t batch = batches[b_idx];
+    std::printf("\n[STAGE 2: HEAD-TO-HEAD STAGE BENCHMARKS (1T vs 2T, ZVD Reps=%d, ggml Reps=%d)]\n",
+                kZvdTimedReps, kGgmlTimedReps);
 
-        const GgmlBenchResult ggml_1t = run_ggml_bench(bank, batch, 1, kGgmlTimedReps);
-        const GgmlBenchResult ggml_2t = run_ggml_bench(bank, batch, bench_threads, kGgmlTimedReps);
+    for (std::size_t idx = 0u; idx < 3u; ++idx) {
+        const std::size_t batch = kBatches[idx];
 
+        const GgmlBenchResult ggml_1t = run_ggml_multilayer_bench(bank, batch, 1, kGgmlTimedReps);
+        const GgmlBenchResult ggml_2t = run_ggml_multilayer_bench(bank, batch, max_bench_threads, kGgmlTimedReps);
         const ZvdSynergyResult zvd_1t = run_zvd_synergy_bench(bank, ens, batch, 1, kZvdTimedReps);
-        const ZvdSynergyResult zvd_2t = run_zvd_synergy_bench(bank, ens, batch, bench_threads, kZvdTimedReps);
+        const ZvdSynergyResult zvd_2t = run_zvd_synergy_bench(bank, ens, batch, max_bench_threads, kZvdTimedReps);
 
-        const double speedup_eff_2t = (ggml_2t.gops > 1e-9) ? (zvd_2t.eff_gops / ggml_2t.gops) : 0.0;
-        const double speedup_phys_2t = (ggml_2t.gops > 1e-9) ? (zvd_2t.phys_exec_gops / ggml_2t.gops) : 0.0;
+        const double spd_1t = zvd_1t.tok_per_sec / std::max(1e-9, ggml_1t.tok_per_sec);
+        const double spd_2t = zvd_2t.tok_per_sec / std::max(1e-9, ggml_2t.tok_per_sec);
 
-        all_gates_ok = all_gates_ok && ggml_1t.ok && ggml_2t.ok && zvd_1t.ok && zvd_2t.ok;
+        all_runs_ok = all_runs_ok && ggml_1t.ok && ggml_2t.ok && zvd_1t.ok && zvd_2t.ok;
         all_exact_l0 = all_exact_l0 && zvd_1t.exact_layer0_ok && zvd_2t.exact_layer0_ok;
         all_scale_audit = all_scale_audit && zvd_1t.scale_audit_ok && zvd_2t.scale_audit_ok;
-        all_theatre = all_theatre && zvd_1t.theatre_verified && zvd_2t.theatre_verified;
+        all_verified = all_verified && zvd_1t.theatre_verified && zvd_2t.theatre_verified;
 
-        best_zvd_eff_gops = std::max(best_zvd_eff_gops, zvd_2t.eff_gops);
-        best_zvd_phys_gops = std::max(best_zvd_phys_gops, zvd_2t.phys_exec_gops);
-        best_ggml_gops = std::max(best_ggml_gops, ggml_2t.gops);
-        best_speedup = std::max(best_speedup, speedup_eff_2t);
+        sum_ggml_1t_gops += ggml_1t.phys_gops;
+        sum_ggml_2t_gops += ggml_2t.phys_gops;
+        sum_zvd_1t_gops += zvd_1t.phys_exec_gops;
+        sum_zvd_2t_gops += zvd_2t.phys_exec_gops;
+
+        max_zvd_1t_gops = std::max(max_zvd_1t_gops, zvd_1t.phys_exec_gops);
+        max_zvd_2t_gops = std::max(max_zvd_2t_gops, zvd_2t.phys_exec_gops);
+        best_speedup_1t = std::max(best_speedup_1t, spd_1t);
+        best_speedup_2t = std::max(best_speedup_2t, spd_2t);
+        sum_speedup_1t += spd_1t;
+        sum_speedup_2t += spd_2t;
         best_fp32_cosine_sim = std::max(
             best_fp32_cosine_sim,
             std::max(zvd_1t.fp32_cosine_sim, zvd_2t.fp32_cosine_sim));
 
-        global_sink ^= zvd_1t.sink ^ zvd_2t.sink ^
-                       static_cast<uint64_t>(ggml_1t.sink_bits) ^
-                       static_cast<uint64_t>(ggml_2t.sink_bits);
+        compiler_barrier_u64(zvd_1t.sink ^ zvd_2t.sink ^
+                             static_cast<uint64_t>(ggml_1t.checksum != 0.0f) ^
+                             static_cast<uint64_t>(ggml_2t.checksum != 0.0f));
 
-        std::printf("--- Batch B=%zu ---\n", batch);
-        std::printf("  llama.cpp 1T        : %.2f ms | %.2f tok/s | %.2f GOPS\n",
-                    ggml_1t.latency_ms, ggml_1t.tok_per_sec, ggml_1t.gops);
-        std::printf("  llama.cpp %dT        : %.2f ms | %.2f tok/s | %.2f GOPS\n",
-                    bench_threads, ggml_2t.latency_ms, ggml_2t.tok_per_sec, ggml_2t.gops);
-        std::printf("  ZVD-120D  1T        : %.2f ms | %.2f tok/s | eff=%.2f GOPS | phys=%.2f GOPS | exec=%zu skip=%zu\n",
-                    zvd_1t.latency_ms, zvd_1t.tok_per_sec, zvd_1t.eff_gops, zvd_1t.phys_exec_gops,
-                    zvd_1t.layers_exec, zvd_1t.layers_skip);
-        std::printf("  ZVD-120D  %dT        : %.2f ms | %.2f tok/s | eff=%.2f GOPS | phys=%.2f GOPS | exec=%zu skip=%zu\n",
-                    bench_threads, zvd_2t.latency_ms, zvd_2t.tok_per_sec, zvd_2t.eff_gops, zvd_2t.phys_exec_gops,
-                    zvd_2t.layers_exec, zvd_2t.layers_skip);
-        std::printf("  Speedup vs %dT ggml : eff=%.2fx | phys=%.2fx | ExactL0=%s | Verified=%s\n",
-                    bench_threads, speedup_eff_2t, speedup_phys_2t,
+        std::printf("\n--- Batch B = %zu ---\n", batch);
+        std::printf("  ggml (Q8_0)    1T / 2T : %7.2f / %7.2f GOPS | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
+                    ggml_1t.phys_gops, ggml_2t.phys_gops,
+                    ggml_1t.tok_per_sec, ggml_2t.tok_per_sec,
+                    ggml_1t.latency_ms, ggml_2t.latency_ms);
+        std::printf("  ZVD-120D 5-Mod 1T / 2T : %7.2f / %7.2f GOPS (Honest Phys) | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
+                    zvd_1t.phys_exec_gops, zvd_2t.phys_exec_gops,
+                    zvd_1t.tok_per_sec, zvd_2t.tok_per_sec,
+                    zvd_1t.latency_ms, zvd_2t.latency_ms);
+        std::printf("  Real Speedup vs llama.cpp (1T / 2T): %.2fx / %.2fx | Layers Exec/Skip: %zu/%zu (2T) | Kirchhoff=%s | ExactL0=%s | Verified=%s\n",
+                    spd_1t, spd_2t,
+                    zvd_2t.layers_exec, zvd_2t.layers_skip,
+                    ens.all_kirchhoff_ok ? "PASS" : "FAIL",
                     zvd_2t.exact_layer0_ok ? "PASS" : "FAIL",
                     zvd_2t.theatre_verified ? "PASS" : "FAIL");
-        std::printf("  FP32 Scale Audit      : CosineSim=%.5f (%s) | Timed Reps: %d\n\n",
+        std::printf("  FP32 Scale Audit      : CosineSim=%.5f (%s) | Timed Reps: %d\n",
                     zvd_2t.fp32_cosine_sim,
                     zvd_2t.scale_audit_ok ? "PASS" : "FAIL",
                     kZvdTimedReps);
     }
 
-    compiler_barrier_u64(global_sink);
+    const double mean_ggml_1t_gops = sum_ggml_1t_gops / 3.0;
+    const double mean_ggml_2t_gops = sum_ggml_2t_gops / 3.0;
+    const double mean_zvd_1t_gops = sum_zvd_1t_gops / 3.0;
+    const double mean_zvd_2t_gops = sum_zvd_2t_gops / 3.0;
+    const double mean_spd_1t = sum_speedup_1t / 3.0;
+    const double mean_spd_2t = sum_speedup_2t / 3.0;
+    const double mean_zvd_2t_tops = mean_zvd_2t_gops / 1000.0;
+    const double peak_zvd_2t_tops = max_zvd_2t_gops / 1000.0;
 
-    std::printf("================================================================\n");
-    std::printf("FINAL SUMMARY (2-Core Gate, ZVD Timed Reps=%d)\n", kZvdTimedReps);
-    std::printf("  Best llama.cpp %dT  : %.2f GOPS\n", bench_threads, best_ggml_gops);
-    std::printf("  Best ZVD-120D eff   : %.2f GOPS\n", best_zvd_eff_gops);
-    std::printf("  Best ZVD-120D phys  : %.2f GOPS\n", best_zvd_phys_gops);
-    std::printf("  Best Speedup (eff)  : %.2fx\n", best_speedup);
-    std::printf("  Best FP32 CosineSim : %.5f (%s) | Timed Reps: %d\n",
+    const bool all_gates_ok =
+        all_runs_ok && all_exact_l0 && all_scale_audit && all_verified && (best_speedup_2t >= 1.5);
+
+    std::printf("\n\033[1;36m========================================================================\033[0m\n");
+    std::printf("\033[1;32mFINAL SUMMARY (HONEST PHYSICAL METRICS, NO MULTIPLIERS)\033[0m\n");
+    std::printf("\033[1;33m  Compression   : ZVD LGZ-4 %.2f MiB | vs Q8_0 %.2fx (%.2f%% saved) | vs INT8 %.2fx (%.2f%% saved)\033[0m\n",
+                zvd_packed_mib, ratio_vs_q8, savings_vs_q8_pct, ratio_vs_int8, savings_vs_int8_pct);
+    std::printf("\033[1;32m  ZVD-120D GOPS : Mean 1T/2T = %.2f / %.2f GOPS | Peak 2T = %.2f GOPS (Mean %.4f / Peak %.4f TOPS)\033[0m\n",
+                mean_zvd_1t_gops, mean_zvd_2t_gops, max_zvd_2t_gops, mean_zvd_2t_tops, peak_zvd_2t_tops);
+    std::printf("\033[1;36m  llama.cpp Q8_0: Mean 1T/2T = %.2f / %.2f GOPS\033[0m\n",
+                mean_ggml_1t_gops, mean_ggml_2t_gops);
+    std::printf("\033[1;33m  Real Speedup  : Mean 1T/2T = %.2fx / %.2fx | Best 2T = %.2fx vs llama.cpp\033[0m\n",
+                mean_spd_1t, mean_spd_2t, best_speedup_2t);
+    std::printf("\033[1;32m  FP32 Scale    : CosineSim=%.5f (%s) | ZVD Timed Reps=%d\033[0m\n",
                 best_fp32_cosine_sim,
                 all_scale_audit ? "PASS" : "FAIL",
                 kZvdTimedReps);
-    std::printf("  ExactL0 Gate        : %s\n", all_exact_l0 ? "PASS" : "FAIL");
-    std::printf("  FP32 Scale Gate     : %s\n", all_scale_audit ? "PASS" : "FAIL");
-    std::printf("  Theatre Verify Gate : %s\n", all_theatre ? "PASS" : "FAIL");
-    std::printf("  Sink Checksum       : 0x%016llx\n",
-                static_cast<unsigned long long>(global_sink));
-    std::printf("ALL_13_12_LLAMACPP_DUEL_GATES_PASSED=%d\n", all_gates_ok ? 1 : 0);
-    std::printf("================================================================\n");
+    std::printf("\033[1;36m========================================================================\033[0m\n");
 
+    std::printf("ALL_13_12_LLAMACPP_DUEL_GATES_PASSED=%d\n", all_gates_ok ? 1 : 0);
     return all_gates_ok ? 0 : 1;
 }
