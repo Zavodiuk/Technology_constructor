@@ -88,6 +88,7 @@ jobs:
           set -euo pipefail
           pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'EOF'
+          import os
           import ml_dtypes
           import numpy as np
           from huggingface_hub import hf_hub_download
@@ -96,8 +97,10 @@ jobs:
           path = hf_hub_download("Qwen/Qwen2.5-1.5B", "model.safetensors")
           num_layers = 28
           all_q = []
+          all_scales = []
           cos_sims = []
           zero_ratios = []
+          layer0_fp32_head = None
           rows = 0
           cols = 0
 
@@ -106,8 +109,10 @@ jobs:
                   tensor_name = f"model.layers.{layer_idx}.mlp.down_proj.weight"
                   w = f.get_tensor(tensor_name).astype(np.float32)
                   rows, cols = w.shape
-                  w_blocks = w.reshape(-1, 64)
+                  if layer_idx == 0:
+                      layer0_fp32_head = np.ascontiguousarray(w[:64, :], dtype=np.float32)
 
+                  w_blocks = w.reshape(-1, 64)
                   abs_w = np.abs(w_blocks)
                   tau = np.quantile(abs_w, 0.60, axis=1, keepdims=True)
                   max_abs = np.max(abs_w, axis=1, keepdims=True)
@@ -120,6 +125,10 @@ jobs:
                       0.0,
                   )
                   q_blocks = (np.sign(w_blocks) * mag).astype(np.int8)
+
+                  block_scale = np.maximum(max_abs / 2.0, 1e-8).astype(np.float32)
+                  num_q_blocks = cols // 64
+                  all_scales.append(block_scale.reshape(rows, num_q_blocks))
 
                   w_rec = np.where(
                       q_blocks == 0,
@@ -139,12 +148,27 @@ jobs:
               out.write(np.array([num_layers, rows, cols], dtype=np.uint32).tobytes())
               out.write(stacked_q.tobytes())
 
+          num_q_blocks = cols // 64
+          stacked_scales = np.stack(all_scales, axis=0).astype(np.float32)
+          head_fp32 = (
+              layer0_fp32_head
+              if layer0_fp32_head is not None
+              else np.zeros((min(64, rows), cols), dtype=np.float32)
+          )
+          scales_path = "qwen25_layers_scales.bin"
+          with open(scales_path, "wb") as out:
+              out.write(np.array([num_layers, rows, num_q_blocks], dtype=np.uint32).tobytes())
+              out.write(stacked_scales.tobytes())
+              out.write(head_fp32.tobytes())
+
           total_mib = (stacked_q.nbytes + 12) / (1024.0 * 1024.0)
+          scales_mib = os.path.getsize(scales_path) / (1024.0 * 1024.0)
           mean_cos = float(np.mean(cos_sims))
           mean_zero = float(np.mean(zero_ratios))
           print(
               f"[REAL LLM 28-LAYER BANK] Qwen2.5-1.5B ({num_layers}x{rows}x{cols}) | "
-              f"Size: {total_mib:.2f} MiB | Vacuum Zero Ratio: {mean_zero * 100:.2f}% | "
+              f"Size: {total_mib:.2f} MiB | Scales+Head: {scales_mib:.2f} MiB | "
+              f"Vacuum Zero Ratio: {mean_zero * 100:.2f}% | "
               f"Mean Cosine Sim: {mean_cos:.5f}"
           )
           EOF
