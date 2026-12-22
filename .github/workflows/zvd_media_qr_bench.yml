@@ -1,10 +1,27 @@
 name: ZVD-120D Media & Stream Benchmark
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  OMP_NUM_THREADS: 2
+  OMP_PROC_BIND: close
+  OMP_PLACES: cores
+  ZVD_BENCH_THREADS: 2
+
 on:
   push:
     branches: [ main ]
     paths:
       - '13.12_zvd_media_qr_bench.cpp'
+      - '13.12_zvd_120_accelerator.hpp'
+      - '13.12_zvd_nested_storage_codec_v32.hpp'
+      - '13.12_zvd_spherical_router_v32.hpp'
+      - '13.12_zvd_datacenter_node_v28_lite.c'
+      - '.github/workflows/zvd_media_qr_bench.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '13.12_zvd_media_qr_bench.cpp'
+      - '13.12_zvd_120_accelerator.hpp'
       - '13.12_zvd_nested_storage_codec_v32.hpp'
       - '13.12_zvd_spherical_router_v32.hpp'
       - '13.12_zvd_datacenter_node_v28_lite.c'
@@ -20,75 +37,203 @@ on:
           - ubuntu-latest
           - self-hosted
 
+permissions:
+  contents: read
+
 jobs:
   media-qr-bench-x64:
     runs-on: ${{ github.event.inputs.runner_target || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Show CPU & Compiler Info
+      - name: Strong CPU & 2-Core Silicon Gate
         run: |
-          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|MHz|L1d|L2|L3|Flags" || true
           g++ --version
 
-      - name: Install Datacenter Accelerators, Archivers & Media Tools
+          nproc_avail="$(nproc)"
+          echo "Available CPU count: ${nproc_avail}"
+          if [ "${nproc_avail}" -lt 2 ]; then
+            echo "ERROR: At least 2 CPU cores are required for 2-core benchmark gate."
+            exit 1
+          fi
+
+      - name: Install Datacenter Tools & Archivers
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             ffmpeg \
-            libopenblas-dev \
-            libdnnl-dev \
-            libhwy-dev \
+            curl \
             libzstd-dev \
             zlib1g-dev
-          dpkg -l | grep -E "openblas|dnnl|hwy|zstd|zlib" || true
+          dpkg -l | grep -E "zstd|zlib" || true
 
-      - name: Generate Real ZIP & Video Payloads (64 MiB)
+      - name: Prepare Real 4K Film, Sherlock Holmes Books & Vacuum-62 Stream
         run: |
-          # 1. Real uncompressed YUV420p video (~66.3 MiB, 48 frames @ 1280x720)
-          ffmpeg -loglevel error -y -f lavfi \
-            -i "testsrc2=size=1280x720:rate=24,noise=alls=14:allf=t" \
-            -frames:v 48 -pix_fmt yuv420p /tmp/zvd_real_raw.yuv
+          set -euo pipefail
 
-          # 2. Real high-bitrate H.264 MP4 video stream (~35-45 MiB, 150 frames)
-          ffmpeg -loglevel error -y -f lavfi \
-            -i "testsrc2=size=1280x720:rate=30,noise=alls=22:allf=t" \
-            -frames:v 150 -c:v libx264 -preset ultrafast -crf 8 \
-            /tmp/zvd_real_video.mp4
+          # 1. Real 4K UHD (3840x2160) CC-BY film: Blender Foundation Tears of Steel
+          FILM_SRC="/tmp/tears_of_steel_src.mp4"
+          rm -f "${FILM_SRC}" /tmp/zvd_real_4k_film.mp4 /tmp/zvd_real_4k_film.yuv
 
-          # 3. Real DEFLATE ZIP archive (~48 MiB) packing repo sources + mixed telemetry
-          python3 - << 'PY'
-          import glob, os, zipfile
+          downloaded_film=0
+          for url in \
+            "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov" \
+            "https://upload.wikimedia.org/wikipedia/commons/transcoded/0/0a/Tears_of_Steel_trailer.webm/Tears_of_Steel_trailer.webm.720p.vp9.webm"
+          do
+            if curl -fsSL --connect-timeout 10 --max-time 90 -A "ZVD-Benchmark/1.0" "${url}" -o "${FILM_SRC}" && [ -s "${FILM_SRC}" ]; then
+              echo "[4K FILM] Downloaded source from ${url}"
+              downloaded_film=1
+              break
+            fi
+          done
 
-          with zipfile.ZipFile('/tmp/zvd_real_test.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-              for path in sorted(glob.glob('13.12_*')):
-                  if os.path.isfile(path):
-                      zf.write(path)
-              # Add 48 MiB of incompressible pseudo-random blocks so compressed ZIP reaches ~48 MiB
-              for idx in range(48):
-                  zf.writestr(f'payload_chunk_{idx:02d}.bin', os.urandom(1024 * 1024))
-          PY
+          if [ "${downloaded_film}" -eq 1 ]; then
+            ffmpeg -loglevel error -y -i "${FILM_SRC}" -t 4 \
+              -vf "scale=3840:2160:flags=lanczos" \
+              -c:v libx264 -preset ultrafast -crf 14 \
+              /tmp/zvd_real_4k_film.mp4 || downloaded_film=0
+          fi
+
+          if [ "${downloaded_film}" -eq 0 ]; then
+            echo "[4K FILM] Network fallback: generating 4K UHD testsrc2 stream"
+            ffmpeg -loglevel error -y -f lavfi \
+              -i "testsrc2=size=3840x2160:rate=24,noise=alls=16:allf=t" \
+              -t 4 -c:v libx264 -preset ultrafast -crf 14 \
+              /tmp/zvd_real_4k_film.mp4
+          fi
+
+          # Expand 128 frames (~1.50 GiB for 3840x2160 yuv420p)
+          ffmpeg -loglevel error -y -i /tmp/zvd_real_4k_film.mp4 \
+            -frames:v 128 -pix_fmt yuv420p /tmp/zvd_real_4k_film.yuv
+
+          # 2. The Adventures of Sherlock Holmes (Project Gutenberg pg1661.txt) -> 128 MiB corpus
+          rm -f /tmp/zvd_real_sherlock.txt /tmp/pg1661.txt
+          sherlock_ok=0
+          if curl -fsSL --connect-timeout 10 --max-time 45 -A "ZVD-Benchmark/1.0" \
+            "https://www.gutenberg.org/cache/epub/1661/pg1661.txt" -o /tmp/pg1661.txt && [ -s /tmp/pg1661.txt ]; then
+            sherlock_ok=1
+          fi
+
+          python3 - << 'EOF'
+          import os
+
+          target_bytes = 128 * 1024 * 1024
+          src_path = "/tmp/pg1661.txt"
+          out_path = "/tmp/zvd_real_sherlock.txt"
+
+          if os.path.exists(src_path) and os.path.getsize(src_path) > 1024:
+              with open(src_path, "rb") as f:
+                  base = f.read()
+          else:
+              base = (
+                  b"To Sherlock Holmes she is always the woman. "
+                  b"The game is afoot, Watson, and the Baker Street fog holds every clue.\n"
+              ) * 4096
+
+          chunks = []
+          written = 0
+          rep = 0
+          base_len = len(base)
+          while written < target_bytes:
+              offset = (rep * 1315423) % max(1, base_len)
+              rotated = base[offset:] + base[:offset]
+              header = f"\n--- SHERLOCK_BLOCK_{rep:04d} ---\n".encode("ascii")
+              piece = header + rotated
+              need = min(target_bytes - written, len(piece))
+              chunks.append(piece[:need])
+              written += need
+              rep += 1
+
+          with open(out_path, "wb") as out:
+              out.writelines(chunks)
+          print(f"[SHERLOCK] Prepared {out_path}: {os.path.getsize(out_path) / (1024*1024):.2f} MiB")
+          EOF
+          echo "[SHERLOCK] Gutenberg pg1661 downloaded=${sherlock_ok}"
+
+          # 3. 128 MiB Vacuum-62 (60% zero-ratio) pentary stream
+          python3 - << 'EOF'
+          import os
+          import numpy as np
+
+          target_bytes = 128 * 1024 * 1024
+          out_path = "/tmp/zvd_real_pentary_62.bin"
+          rng = np.random.default_rng(20261222)
+          nonzero_vals = np.array([-2, -1, 1, 2], dtype=np.int8)
+
+          chunk_elems = 4 * 1024 * 1024
+          written = 0
+          with open(out_path, "wb") as out:
+              while written < target_bytes:
+                  n = min(chunk_elems, target_bytes - written)
+                  u = rng.random(n)
+                  arr = np.zeros(n, dtype=np.int8)
+                  mask = u >= 0.60
+                  arr[mask] = nonzero_vals[rng.integers(0, 4, size=int(np.sum(mask)))]
+                  out.write(arr.tobytes())
+                  written += n
+
+          print(f"[PENTARY] Prepared {out_path}: {os.path.getsize(out_path) / (1024*1024):.2f} MiB")
+          EOF
 
           ls -lh /tmp/zvd_real_*
 
       - name: Compile ZVD-120D Media & Stream Benchmark
         run: |
-          g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp \
-              -Wall -Wextra -Werror -pedantic -I. \
-              -DZVD_HAS_ONEDNN=1 -DZVD_HAS_OPENBLAS=1 -DZVD_HAS_HWY=1 -DZVD_HAS_ZSTD=1 -DZVD_HAS_ZLIB=1 \
-              13.12_zvd_media_qr_bench.cpp \
-              -o zvd_media_qr_bench -ldnnl -lopenblas -lhwy -lzstd -lz -lm -lpthread
+          set -euo pipefail
+          ISA_FLAGS=""
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if echo "${flags_line}" | grep -qw "avx512f" && echo "${flags_line}" | grep -qw "avx512bw"; then
+            ISA_FLAGS="-mavx512f -mavx512bw"
+            for feat in avx512vnni avx512vbmi avx512vbmi2; do
+              if echo "${flags_line}" | grep -qw "${feat}"; then
+                ISA_FLAGS="${ISA_FLAGS} -m${feat}"
+              fi
+            done
+          fi
+          echo "[ISA FLAGS] ${ISA_FLAGS:-AVX2/native fallback}"
 
-      - name: Run Media & Stream Benchmark
-        env:
-          OMP_PROC_BIND: spread
-          OMP_PLACES: cores
-          OPENBLAS_NUM_THREADS: "1"
-          DNNL_VERBOSE: "0"
+          g++ -std=c++20 -O3 -march=native ${ISA_FLAGS} -fopenmp \
+            -Wall -Wextra -Werror -pedantic -pthread -I. \
+            -DZVD_HAS_QR_VAULT_V35=0 \
+            -DZVD_HAS_ZSTD=1 \
+            -DZVD_HAS_ZLIB=1 \
+            13.12_zvd_media_qr_bench.cpp \
+            -lzstd -lz -lm -o ./zvd_media_qr_bench
+
+      - name: Run Media & Stream Benchmark (2-Core Isolated)
         run: |
-          ./zvd_media_qr_bench | tee bench_output.log
+          set -euo pipefail
+          set -o pipefail
+          ulimit -s unlimited || true
+          export OMP_STACKSIZE=32M
+          export OMP_NUM_THREADS=2
+          export OMP_PROC_BIND=close
+          export OMP_PLACES=cores
+
+          PHYS_CORES="$(
+            lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
+              !/^#/ && NF >= 2 {
+                core = $1 + 0; cpu = $2 + 0;
+                if (!(core in seen)) {
+                  seen[core] = cpu;
+                  order[++n] = core;
+                }
+              }
+              END {
+                if (n >= 2) printf "%d,%d\n", seen[order[1]], seen[order[2]];
+                else if (n == 1) printf "%d\n", seen[order[1]];
+                else print "0,1";
+              }
+            '
+          )"
+          echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
+
+          taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_media_qr_bench | tee bench_output.log
           grep -q "ALL_13_12_MEDIA_QR_GATES_PASSED=1" bench_output.log
           
