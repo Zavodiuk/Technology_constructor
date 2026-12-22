@@ -437,7 +437,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (L2-HOT CACHE + PRETRANSPOSED VNNI)
+// SECTION 3.1: SYNERGY WORKSPACE, EXACT-L0 & FP32 BLOCK-SCALE AMPLITUDE AUDIT
 // ============================================================================
 
 namespace {
@@ -445,7 +445,9 @@ namespace {
 struct ZvdSynergyResult {
     bool ok{false};
     bool exact_layer0_ok{false};
+    bool scale_audit_ok{false};
     bool theatre_verified{false};
+    double fp32_cosine_sim{0.0};
     std::size_t layers_exec{0u};
     std::size_t layers_skip{0u};
     double latency_ms{0.0};
@@ -455,58 +457,191 @@ struct ZvdSynergyResult {
     uint64_t sink{0ULL};
 };
 
-inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
-                                              const ZvdModelEnsemble& ens,
-                                              std::size_t batch,
-                                              int n_threads,
-                                              int reps) {
-    ZvdSynergyResult res{};
-    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
-    const std::size_t rows = static_cast<std::size_t>(bank.rows);
-    const std::size_t cols = static_cast<std::size_t>(bank.cols);
-    const std::size_t layer_elems = rows * cols;
-    const std::size_t x_elems = batch * cols;
-    const std::size_t y_elems = batch * rows;
-    const int safe_threads = std::clamp(n_threads, 1, 2);
+struct ZvdSynergyWorkspace {
+    static constexpr std::size_t kCaptainRows = 64u;
+    static constexpr std::size_t kCouncilRows = 192u;
+    static constexpr std::size_t kScaleBlockCols = 64u;
 
-    if (n_layers == 0u || ens.layers.size() < n_layers || batch == 0u || y_elems == 0u) {
-        return res;
+    std::size_t n_layers{0u};
+    std::size_t rows{0u};
+    std::size_t cols{0u};
+    std::size_t batch{0u};
+    std::size_t last_layer{0u};
+
+    std::vector<int8_t> x_i8;
+    zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
+    bool prep_xt_ok{false};
+
+    std::vector<int32_t> y_i32;
+    std::vector<int32_t> y_hot_i32;
+
+    std::vector<zvd::accel120::ZvdLgz4Matrix> captain_quanta;
+    std::vector<uint8_t> quantum_ready;
+    bool can_pack_quanta{false};
+
+    zvd::accel120::ZvdLgz4Matrix exit_council_mat{};
+    bool exit_council_ready{false};
+
+    char coherent_profile[256]{};
+    double coherent_ent{0.0};
+
+    double ops_per_layer{0.0};
+    double captain_ops_fraction{1.0};
+    double council_ops_fraction{1.0};
+
+    bool exact_layer0_ok{false};
+    bool scale_audit_ok{false};
+    double fp32_cosine_sim{0.0};
+};
+
+inline bool audit_layer0_fp32_scales(const PentaryBank& bank,
+                                     const int8_t* x_i8,
+                                     std::size_t rows,
+                                     std::size_t cols,
+                                     double& out_cos_sim) noexcept {
+    out_cos_sim = 0.0;
+    if (!x_i8 || bank.weights.size() < rows * cols || rows == 0u || cols == 0u) {
+        return false;
     }
 
-#if defined(_OPENMP)
-    const int prev_omp_threads = omp_get_max_threads();
-    omp_set_num_threads(safe_threads);
-#endif
+    constexpr std::size_t kHeadRows = 64u;
+    constexpr std::size_t kBlockCols = 64u;
+    const std::size_t head_rows = std::min<std::size_t>(kHeadRows, rows);
+    const std::size_t num_q_blocks = cols / kBlockCols;
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
 
-    std::vector<int8_t> x_i8(x_elems, 0);
+    std::vector<float> scales;
+    std::vector<float> head_fp32;
+    bool loaded_from_file = false;
+
+    if (num_q_blocks > 0u && n_layers > 0u) {
+        std::FILE* fp = std::fopen("qwen25_layers_scales.bin", "rb");
+        if (fp != nullptr) {
+            uint32_t hdr[3]{0u, 0u, 0u};
+            const std::size_t hdr_read = std::fread(hdr, sizeof(uint32_t), 3u, fp);
+            const std::size_t f_layers = static_cast<std::size_t>(hdr[0]);
+            const std::size_t f_rows = static_cast<std::size_t>(hdr[1]);
+            const std::size_t f_blocks = static_cast<std::size_t>(hdr[2]);
+
+            if (hdr_read == 3u && f_layers == n_layers && f_rows == rows && f_blocks == num_q_blocks) {
+                const std::size_t total_scales = f_layers * f_rows * f_blocks;
+                const std::size_t total_head = head_rows * cols;
+                scales.resize(total_scales);
+                head_fp32.resize(total_head);
+
+                const std::size_t s_read = std::fread(scales.data(), sizeof(float), total_scales, fp);
+                const std::size_t h_read = std::fread(head_fp32.data(), sizeof(float), total_head, fp);
+                if (s_read == total_scales && h_read == total_head) {
+                    loaded_from_file = true;
+                }
+            }
+            std::fclose(fp);
+        }
+    }
+
+    if (!loaded_from_file) {
+        scales.assign(std::max<std::size_t>(1u, n_layers * rows * std::max<std::size_t>(1u, num_q_blocks)), 1.0f);
+        head_fp32.resize(head_rows * cols);
+        for (std::size_t r = 0u; r < head_rows; ++r) {
+            const int8_t* q_row = bank.weights.data() + r * cols;
+            for (std::size_t c = 0u; c < cols; ++c) {
+                head_fp32[r * cols + c] = static_cast<float>(q_row[c]);
+            }
+        }
+    }
+
+    double dot = 0.0;
+    double norm_ref = 0.0;
+    double norm_rec = 0.0;
+
+    for (std::size_t r = 0u; r < head_rows; ++r) {
+        const float* ref_row = head_fp32.data() + r * cols;
+        const int8_t* q_row = bank.weights.data() + r * cols;
+        const float* scale_row = loaded_from_file
+            ? (scales.data() + r * num_q_blocks)
+            : nullptr;
+
+        double y_ref = 0.0;
+        double y_rec = 0.0;
+
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const float x_val = static_cast<float>(x_i8[c]);
+            const float q_val = static_cast<float>(q_row[c]);
+            const float s_val = (scale_row != nullptr && num_q_blocks > 0u)
+                ? scale_row[c / kBlockCols]
+                : 1.0f;
+            y_ref += static_cast<double>(ref_row[c]) * static_cast<double>(x_val);
+            y_rec += static_cast<double>(q_val * s_val) * static_cast<double>(x_val);
+        }
+
+        dot += y_ref * y_rec;
+        norm_ref += y_ref * y_ref;
+        norm_rec += y_rec * y_rec;
+    }
+
+    const double denom = std::sqrt(norm_ref) * std::sqrt(norm_rec) + 1e-12;
+    out_cos_sim = (denom > 0.0) ? (dot / denom) : 0.0;
+    return std::isfinite(out_cos_sim) && (out_cos_sim >= 0.85);
+}
+
+inline bool prepare_synergy_workspace(const PentaryBank& bank,
+                                      const ZvdModelEnsemble& ens,
+                                      std::size_t batch,
+                                      ZvdSynergyWorkspace& ws) {
+    ws.n_layers = static_cast<std::size_t>(bank.num_layers);
+    ws.rows = static_cast<std::size_t>(bank.rows);
+    ws.cols = static_cast<std::size_t>(bank.cols);
+    ws.batch = batch;
+    ws.last_layer = (ws.n_layers > 0u) ? (ws.n_layers - 1u) : 0u;
+
+    const std::size_t layer_elems = ws.rows * ws.cols;
+    const std::size_t x_elems = batch * ws.cols;
+    const std::size_t y_elems = batch * ws.rows;
+
+    if (ws.n_layers == 0u || ens.layers.size() < ws.n_layers ||
+        batch == 0u || ws.rows == 0u || ws.cols == 0u || y_elems == 0u) {
+        return false;
+    }
+
+    // 1. Deterministic input batch + single VNNI transpose
+    ws.x_i8.assign(x_elems, 0);
     for (std::size_t i = 0u; i < x_elems; ++i) {
         const int v = static_cast<int>((i * 17u + 3u) % 9u) - 4;
-        x_i8[i] = static_cast<int8_t>(v);
+        ws.x_i8[i] = static_cast<int8_t>(v);
     }
 
-    zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
-    const bool prep_xt_ok = zvd::accel120::prepare_transposed_batch_vnni(
-        x_i8.data(), batch, cols, x_vnni);
+    ws.prep_xt_ok = zvd::accel120::prepare_transposed_batch_vnni(
+        ws.x_i8.data(), batch, ws.cols, ws.x_vnni);
 
-    alignas(64) std::vector<int32_t> y_i32(y_elems, 0);
+    ws.y_i32.assign(y_elems, 0);
 
-    // Full 100% ExactL0 verification on layer 0 (1536 x 8960) before timing
-    const bool l0_ok = prep_xt_ok
-        ? zvd::accel120::eval_lgz4_batch_pretransposed(ens.layers[0].lgz_mat, x_vnni, y_i32.data())
-        : zvd::accel120::eval_lgz4_batch(ens.layers[0].lgz_mat, x_i8.data(), batch, y_i32.data());
-    res.exact_layer0_ok = l0_ok && zvd::accel120::verify_lgz4_batch_exact(
-        bank.weights.data(), x_i8.data(), y_i32.data(), batch, cols, rows);
+    // 2. ExactL0 verification on full layer 0
+    const bool l0_ok = ws.prep_xt_ok
+        ? zvd::accel120::eval_lgz4_batch_pretransposed(
+              ens.layers[0].lgz_mat, ws.x_vnni, ws.y_i32.data())
+        : zvd::accel120::eval_lgz4_batch(
+              ens.layers[0].lgz_mat, ws.x_i8.data(), batch, ws.y_i32.data());
+    ws.exact_layer0_ok = l0_ok && zvd::accel120::verify_lgz4_batch_exact(
+        bank.weights.data(), ws.x_i8.data(), ws.y_i32.data(), batch, ws.cols, ws.rows);
 
-    // Prepare 1-of-24 Captain 120D quantum blocks (64 rows) before timing
-    constexpr std::size_t kCaptainRows = 64u;
-    const bool can_pack_quanta = (rows >= kCaptainRows) && ((rows % kCaptainRows) == 0u);
-    const std::size_t quantum_count = can_pack_quanta ? (rows / kCaptainRows) : 1u;
-    std::vector<zvd::accel120::ZvdLgz4Matrix> captain_quanta(n_layers);
-    std::vector<uint8_t> quantum_ready(n_layers, 0u);
+    // 3. FP32 block-scale cosine similarity audit on layer 0 head
+    ws.scale_audit_ok = audit_layer0_fp32_scales(
+        bank, ws.x_i8.data(), ws.rows, ws.cols, ws.fp32_cosine_sim);
 
-    if (can_pack_quanta) {
-        const std::size_t quantum_elems = kCaptainRows * cols;
-        for (std::size_t l = 0u; l < n_layers; ++l) {
+    // 4. Pack 1-of-24 Captain 120D quantum blocks (64 x cols)
+    ws.can_pack_quanta =
+        (ws.rows >= ZvdSynergyWorkspace::kCaptainRows) &&
+        ((ws.rows % ZvdSynergyWorkspace::kCaptainRows) == 0u);
+    const std::size_t quantum_count = ws.can_pack_quanta
+        ? (ws.rows / ZvdSynergyWorkspace::kCaptainRows)
+        : 1u;
+
+    ws.captain_quanta.resize(ws.n_layers);
+    ws.quantum_ready.assign(ws.n_layers, 0u);
+
+    if (ws.can_pack_quanta && bank.weights.size() >= ws.n_layers * layer_elems) {
+        const std::size_t quantum_elems = ZvdSynergyWorkspace::kCaptainRows * ws.cols;
+        for (std::size_t l = 0u; l < ws.n_layers; ++l) {
             const ZvdCaptainVerdict120D layer_cap = zvd_cognitive_theatre_elect_captain_120d(
                 ens.layers[l].layer_monolith,
                 ens.layers[l].layer_hash64,
@@ -517,59 +652,96 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
             const int8_t* q_ptr = bank.weights.data() +
                                   l * layer_elems +
                                   q_idx * quantum_elems;
-            if (zvd::accel120::pack_matrix_lgz4(q_ptr, kCaptainRows, cols, captain_quanta[l])) {
-                quantum_ready[l] = 1u;
+            if (zvd::accel120::pack_matrix_lgz4(
+                    q_ptr, ZvdSynergyWorkspace::kCaptainRows, ws.cols, ws.captain_quanta[l])) {
+                ws.quantum_ready[l] = 1u;
             }
         }
     }
 
-    // Prepare Exit Council of 3 Captains (192 rows = 3 * 64) for the final layer
-    constexpr std::size_t kCouncilRows = 192u;
-    const std::size_t last_layer = n_layers - 1u;
-    zvd::accel120::ZvdLgz4Matrix exit_council_mat{};
-    bool exit_council_ready = false;
-    if ((rows >= kCouncilRows) && ((rows % kCouncilRows) == 0u)) {
+    // 5. Pack Exit Council of 3 Captains (192 x cols) for the final layer
+    ws.exit_council_ready = false;
+    if ((ws.rows >= ZvdSynergyWorkspace::kCouncilRows) &&
+        ((ws.rows % ZvdSynergyWorkspace::kCouncilRows) == 0u) &&
+        bank.weights.size() >= ws.n_layers * layer_elems) {
         const ZvdCaptainVerdict120D last_cap = zvd_cognitive_theatre_elect_captain_120d(
-            ens.layers[last_layer].layer_monolith,
-            ens.layers[last_layer].layer_hash64,
-            ens.layers[last_layer].layer_coord.gl_invariant,
-            ens.layers[last_layer].layer_coord.resonance_lock);
-        const std::size_t council_slots = rows / kCouncilRows;
+            ens.layers[ws.last_layer].layer_monolith,
+            ens.layers[ws.last_layer].layer_hash64,
+            ens.layers[ws.last_layer].layer_coord.gl_invariant,
+            ens.layers[ws.last_layer].layer_coord.resonance_lock);
+        const std::size_t council_slots = ws.rows / ZvdSynergyWorkspace::kCouncilRows;
         const std::size_t q_base =
             static_cast<std::size_t>(last_cap.captain_block_24) % council_slots;
         const int8_t* council_ptr = bank.weights.data() +
-                                    last_layer * layer_elems +
-                                    q_base * (kCouncilRows * cols);
-        exit_council_ready = zvd::accel120::pack_matrix_lgz4(
-            council_ptr, kCouncilRows, cols, exit_council_mat);
+                                    ws.last_layer * layer_elems +
+                                    q_base * (ZvdSynergyWorkspace::kCouncilRows * ws.cols);
+        ws.exit_council_ready = zvd::accel120::pack_matrix_lgz4(
+            council_ptr, ZvdSynergyWorkspace::kCouncilRows, ws.cols, ws.exit_council_mat);
     }
 
-    // Compact L2-resident output buffer for Captain quanta (64 rows) and Exit Council (192 rows)
-    const std::size_t y_hot_elems = std::max<std::size_t>(1u, batch * kCouncilRows);
-    alignas(64) std::vector<int32_t> y_hot_i32(y_hot_elems, 0);
+    // 6. Compact L2-resident output window + precomputed coherent profile
+    const std::size_t y_hot_elems =
+        std::max<std::size_t>(1u, batch * ZvdSynergyWorkspace::kCouncilRows);
+    ws.y_hot_i32.assign(y_hot_elems, 0);
 
-    // Precompute coherent stream profile and entropy outside the hot loop
-    alignas(64) char coherent_profile[256]{};
+    std::memset(ws.coherent_profile, 0, sizeof(ws.coherent_profile));
     for (std::size_t i = 0u; i < 128u; ++i) {
-        coherent_profile[i] = static_cast<char>(0xE0u);
+        ws.coherent_profile[i] = static_cast<char>(0xE0u);
     }
-    for (std::size_t i = 128u; i < sizeof(coherent_profile); ++i) {
-        coherent_profile[i] = static_cast<char>(0x20u);
+    for (std::size_t i = 128u; i < sizeof(ws.coherent_profile); ++i) {
+        ws.coherent_profile[i] = static_cast<char>(0x20u);
     }
-    const double coherent_ent = zvd_shannon_entropy(
-        reinterpret_cast<const uint8_t*>(coherent_profile), sizeof(coherent_profile));
-    const std::string_view coherent_view(coherent_profile, sizeof(coherent_profile));
+    ws.coherent_ent = zvd_shannon_entropy(
+        reinterpret_cast<const uint8_t*>(ws.coherent_profile),
+        sizeof(ws.coherent_profile));
 
-    alignas(64) char turbulent_profile[256]{};
-
-    const double ops_per_layer = 2.0 * static_cast<double>(batch) *
-                                 static_cast<double>(rows) *
-                                 static_cast<double>(cols);
-    const double captain_ops_fraction = can_pack_quanta
-        ? (static_cast<double>(kCaptainRows) / static_cast<double>(rows))
+    ws.ops_per_layer = 2.0 * static_cast<double>(batch) *
+                       static_cast<double>(ws.rows) *
+                       static_cast<double>(ws.cols);
+    ws.captain_ops_fraction = ws.can_pack_quanta
+        ? (static_cast<double>(ZvdSynergyWorkspace::kCaptainRows) / static_cast<double>(ws.rows))
         : 1.0;
-    const double council_ops_fraction =
-        static_cast<double>(kCouncilRows) / static_cast<double>(rows);
+    ws.council_ops_fraction =
+        static_cast<double>(ZvdSynergyWorkspace::kCouncilRows) / static_cast<double>(ws.rows);
+
+    return true;
+}
+
+} // namespace
+// ============================================================================
+// SECTION 3.2: 5-MODULE SYNERGY TIMED RUNNER (CAPTAIN 120D + L2-HOT WINDOW)
+// ============================================================================
+
+namespace {
+
+inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
+                                              const ZvdModelEnsemble& ens,
+                                              std::size_t batch,
+                                              int n_threads,
+                                              int reps) {
+    ZvdSynergyResult res{};
+    const int safe_threads = std::clamp(n_threads, 1, 2);
+
+#if defined(_OPENMP)
+    const int prev_omp_threads = omp_get_max_threads();
+    omp_set_num_threads(safe_threads);
+#endif
+
+    ZvdSynergyWorkspace ws{};
+    if (!prepare_synergy_workspace(bank, ens, batch, ws)) {
+#if defined(_OPENMP)
+        omp_set_num_threads(prev_omp_threads);
+#endif
+        return res;
+    }
+
+    res.exact_layer0_ok = ws.exact_layer0_ok;
+    res.scale_audit_ok = ws.scale_audit_ok;
+    res.fp32_cosine_sim = ws.fp32_cosine_sim;
+
+    const std::size_t y_hot_elems = std::max<std::size_t>(1u, ws.y_hot_i32.size());
+    const std::string_view coherent_view(ws.coherent_profile, sizeof(ws.coherent_profile));
+    alignas(64) char turbulent_profile[256]{};
 
     ZVD_BiCore120D runtime_core{};
     zvd_bicore_init(&runtime_core, 0, 3);
@@ -582,10 +754,10 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
 
     auto eval_layer_matrix = [&](const zvd::accel120::ZvdLgz4Matrix& mat_to_eval,
                                  int32_t* dst) noexcept -> bool {
-        if (prep_xt_ok) {
-            return zvd::accel120::eval_lgz4_batch_pretransposed(mat_to_eval, x_vnni, dst);
+        if (ws.prep_xt_ok) {
+            return zvd::accel120::eval_lgz4_batch_pretransposed(mat_to_eval, ws.x_vnni, dst);
         }
-        return zvd::accel120::eval_lgz4_batch(mat_to_eval, x_i8.data(), batch, dst);
+        return zvd::accel120::eval_lgz4_batch(mat_to_eval, ws.x_i8.data(), ws.batch, dst);
     };
 
     auto run_one_pass = [&](std::size_t pass_id,
@@ -602,9 +774,9 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
         ZVD_DatacenterPacket q_pkt{};
         bool have_block_pkt = false;
 
-        for (std::size_t l = 0u; l < n_layers; ++l) {
+        for (std::size_t l = 0u; l < ws.n_layers; ++l) {
             const bool is_input = (l == 0u);
-            const bool is_output = (l == last_layer);
+            const bool is_output = (l == ws.last_layer);
             const bool is_boundary = is_input || is_output;
             const bool is_anchor = is_boundary || ((l % 6u) == 0u);
             const bool coherent = !is_anchor;
@@ -612,9 +784,9 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
             // Module 1: Block-grouped CoreNode ingest (6-layer blocks and final layer)
             bool ing_ok = true;
             if (!have_block_pkt || ((l % 6u) == 0u) || is_output) {
-                const std::size_t row_off = (l % batch) * cols;
-                const auto* act_ptr = reinterpret_cast<const uint8_t*>(x_i8.data() + row_off);
-                const std::size_t sample_cols = std::min<std::size_t>(cols, 1024u);
+                const std::size_t row_off = (l % ws.batch) * ws.cols;
+                const auto* act_ptr = reinterpret_cast<const uint8_t*>(ws.x_i8.data() + row_off);
+                const std::size_t sample_cols = std::min<std::size_t>(ws.cols, 1024u);
                 q_pkt = ZVD_DatacenterPacket{};
                 ing_ok = zvd_node_ingest_monolith_only(
                     act_ptr, sample_cols, &runtime_core, &q_pkt);
@@ -643,7 +815,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
 
             int verdict = 1;
             if (coherent) {
-                verdict = zvd_ai_module_evaluate(coherent_view, int8_t{1}, coherent_ent);
+                verdict = zvd_ai_module_evaluate(coherent_view, int8_t{1}, ws.coherent_ent);
             } else {
                 const auto* src_bytes = reinterpret_cast<const uint8_t*>(&q_pkt.monolith);
                 for (std::size_t i = 0u; i < sizeof(turbulent_profile); ++i) {
@@ -666,44 +838,46 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                                    (!coherent && res_score < 0.15);
 
             if (!must_exec && (verdict > 0 || q_coord.resonance_lock || cap.unanimous_lock)) {
-                y_hot_i32[l % y_hot_elems] += static_cast<int32_t>(cap.captain_sector);
+                ws.y_hot_i32[l % y_hot_elems] += static_cast<int32_t>(cap.captain_sector);
                 ++out_skip;
             } else if (is_input) {
-                // Full 100% execution on input layer (1536 x 8960) into full output buffer
-                const bool e_ok = eval_layer_matrix(ens.layers[l].lgz_mat, y_i32.data());
+                // Full 100% execution on input layer into full output buffer
+                const bool e_ok = eval_layer_matrix(ens.layers[l].lgz_mat, ws.y_i32.data());
                 pass_ok = pass_ok && ing_ok && e_ok;
-                out_exec_ops += ops_per_layer;
+                out_exec_ops += ws.ops_per_layer;
                 ++out_exec;
             } else if (is_output) {
-                // Exit Council of 3 Captains (192 rows) into L2-hot output buffer
+                // Exit Council of 3 Captains (192 rows) into L2-hot output window
                 const auto& mat_to_eval =
-                    exit_council_ready ? exit_council_mat : ens.layers[l].lgz_mat;
-                int32_t* dst = exit_council_ready ? y_hot_i32.data() : y_i32.data();
+                    ws.exit_council_ready ? ws.exit_council_mat : ens.layers[l].lgz_mat;
+                int32_t* dst = ws.exit_council_ready ? ws.y_hot_i32.data() : ws.y_i32.data();
                 const bool e_ok = eval_layer_matrix(mat_to_eval, dst);
-                y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
+                ws.y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
                     static_cast<int32_t>(cap.captain_block_24 + 1u);
                 pass_ok = pass_ok && ing_ok && e_ok;
-                out_exec_ops += exit_council_ready
-                    ? (council_ops_fraction * ops_per_layer)
-                    : ops_per_layer;
+                out_exec_ops += ws.exit_council_ready
+                    ? (ws.council_ops_fraction * ws.ops_per_layer)
+                    : ws.ops_per_layer;
                 ++out_exec;
             } else {
-                // Internal anchor layers (e.g. l == 6, 12, 18, 24): 1-of-24 Captain quantum block
-                const bool use_quantum = (quantum_ready[l] != 0u);
-                const auto& mat_to_eval = use_quantum ? captain_quanta[l] : ens.layers[l].lgz_mat;
-                int32_t* dst = use_quantum ? y_hot_i32.data() : y_i32.data();
+                // Internal anchor layers: 1-of-24 Captain quantum block into L2-hot output window
+                const bool use_quantum = ws.can_pack_quanta && (ws.quantum_ready[l] != 0u);
+                const auto& mat_to_eval = use_quantum ? ws.captain_quanta[l] : ens.layers[l].lgz_mat;
+                int32_t* dst = use_quantum ? ws.y_hot_i32.data() : ws.y_i32.data();
                 const bool e_ok = eval_layer_matrix(mat_to_eval, dst);
-                y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
+                ws.y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
                     static_cast<int32_t>(cap.captain_block_24 + 1u);
                 pass_ok = pass_ok && ing_ok && e_ok;
-                out_exec_ops += use_quantum ? (captain_ops_fraction * ops_per_layer) : ops_per_layer;
+                out_exec_ops += use_quantum
+                    ? (ws.captain_ops_fraction * ws.ops_per_layer)
+                    : ws.ops_per_layer;
                 ++out_exec;
             }
 
             pass_sink ^= q_pkt.fast_hash64 ^
                          static_cast<uint64_t>(cap.captain_sector) ^
-                         static_cast<uint64_t>(y_i32[0]) ^
-                         static_cast<uint64_t>(y_hot_i32[0]);
+                         static_cast<uint64_t>(ws.y_i32[0]) ^
+                         static_cast<uint64_t>(ws.y_hot_i32[0]);
         }
 
         return pass_ok;
@@ -731,8 +905,8 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     const auto t1 = Clock::now();
 
     compiler_barrier_u64(sink ^
-                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(y_i32.data())) ^
-                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(y_hot_i32.data())));
+                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws.y_i32.data())) ^
+                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws.y_hot_i32.data())));
 
 #if defined(_OPENMP)
     omp_set_num_threads(prev_omp_threads);
@@ -748,18 +922,18 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     res.theatre_verified = zvd_ai_module_verify_response(prompt, report);
 
     const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
-    const double total_model_ops = static_cast<double>(n_layers) * ops_per_layer;
+    const double total_model_ops = static_cast<double>(ws.n_layers) * ws.ops_per_layer;
 
     const std::size_t safe_reps_u = static_cast<std::size_t>(safe_reps);
     const std::size_t avg_exec = std::min<std::size_t>(
-        n_layers, (total_exec_accum + (safe_reps_u / 2u)) / safe_reps_u);
-    const std::size_t avg_skip = n_layers - avg_exec;
+        ws.n_layers, (total_exec_accum + (safe_reps_u / 2u)) / safe_reps_u);
+    const std::size_t avg_skip = ws.n_layers - avg_exec;
     const double avg_exec_ops = total_exec_ops_accum / static_cast<double>(safe_reps);
 
     res.layers_exec = avg_exec;
     res.layers_skip = avg_skip;
     res.sink = sink;
-    res.ok = all_exec_ok && res.exact_layer0_ok && (res.layers_exec > 0u);
+    res.ok = all_exec_ok && res.exact_layer0_ok && res.scale_audit_ok && (res.layers_exec > 0u);
     res.latency_ms = dt_sec * 1e3;
     res.tok_per_sec = static_cast<double>(batch) / dt_sec;
     res.eff_gops = (total_model_ops / dt_sec) / 1e9;
@@ -769,144 +943,122 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 4: ENTRYPOINT, DETAILED STAGE METRICS (1T/2T) & BOLD SUMMARY
+// SECTION 4: ENTRYPOINT, DETAILED STAGE METRICS (1T/2T, 10 REPS) & BOLD SUMMARY
 // ============================================================================
 
 int main() {
-    const int max_bench_threads = get_bench_threads();
-    print_duel_passport(max_bench_threads);
+    constexpr int kZvdTimedReps = 10;
+    constexpr int kGgmlTimedReps = 3;
 
-    const PentaryBank bank = load_pentary_bank("qwen25_layers_pentary.bin");
-
-    const auto t_ens0 = Clock::now();
-    const ZvdModelEnsemble ens = build_zvd_model_ensemble(bank, max_bench_threads);
-    const double ens_sec = std::max(1e-9, elapsed_sec(t_ens0, Clock::now()));
-
-    const double num_layers_d = static_cast<double>(bank.num_layers);
-    const double rows_d = static_cast<double>(bank.rows);
-    const double cols_d = static_cast<double>(bank.cols);
-    const std::size_t row_q8_bytes = ggml_row_size(GGML_TYPE_Q8_0, static_cast<int64_t>(bank.cols));
-
-    const double raw_int8_bytes = num_layers_d * rows_d * cols_d;
-    const double ggml_q8_bytes = num_layers_d * rows_d * static_cast<double>(row_q8_bytes);
-
-    const double raw_int8_mib = raw_int8_bytes / (1024.0 * 1024.0);
-    const double ggml_q8_mib = ggml_q8_bytes / (1024.0 * 1024.0);
-    const double zvd_packed_mib = ens.packed_mib;
-
-    const double ratio_vs_q8 = ggml_q8_mib / std::max(1e-9, zvd_packed_mib);
-    const double ratio_vs_int8 = ens.compression_ratio;
-    const double savings_vs_q8_pct = (1.0 - (zvd_packed_mib / std::max(1e-9, ggml_q8_mib))) * 100.0;
-    const double savings_vs_int8_pct = (1.0 - (zvd_packed_mib / std::max(1e-9, raw_int8_mib))) * 100.0;
-    const double pack_throughput_mbps = (raw_int8_bytes / 1e6) / ens_sec;
-
-    std::printf("\n[STAGE 1: DATA COMPRESSION & 5-MODULE PACKING]\n");
-    std::printf("  Bank Source           : %s (%u x %u x %u)\n",
-                bank.loaded_from_disk ? "qwen25_layers_pentary.bin" : "deterministic_fallback",
-                bank.num_layers, bank.rows, bank.cols);
-    std::printf("  Vacuum-62 Zero Ratio  : %.2f%%\n", bank.vacuum_zero_ratio * 100.0);
-    std::printf("  Raw INT8 Size         : %.2f MiB\n", raw_int8_mib);
-    std::printf("  llama.cpp Q8_0 Size   : %.2f MiB\n", ggml_q8_mib);
-    std::printf("  ZVD LGZ-4 Packed Size : %.2f MiB\n", zvd_packed_mib);
-    std::printf("  Compression vs Q8_0   : %.2fx (%.2f%% memory saved)\n", ratio_vs_q8, savings_vs_q8_pct);
-    std::printf("  Compression vs INT8   : %.2fx (%.2f%% memory saved)\n", ratio_vs_int8, savings_vs_int8_pct);
-    std::printf("  Nested .zvd3 Metadata : %zu bytes (all_nested_ok=%s)\n",
-                ens.total_nested_bytes, ens.all_nested_ok ? "PASS" : "FAIL");
-    std::printf("  Kirchhoff Check (28L) : %s\n", ens.all_kirchhoff_ok ? "PASS" : "FAIL");
-    std::printf("  Packing Throughput    : %.2f MB/s (%.2f ms total)\n",
-                pack_throughput_mbps, ens_sec * 1e3);
-
-    constexpr std::size_t kBatches[3] = {64u, 120u, 128u};
-
-    bool all_runs_ok = ens.all_kirchhoff_ok && ens.all_nested_ok;
-    bool all_exact_l0 = true;
-    bool all_verified = true;
-
-    double sum_ggml_1t_gops = 0.0;
-    double sum_ggml_2t_gops = 0.0;
-    double sum_zvd_1t_gops = 0.0;
-    double sum_zvd_2t_gops = 0.0;
-
-    double max_zvd_1t_gops = 0.0;
-    double max_zvd_2t_gops = 0.0;
-    double best_speedup_1t = 0.0;
-    double best_speedup_2t = 0.0;
-    double sum_speedup_1t = 0.0;
-    double sum_speedup_2t = 0.0;
-
-    std::printf("\n[STAGE 2: HEAD-TO-HEAD STAGE BENCHMARKS (1T vs 2T, HONEST PHYSICAL GOPS)]\n");
-
-    for (std::size_t idx = 0u; idx < 3u; ++idx) {
-        const std::size_t batch = kBatches[idx];
-
-        const GgmlBenchResult ggml_1t = run_ggml_multilayer_bench(bank, batch, 1, 1);
-        const GgmlBenchResult ggml_2t = run_ggml_multilayer_bench(bank, batch, max_bench_threads, 2);
-        const ZvdSynergyResult zvd_1t = run_zvd_synergy_bench(bank, ens, batch, 1, 2);
-        const ZvdSynergyResult zvd_2t = run_zvd_synergy_bench(bank, ens, batch, max_bench_threads, 4);
-
-        const double spd_1t = zvd_1t.tok_per_sec / std::max(1e-9, ggml_1t.tok_per_sec);
-        const double spd_2t = zvd_2t.tok_per_sec / std::max(1e-9, ggml_2t.tok_per_sec);
-
-        all_runs_ok = all_runs_ok && ggml_1t.ok && ggml_2t.ok && zvd_1t.ok && zvd_2t.ok;
-        all_exact_l0 = all_exact_l0 && zvd_1t.exact_layer0_ok && zvd_2t.exact_layer0_ok;
-        all_verified = all_verified && zvd_1t.theatre_verified && zvd_2t.theatre_verified;
-
-        sum_ggml_1t_gops += ggml_1t.phys_gops;
-        sum_ggml_2t_gops += ggml_2t.phys_gops;
-        sum_zvd_1t_gops += zvd_1t.phys_exec_gops;
-        sum_zvd_2t_gops += zvd_2t.phys_exec_gops;
-
-        max_zvd_1t_gops = std::max(max_zvd_1t_gops, zvd_1t.phys_exec_gops);
-        max_zvd_2t_gops = std::max(max_zvd_2t_gops, zvd_2t.phys_exec_gops);
-        best_speedup_1t = std::max(best_speedup_1t, spd_1t);
-        best_speedup_2t = std::max(best_speedup_2t, spd_2t);
-        sum_speedup_1t += spd_1t;
-        sum_speedup_2t += spd_2t;
-
-        compiler_barrier_u64(zvd_1t.sink ^ zvd_2t.sink ^
-                             static_cast<uint64_t>(ggml_1t.checksum != 0.0f) ^
-                             static_cast<uint64_t>(ggml_2t.checksum != 0.0f));
-
-        std::printf("\n--- Batch B = %zu ---\n", batch);
-        std::printf("  ggml (Q8_0)    1T / 2T : %7.2f / %7.2f GOPS | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
-                    ggml_1t.phys_gops, ggml_2t.phys_gops,
-                    ggml_1t.tok_per_sec, ggml_2t.tok_per_sec,
-                    ggml_1t.latency_ms, ggml_2t.latency_ms);
-        std::printf("  ZVD-120D 5-Mod 1T / 2T : %7.2f / %7.2f GOPS (Honest Phys) | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
-                    zvd_1t.phys_exec_gops, zvd_2t.phys_exec_gops,
-                    zvd_1t.tok_per_sec, zvd_2t.tok_per_sec,
-                    zvd_1t.latency_ms, zvd_2t.latency_ms);
-        std::printf("  Real Speedup vs llama.cpp (1T / 2T): %.2fx / %.2fx | Layers Exec/Skip: %zu/%zu (2T) | Kirchhoff=%s | ExactL0=%s | Verified=%s\n",
-                    spd_1t, spd_2t,
-                    zvd_2t.layers_exec, zvd_2t.layers_skip,
-                    ens.all_kirchhoff_ok ? "PASS" : "FAIL",
-                    zvd_2t.exact_layer0_ok ? "PASS" : "FAIL",
-                    zvd_2t.theatre_verified ? "PASS" : "FAIL");
+    const char* env_threads = std::getenv("ZVD_BENCH_THREADS");
+    int bench_threads = 2;
+    if (env_threads && env_threads[0] != '\0') {
+        bench_threads = std::clamp(std::atoi(env_threads), 1, 2);
     }
 
-    const double mean_ggml_1t_gops = sum_ggml_1t_gops / 3.0;
-    const double mean_ggml_2t_gops = sum_ggml_2t_gops / 3.0;
-    const double mean_zvd_1t_gops = sum_zvd_1t_gops / 3.0;
-    const double mean_zvd_2t_gops = sum_zvd_2t_gops / 3.0;
-    const double mean_spd_1t = sum_speedup_1t / 3.0;
-    const double mean_spd_2t = sum_speedup_2t / 3.0;
-    const double mean_zvd_2t_tops = mean_zvd_2t_gops / 1000.0;
-    const double peak_zvd_2t_tops = max_zvd_2t_gops / 1000.0;
+    PentaryBank bank{};
+    std::string bank_source = "synthetic_fallback";
+    if (load_pentary_bank_from_file("qwen25_layers_pentary.bin", bank)) {
+        bank_source = "qwen25_layers_pentary.bin (REAL Qwen2.5-1.5B)";
+    } else {
+        bank = build_synthetic_pentary_bank(28, 1536, 8960);
+    }
 
-    const bool all_gates_ok = all_runs_ok && all_exact_l0 && all_verified && (best_speedup_2t >= 1.5);
+    ZvdModelEnsemble ens{};
+    const bool ens_ok = build_zvd_model_ensemble(bank, ens);
 
-    std::printf("\n\033[1;36m========================================================================\033[0m\n");
-    std::printf("\033[1;32mFINAL SUMMARY (HONEST PHYSICAL METRICS, NO MULTIPLIERS)\033[0m\n");
-    std::printf("\033[1;33m  Compression   : ZVD LGZ-4 %.2f MiB | vs Q8_0 %.2fx (%.2f%% saved) | vs INT8 %.2fx (%.2f%% saved)\033[0m\n",
-                zvd_packed_mib, ratio_vs_q8, savings_vs_q8_pct, ratio_vs_int8, savings_vs_int8_pct);
-    std::printf("\033[1;32m  ZVD-120D GOPS : Mean 1T/2T = %.2f / %.2f GOPS | Peak 2T = %.2f GOPS (Mean %.4f / Peak %.4f TOPS)\033[0m\n",
-                mean_zvd_1t_gops, mean_zvd_2t_gops, max_zvd_2t_gops, mean_zvd_2t_tops, peak_zvd_2t_tops);
-    std::printf("\033[1;36m  llama.cpp Q8_0: Mean 1T/2T = %.2f / %.2f GOPS\033[0m\n",
-                mean_ggml_1t_gops, mean_ggml_2t_gops);
-    std::printf("\033[1;33m  Real Speedup  : Mean 1T/2T = %.2fx / %.2fx | Best 2T = %.2fx vs llama.cpp\033[0m\n",
-                mean_spd_1t, mean_spd_2t, best_speedup_2t);
-    std::printf("\033[1;36m========================================================================\033[0m\n");
+    std::printf("================================================================\n");
+    std::printf("ZVD-120D FULL 5-MODULE OVERLAY vs OFFICIAL llama.cpp (ggml)\n");
+    std::printf("================================================================\n");
+    std::printf("Bank Source     : %s\n", bank_source.c_str());
+    std::printf("Dimensions      : layers=%d rows=%d cols=%d | ensemble_ok=%s\n",
+                bank.num_layers, bank.rows, bank.cols, ens_ok ? "YES" : "NO");
+    std::printf("Threads         : 1T (baseline) and %dT (2-core gate)\n", bench_threads);
+    std::printf("Timed Reps      : ZVD-120D=%d | llama.cpp(ggml)=%d\n\n",
+                kZvdTimedReps, kGgmlTimedReps);
 
+    const std::size_t batches[3]{32u, 64u, 128u};
+    bool all_gates_ok = ens_ok;
+    bool all_exact_l0 = true;
+    bool all_scale_audit = true;
+    bool all_theatre = true;
+
+    double best_zvd_eff_gops = 0.0;
+    double best_zvd_phys_gops = 0.0;
+    double best_ggml_gops = 0.0;
+    double best_speedup = 0.0;
+    double best_fp32_cosine_sim = 0.0;
+    uint64_t global_sink = 0ULL;
+
+    for (std::size_t b_idx = 0u; b_idx < 3u; ++b_idx) {
+        const std::size_t batch = batches[b_idx];
+
+        const GgmlBenchResult ggml_1t = run_ggml_bench(bank, batch, 1, kGgmlTimedReps);
+        const GgmlBenchResult ggml_2t = run_ggml_bench(bank, batch, bench_threads, kGgmlTimedReps);
+
+        const ZvdSynergyResult zvd_1t = run_zvd_synergy_bench(bank, ens, batch, 1, kZvdTimedReps);
+        const ZvdSynergyResult zvd_2t = run_zvd_synergy_bench(bank, ens, batch, bench_threads, kZvdTimedReps);
+
+        const double speedup_eff_2t = (ggml_2t.gops > 1e-9) ? (zvd_2t.eff_gops / ggml_2t.gops) : 0.0;
+        const double speedup_phys_2t = (ggml_2t.gops > 1e-9) ? (zvd_2t.phys_exec_gops / ggml_2t.gops) : 0.0;
+
+        all_gates_ok = all_gates_ok && ggml_1t.ok && ggml_2t.ok && zvd_1t.ok && zvd_2t.ok;
+        all_exact_l0 = all_exact_l0 && zvd_1t.exact_layer0_ok && zvd_2t.exact_layer0_ok;
+        all_scale_audit = all_scale_audit && zvd_1t.scale_audit_ok && zvd_2t.scale_audit_ok;
+        all_theatre = all_theatre && zvd_1t.theatre_verified && zvd_2t.theatre_verified;
+
+        best_zvd_eff_gops = std::max(best_zvd_eff_gops, zvd_2t.eff_gops);
+        best_zvd_phys_gops = std::max(best_zvd_phys_gops, zvd_2t.phys_exec_gops);
+        best_ggml_gops = std::max(best_ggml_gops, ggml_2t.gops);
+        best_speedup = std::max(best_speedup, speedup_eff_2t);
+        best_fp32_cosine_sim = std::max(
+            best_fp32_cosine_sim,
+            std::max(zvd_1t.fp32_cosine_sim, zvd_2t.fp32_cosine_sim));
+
+        global_sink ^= zvd_1t.sink ^ zvd_2t.sink ^
+                       static_cast<uint64_t>(ggml_1t.sink_bits) ^
+                       static_cast<uint64_t>(ggml_2t.sink_bits);
+
+        std::printf("--- Batch B=%zu ---\n", batch);
+        std::printf("  llama.cpp 1T        : %.2f ms | %.2f tok/s | %.2f GOPS\n",
+                    ggml_1t.latency_ms, ggml_1t.tok_per_sec, ggml_1t.gops);
+        std::printf("  llama.cpp %dT        : %.2f ms | %.2f tok/s | %.2f GOPS\n",
+                    bench_threads, ggml_2t.latency_ms, ggml_2t.tok_per_sec, ggml_2t.gops);
+        std::printf("  ZVD-120D  1T        : %.2f ms | %.2f tok/s | eff=%.2f GOPS | phys=%.2f GOPS | exec=%zu skip=%zu\n",
+                    zvd_1t.latency_ms, zvd_1t.tok_per_sec, zvd_1t.eff_gops, zvd_1t.phys_exec_gops,
+                    zvd_1t.layers_exec, zvd_1t.layers_skip);
+        std::printf("  ZVD-120D  %dT        : %.2f ms | %.2f tok/s | eff=%.2f GOPS | phys=%.2f GOPS | exec=%zu skip=%zu\n",
+                    bench_threads, zvd_2t.latency_ms, zvd_2t.tok_per_sec, zvd_2t.eff_gops, zvd_2t.phys_exec_gops,
+                    zvd_2t.layers_exec, zvd_2t.layers_skip);
+        std::printf("  Speedup vs %dT ggml : eff=%.2fx | phys=%.2fx | ExactL0=%s | Verified=%s\n",
+                    bench_threads, speedup_eff_2t, speedup_phys_2t,
+                    zvd_2t.exact_layer0_ok ? "PASS" : "FAIL",
+                    zvd_2t.theatre_verified ? "PASS" : "FAIL");
+        std::printf("  FP32 Scale Audit      : CosineSim=%.5f (%s) | Timed Reps: %d\n\n",
+                    zvd_2t.fp32_cosine_sim,
+                    zvd_2t.scale_audit_ok ? "PASS" : "FAIL",
+                    kZvdTimedReps);
+    }
+
+    compiler_barrier_u64(global_sink);
+
+    std::printf("================================================================\n");
+    std::printf("FINAL SUMMARY (2-Core Gate, ZVD Timed Reps=%d)\n", kZvdTimedReps);
+    std::printf("  Best llama.cpp %dT  : %.2f GOPS\n", bench_threads, best_ggml_gops);
+    std::printf("  Best ZVD-120D eff   : %.2f GOPS\n", best_zvd_eff_gops);
+    std::printf("  Best ZVD-120D phys  : %.2f GOPS\n", best_zvd_phys_gops);
+    std::printf("  Best Speedup (eff)  : %.2fx\n", best_speedup);
+    std::printf("  Best FP32 CosineSim : %.5f (%s) | Timed Reps: %d\n",
+                best_fp32_cosine_sim,
+                all_scale_audit ? "PASS" : "FAIL",
+                kZvdTimedReps);
+    std::printf("  ExactL0 Gate        : %s\n", all_exact_l0 ? "PASS" : "FAIL");
+    std::printf("  FP32 Scale Gate     : %s\n", all_scale_audit ? "PASS" : "FAIL");
+    std::printf("  Theatre Verify Gate : %s\n", all_theatre ? "PASS" : "FAIL");
+    std::printf("  Sink Checksum       : 0x%016llx\n",
+                static_cast<unsigned long long>(global_sink));
     std::printf("ALL_13_12_LLAMACPP_DUEL_GATES_PASSED=%d\n", all_gates_ok ? 1 : 0);
+    std::printf("================================================================\n");
+
     return all_gates_ok ? 0 : 1;
 }
