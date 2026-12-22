@@ -82,7 +82,7 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build third_party/llama.cpp/build --target ggml -j"$(nproc)"
-                - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
+      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
         run: |
           set -euo pipefail
           pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
