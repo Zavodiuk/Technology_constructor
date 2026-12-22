@@ -1342,7 +1342,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             const std::size_t max_tiles_arg = is_resonant ? layer_council_tiles : 0u;
             const std::size_t active_tiles_now = is_resonant ? layer_council_tiles : mat_tiles;
             const std::size_t active_rows_now = std::min<std::size_t>(
-                rows, active_tiles_now * zvd::accel120::kTileRowCount);
+                rows, active_tiles_now * zvd::accel120::kTileRows);
 
             if (record_tiles) {
                 total_tiles_executed += active_tiles_now;
