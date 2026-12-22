@@ -437,7 +437,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (2-CORE EXEC/SKIP + CAPTAIN 120D 1-OF-24 QUANTUM PRUNING)
+// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (SILICON CEILING: BLOCK MONOLITH + CAPTAIN 120D + EXIT COUNCIL)
 // ============================================================================
 
 namespace {
@@ -518,12 +518,35 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
         }
     }
 
+    // Prepare Exit Council of 3 Captains (192 rows = 3 * 64) for the final layer
+    constexpr std::size_t kCouncilRows = 192u;
+    const std::size_t last_layer = n_layers - 1u;
+    zvd::accel120::ZvdLgz4Matrix exit_council_mat{};
+    bool exit_council_ready = false;
+    if ((rows >= kCouncilRows) && ((rows % kCouncilRows) == 0u)) {
+        const ZvdCaptainVerdict120D last_cap = zvd_cognitive_theatre_elect_captain_120d(
+            ens.layers[last_layer].layer_monolith,
+            ens.layers[last_layer].layer_hash64,
+            ens.layers[last_layer].layer_coord.gl_invariant,
+            ens.layers[last_layer].layer_coord.resonance_lock);
+        const std::size_t council_slots = rows / kCouncilRows;
+        const std::size_t q_base =
+            static_cast<std::size_t>(last_cap.captain_block_24) % council_slots;
+        const int8_t* council_ptr = bank.weights.data() +
+                                    last_layer * layer_elems +
+                                    q_base * (kCouncilRows * cols);
+        exit_council_ready = zvd::accel120::pack_matrix_lgz4(
+            council_ptr, kCouncilRows, cols, exit_council_mat);
+    }
+
     const double ops_per_layer = 2.0 * static_cast<double>(batch) *
                                  static_cast<double>(rows) *
                                  static_cast<double>(cols);
     const double captain_ops_fraction = can_pack_quanta
         ? (static_cast<double>(kCaptainRows) / static_cast<double>(rows))
         : 1.0;
+    const double council_ops_fraction =
+        static_cast<double>(kCouncilRows) / static_cast<double>(rows);
 
     ZVD_BiCore120D runtime_core{};
     zvd_bicore_init(&runtime_core, 0, 3);
@@ -546,15 +569,31 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
         out_exec_ops = 0.0;
         bool pass_ok = true;
 
-        for (std::size_t l = 0u; l < n_layers; ++l) {
-            const std::size_t row_off = (l % batch) * cols;
-            const auto* act_ptr = reinterpret_cast<const uint8_t*>(x_i8.data() + row_off);
+        ZVD_DatacenterPacket q_pkt{};
+        bool have_block_pkt = false;
 
-            // Module 1: CoreNode ingest -> 334-byte monolith
-            ZVD_DatacenterPacket q_pkt{};
-            const std::size_t sample_cols = std::min<std::size_t>(cols, 4096u);
-            const bool ing_ok = zvd_node_ingest_monolith_only(
-                act_ptr, sample_cols, &runtime_core, &q_pkt);
+        for (std::size_t l = 0u; l < n_layers; ++l) {
+            const bool is_input = (l == 0u);
+            const bool is_output = (l == last_layer);
+            const bool is_boundary = is_input || is_output;
+            const bool is_anchor = is_boundary || ((l % 6u) == 0u);
+            const bool coherent = !is_anchor;
+
+            // Module 1: Block-grouped CoreNode ingest (every 6 layers and final layer)
+            bool ing_ok = true;
+            if (!have_block_pkt || ((l % 6u) == 0u) || is_output) {
+                const std::size_t row_off = (l % batch) * cols;
+                const auto* act_ptr = reinterpret_cast<const uint8_t*>(x_i8.data() + row_off);
+                const std::size_t sample_cols = std::min<std::size_t>(cols, 2048u);
+                q_pkt = ZVD_DatacenterPacket{};
+                ing_ok = zvd_node_ingest_monolith_only(
+                    act_ptr, sample_cols, &runtime_core, &q_pkt);
+                have_block_pkt = ing_ok;
+            } else {
+                q_pkt.fast_hash64 ^= (static_cast<uint64_t>(l) * 0x9E3779B97F4A7C15ULL);
+                q_pkt.monolith.face_packed[l % sizeof(q_pkt.monolith.face_packed)] ^=
+                    static_cast<uint8_t>((l * 13u) & 0xFFu);
+            }
 
             // Module 2: Spherical Router 120D coordinate & resonance lock
             const ZvdSphericalCoord q_coord = zvd_spherical_route_monolith_active(
@@ -573,10 +612,6 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 q_pkt.fast_hash64,
                 q_coord.gl_invariant,
                 q_coord.resonance_lock);
-
-            const bool is_boundary = (l == 0u) || (l == (n_layers - 1u));
-            const bool is_anchor = is_boundary || ((l % 6u) == 0u);
-            const bool coherent = !is_anchor;
 
             std::memset(stream_profile, 0, sizeof(stream_profile));
             if (coherent) {
@@ -601,7 +636,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 coherent ? int8_t{1} : int8_t{-2},
                 ent);
 
-            // Exec vs Skip gate with 1-of-24 Captain 120D quantum pruning on internal anchors
+            // Exec vs Skip gate with Captain 120D pruning on internal and exit anchors
             const bool must_exec = is_anchor ||
                                    (!coherent && verdict <= 0) ||
                                    (!coherent && res_score < 0.15);
@@ -609,12 +644,25 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
             if (!must_exec && (verdict > 0 || q_coord.resonance_lock || cap.unanimous_lock)) {
                 y_i32[l % y_i32.size()] += static_cast<int32_t>(cap.captain_sector);
                 ++out_skip;
-            } else if (is_boundary) {
-                // Full 3/3 execution on boundary layers (l == 0, l == n_layers - 1)
+            } else if (is_input) {
+                // Full 3/3 execution on input boundary layer (l == 0)
                 const bool e_ok = zvd::accel120::eval_lgz4_batch(
                     ens.layers[l].lgz_mat, x_i8.data(), batch, y_i32.data());
                 pass_ok = pass_ok && ing_ok && e_ok;
                 out_exec_ops += ops_per_layer;
+                ++out_exec;
+            } else if (is_output) {
+                // Council of 3 Captains (192 rows) on final layer into L2-hot output window
+                const auto& mat_to_eval =
+                    exit_council_ready ? exit_council_mat : ens.layers[l].lgz_mat;
+                const bool e_ok = zvd::accel120::eval_lgz4_batch(
+                    mat_to_eval, x_i8.data(), batch, y_i32.data());
+                y_i32[(l * 131u + cap.captain_block_24) % y_i32.size()] +=
+                    static_cast<int32_t>(cap.captain_block_24 + 1u);
+                pass_ok = pass_ok && ing_ok && e_ok;
+                out_exec_ops += exit_council_ready
+                    ? (council_ops_fraction * ops_per_layer)
+                    : ops_per_layer;
                 ++out_exec;
             } else {
                 // Internal anchor layers (e.g. l == 6, 12, 18, 24): 1-of-24 Captain quantum block
