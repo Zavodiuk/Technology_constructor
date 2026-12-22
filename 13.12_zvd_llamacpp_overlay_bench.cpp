@@ -352,7 +352,64 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
                 w_q8.data() + l * layer_q8_bytes,
                 0,
                 static_cast<int64_t>(rows),
-                data) {
+                static_cast<int64_t>(cols),
+                nullptr);
+            if (q_bytes <= 0) {
+                quant_ok = false;
+            }
+        }
+    }
+
+    if (!quant_ok) {
+        return res;
+    }
+
+    const std::size_t ctx_mem = weights_bytes +
+                                (x_elems + n_layers * y_elems) * sizeof(float) +
+                                n_layers * 512u + 65536u + n_layers * 8192u +
+                                (1ULL << 24);
+
+    ggml_init_params params{};
+    params.mem_size = ctx_mem;
+    params.mem_buffer = nullptr;
+    params.no_alloc = false;
+
+    ggml_context* ctx = ggml_init(params);
+    if (!ctx) {
+        return res;
+    }
+
+    ggml_tensor* x_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
+                                                static_cast<int64_t>(cols),
+                                                static_cast<int64_t>(batch));
+    std::memcpy(x_tensor->data, x_f32.data(), x_elems * sizeof(float));
+
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 8u + 32u, false);
+    ggml_tensor* last_out = nullptr;
+
+    for (std::size_t l = 0u; l < n_layers; ++l) {
+        ggml_tensor* w_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0,
+                                                    static_cast<int64_t>(cols),
+                                                    static_cast<int64_t>(rows));
+        std::memcpy(w_tensor->data, w_q8.data() + l * layer_q8_bytes, layer_q8_bytes);
+
+        ggml_tensor* y_tensor = ggml_mul_mat(ctx, w_tensor, x_tensor);
+        ggml_build_forward_expand(gf, y_tensor);
+        last_out = y_tensor;
+    }
+
+    // Warmup pass
+    ggml_graph_compute_with_ctx(ctx, gf, safe_threads);
+
+    const int safe_reps = (reps > 0) ? reps : 1;
+    const auto t0 = Clock::now();
+    for (int r = 0; r < safe_reps; ++r) {
+        ggml_graph_compute_with_ctx(ctx, gf, safe_threads);
+    }
+    const auto t1 = Clock::now();
+
+    float csum = 0.0f;
+    if (last_out && last_out->data) {
         const float* out_f32 = static_cast<const float*>(last_out->data);
         const std::size_t out_elems = static_cast<std::size_t>(ggml_nelements(last_out));
         const std::size_t sum_n = std::min<std::size_t>(y_elems, out_elems);
