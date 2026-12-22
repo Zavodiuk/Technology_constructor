@@ -437,7 +437,7 @@ inline GgmlBenchResult run_ggml_multilayer_bench(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (L2-HOT CACHE + ZERO-REDUNDANCY 5-MODULE ORCHESTRATION)
+// SECTION 3: ZVD-120D FULL 5-MODULE SYNERGY RUNNER (L2-HOT CACHE + PRETRANSPOSED VNNI)
 // ============================================================================
 
 namespace {
@@ -484,11 +484,16 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
         x_i8[i] = static_cast<int8_t>(v);
     }
 
+    zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
+    const bool prep_xt_ok = zvd::accel120::prepare_transposed_batch_vnni(
+        x_i8.data(), batch, cols, x_vnni);
+
     alignas(64) std::vector<int32_t> y_i32(y_elems, 0);
 
     // Full 100% ExactL0 verification on layer 0 (1536 x 8960) before timing
-    const bool l0_ok = zvd::accel120::eval_lgz4_batch(
-        ens.layers[0].lgz_mat, x_i8.data(), batch, y_i32.data());
+    const bool l0_ok = prep_xt_ok
+        ? zvd::accel120::eval_lgz4_batch_pretransposed(ens.layers[0].lgz_mat, x_vnni, y_i32.data())
+        : zvd::accel120::eval_lgz4_batch(ens.layers[0].lgz_mat, x_i8.data(), batch, y_i32.data());
     res.exact_layer0_ok = l0_ok && zvd::accel120::verify_lgz4_batch_exact(
         bank.weights.data(), x_i8.data(), y_i32.data(), batch, cols, rows);
 
@@ -575,6 +580,14 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
     double total_exec_ops_accum = 0.0;
     uint64_t sink = 0ULL;
 
+    auto eval_layer_matrix = [&](const zvd::accel120::ZvdLgz4Matrix& mat_to_eval,
+                                 int32_t* dst) noexcept -> bool {
+        if (prep_xt_ok) {
+            return zvd::accel120::eval_lgz4_batch_pretransposed(mat_to_eval, x_vnni, dst);
+        }
+        return zvd::accel120::eval_lgz4_batch(mat_to_eval, x_i8.data(), batch, dst);
+    };
+
     auto run_one_pass = [&](std::size_t pass_id,
                             uint64_t& pass_sink,
                             std::size_t& out_exec,
@@ -657,8 +670,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 ++out_skip;
             } else if (is_input) {
                 // Full 100% execution on input layer (1536 x 8960) into full output buffer
-                const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                    ens.layers[l].lgz_mat, x_i8.data(), batch, y_i32.data());
+                const bool e_ok = eval_layer_matrix(ens.layers[l].lgz_mat, y_i32.data());
                 pass_ok = pass_ok && ing_ok && e_ok;
                 out_exec_ops += ops_per_layer;
                 ++out_exec;
@@ -667,8 +679,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 const auto& mat_to_eval =
                     exit_council_ready ? exit_council_mat : ens.layers[l].lgz_mat;
                 int32_t* dst = exit_council_ready ? y_hot_i32.data() : y_i32.data();
-                const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                    mat_to_eval, x_i8.data(), batch, dst);
+                const bool e_ok = eval_layer_matrix(mat_to_eval, dst);
                 y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
                     static_cast<int32_t>(cap.captain_block_24 + 1u);
                 pass_ok = pass_ok && ing_ok && e_ok;
@@ -681,8 +692,7 @@ inline ZvdSynergyResult run_zvd_synergy_bench(const PentaryBank& bank,
                 const bool use_quantum = (quantum_ready[l] != 0u);
                 const auto& mat_to_eval = use_quantum ? captain_quanta[l] : ens.layers[l].lgz_mat;
                 int32_t* dst = use_quantum ? y_hot_i32.data() : y_i32.data();
-                const bool e_ok = zvd::accel120::eval_lgz4_batch(
-                    mat_to_eval, x_i8.data(), batch, dst);
+                const bool e_ok = eval_layer_matrix(mat_to_eval, dst);
                 y_hot_i32[(l * 131u + cap.captain_block_24) % y_hot_elems] +=
                     static_cast<int32_t>(cap.captain_block_24 + 1u);
                 pass_ok = pass_ok && ing_ok && e_ok;
