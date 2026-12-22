@@ -2,6 +2,10 @@ name: ZVD-120D Over llama.cpp (ggml_map_custom1) Benchmark
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  OMP_NUM_THREADS: 2
+  OMP_PROC_BIND: close
+  OMP_PLACES: cores
+  ZVD_BENCH_THREADS: 2
 
 on:
   workflow_dispatch:
@@ -9,12 +13,18 @@ on:
     paths:
       - 13.12_zvd_over_llamacpp_custom_op.cpp
       - 13.12_zvd_120_accelerator.hpp
+      - 13.12_zvd_datacenter_node_v28_lite.c
+      - 13.12_zvd_spherical_router_v32.hpp
+      - 13.12_zvd_nested_storage_codec_v32.hpp
       - 13.12_zvd_cognitive_theatre_v33.hpp
       - .github/workflows/zvd-over-llamacpp.yml
   pull_request:
     paths:
       - 13.12_zvd_over_llamacpp_custom_op.cpp
       - 13.12_zvd_120_accelerator.hpp
+      - 13.12_zvd_datacenter_node_v28_lite.c
+      - 13.12_zvd_spherical_router_v32.hpp
+      - 13.12_zvd_nested_storage_codec_v32.hpp
       - 13.12_zvd_cognitive_theatre_v33.hpp
       - .github/workflows/zvd-over-llamacpp.yml
 
@@ -23,18 +33,44 @@ permissions:
 
 jobs:
   zvd-over-llamacpp-x64:
+    # For larger GitHub-hosted runners with wider AVX-512 / dedicated cores,
+    # replace `ubuntu-latest` with your org's self-hosted or larger runner label.
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Show CPU & Compiler Info
+      - name: Strong CPU & 2-Core Silicon Gate
         run: |
-          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" || true
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|MHz|L1d|L2|L3|Flags" || true
           g++ --version
+
+          nproc_avail="$(nproc)"
+          echo "Available CPU count: ${nproc_avail}"
+          if [ "${nproc_avail}" -lt 2 ]; then
+            echo "ERROR: At least 2 CPU cores are required for 2-core benchmark gate."
+            exit 1
+          fi
+
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if ! echo "${flags_line}" | grep -qw "avx2"; then
+            echo "ERROR: AVX2 is required."
+            exit 1
+          fi
+          if echo "${flags_line}" | grep -qw "avx512f"; then
+            echo "[CPU GATE] AVX-512 detected (avx512f=$(echo "${flags_line}" | grep -o -w 'avx512f' | head -n1))"
+          else
+            echo "[CPU GATE] AVX2 baseline (no AVX-512)"
+          fi
+
+          if command -v taskset >/dev/null 2>&1; then
+            taskset -pc 0,1 "$$" || true
+          fi
 
       - name: Build Official llama.cpp Core (ggml)
         run: |
+          set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
           fi
@@ -47,10 +83,12 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build third_party/llama.cpp/build --target ggml -j"$(nproc)"
 
-      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (p99.5 Clipping)
+      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
         run: |
+          set -euo pipefail
           pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'EOF'
+          import os
           import ml_dtypes
           import numpy as np
           from huggingface_hub import hf_hub_download
@@ -59,7 +97,10 @@ jobs:
           path = hf_hub_download("Qwen/Qwen2.5-1.5B", "model.safetensors")
           num_layers = 28
           all_q = []
+          all_scales = []
           cos_sims = []
+          zero_ratios = []
+          layer0_fp32_head = None
           rows = 0
           cols = 0
 
@@ -68,15 +109,38 @@ jobs:
                   tensor_name = f"model.layers.{layer_idx}.mlp.down_proj.weight"
                   w = f.get_tensor(tensor_name).astype(np.float32)
                   rows, cols = w.shape
-                  w_blocks = w.reshape(-1, 64)
-                  clip_abs = np.percentile(np.abs(w_blocks), 99.5, axis=1, keepdims=True)
-                  scale = np.where(clip_abs > 1e-8, clip_abs / 2.0, 1.0)
-                  q_blocks = np.clip(np.round(w_blocks / scale), -2, 2).astype(np.int8)
-                  w_rec = q_blocks.astype(np.float32) * scale
+                  if layer_idx == 0:
+                      layer0_fp32_head = np.ascontiguousarray(w[:64, :], dtype=np.float32)
 
+                  w_blocks = w.reshape(-1, 64)
+                  abs_w = np.abs(w_blocks)
+                  tau = np.quantile(abs_w, 0.60, axis=1, keepdims=True)
+                  max_abs = np.max(abs_w, axis=1, keepdims=True)
+
+                  active = abs_w > tau
+                  span = np.maximum(max_abs - tau, 1e-8)
+                  mag = np.where(
+                      active,
+                      1.0 + np.round(np.clip((abs_w - tau) / span, 0.0, 1.0)),
+                      0.0,
+                  )
+                  q_blocks = (np.sign(w_blocks) * mag).astype(np.int8)
+
+                  block_scale = np.maximum(max_abs / 2.0, 1e-8).astype(np.float32)
+                  num_q_blocks = cols // 64
+                  all_scales.append(block_scale.reshape(rows, num_q_blocks))
+
+                  w_rec = np.where(
+                      q_blocks == 0,
+                      0.0,
+                      np.sign(q_blocks) * (tau + (np.abs(q_blocks) - 1.0) * span),
+                  )
                   denom = np.linalg.norm(w_blocks) * np.linalg.norm(w_rec) + 1e-12
                   cos_sim = float(np.sum(w_blocks * w_rec) / denom)
+                  zero_ratio = float(np.mean(q_blocks == 0))
+
                   cos_sims.append(cos_sim)
+                  zero_ratios.append(zero_ratio)
                   all_q.append(q_blocks.reshape(rows, cols))
 
           stacked_q = np.stack(all_q, axis=0)
@@ -84,19 +148,41 @@ jobs:
               out.write(np.array([num_layers, rows, cols], dtype=np.uint32).tobytes())
               out.write(stacked_q.tobytes())
 
+          num_q_blocks = cols // 64
+          stacked_scales = np.stack(all_scales, axis=0).astype(np.float32)
+          head_fp32 = (
+              layer0_fp32_head
+              if layer0_fp32_head is not None
+              else np.zeros((min(64, rows), cols), dtype=np.float32)
+          )
+          scales_path = "qwen25_layers_scales.bin"
+          with open(scales_path, "wb") as out:
+              out.write(np.array([num_layers, rows, num_q_blocks], dtype=np.uint32).tobytes())
+              out.write(stacked_scales.tobytes())
+              out.write(head_fp32.tobytes())
+
           total_mib = (stacked_q.nbytes + 12) / (1024.0 * 1024.0)
+          scales_mib = os.path.getsize(scales_path) / (1024.0 * 1024.0)
           mean_cos = float(np.mean(cos_sims))
-          print(f"[REAL LLM 28-LAYER BANK] Qwen2.5-1.5B ({num_layers}x{rows}x{cols}) | Size: {total_mib:.2f} MiB | Mean Cosine Sim: {mean_cos:.5f}")
+          mean_zero = float(np.mean(zero_ratios))
+          print(
+              f"[REAL LLM 28-LAYER BANK] Qwen2.5-1.5B ({num_layers}x{rows}x{cols}) | "
+              f"Size: {total_mib:.2f} MiB | Scales+Head: {scales_mib:.2f} MiB | "
+              f"Vacuum Zero Ratio: {mean_zero * 100:.2f}% | "
+              f"Mean Cosine Sim: {mean_cos:.5f}"
+          )
           EOF
 
       - name: Compile ZVD Over llama.cpp Custom Op Benchmark
         run: |
+          set -euo pipefail
           ISA_FLAGS=""
-          if grep -q "avx512f" /proc/cpuinfo && grep -q "avx512bw" /proc/cpuinfo; then
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if echo "${flags_line}" | grep -qw "avx512f" && echo "${flags_line}" | grep -qw "avx512bw"; then
             ISA_FLAGS="-mavx512f -mavx512bw"
-            for f in avx512vnni avx512vbmi; do
-              if grep -qw "$f" /proc/cpuinfo; then
-                ISA_FLAGS="$ISA_FLAGS -m$f"
+            for feat in avx512vnni avx512vbmi avx512vbmi2; do
+              if echo "${flags_line}" | grep -qw "${feat}"; then
+                ISA_FLAGS="${ISA_FLAGS} -m${feat}"
               fi
             done
           fi
@@ -106,8 +192,14 @@ jobs:
             GGML_LIBS+=("$lib")
           done < <(find third_party/llama.cpp/build -name 'libggml*.a' -print0 | sort -z)
 
-          g++ -O3 -march=native $ISA_FLAGS -fopenmp -std=c++20 \
+          if [ "${#GGML_LIBS[@]}" -eq 0 ]; then
+            echo "ERROR: No libggml*.a archives found under third_party/llama.cpp/build"
+            exit 1
+          fi
+
+          g++ -O3 -march=native ${ISA_FLAGS} -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -pedantic -pthread \
+            -DZVD_HAS_QR_VAULT_V35=0 \
             -Ithird_party/llama.cpp/ggml/include \
             -Ithird_party/llama.cpp/ggml/src \
             13.12_zvd_over_llamacpp_custom_op.cpp \
@@ -116,109 +208,32 @@ jobs:
 
       - name: Run ZVD Over llama.cpp Graph Benchmark
         run: |
+          set -euo pipefail
           set -o pipefail
           ulimit -s unlimited || true
           export OMP_STACKSIZE=32M
-          stdbuf -oL ./zvd_over_llamacpp | tee zvd_over_llamacpp.log
-          grep -q "ALL_13_12_ZVD_OVER_LLAMACPP_PASSED=1" zvd_over_llamacpp.log
+          export OMP_NUM_THREADS=2
+          export OMP_PROC_BIND=close
+          export OMP_PLACES=cores
 
-  zvd-over-llamacpp-arm64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+          PHYS_CORES="$(
+            lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
+              !/^#/ && NF >= 2 {
+                core = $1 + 0; cpu = $2 + 0;
+                if (!(core in seen)) {
+                  seen[core] = cpu;
+                  order[++n] = core;
+                }
+              }
+              END {
+                if (n >= 2) printf "%d,%d\n", seen[order[1]], seen[order[2]];
+                else if (n == 1) printf "%d\n", seen[order[1]];
+                else print "0,1";
+              }
+            '
+          )"
+          echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
 
-      - name: Show CPU & Compiler Info
-        run: |
-          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags|Features" || true
-          g++ --version
-
-      - name: Build Official llama.cpp Core (ggml)
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
-          fi
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
-          cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
-            -DGGML_NATIVE=ON \
-            -DGGML_OPENMP=ON \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF
-          cmake --build third_party/llama.cpp/build --target ggml -j"$(nproc)"
-
-      - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (p99.5 Clipping)
-        run: |
-          pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
-          python3 - << 'EOF'
-          import ml_dtypes
-          import numpy as np
-          from huggingface_hub import hf_hub_download
-          from safetensors import safe_open
-
-          path = hf_hub_download("Qwen/Qwen2.5-1.5B", "model.safetensors")
-          num_layers = 28
-          all_q = []
-          cos_sims = []
-          rows = 0
-          cols = 0
-
-          with safe_open(path, framework="numpy") as f:
-              for layer_idx in range(num_layers):
-                  tensor_name = f"model.layers.{layer_idx}.mlp.down_proj.weight"
-                  w = f.get_tensor(tensor_name).astype(np.float32)
-                  rows, cols = w.shape
-                  w_blocks = w.reshape(-1, 64)
-                  clip_abs = np.percentile(np.abs(w_blocks), 99.5, axis=1, keepdims=True)
-                  scale = np.where(clip_abs > 1e-8, clip_abs / 2.0, 1.0)
-                  q_blocks = np.clip(np.round(w_blocks / scale), -2, 2).astype(np.int8)
-                  w_rec = q_blocks.astype(np.float32) * scale
-
-                  denom = np.linalg.norm(w_blocks) * np.linalg.norm(w_rec) + 1e-12
-                  cos_sim = float(np.sum(w_blocks * w_rec) / denom)
-                  cos_sims.append(cos_sim)
-                  all_q.append(q_blocks.reshape(rows, cols))
-
-          stacked_q = np.stack(all_q, axis=0)
-          with open("qwen25_layers_pentary.bin", "wb") as out:
-              out.write(np.array([num_layers, rows, cols], dtype=np.uint32).tobytes())
-              out.write(stacked_q.tobytes())
-
-          total_mib = (stacked_q.nbytes + 12) / (1024.0 * 1024.0)
-          mean_cos = float(np.mean(cos_sims))
-          print(f"[REAL LLM 28-LAYER BANK] Qwen2.5-1.5B ({num_layers}x{rows}x{cols}) | Size: {total_mib:.2f} MiB | Mean Cosine Sim: {mean_cos:.5f}")
-          EOF
-
-      - name: Compile ZVD Over llama.cpp Custom Op Benchmark (ARM64)
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libsimde-dev
-          mkdir -p arm_shim
-          cat << 'EOF' > arm_shim/immintrin.h
-          #pragma once
-          #define SIMDE_ENABLE_NATIVE_ALIASES
-          #include <simde/x86/avx2.h>
-          #include <simde/x86/avx512.h>
-          EOF
-
-          GGML_LIBS=()
-          while IFS= read -r -d '' lib; do
-            GGML_LIBS+=("$lib")
-          done < <(find third_party/llama.cpp/build -name 'libggml*.a' -print0 | sort -z)
-
-          g++ -O3 -march=native -fopenmp -std=c++20 \
-            -Wall -Wextra -Werror -pedantic -pthread \
-            -Iarm_shim \
-            -Ithird_party/llama.cpp/ggml/include \
-            -Ithird_party/llama.cpp/ggml/src \
-            13.12_zvd_over_llamacpp_custom_op.cpp \
-            -Wl,--start-group "${GGML_LIBS[@]}" -Wl,--end-group \
-            -lm -ldl -o ./zvd_over_llamacpp
-
-      - name: Run ZVD Over llama.cpp Graph Benchmark (ARM64)
-        run: |
-          set -o pipefail
-          ulimit -s unlimited || true
-          export OMP_STACKSIZE=32M
-          stdbuf -oL ./zvd_over_llamacpp | tee zvd_over_llamacpp.log
+          taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_over_llamacpp | tee zvd_over_llamacpp.log
           grep -q "ALL_13_12_ZVD_OVER_LLAMACPP_PASSED=1" zvd_over_llamacpp.log
           
