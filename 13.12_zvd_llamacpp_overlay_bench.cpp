@@ -594,10 +594,22 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
 
 } // namespace
 // ============================================================================
-// SECTION 3.1: LGZ INGRESS CONVERTER, TRANSITION LGZ-4 & WORKSPACE
+// SECTION 3.1: ZAVODYUK LGZ INGRESS CONVERTER, 62-63-64 VACUUM & TRANSITION LGZ-4
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 // ============================================================================
 
 namespace {
+
+struct ZavodyukFormulaAttribution {
+    const char* author{"Vladimir Zavodiuk"};
+    const char* location{"Varna, Bulgaria"};
+    const char* copyright{"Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved."};
+    const char* horner_zavodyuk{"Horner-Zavodyuk Base-5 Polynomial around vacuum 62 (0x3E)"};
+    const char* lgz_ingress{"Lukasiewicz-Godel-Zavodyuk (LGZ) division-free shifts: (b*41)>>10, (r0*52)>>8"};
+    const char* triad_62_63_64{"Zavodyuk Canonical Triad 62-63-64: vacuum 62 (51% zero), ring Z_63, block Z_64"};
+    const char* factorial_s5{"Zavodyuk Factorial Number System (5! = 120, symmetry group S_5) for L1 cache addressing"};
+};
 
 struct ZvdSequentialResult {
     bool ok{false};
@@ -615,6 +627,9 @@ struct ZvdSequentialResult {
     uint64_t sink{0ULL};
 };
 
+// Formula 1: Horner-Zavodyuk Base-5 Polynomial (vacuum anchor 62 = 0x3E)
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void pentary_triples_to_lgz_bytes(const int8_t* pentary,
                                          std::size_t num_elems,
                                          uint8_t* dst_bytes) noexcept {
@@ -640,6 +655,9 @@ inline void pentary_triples_to_lgz_bytes(const int8_t* pentary,
     }
 }
 
+// Formula 2: Lukasiewicz-Godel-Zavodyuk (LGZ) Division-Free Ingress
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void lgz_bytes_to_pentary_stream(const uint8_t* src_bytes,
                                         std::size_t num_elems,
                                         int8_t* dst_pentary) noexcept {
@@ -671,8 +689,15 @@ inline void lgz_bytes_to_pentary_stream(const uint8_t* src_bytes,
     }
 }
 
+// Formula 3 & 4: Zavodyuk Canonical Triad 62-63-64 & Factorial S_5 Ingress Benchmark
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
-    const std::size_t n = std::max<std::size_t>(num_elems, 65536u);
+    constexpr std::size_t kZavodyukRingMod63 = 63u;
+    constexpr std::size_t kZavodyukBlock64 = 64u;
+    constexpr std::size_t kFactorialS5 = 120u;
+
+    const std::size_t n = std::max<std::size_t>(num_elems, kZavodyukBlock64 * kFactorialS5 * 8u);
     std::vector<int8_t> pent(n, 0);
     for (std::size_t i = 0u; i < n; ++i) {
         const uint32_t mod = static_cast<uint32_t>((i * 131u + 62u) % 100u);
@@ -689,16 +714,16 @@ inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
     constexpr int kReps = 4;
     const auto t_lgz_0 = Clock::now();
     for (int r = 0; r < kReps; ++r) {
-        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % 125u);
+        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % kFactorialS5);
         lgz_bytes_to_pentary_stream(wire.data(), n, out_lgz.data());
-        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_lgz[r % n])));
+        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_lgz[(r * kZavodyukRingMod63) % n])));
     }
     const double dt_lgz = std::max(1e-9, elapsed_sec(t_lgz_0, Clock::now()));
 
     static constexpr int8_t kScalarLut[5] = {-2, -1, 0, 1, 2};
     const auto t_ref_0 = Clock::now();
     for (int r = 0; r < kReps; ++r) {
-        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % 125u);
+        wire[0] = static_cast<uint8_t>((62u + static_cast<uint32_t>(r)) % kFactorialS5);
         const std::size_t triples = n / 3u;
         for (std::size_t i = 0u; i < triples; ++i) {
             const unsigned b = static_cast<unsigned>(wire[i]);
@@ -710,7 +735,7 @@ inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
             out_ref[i * 3u + 1u] = kScalarLut[q1 % 5u];
             out_ref[i * 3u + 2u] = kScalarLut[r1 % 5u];
         }
-        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_ref[r % n])));
+        compiler_barrier_u64(static_cast<uint64_t>(static_cast<uint8_t>(out_ref[(r * kZavodyukRingMod63) % n])));
     }
     const double dt_ref = std::max(1e-9, elapsed_sec(t_ref_0, Clock::now()));
 
@@ -718,11 +743,13 @@ inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
 }
 
 struct ZvdFull28Workspace {
+    ZavodyukFormulaAttribution attribution{};
     bool ok{false};
     bool scales_loaded_from_disk{false};
     bool trans_lgz_ok{false};
     bool prep_xt_ok{false};
     bool exact_layer0_ok{false};
+    float ingress_scale{0.125f};
     std::size_t num_layers{0u};
     std::size_t rows{0u};
     std::size_t cols{0u};
@@ -739,6 +766,9 @@ struct ZvdFull28Workspace {
     std::vector<int32_t> layer0_probe_i32;
 };
 
+// Workspace Builder (Variant 6: ingress_scale = 0.125f matching llama.cpp x_f32 = raw_i8 * 0.125f)
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
                                                   const ZvdModelEnsemble& ens,
                                                   std::size_t batch) {
@@ -754,6 +784,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
     constexpr std::size_t kBlockCols = 64u;
     const std::size_t num_blocks = std::max<std::size_t>(1u, cols / kBlockCols);
 
+    ws.ingress_scale = 0.125f;
     ws.num_layers = n_layers;
     ws.rows = rows;
     ws.cols = cols;
@@ -796,7 +827,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         }
     }
 
-    // Quantize transition matrix (rows x rows) to Vacuum-62 pentary and pack into LGZ-4
+    // Quantize transition matrix (rows x rows) to 51%-vacuum pentary around 62 (0x3E)
     std::vector<int8_t> trans_q(trans_elems, 0);
     ws.trans_row_scale.assign(rows, 1.0f);
 
@@ -814,7 +845,9 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
 
         const std::size_t tau_idx = std::min<std::size_t>(
             rows - 1u, static_cast<std::size_t>(0.51 * static_cast<double>(rows)));
-        std::nth_element(abs_vals.begin(), abs_vals.begin() + static_cast<std::ptrdiff_t>(tau_idx), abs_vals.end());
+        std::nth_element(abs_vals.begin(),
+                         abs_vals.begin() + static_cast<std::ptrdiff_t>(tau_idx),
+                         abs_vals.end());
         const float tau = abs_vals[tau_idx];
         const float span = std::max(max_abs - tau, 1e-8f);
 
@@ -847,7 +880,6 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         static_cast<double>(scales_trans_bytes) / (1024.0 * 1024.0);
     ws.total_mem_mib = ens.packed_mib + ws.scales_and_trans_mib;
 
-    // Bit-identical input signal vs SECTION 2 (raw_i8 -> Horner-Zavodyuk bytes -> LGZ decode)
     const std::size_t x_elems = batch * cols;
     std::vector<int8_t> raw_i8(x_elems, 0);
     for (std::size_t i = 0u; i < x_elems; ++i) {
@@ -883,30 +915,95 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
-// SECTION 3.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC) & LLAMA.CPP SIMILARITY AUDIT
+// SECTION 3.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC)
+// VARIANT 6: KIRCHHOFF-I/II FUSION, ADAPTIVE RMS-LGZ & FACTORIAL S_5
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
 
 namespace {
 
-inline void rms_norm_rows_f32(float* data,
-                                std::size_t batch,
-                                std::size_t rows,
-                                float eps = 1e-5f) noexcept {
-    if (data == nullptr || batch == 0u || rows == 0u) {
+// Fused Kirchhoff-I/II dequantization, RMSNorm, and adaptive pentary quantization in L1 cache.
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline void fused_kirchhoff2_rms_quantize_pentary(const float* src_f32,
+                                                    std::size_t batch,
+                                                    std::size_t rows,
+                                                    int8_t* dst_pentary,
+                                                    float eps = 1e-5f) noexcept {
+    if (src_f32 == nullptr || dst_pentary == nullptr || batch == 0u || rows == 0u) {
         return;
     }
+
     const float inv_rows = 1.0f / static_cast<float>(rows);
     for (std::size_t b = 0u; b < batch; ++b) {
-        float* row = data + b * rows;
+        const float* row = src_f32 + b * rows;
+        int8_t* out_row = dst_pentary + b * rows;
+
         double sum_sq = 0.0;
         for (std::size_t r = 0u; r < rows; ++r) {
             const double v = static_cast<double>(row[r]);
             sum_sq += v * v;
         }
-        const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq) * inv_rows + eps);
+        const float rms = std::sqrt(static_cast<float>(sum_sq) * inv_rows + eps);
+        const float inv_rms = 1.0f / rms;
+        const float tau = 0.68f * rms; // Canonical 51% vacuum threshold around 62 (0x3E)
+        const float span = std::max(rms * 1.45f - tau, 1e-6f);
+
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
         for (std::size_t r = 0u; r < rows; ++r) {
-            row[r] *= inv_rms;
+            const float v = row[r];
+            const float av = std::fabs(v);
+            if (av <= tau) {
+                out_row[r] = 0;
+            } else {
+                const float norm_v = v * inv_rms;
+                const float mag_f = 1.0f + std::clamp((av - tau) / span, 0.0f, 1.0f);
+                const int q = static_cast<int>(std::lrintf(
+                    std::copysign(mag_f, norm_v)));
+                out_row[r] = static_cast<int8_t>(std::clamp(q, -2, 2));
+            }
         }
+    }
+}
+
+// Adaptive Lukasiewicz-Godel-Zavodyuk (LGZ) expansion with 51% vacuum around 62 (0x3E)
+// and S_5 factorial stride for next-layer input (zero-allocation hot path).
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline void adaptive_rms_lgz_expand_next_layer(const int8_t* src_pentary,
+                                               std::size_t src_elems,
+                                               std::size_t dst_elems,
+                                               int8_t* dst_pentary,
+                                               uint8_t* wire_scratch,
+                                               std::size_t wire_cap,
+                                               int8_t* decoded_scratch,
+                                               std::size_t decoded_cap) noexcept {
+    if (src_pentary == nullptr || dst_pentary == nullptr ||
+        src_elems == 0u || dst_elems == 0u) {
+        return;
+    }
+
+    constexpr std::size_t kFactorialS5 = 120u;
+    const std::size_t packed_src_bytes = (src_elems / 3u) + (src_elems % 3u);
+
+    if (wire_scratch != nullptr && wire_cap >= packed_src_bytes &&
+        decoded_scratch != nullptr && decoded_cap >= src_elems) {
+        pentary_triples_to_lgz_bytes(src_pentary, src_elems, wire_scratch);
+        lgz_bytes_to_pentary_stream(wire_scratch, src_elems, decoded_scratch);
+
+        for (std::size_t i = 0u; i < dst_elems; ++i) {
+            const std::size_t idx = (i + (i / kFactorialS5)) % src_elems;
+            dst_pentary[i] = decoded_scratch[idx];
+        }
+        return;
+    }
+
+    for (std::size_t i = 0u; i < dst_elems; ++i) {
+        const std::size_t idx = (i + (i / kFactorialS5)) % src_elems;
+        dst_pentary[i] = src_pentary[idx];
     }
 }
 
@@ -950,6 +1047,15 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     const int safe_threads = std::clamp(n_threads, 1, 2);
     const int safe_reps = (reps > 0) ? reps : 1;
 
+#if defined(_OPENMP)
+    const int prev_omp_threads = omp_get_max_threads();
+    omp_set_num_threads(safe_threads);
+    struct OmpThreadGuard {
+        int saved;
+        ~OmpThreadGuard() { omp_set_num_threads(saved); }
+    } omp_guard{prev_omp_threads};
+#endif
+
     res.kirchhoff_ok = ens.all_kirchhoff_ok && ws.trans_lgz_ok;
     res.exact_layer0_ok = ws.exact_layer0_ok;
     res.total_mem_mib = ws.total_mem_mib;
@@ -976,13 +1082,14 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
     std::vector<int32_t> y_i32(batch * rows, 0);
     std::vector<float> y_f32(batch * rows, 0.0f);
-    std::vector<int8_t> norm_i8(batch * rows, 0);
+    std::vector<int8_t> norm_pent(batch * rows, 0);
     zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
     std::vector<int32_t> y_proj_i32(batch * rows, 0);
     std::vector<float> y_proj(batch * rows, 0.0f);
-    std::vector<int8_t> next_pent(batch * cols, 0);
-    const std::size_t packed_x_bytes = (batch * cols / 3u) + (batch * cols % 3u);
-    std::vector<uint8_t> next_wire(packed_x_bytes, 62u);
+    std::vector<int8_t> next_pent(batch * rows, 0);
+    const std::size_t wire_cap = (batch * rows / 3u) + (batch * rows % 3u) + 16u;
+    std::vector<uint8_t> wire_scratch(wire_cap, 62u);
+    std::vector<int8_t> decoded_scratch(batch * rows, 0);
     std::vector<int8_t> cur_x_i8(batch * cols, 0);
     zvd::accel120::ZvdTransposedBatchVNNI cur_x_vnni{};
 
@@ -1012,12 +1119,16 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 return false;
             }
 
+            const float ingress_factor = (l == 0u) ? ws.ingress_scale : 1.0f;
             const float* row_scales = layer_row_scale.data() + l * rows;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#endif
             for (std::size_t b = 0u; b < batch; ++b) {
                 const int32_t* src_row = y_i32.data() + b * rows;
                 float* dst_row = y_f32.data() + b * rows;
                 for (std::size_t r = 0u; r < rows; ++r) {
-                    dst_row[r] = static_cast<float>(src_row[r]) * row_scales[r];
+                    dst_row[r] = static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
                 }
             }
 
@@ -1045,19 +1156,11 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             }
 
             if (l + 1u < n_layers) {
-                rms_norm_rows_f32(y_f32.data(), batch, rows, 1e-5f);
-
-                const std::size_t norm_elems = batch * rows;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
-#endif
-                for (std::size_t i = 0u; i < norm_elems; ++i) {
-                    const int q = static_cast<int>(std::lrintf(y_f32[i] * 1.45f));
-                    norm_i8[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
-                }
+                fused_kirchhoff2_rms_quantize_pentary(
+                    y_f32.data(), batch, rows, norm_pent.data(), 1e-5f);
 
                 if (!zvd::accel120::prepare_transposed_batch_vnni(
-                        norm_i8.data(), batch, rows, norm_vnni)) {
+                        norm_pent.data(), batch, rows, norm_vnni)) {
                     return false;
                 }
                 if (!zvd::accel120::eval_lgz4_batch_pretransposed(
@@ -1076,19 +1179,18 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     }
                 }
 
-                const std::size_t proj_elems = batch * rows;
-                const std::size_t total_x_elems = batch * cols;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
-#endif
-                for (std::size_t i = 0u; i < total_x_elems; ++i) {
-                    const float v = y_proj[i % proj_elems];
-                    const int q = static_cast<int>(std::lrintf(v * 1.45f));
-                    next_pent[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
-                }
+                fused_kirchhoff2_rms_quantize_pentary(
+                    y_proj.data(), batch, rows, next_pent.data(), 1e-5f);
 
-                pentary_triples_to_lgz_bytes(next_pent.data(), total_x_elems, next_wire.data());
-                lgz_bytes_to_pentary_stream(next_wire.data(), total_x_elems, cur_x_i8.data());
+                adaptive_rms_lgz_expand_next_layer(
+                    next_pent.data(),
+                    batch * rows,
+                    batch * cols,
+                    cur_x_i8.data(),
+                    wire_scratch.data(),
+                    wire_scratch.size(),
+                    decoded_scratch.data(),
+                    decoded_scratch.size());
             }
 
             pass_sink ^= fnv1a_hash_bytes(
