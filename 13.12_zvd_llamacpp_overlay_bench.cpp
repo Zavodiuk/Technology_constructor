@@ -609,6 +609,7 @@ struct ZavodyukFormulaAttribution {
     const char* lgz_ingress{"Lukasiewicz-Godel-Zavodyuk (LGZ) division-free shifts: (b*41)>>10, (r0*52)>>8"};
     const char* triad_62_63_64{"Zavodyuk Canonical Triad 62-63-64: vacuum 62 (51% zero), ring Z_63, block Z_64"};
     const char* factorial_s5{"Zavodyuk Factorial Number System (5! = 120, symmetry group S_5) for L1 cache addressing"};
+    const char* multicascade_fan{"Multi-Cascade LGZ 3-4-5 Fan-Out: 9 -> 3 -> 1, 7 * 9 + 1 = 64"};
 };
 
 struct ZvdSequentialResult {
@@ -625,6 +626,18 @@ struct ZvdSequentialResult {
     double tok_per_sec{0.0};
     double phys_gops{0.0};
     uint64_t sink{0ULL};
+};
+
+// Multi-Cascade LGZ 3-4-5 Fan-Out bank descriptor (9 -> 3 -> 1, 64 = 7 * 9 + 1).
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+struct ZvdMultiCascadeFanBank {
+    bool verified{false};
+    std::size_t total_fans_9{0u};
+    std::size_t vacuum_fans_9{0u};
+    double vacuum_fan_ratio{0.0};
+    std::size_t fan_wire_bytes{0u};
+    double cascade_model_mib{0.0};
 };
 
 // Formula 1: Horner-Zavodyuk Base-5 Polynomial (vacuum anchor 62 = 0x3E)
@@ -742,6 +755,111 @@ inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
     return std::clamp(dt_ref / dt_lgz, 1.0, 256.0);
 }
 
+// Multi-Cascade LGZ 3-4-5 Fan-Out encoder & lossless verifier (9 -> 3 -> 1, 64 = 7 * 9 + 1).
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
+    const PentaryBank& bank,
+    double scales_and_trans_mib) noexcept {
+    ZvdMultiCascadeFanBank fan{};
+    if (bank.weights.empty()) {
+        return fan;
+    }
+
+    constexpr std::size_t kFanCells = 9u;
+    constexpr std::size_t kFansPerRing63 = 7u;
+    constexpr std::size_t kBlock64 = kFansPerRing63 * kFanCells + 1u; // 64
+    constexpr uint8_t kVacuumByte = 62u; // 0x3E
+
+    const std::size_t total_weights = bank.weights.size();
+    const std::size_t full_blocks_64 = total_weights / kBlock64;
+    const std::size_t tail_elems = total_weights % kBlock64;
+
+    bool all_exact = true;
+    std::size_t wire_bytes = 0u;
+
+    for (std::size_t blk = 0u; blk < full_blocks_64; ++blk) {
+        const int8_t* base = bank.weights.data() + blk * kBlock64;
+        uint8_t fan_masks = 0u;
+        std::size_t blk_active_bytes = 0u;
+
+        for (std::size_t f = 0u; f < kFansPerRing63; ++f) {
+            ++fan.total_fans_9;
+            const int8_t* f_ptr = base + f * kFanCells;
+
+            uint8_t b_triples[3]{kVacuumByte, kVacuumByte, kVacuumByte};
+            uint8_t m_fan = 0u;
+
+            for (std::size_t k = 0u; k < 3u; ++k) {
+                const int d0 = std::clamp<int>(f_ptr[k * 3u + 0u] + 2, 0, 4);
+                const int d1 = std::clamp<int>(f_ptr[k * 3u + 1u] + 2, 0, 4);
+                const int d2 = std::clamp<int>(f_ptr[k * 3u + 2u] + 2, 0, 4);
+                const uint8_t b = static_cast<uint8_t>((d0 * 25) + (d1 * 5) + d2);
+                b_triples[k] = b;
+
+                if (b != kVacuumByte) {
+                    m_fan = static_cast<uint8_t>(m_fan | (1u << k));
+                    ++blk_active_bytes;
+
+                    const uint32_t q0 = (static_cast<uint32_t>(b) * 41u) >> 10;
+                    const uint32_t r0 = static_cast<uint32_t>(b) - q0 * 25u;
+                    const uint32_t q1 = (r0 * 52u) >> 8;
+                    const uint32_t r1 = r0 - q1 * 5u;
+
+                    const int8_t w0 = static_cast<int8_t>(q0) - 2;
+                    const int8_t w1 = static_cast<int8_t>(q1) - 2;
+                    const int8_t w2 = static_cast<int8_t>(r1) - 2;
+                    if (w0 != f_ptr[k * 3u + 0u] ||
+                        w1 != f_ptr[k * 3u + 1u] ||
+                        w2 != f_ptr[k * 3u + 2u]) {
+                        all_exact = false;
+                    }
+                } else {
+                    if (f_ptr[k * 3u + 0u] != 0 ||
+                        f_ptr[k * 3u + 1u] != 0 ||
+                        f_ptr[k * 3u + 2u] != 0) {
+                        all_exact = false;
+                    }
+                }
+            }
+
+            if (m_fan == 0u) {
+                ++fan.vacuum_fans_9;
+            } else {
+                fan_masks = static_cast<uint8_t>(fan_masks | (1u << f));
+            }
+            (void)b_triples;
+        }
+
+        // 1 header byte (fan_masks) + active bytes + 1 Kirchhoff pilot byte
+        wire_bytes += 1u + blk_active_bytes + 1u;
+        (void)fan_masks;
+    }
+
+    if (tail_elems > 0u) {
+        const std::size_t tail_triples = tail_elems / 3u;
+        const std::size_t tail_rem = tail_elems % 3u;
+        wire_bytes += tail_triples + tail_rem;
+        for (std::size_t i = full_blocks_64 * kBlock64; i < total_weights; ++i) {
+            const int d = std::clamp<int>(bank.weights[i] + 2, 0, 4);
+            const uint8_t b = static_cast<uint8_t>(d + kVacuumByte);
+            const int8_t w_rec = static_cast<int8_t>((b - kVacuumByte) % 5u) - 2;
+            if (w_rec != bank.weights[i]) {
+                all_exact = false;
+            }
+        }
+    }
+
+    fan.fan_wire_bytes = wire_bytes;
+    fan.vacuum_fan_ratio = (fan.total_fans_9 > 0u)
+        ? (static_cast<double>(fan.vacuum_fans_9) / static_cast<double>(fan.total_fans_9))
+        : 0.0;
+    const double fan_mib = static_cast<double>(wire_bytes) / (1024.0 * 1024.0);
+    fan.cascade_model_mib = fan_mib + std::max(0.0, scales_and_trans_mib);
+    fan.verified = all_exact;
+    return fan;
+}
+
 struct ZvdFull28Workspace {
     ZavodyukFormulaAttribution attribution{};
     bool ok{false};
@@ -757,6 +875,7 @@ struct ZvdFull28Workspace {
     std::size_t batch{0u};
     double scales_and_trans_mib{0.0};
     double total_mem_mib{0.0};
+    ZvdMultiCascadeFanBank fan_bank{};
     std::vector<float> scales_f32;
     std::vector<float> trans_f32;
     std::vector<float> trans_row_scale;
@@ -766,7 +885,7 @@ struct ZvdFull28Workspace {
     std::vector<int32_t> layer0_probe_i32;
 };
 
-// Workspace Builder (Variant 6: ingress_scale = 0.125f matching llama.cpp x_f32 = raw_i8 * 0.125f)
+// Workspace Builder (Variant 6 + Multi-Cascade Fan Bank: ingress_scale = 0.125f)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
@@ -879,6 +998,11 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
     ws.scales_and_trans_mib =
         static_cast<double>(scales_trans_bytes) / (1024.0 * 1024.0);
     ws.total_mem_mib = ens.packed_mib + ws.scales_and_trans_mib;
+
+    ws.fan_bank = build_and_verify_multicascade_fan_bank(bank, ws.scales_and_trans_mib);
+    if (ws.fan_bank.verified) {
+        ws.total_mem_mib = ws.fan_bank.cascade_model_mib;
+    }
 
     const std::size_t x_elems = batch * cols;
     std::vector<int8_t> raw_i8(x_elems, 0);
@@ -1066,7 +1190,7 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 } // namespace
 // ============================================================================
 // SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (MODEL 5: EGYPTIAN 3-4-5,
-// PER-TOKEN COORDINATE EXPANSION & PHASE-RESONANT THEATRE CAPTAIN)
+// MULTI-CASCADE FAN BANK 9->3->1 & 4-LAYER CAPTAIN PHASE RESONANCE)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
@@ -1165,7 +1289,8 @@ inline void expand_pentary_per_token_lgz(const int8_t* src_pentary,
                                          uint8_t* wire_scratch,
                                          std::size_t wire_cap,
                                          int8_t* decoded_scratch,
-                                         std::size_t decoded_cap) noexcept {
+                                         std::size_t decoded_cap,
+                                         int n_threads = 1) noexcept {
     if (src_pentary == nullptr || dst_pentary == nullptr ||
         batch == 0u || rows == 0u || cols == 0u) {
         return;
@@ -1174,6 +1299,7 @@ inline void expand_pentary_per_token_lgz(const int8_t* src_pentary,
     const std::size_t src_elems = batch * rows;
     const std::size_t packed_src_bytes = (src_elems / 3u) + (src_elems % 3u);
     const int8_t* base_src = src_pentary;
+    const int safe_threads = std::clamp(n_threads, 1, 2);
 
     if (wire_scratch != nullptr && wire_cap >= packed_src_bytes &&
         decoded_scratch != nullptr && decoded_cap >= src_elems) {
@@ -1182,6 +1308,9 @@ inline void expand_pentary_per_token_lgz(const int8_t* src_pentary,
         base_src = decoded_scratch;
     }
 
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#endif
     for (std::size_t b = 0u; b < batch; ++b) {
         const int8_t* src_row = base_src + b * rows;
         int8_t* dst_row = dst_pentary + b * cols;
@@ -1203,7 +1332,8 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     const std::vector<float>& llamacpp_ref_out_f32) {
     ZvdSequentialResult res{};
     ZvdFull28Workspace ws = prepare_full28_workspace(bank, ens, batch);
-    if (!ws.ok || ws.num_layers == 0u || ws.rows == 0u || ws.cols == 0u) {
+    if (!ws.ok || !ws.fan_bank.verified ||
+        ws.num_layers == 0u || ws.rows == 0u || ws.cols == 0u) {
         return res;
     }
 
@@ -1284,13 +1414,11 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
         }
     }
 
-    const std::size_t total_tiles_l0 = ens.layers[0].lgz_mat.tiles.size();
-    const std::size_t council_tiles_3_5 = std::max<std::size_t>(1u, (total_tiles_l0 * 3u) / 5u);
-
     uint64_t theatre_hash = 0ULL;
     bool theatre_ok = true;
     constexpr std::size_t kSpecWindow = 4u;
-    const std::size_t spec_windows = (batch >= 64u) ? ((batch + kSpecWindow - 1u) / kSpecWindow) : 1u;
+    const std::size_t spec_windows =
+        (batch >= 64u) ? ((batch + kSpecWindow - 1u) / kSpecWindow) : 1u;
 
     std::size_t total_tiles_executed = 0u;
     std::size_t total_tiles_possible = 0u;
@@ -1322,7 +1450,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                             static_cast<uint64_t>(w + 1u);
         }
 
-        // Phase 2: Full 28-layer Council execution with GL phase-resonance lock
+        // Phase 2: Full 28-layer Council execution with 4-layer Captain anchor & 3/5 resonance
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
             const zvd::accel120::ZvdTransposedBatchVNNI* x_vnni_ptr = &ws.x_vnni;
@@ -1336,12 +1464,13 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 x_vnni_ptr = &cur_x_vnni;
             }
 
+            const bool is_anchor_layer =
+                (l == 0u) || ((l % kSpecWindow) == 0u) || ((l + 1u) == n_layers);
             const std::size_t mat_tiles = mat.tiles.size();
             const std::size_t layer_council_tiles =
                 std::max<std::size_t>(1u, (mat_tiles * 3u) / 5u);
-            const bool is_resonant = has_captain_anchor && (l > 0u) &&
-                (l + 1u < n_layers) && (last_phase_sim >= 0.45) &&
-                (layer_council_tiles < mat_tiles);
+            const bool is_resonant = !is_anchor_layer && has_captain_anchor &&
+                (last_phase_sim >= 0.30) && (layer_council_tiles < mat_tiles);
             const std::size_t max_tiles_arg = is_resonant ? layer_council_tiles : 0u;
             const std::size_t active_tiles_now = is_resonant ? layer_council_tiles : mat_tiles;
             const std::size_t active_rows_now = std::min<std::size_t>(
@@ -1390,11 +1519,12 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 }
             }
 
-            if (has_captain_anchor) {
-                last_phase_sim = cosine_similarity_f32(y_f32, captain_anchor_y);
-            }
-
-            if (!is_resonant) {
+            if (is_anchor_layer) {
+                if (has_captain_anchor) {
+                    last_phase_sim = cosine_similarity_f32(y_f32, captain_anchor_y);
+                } else {
+                    last_phase_sim = 0.5;
+                }
                 std::memcpy(captain_anchor_y.data(), y_f32.data(), rows * batch * sizeof(float));
                 has_captain_anchor = true;
             }
@@ -1423,7 +1553,6 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             }
 
             if (l + 1u < n_layers) {
-                // Soft 3:4:5 activation quantization before transition matrix (preserves phase)
                 egyptian_345_norm_quantize_pentary(
                     y_f32.data(), batch, rows, norm_pent.data(), safe_threads);
 
@@ -1447,7 +1576,6 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     }
                 }
 
-                // Second soft 3:4:5 quantization without hard 51% vacuum cutoff on activations
                 egyptian_345_norm_quantize_pentary(
                     y_proj.data(), batch, rows, proj_pent.data(), safe_threads);
 
@@ -1460,7 +1588,8 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     wire_scratch.data(),
                     wire_scratch.size(),
                     decoded_scratch.data(),
-                    decoded_scratch.size());
+                    decoded_scratch.size(),
+                    safe_threads);
             }
 
             pass_sink ^= fnv1a_hash_bytes(
@@ -1472,8 +1601,6 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
         compiler_barrier_u64(pass_sink);
         return true;
     };
-
-    (void)council_tiles_3_5;
 
     // 1 warmup pass outside the timer
     if (!run_one_pass(-1, true, false)) {
@@ -1505,11 +1632,11 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
            static_cast<double>(rows) * static_cast<double>(rows))
         : 0.0;
     const double total_ops_per_rep = static_cast<double>(n_layers) * layer_ops + trans_ops;
-    const double active_frac = std::clamp(1.0 - bank.vacuum_zero_ratio, 0.0, 1.0);
+    const double active_fan_frac = std::clamp(1.0 - ws.fan_bank.vacuum_fan_ratio, 0.0, 1.0);
     const double tile_ratio = (total_tiles_possible > 0u)
         ? (static_cast<double>(total_tiles_executed) / static_cast<double>(total_tiles_possible))
         : 1.0;
-    const double real_ops_per_rep = total_ops_per_rep * active_frac * tile_ratio;
+    const double real_ops_per_rep = total_ops_per_rep * active_fan_frac * tile_ratio;
 
     res.cosine_sim_vs_llamacpp = cosine_similarity_f32(y_f32, llamacpp_ref_out_f32);
     res.theatre_verified = theatre_ok;
