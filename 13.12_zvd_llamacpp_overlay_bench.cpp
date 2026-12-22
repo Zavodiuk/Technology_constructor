@@ -1063,7 +1063,8 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 
 } // namespace
 // ============================================================================
-// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC) & AUDIT
+// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC),
+// THEATRE CAPTAIN SPECULATION & AUDIT
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
@@ -1088,6 +1089,39 @@ inline double cosine_similarity_f32(const std::vector<float>& a,
     }
     const double denom = std::sqrt(norm_a) * std::sqrt(norm_b) + 1e-12;
     return (denom > 0.0) ? (dot / denom) : 0.0;
+}
+
+inline void quantize_proj_to_pentary_no_renorm(const float* y_proj,
+                                               std::size_t proj_elems,
+                                               int8_t* dst_pentary) noexcept {
+    if (y_proj == nullptr || dst_pentary == nullptr || proj_elems == 0u) {
+        return;
+    }
+
+    double sum_sq = 0.0;
+    for (std::size_t i = 0u; i < proj_elems; ++i) {
+        const double v = static_cast<double>(y_proj[i]);
+        sum_sq += v * v;
+    }
+    const float rms = std::sqrt(
+        static_cast<float>(sum_sq / static_cast<double>(proj_elems)) + 1e-8f);
+    const float tau = 0.68f * rms;
+    const float span = std::max(rms * 1.45f - tau, 1e-6f);
+
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+    for (std::size_t i = 0u; i < proj_elems; ++i) {
+        const float v = y_proj[i];
+        const float av = std::fabs(v);
+        if (av <= tau) {
+            dst_pentary[i] = 0;
+        } else {
+            const float mag_f = 1.0f + std::clamp((av - tau) / span, 0.0f, 1.0f);
+            const int q = static_cast<int>(std::lrintf(std::copysign(mag_f, v)));
+            dst_pentary[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
+        }
+    }
 }
 
 inline ZvdSequentialResult run_zvd_sequential_bench(
@@ -1126,16 +1160,18 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     res.layers_skip = 0u;
     res.lgz_ingress_speedup = measure_lgz_ingress_speedup(batch * cols);
 
+    // Block RMS scale per row preserving weight variance across all num_blocks
     std::vector<float> layer_row_scale(n_layers * rows, 1.0f);
     for (std::size_t l = 0u; l < n_layers; ++l) {
         for (std::size_t r = 0u; r < rows; ++r) {
-            double sum_s = 0.0;
+            double sum_sq = 0.0;
             const std::size_t base = (l * rows + r) * num_blocks;
             for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
-                sum_s += static_cast<double>(ws.scales_f32[base + blk]);
+                const double s = static_cast<double>(ws.scales_f32[base + blk]);
+                sum_sq += s * s;
             }
             layer_row_scale[l * rows + r] =
-                static_cast<float>(sum_s / static_cast<double>(num_blocks));
+                std::sqrt(static_cast<float>(sum_sq / static_cast<double>(num_blocks)) + 1e-12f);
         }
     }
 
@@ -1149,7 +1185,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
     std::vector<int32_t> y_proj_i32(batch * rows, 0);
     std::vector<float> y_proj(batch * rows, 0.0f);
-    std::vector<int8_t> next_pent(batch * rows, 0);
+    std::vector<int8_t> proj_pent(batch * rows, 0);
     const std::size_t wire_cap = (batch * rows / 3u) + (batch * rows % 3u) + 16u;
     std::vector<uint8_t> wire_scratch(wire_cap, 62u);
     std::vector<int8_t> decoded_scratch(batch * rows, 0);
@@ -1175,10 +1211,34 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
     uint64_t theatre_hash = 0ULL;
     bool theatre_ok = true;
+    constexpr std::size_t kSpecWindow = 4u;
+    const std::size_t spec_windows = (batch >= 64u) ? ((batch + kSpecWindow - 1u) / kSpecWindow) : 1u;
 
     const auto run_one_pass = [&](int pass_idx, bool verify_theatre) -> bool {
         uint64_t pass_sink = 0ULL;
 
+        // Phase 1: Theatre Captain 4-step speculative monolith + C120 spherical anchor
+        for (std::size_t w = 0u; w < spec_windows; ++w) {
+            const std::size_t slice_off = (w * kSpecWindow * cols) % std::max<std::size_t>(1u, ws.x_i8.size());
+            const std::size_t slice_bytes =
+                std::min<std::size_t>(ws.x_i8.size() - slice_off, 4096u);
+            ZVD_DatacenterPacket cap_pkt{};
+            const bool ing_ok = zvd_node_ingest_monolith_only(
+                reinterpret_cast<const uint8_t*>(ws.x_i8.data() + slice_off),
+                slice_bytes,
+                &theatre_core,
+                &cap_pkt);
+            const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
+                cap_pkt.monolith, cap_pkt.fast_hash64, ZvdSphereDomain::AUTO);
+            if (!ing_ok) {
+                theatre_ok = false;
+            }
+            theatre_hash ^= cap_pkt.fast_hash64 ^
+                            static_cast<uint64_t>(coord.sector_id) ^
+                            static_cast<uint64_t>(w + 1u);
+        }
+
+        // Phase 2: Full 28-layer Council execution (Exec/Skip: 28/0)
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
             const zvd::accel120::ZvdTransposedBatchVNNI* x_vnni_ptr = &ws.x_vnni;
@@ -1240,6 +1300,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             }
 
             if (l + 1u < n_layers) {
+                // Single RMSNorm before transition matrix (matching SECTION 2 ggml_rms_norm)
                 fused_kirchhoff2_rms_quantize_pentary(
                     y_f32.data(), batch, rows, norm_pent.data(), 1e-5f);
 
@@ -1263,12 +1324,13 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     }
                 }
 
-                fused_kirchhoff2_rms_quantize_pentary(
-                    y_proj.data(), batch, rows, next_pent.data(), 1e-5f);
+                // Direct pentary quantization without a second RMSNorm
+                const std::size_t proj_elems = batch * rows;
+                quantize_proj_to_pentary_no_renorm(y_proj.data(), proj_elems, proj_pent.data());
 
                 adaptive_rms_lgz_expand_next_layer(
-                    next_pent.data(),
-                    batch * rows,
+                    proj_pent.data(),
+                    proj_elems,
                     batch * cols,
                     cur_x_i8.data(),
                     wire_scratch.data(),
