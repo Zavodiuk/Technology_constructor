@@ -445,7 +445,7 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
 
     const std::size_t ctx_bytes =
         total_q2k_bytes +
-        (n_layers * 8u + 32u) * ggml_tensor_overhead() +
+        (n_layers * 16u + 64u) * ggml_tensor_overhead() +
         n_layers * batch * std::max(rows, cols) * sizeof(float) +
         32u * 1024u * 1024u;
 
@@ -463,7 +463,7 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
         ctx, GGML_TYPE_F32, static_cast<int64_t>(cols), static_cast<int64_t>(batch));
     ggml_tensor* trans_tensor = ggml_new_tensor_2d(
         ctx, GGML_TYPE_Q2_K, static_cast<int64_t>(rows), static_cast<int64_t>(rows));
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 6u + 32u, false);
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 16u + 64u, false);
 
     if (x_tensor == nullptr || trans_tensor == nullptr || gf == nullptr) {
         ggml_free(ctx);
@@ -505,10 +505,31 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
         if (l + 1u < n_layers) {
             ggml_tensor* y_norm = ggml_rms_norm(ctx, y_l, 1e-5f);
             ggml_tensor* y_proj = ggml_mul_mat(ctx, trans_tensor, y_norm);
-            cur_x = ggml_repeat(ctx, y_proj, x_tensor);
-            if (y_norm == nullptr || y_proj == nullptr || cur_x == nullptr) {
+            if (y_norm == nullptr || y_proj == nullptr) {
                 ggml_free(ctx);
                 return res;
+            }
+
+            cur_x = y_proj;
+            for (std::size_t off = rows; off < cols; off += rows) {
+                const std::size_t take = std::min<std::size_t>(rows, cols - off);
+                ggml_tensor* piece = (take == rows)
+                    ? y_proj
+                    : ggml_view_2d(ctx,
+                                   y_proj,
+                                   static_cast<int64_t>(take),
+                                   static_cast<int64_t>(batch),
+                                   y_proj->nb[1],
+                                   0);
+                if (piece == nullptr) {
+                    ggml_free(ctx);
+                    return res;
+                }
+                cur_x = ggml_concat(ctx, cur_x, piece, 0);
+                if (cur_x == nullptr) {
+                    ggml_free(ctx);
+                    return res;
+                }
             }
         }
     }
