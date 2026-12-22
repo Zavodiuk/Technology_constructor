@@ -445,9 +445,9 @@ inline GgmlSequentialResult run_ggml_sequential_q2k_bench(
 
     const std::size_t ctx_bytes =
         total_q2k_bytes +
-        (n_layers * 16u + 64u) * ggml_tensor_overhead() +
-        n_layers * batch * std::max(rows, cols) * sizeof(float) +
-        32u * 1024u * 1024u;
+        (n_layers * 32u + 128u) * ggml_tensor_overhead() +
+        n_layers * 6u * batch * std::max(rows, cols) * sizeof(float) +
+        256u * 1024u * 1024u;
 
     ggml_init_params params{};
     params.mem_size = ctx_bytes;
