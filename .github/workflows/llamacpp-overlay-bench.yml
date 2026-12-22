@@ -94,10 +94,11 @@ jobs:
       - name: Extract All 28 Layers of Qwen/Qwen2.5-1.5B (Vacuum-62 / ExactL0)
         run: |
           set -euo pipefail
-          pip install -q --no-cache-dir huggingface_hub safetensors numpy
+          pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'PY'
           import os
           import numpy as np
+          import ml_dtypes
           from huggingface_hub import hf_hub_download
           from safetensors import safe_open
 
