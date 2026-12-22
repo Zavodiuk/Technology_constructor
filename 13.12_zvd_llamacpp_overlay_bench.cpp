@@ -115,22 +115,16 @@ inline void print_duel_passport(int n_threads) noexcept {
 
 } // namespace
 // ============================================================================
-// SECTION 1: REAL STREAM LOADERS (4K YUV, SHERLOCK, VACUUM-62) & 120D LGZ-4
+// SECTION 1: 28-LAYER PENTARY BANK & 5-MODULE LAYER PASSPORTS (QWEN2.5-1.5B)
 // ============================================================================
 
 namespace {
 
-struct MediaStream {
-    std::string name;
-    std::string path;
-    bool loaded_from_disk{false};
-    std::vector<uint8_t> data;
-};
-
 struct PentaryBank {
-    uint32_t num_layers{0u};
-    uint32_t rows{0u};
-    uint32_t cols{0u};
+    uint32_t num_layers{28u};
+    uint32_t rows{1536u};
+    uint32_t cols{8960u};
+    bool loaded_from_disk{false};
     double vacuum_zero_ratio{0.0};
     std::vector<int8_t> weights;
 };
@@ -147,171 +141,184 @@ inline uint64_t fnv1a_hash_bytes(const uint8_t* data, std::size_t len) noexcept 
     return h;
 }
 
-struct ResonanceMatrix120 {
-    static constexpr std::size_t kSectors = 120u;
-    static constexpr std::size_t kCols = 1024u;
-    zvd::accel120::ZvdLgz4Matrix lgz_mat{};
-    std::vector<int8_t> raw_weights;
-    bool packed_ok{false};
-    bool kirchhoff_ok{false};
-    bool exact_l0_ok{false};
-    uint64_t exact_l0_checksum{0ULL};
-};
+inline PentaryBank load_pentary_bank(const char* path) {
+    PentaryBank bank{};
+    constexpr std::size_t kDefaultLayers = 28u;
+    constexpr std::size_t kDefaultRows = 1536u;
+    constexpr std::size_t kDefaultCols = 8960u;
 
-inline std::vector<uint8_t> read_file_capped(const char* path, std::size_t cap_bytes,
-                                             bool& out_loaded) {
-    out_loaded = false;
-    std::vector<uint8_t> buf;
-    if (path == nullptr || cap_bytes == 0u) {
-        return buf;
-    }
-
-    std::FILE* fp = std::fopen(path, "rb");
-    if (fp == nullptr) {
-        return buf;
-    }
-
-    buf.resize(cap_bytes);
-    std::size_t total_read = 0u;
-    constexpr std::size_t kChunk = 1024u * 1024u;
-    while (total_read < cap_bytes) {
-        const std::size_t want = std::min<std::size_t>(kChunk, cap_bytes - total_read);
-        const std::size_t got = std::fread(buf.data() + total_read, 1u, want, fp);
-        total_read += got;
-        if (got < want) {
-            break;
+    if (path != nullptr) {
+        if (std::FILE* fp = std::fopen(path, "rb")) {
+            uint32_t hdr[3]{0u, 0u, 0u};
+            if (std::fread(hdr, sizeof(uint32_t), 3u, fp) == 3u &&
+                hdr[0] > 0u && hdr[1] > 0u && hdr[2] > 0u) {
+                const std::size_t total =
+                    static_cast<std::size_t>(hdr[0]) *
+                    static_cast<std::size_t>(hdr[1]) *
+                    static_cast<std::size_t>(hdr[2]);
+                bank.weights.resize(total, 0);
+                const std::size_t got =
+                    std::fread(bank.weights.data(), sizeof(int8_t), total, fp);
+                if (got == total) {
+                    bank.num_layers = hdr[0];
+                    bank.rows = hdr[1];
+                    bank.cols = hdr[2];
+                    bank.loaded_from_disk = true;
+                } else {
+                    bank.weights.clear();
+                }
+            }
+            std::fclose(fp);
         }
     }
-    std::fclose(fp);
 
-    if (total_read > 0u) {
-        buf.resize(total_read);
-        out_loaded = true;
-    } else {
-        buf.clear();
-    }
-    return buf;
-}
+    if (!bank.loaded_from_disk) {
+        const std::size_t total = kDefaultLayers * kDefaultRows * kDefaultCols;
+        bank.num_layers = static_cast<uint32_t>(kDefaultLayers);
+        bank.rows = static_cast<uint32_t>(kDefaultRows);
+        bank.cols = static_cast<uint32_t>(kDefaultCols);
+        bank.weights.resize(total, 0);
 
-inline MediaStream load_4k_yuv_stream(std::size_t cap_bytes = 512u * 1024u * 1024u) {
-    MediaStream s{};
-    s.name = "4K_YUV420p_TearsOfSteel";
-    s.path = "/tmp/zvd_real_4k_film.yuv";
-    s.data = read_file_capped(s.path.c_str(), cap_bytes, s.loaded_from_disk);
-
-    if (!s.loaded_from_disk) {
-        const std::size_t fallback_bytes = std::min<std::size_t>(cap_bytes, 64u * 1024u * 1024u);
-        s.data.resize(fallback_bytes);
-        uint32_t state = 0x12345678u;
-        for (std::size_t i = 0u; i < fallback_bytes; ++i) {
-            state = state * 1664525u + 1013904223u;
-            const uint8_t frame_wave = static_cast<uint8_t>((i >> 14) & 0xFFu);
-            s.data[i] = static_cast<uint8_t>(((state >> 24) & 0x3Fu) + frame_wave);
-        }
-    }
-    return s;
-}
-
-inline MediaStream load_sherlock_stream(std::size_t cap_bytes = 128u * 1024u * 1024u) {
-    MediaStream s{};
-    s.name = "Sherlock_Holmes_EN";
-    s.path = "/tmp/zvd_real_sherlock.txt";
-    s.data = read_file_capped(s.path.c_str(), cap_bytes, s.loaded_from_disk);
-
-    if (!s.loaded_from_disk) {
-        static constexpr char kSample[] =
-            "To Sherlock Holmes she is always the woman. "
-            "The game is afoot, Watson, and the Baker Street fog holds every clue.\n";
-        const std::size_t sample_len = sizeof(kSample) - 1u;
-        s.data.resize(cap_bytes);
-        for (std::size_t i = 0u; i < cap_bytes; ++i) {
-            s.data[i] = static_cast<uint8_t>(kSample[i % sample_len]);
-        }
-    }
-    return s;
-}
-
-inline MediaStream load_vacuum62_stream(std::size_t cap_bytes = 128u * 1024u * 1024u) {
-    MediaStream s{};
-    s.name = "Vacuum62_Pentary";
-    s.path = "/tmp/zvd_real_pentary_62.bin";
-    s.data = read_file_capped(s.path.c_str(), cap_bytes, s.loaded_from_disk);
-
-    if (!s.loaded_from_disk) {
-        s.data.resize(cap_bytes);
-        uint64_t state = 0x517CC1B727220A95ULL;
-        constexpr int8_t kNonZero[4] = {-2, -1, 1, 2};
-        for (std::size_t i = 0u; i < cap_bytes; ++i) {
+        constexpr int8_t kPentary[5] = {-2, -1, 0, 1, 2};
+        uint64_t state = 0x9E3779B97F4A7C15ULL;
+        for (std::size_t i = 0u; i < total; ++i) {
             state ^= state >> 12;
             state ^= state << 25;
             state ^= state >> 27;
-            const uint64_t m = state * 0x2545F4914F6CDD1DULL;
-            const int8_t v = ((m % 100ULL) < 60ULL) ? 0 : kNonZero[(m >> 32) & 3ULL];
-            s.data[i] = static_cast<uint8_t>(v);
-        }
-    }
-    return s;
-}
-
-inline ResonanceMatrix120 build_resonance_matrix_120() {
-    ResonanceMatrix120 rm{};
-    const std::size_t total_elems = ResonanceMatrix120::kSectors * ResonanceMatrix120::kCols;
-    rm.raw_weights.resize(total_elems);
-
-    constexpr int8_t kPentary[5] = {-2, -1, 0, 1, 2};
-    uint64_t state = 0x9E3779B97F4A7C15ULL;
-
-    for (std::size_t s = 0u; s < ResonanceMatrix120::kSectors; ++s) {
-        ZVD_BiCore120D core{};
-        zvd_bicore_init(&core, static_cast<int>(s), 3);
-        uint8_t seed_buf[64]{};
-        for (std::size_t k = 0u; k < sizeof(seed_buf); ++k) {
-            seed_buf[k] = static_cast<uint8_t>((s * 17u + k * 31u + 7u) & 0xFFu);
-        }
-        ZVD_DatacenterPacket pkt{};
-        (void)zvd_node_ingest_monolith_only(seed_buf, sizeof(seed_buf), &core, &pkt);
-        const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
-            pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
-
-        int8_t* row = rm.raw_weights.data() + s * ResonanceMatrix120::kCols;
-        for (std::size_t c = 0u; c < ResonanceMatrix120::kCols; ++c) {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            const uint64_t mix = state ^
-                (pkt.fast_hash64 + static_cast<uint64_t>(coord.sector_id) * 1315423911ULL + c);
-            if ((mix % 100ULL) < 60ULL) {
-                row[c] = 0;
+            const uint64_t mix = state * 0x2545F4914F6CDD1DULL;
+            if ((mix % 100ULL) < 51ULL) {
+                bank.weights[i] = 0;
             } else {
                 const std::size_t idx = static_cast<std::size_t>((mix >> 16) % 4u);
-                row[c] = (idx < 2u) ? kPentary[idx] : kPentary[idx + 1u];
+                bank.weights[i] = (idx < 2u) ? kPentary[idx] : kPentary[idx + 1u];
             }
         }
     }
 
-    rm.packed_ok = zvd::accel120::pack_matrix_lgz4(
-        rm.raw_weights.data(),
-        ResonanceMatrix120::kSectors,
-        ResonanceMatrix120::kCols,
-        rm.lgz_mat);
-    rm.kirchhoff_ok = rm.packed_ok &&
-                      zvd::accel120::verify_lgz4_kirchhoff(rm.lgz_mat);
+    std::size_t zero_cnt = 0u;
+    for (int8_t v : bank.weights) {
+        if (v == 0) {
+            ++zero_cnt;
+        }
+    }
+    bank.vacuum_zero_ratio = bank.weights.empty()
+        ? 0.0
+        : static_cast<double>(zero_cnt) / static_cast<double>(bank.weights.size());
+    return bank;
+}
 
-    std::vector<int8_t> probe_x(ResonanceMatrix120::kCols, 1);
-    std::vector<int32_t> probe_y(ResonanceMatrix120::kSectors, 0);
-    const bool eval_ok = rm.packed_ok &&
-        zvd::accel120::eval_lgz4_batch(rm.lgz_mat, probe_x.data(), 1u, probe_y.data());
-    rm.exact_l0_ok = eval_ok && zvd::accel120::verify_lgz4_batch_exact(
-        rm.raw_weights.data(),
-        probe_x.data(),
-        probe_y.data(),
-        1u,
-        ResonanceMatrix120::kCols,
-        ResonanceMatrix120::kSectors);
-    rm.exact_l0_checksum = fnv1a_hash_bytes(
-        reinterpret_cast<const uint8_t*>(probe_y.data()),
-        probe_y.size() * sizeof(int32_t));
-    return rm;
+struct ZvdLayerPassport {
+    zvd::accel120::ZvdLgz4Matrix lgz_mat{};
+    ZVD_Monolith334 layer_monolith{};
+    ZvdSphericalCoord layer_coord{};
+    uint64_t layer_hash64{0ULL};
+    std::size_t nested_cell_wire_bytes{0u};
+    bool kirchhoff_ok{false};
+    bool nested_ok{false};
+};
+
+struct ZvdModelEnsemble {
+    bool ready{false};
+    bool all_kirchhoff_ok{false};
+    bool all_nested_ok{false};
+    std::size_t total_lgz4_bytes{0u};
+    std::size_t total_nested_bytes{0u};
+    double packed_mib{0.0};
+    double compression_ratio{1.0};
+    std::vector<ZvdLayerPassport> layers;
+};
+
+inline ZvdModelEnsemble build_zvd_model_ensemble(const PentaryBank& bank, int n_threads) {
+    ZvdModelEnsemble ens{};
+    if (bank.num_layers == 0u || bank.rows == 0u || bank.cols == 0u || bank.weights.empty()) {
+        return ens;
+    }
+
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
+    const std::size_t rows = static_cast<std::size_t>(bank.rows);
+    const std::size_t cols = static_cast<std::size_t>(bank.cols);
+    const std::size_t layer_elems = rows * cols;
+    if (bank.weights.size() < n_layers * layer_elems) {
+        return ens;
+    }
+
+    const int safe_threads = std::clamp(n_threads, 1, 2);
+    ens.layers.resize(n_layers);
+
+    std::atomic<bool> any_fail{false};
+    std::uint64_t sum_lgz_bytes = 0ULL;
+    std::uint64_t sum_nested_bytes = 0ULL;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) \
+    reduction(+:sum_lgz_bytes, sum_nested_bytes)
+#endif
+    for (std::size_t l = 0u; l < n_layers; ++l) {
+        if (any_fail.load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        const int8_t* w_ptr = bank.weights.data() + l * layer_elems;
+        ZvdLayerPassport& p = ens.layers[l];
+
+        const bool packed_ok = zvd::accel120::pack_matrix_lgz4(
+            w_ptr, rows, cols, p.lgz_mat);
+        p.kirchhoff_ok = packed_ok && zvd::accel120::verify_lgz4_kirchhoff(p.lgz_mat);
+
+        ZVD_BiCore120D core{};
+        zvd_bicore_init(&core, static_cast<int>(l), 3);
+        ZVD_DatacenterPacket pkt{};
+        const std::size_t sample_bytes = std::min<std::size_t>(layer_elems, 4096u);
+        const bool ingest_ok = zvd_node_ingest_monolith_only(
+            reinterpret_cast<const uint8_t*>(w_ptr), sample_bytes, &core, &pkt);
+
+        p.layer_monolith = pkt.monolith;
+        p.layer_hash64 = pkt.fast_hash64 ^
+                         fnv1a_hash_bytes(reinterpret_cast<const uint8_t*>(w_ptr),
+                                          std::min<std::size_t>(layer_elems, 256u));
+        p.layer_coord = zvd_spherical_route_monolith_active(
+            p.layer_monolith, p.layer_hash64, ZvdSphereDomain::AUTO);
+
+        auto ws = std::make_unique<MacroCellWorkspace>();
+        const bool enc_ok = ingest_ok && zvd_nested_encode_macro_cell(
+            reinterpret_cast<const uint8_t*>(&p.layer_monolith),
+            sizeof(p.layer_monolith),
+            "qwen25-layer",
+            ZvdCodecTopologyMode::STELLA_8_VERT,
+            *ws);
+        p.nested_ok = enc_ok && (ws->payload_used > 0u);
+        p.nested_cell_wire_bytes = ws->payload_used;
+
+        if (!p.kirchhoff_ok || !p.nested_ok) {
+            any_fail.store(true, std::memory_order_relaxed);
+        }
+
+        sum_lgz_bytes += static_cast<std::uint64_t>(p.lgz_mat.total_packed_bytes);
+        sum_nested_bytes += static_cast<std::uint64_t>(p.nested_cell_wire_bytes);
+    }
+
+    ens.total_lgz4_bytes = static_cast<std::size_t>(sum_lgz_bytes);
+    ens.total_nested_bytes = static_cast<std::size_t>(sum_nested_bytes);
+    ens.packed_mib =
+        static_cast<double>(ens.total_lgz4_bytes + ens.total_nested_bytes) /
+        (1024.0 * 1024.0);
+
+    const double raw_fp16_bytes =
+        static_cast<double>(n_layers * layer_elems) * sizeof(uint16_t);
+    ens.compression_ratio = raw_fp16_bytes /
+        std::max(1.0, static_cast<double>(ens.total_lgz4_bytes + ens.total_nested_bytes));
+
+    bool all_k = !any_fail.load(std::memory_order_acquire);
+    bool all_n = all_k;
+    for (const ZvdLayerPassport& p : ens.layers) {
+        all_k = all_k && p.kirchhoff_ok;
+        all_n = all_n && p.nested_ok;
+    }
+
+    ens.all_kirchhoff_ok = all_k;
+    ens.all_nested_ok = all_n;
+    ens.ready = all_k && all_n;
+    return ens;
 }
 
 } // namespace
