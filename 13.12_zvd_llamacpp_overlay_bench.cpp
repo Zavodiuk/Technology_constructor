@@ -1066,7 +1066,7 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 } // namespace
 // ============================================================================
 // SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (MODEL 5: EGYPTIAN 3-4-5,
-// PER-TOKEN COORDINATE EXPANSION & DATA-DRIVEN THEATRE CAPTAIN)
+// PER-TOKEN COORDINATE EXPANSION & PHASE-RESONANT THEATRE CAPTAIN)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
@@ -1093,13 +1093,15 @@ inline double cosine_similarity_f32(const std::vector<float>& a,
     return (denom > 0.0) ? (dot / denom) : 0.0;
 }
 
-// Root-free 3:4:5 Egyptian triangle norm & pentary quantization (0.6^2 + 0.8^2 = 1.0).
+// Root-free 3:4:5 Egyptian triangle norm & soft 5-level pentary quantization
+// (0.6^2 + 0.8^2 = 1.0; tau = 0.25 * egypt_scale preserves activation phase).
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
                                                std::size_t batch,
                                                std::size_t rows,
-                                               int8_t* dst_pentary) noexcept {
+                                               int8_t* dst_pentary,
+                                               int n_threads = 1) noexcept {
     if (src_f32 == nullptr || dst_pentary == nullptr || batch == 0u || rows == 0u) {
         return;
     }
@@ -1107,7 +1109,11 @@ inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
     constexpr float kLeg3 = 0.6f; // 3/5
     constexpr float kLeg4 = 0.8f; // 4/5
     const float inv_rows = 1.0f / static_cast<float>(rows);
+    const int safe_threads = std::clamp(n_threads, 1, 2);
 
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#endif
     for (std::size_t b = 0u; b < batch; ++b) {
         const float* row = src_f32 + b * rows;
         int8_t* out_row = dst_pentary + b * rows;
@@ -1127,8 +1133,8 @@ inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
         const float egypt_scale = std::max(
             kLeg4 * (mean_abs * 1.2533f) + kLeg3 * (crest_delta * 0.25f),
             1e-6f);
-        const float tau = 0.68f * egypt_scale;
-        const float span = std::max(egypt_scale * 1.45f - tau, 1e-6f);
+        const float tau = 0.25f * egypt_scale;
+        const float span = std::max(egypt_scale * 1.65f - tau, 1e-6f);
 
 #if defined(_OPENMP)
 #pragma omp simd
@@ -1247,8 +1253,6 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     std::vector<float> y_f32(batch * rows, 0.0f);
     std::vector<float> captain_anchor_y(batch * rows, 0.0f);
     bool has_captain_anchor = false;
-    double prev_layer_energy = 0.0;
-    double last_energy_delta = 1.0;
 
     std::vector<int8_t> norm_pent(batch * rows, 0);
     zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
@@ -1294,8 +1298,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     const auto run_one_pass = [&](int pass_idx, bool verify_theatre, bool record_tiles) -> bool {
         uint64_t pass_sink = 0ULL;
         has_captain_anchor = false;
-        prev_layer_energy = 0.0;
-        last_energy_delta = 1.0;
+        double last_phase_sim = 0.0;
 
         // Phase 1: Theatre Captain 4-step speculative monolith + C120 spherical anchor
         for (std::size_t w = 0u; w < spec_windows; ++w) {
@@ -1319,7 +1322,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                             static_cast<uint64_t>(w + 1u);
         }
 
-        // Phase 2: Full 28-layer Council execution with Egyptian 3-4-5 resonance routing
+        // Phase 2: Full 28-layer Council execution with GL phase-resonance lock
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
             const zvd::accel120::ZvdTransposedBatchVNNI* x_vnni_ptr = &ws.x_vnni;
@@ -1337,7 +1340,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             const std::size_t layer_council_tiles =
                 std::max<std::size_t>(1u, (mat_tiles * 3u) / 5u);
             const bool is_resonant = has_captain_anchor && (l > 0u) &&
-                (l + 1u < n_layers) && (last_energy_delta <= 0.35) &&
+                (l + 1u < n_layers) && (last_phase_sim >= 0.45) &&
                 (layer_council_tiles < mat_tiles);
             const std::size_t max_tiles_arg = is_resonant ? layer_council_tiles : 0u;
             const std::size_t active_tiles_now = is_resonant ? layer_council_tiles : mat_tiles;
@@ -1363,43 +1366,33 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             const float ingress_factor = (l == 0u) ? ws.ingress_scale : 1.0f;
             const float* row_scales = layer_row_scale.data() + l * rows;
 
-            double cur_energy = 0.0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(safe_threads) reduction(+:cur_energy) if(batch >= 32)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
 #endif
             for (std::size_t b = 0u; b < batch; ++b) {
                 const int32_t* src_row = y_i32.data() + b * rows;
                 float* dst_row = y_f32.data() + b * rows;
                 const float* anchor_row = captain_anchor_y.data() + b * rows;
-                double local_e = 0.0;
 
                 if (is_resonant) {
                     for (std::size_t r = 0u; r < active_rows_now; ++r) {
-                        const float val =
+                        dst_row[r] =
                             static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
-                        dst_row[r] = val;
-                        local_e += static_cast<double>(val) * static_cast<double>(val);
                     }
                     for (std::size_t r = active_rows_now; r < rows; ++r) {
-                        const float val = 0.8f * anchor_row[r]; // 4/5 Egyptian leg
-                        dst_row[r] = val;
-                        local_e += static_cast<double>(val) * static_cast<double>(val);
+                        dst_row[r] = 0.8f * anchor_row[r]; // 4/5 Egyptian leg
                     }
                 } else {
                     for (std::size_t r = 0u; r < rows; ++r) {
-                        const float val =
+                        dst_row[r] =
                             static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
-                        dst_row[r] = val;
-                        local_e += static_cast<double>(val) * static_cast<double>(val);
                     }
                 }
-                cur_energy += local_e;
             }
 
-            last_energy_delta = (prev_layer_energy > 1e-12)
-                ? std::fabs(cur_energy - prev_layer_energy) / prev_layer_energy
-                : 1.0;
-            prev_layer_energy = cur_energy;
+            if (has_captain_anchor) {
+                last_phase_sim = cosine_similarity_f32(y_f32, captain_anchor_y);
+            }
 
             if (!is_resonant) {
                 std::memcpy(captain_anchor_y.data(), y_f32.data(), rows * batch * sizeof(float));
@@ -1430,9 +1423,9 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             }
 
             if (l + 1u < n_layers) {
-                // Single RMSNorm/Kirchhoff-II quantization before transition matrix
-                fused_kirchhoff2_rms_quantize_pentary(
-                    y_f32.data(), batch, rows, norm_pent.data(), 1e-5f);
+                // Soft 3:4:5 activation quantization before transition matrix (preserves phase)
+                egyptian_345_norm_quantize_pentary(
+                    y_f32.data(), batch, rows, norm_pent.data(), safe_threads);
 
                 if (!zvd::accel120::prepare_transposed_batch_vnni(
                         norm_pent.data(), batch, rows, norm_vnni)) {
@@ -1454,8 +1447,9 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     }
                 }
 
-                // Root-free Egyptian 3:4:5 quantization without second RMSNorm
-                egyptian_345_norm_quantize_pentary(y_proj.data(), batch, rows, proj_pent.data());
+                // Second soft 3:4:5 quantization without hard 51% vacuum cutoff on activations
+                egyptian_345_norm_quantize_pentary(
+                    y_proj.data(), batch, rows, proj_pent.data(), safe_threads);
 
                 expand_pentary_per_token_lgz(
                     proj_pent.data(),
