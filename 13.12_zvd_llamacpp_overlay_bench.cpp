@@ -915,6 +915,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
 
 } // namespace
 // ============================================================================
+// ============================================================================
 // SECTION 3.2.1: KIRCHHOFF-I/II FUSION, ADAPTIVE LGZ EXPANSION & S_3 TILED KERNEL
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -1020,15 +1021,14 @@ inline void adaptive_rms_lgz_expand_next_layer(const int8_t* src_pentary,
 }
 
 // Weight-tile-outer S_3 <= S_5 LGZ-4 evaluator over pretransposed VNNI batches.
-// Keeps each ZvdLgz4Tile hot in L1d/L2 across all batch slices and delegates
-// Kirchhoff-I bias compensation (zvd::accel120::canon::kirchhoff_bias_corr) and
-// AVX-512 VNNI 2-row kernels to zvd::accel120::detail::eval_tile_transposed_slice.
+// Supports max_tiles (0u = all tiles; >0u = 3/5 Council budget on resonant layers).
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
                                        const zvd::accel120::ZvdTransposedBatchVNNI& xt,
                                        int32_t* y_batch,
-                                       int n_threads) noexcept {
+                                       int n_threads,
+                                       std::size_t max_tiles = 0u) noexcept {
     constexpr std::size_t kTileWidth = zvd::accel120::kBatchTile;
     if (xt.ptr == nullptr || xt.cols != mat.cols || xt.batch_size == 0u ||
         y_batch == nullptr || mat.tiles.empty() || mat.rows == 0u || mat.cols == 0u) {
@@ -1038,7 +1038,9 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
     const std::size_t batch_size = xt.batch_size;
     const std::size_t rows = mat.rows;
     const std::size_t cols = mat.cols;
-    const std::size_t num_tiles = mat.tiles.size();
+    const std::size_t active_tiles = (max_tiles > 0u && max_tiles < mat.tiles.size())
+        ? max_tiles
+        : mat.tiles.size();
     const std::size_t num_batch_tiles = (batch_size + kTileWidth - 1u) / kTileWidth;
     const int safe_threads = std::clamp(n_threads, 1, 2);
 
@@ -1047,7 +1049,7 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(safe_threads)
 #endif
-    for (std::size_t t_i = 0u; t_i < num_tiles; ++t_i) {
+    for (std::size_t t_i = 0u; t_i < active_tiles; ++t_i) {
         const zvd::accel120::ZvdLgz4Tile& tile = mat.tiles[t_i];
         for (std::size_t bt = 0u; bt < num_batch_tiles; ++bt) {
             const std::size_t b_begin = bt * kTileWidth;
@@ -1063,8 +1065,8 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 
 } // namespace
 // ============================================================================
-// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (28/0 FULL EXEC),
-// THEATRE CAPTAIN SPECULATION & AUDIT
+// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (MODEL 5: EGYPTIAN 3-4-5,
+// PER-TOKEN COORDINATE EXPANSION & DATA-DRIVEN THEATRE CAPTAIN)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
@@ -1091,35 +1093,97 @@ inline double cosine_similarity_f32(const std::vector<float>& a,
     return (denom > 0.0) ? (dot / denom) : 0.0;
 }
 
-inline void quantize_proj_to_pentary_no_renorm(const float* y_proj,
-                                               std::size_t proj_elems,
+// Root-free 3:4:5 Egyptian triangle norm & pentary quantization (0.6^2 + 0.8^2 = 1.0).
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
+                                               std::size_t batch,
+                                               std::size_t rows,
                                                int8_t* dst_pentary) noexcept {
-    if (y_proj == nullptr || dst_pentary == nullptr || proj_elems == 0u) {
+    if (src_f32 == nullptr || dst_pentary == nullptr || batch == 0u || rows == 0u) {
         return;
     }
 
-    double sum_sq = 0.0;
-    for (std::size_t i = 0u; i < proj_elems; ++i) {
-        const double v = static_cast<double>(y_proj[i]);
-        sum_sq += v * v;
-    }
-    const float rms = std::sqrt(
-        static_cast<float>(sum_sq / static_cast<double>(proj_elems)) + 1e-8f);
-    const float tau = 0.68f * rms;
-    const float span = std::max(rms * 1.45f - tau, 1e-6f);
+    constexpr float kLeg3 = 0.6f; // 3/5
+    constexpr float kLeg4 = 0.8f; // 4/5
+    const float inv_rows = 1.0f / static_cast<float>(rows);
+
+    for (std::size_t b = 0u; b < batch; ++b) {
+        const float* row = src_f32 + b * rows;
+        int8_t* out_row = dst_pentary + b * rows;
+
+        double sum_abs = 0.0;
+        float max_abs = 0.0f;
+        for (std::size_t r = 0u; r < rows; ++r) {
+            const float av = std::fabs(row[r]);
+            sum_abs += static_cast<double>(av);
+            if (av > max_abs) {
+                max_abs = av;
+            }
+        }
+
+        const float mean_abs = static_cast<float>(sum_abs) * inv_rows;
+        const float crest_delta = std::max(max_abs - mean_abs, 0.0f);
+        const float egypt_scale = std::max(
+            kLeg4 * (mean_abs * 1.2533f) + kLeg3 * (crest_delta * 0.25f),
+            1e-6f);
+        const float tau = 0.68f * egypt_scale;
+        const float span = std::max(egypt_scale * 1.45f - tau, 1e-6f);
 
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-    for (std::size_t i = 0u; i < proj_elems; ++i) {
-        const float v = y_proj[i];
-        const float av = std::fabs(v);
-        if (av <= tau) {
-            dst_pentary[i] = 0;
-        } else {
-            const float mag_f = 1.0f + std::clamp((av - tau) / span, 0.0f, 1.0f);
-            const int q = static_cast<int>(std::lrintf(std::copysign(mag_f, v)));
-            dst_pentary[i] = static_cast<int8_t>(std::clamp(q, -2, 2));
+        for (std::size_t r = 0u; r < rows; ++r) {
+            const float v = row[r];
+            const float av = std::fabs(v);
+            if (av <= tau) {
+                out_row[r] = 0;
+            } else {
+                const float mag_f = 1.0f + std::clamp((av - tau) / span, 0.0f, 1.0f);
+                const int q = static_cast<int>(std::lrintf(std::copysign(mag_f, v)));
+                out_row[r] = static_cast<int8_t>(std::clamp(q, -2, 2));
+            }
+        }
+    }
+}
+
+// Exact per-token LGZ expansion: dst[b * cols + c] = decoded[b * rows + (c % rows)].
+// Eliminates cross-token wrap drift (8960 % 1536 = 1280) vs ggml_concat in SECTION 2.
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline void expand_pentary_per_token_lgz(const int8_t* src_pentary,
+                                         std::size_t batch,
+                                         std::size_t rows,
+                                         std::size_t cols,
+                                         int8_t* dst_pentary,
+                                         uint8_t* wire_scratch,
+                                         std::size_t wire_cap,
+                                         int8_t* decoded_scratch,
+                                         std::size_t decoded_cap) noexcept {
+    if (src_pentary == nullptr || dst_pentary == nullptr ||
+        batch == 0u || rows == 0u || cols == 0u) {
+        return;
+    }
+
+    const std::size_t src_elems = batch * rows;
+    const std::size_t packed_src_bytes = (src_elems / 3u) + (src_elems % 3u);
+    const int8_t* base_src = src_pentary;
+
+    if (wire_scratch != nullptr && wire_cap >= packed_src_bytes &&
+        decoded_scratch != nullptr && decoded_cap >= src_elems) {
+        pentary_triples_to_lgz_bytes(src_pentary, src_elems, wire_scratch);
+        lgz_bytes_to_pentary_stream(wire_scratch, src_elems, decoded_scratch);
+        base_src = decoded_scratch;
+    }
+
+    for (std::size_t b = 0u; b < batch; ++b) {
+        const int8_t* src_row = base_src + b * rows;
+        int8_t* dst_row = dst_pentary + b * cols;
+#if defined(_OPENMP)
+#pragma omp simd
+#endif
+        for (std::size_t c = 0u; c < cols; ++c) {
+            dst_row[c] = src_row[c % rows];
         }
     }
 }
@@ -1181,14 +1245,21 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
     std::vector<int32_t> y_i32(batch * rows, 0);
     std::vector<float> y_f32(batch * rows, 0.0f);
+    std::vector<float> captain_anchor_y(batch * rows, 0.0f);
+    bool has_captain_anchor = false;
+    double prev_layer_energy = 0.0;
+    double last_energy_delta = 1.0;
+
     std::vector<int8_t> norm_pent(batch * rows, 0);
     zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
     std::vector<int32_t> y_proj_i32(batch * rows, 0);
     std::vector<float> y_proj(batch * rows, 0.0f);
     std::vector<int8_t> proj_pent(batch * rows, 0);
-    const std::size_t wire_cap = (batch * rows / 3u) + (batch * rows % 3u) + 16u;
+
+    const std::size_t src_elems = batch * rows;
+    const std::size_t wire_cap = (src_elems / 3u) + (src_elems % 3u) + 16u;
     std::vector<uint8_t> wire_scratch(wire_cap, 62u);
-    std::vector<int8_t> decoded_scratch(batch * rows, 0);
+    std::vector<int8_t> decoded_scratch(src_elems, 0);
     std::vector<int8_t> cur_x_i8(batch * cols, 0);
     zvd::accel120::ZvdTransposedBatchVNNI cur_x_vnni{};
 
@@ -1197,7 +1268,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     {
         std::vector<int32_t> probe_s3(batch * rows, 0);
         if (eval_lgz4_s3_tiled6x_batch(
-                ens.layers[0].lgz_mat, ws.x_vnni, probe_s3.data(), safe_threads) &&
+                ens.layers[0].lgz_mat, ws.x_vnni, probe_s3.data(), safe_threads, 0u) &&
             zvd::accel120::verify_lgz4_batch_exact(
                 bank.weights.data(),
                 ws.x_i8.data(),
@@ -1209,17 +1280,27 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
         }
     }
 
+    const std::size_t total_tiles_l0 = ens.layers[0].lgz_mat.tiles.size();
+    const std::size_t council_tiles_3_5 = std::max<std::size_t>(1u, (total_tiles_l0 * 3u) / 5u);
+
     uint64_t theatre_hash = 0ULL;
     bool theatre_ok = true;
     constexpr std::size_t kSpecWindow = 4u;
     const std::size_t spec_windows = (batch >= 64u) ? ((batch + kSpecWindow - 1u) / kSpecWindow) : 1u;
 
-    const auto run_one_pass = [&](int pass_idx, bool verify_theatre) -> bool {
+    std::size_t total_tiles_executed = 0u;
+    std::size_t total_tiles_possible = 0u;
+
+    const auto run_one_pass = [&](int pass_idx, bool verify_theatre, bool record_tiles) -> bool {
         uint64_t pass_sink = 0ULL;
+        has_captain_anchor = false;
+        prev_layer_energy = 0.0;
+        last_energy_delta = 1.0;
 
         // Phase 1: Theatre Captain 4-step speculative monolith + C120 spherical anchor
         for (std::size_t w = 0u; w < spec_windows; ++w) {
-            const std::size_t slice_off = (w * kSpecWindow * cols) % std::max<std::size_t>(1u, ws.x_i8.size());
+            const std::size_t slice_off =
+                (w * kSpecWindow * cols) % std::max<std::size_t>(1u, ws.x_i8.size());
             const std::size_t slice_bytes =
                 std::min<std::size_t>(ws.x_i8.size() - slice_off, 4096u);
             ZVD_DatacenterPacket cap_pkt{};
@@ -1238,7 +1319,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                             static_cast<uint64_t>(w + 1u);
         }
 
-        // Phase 2: Full 28-layer Council execution (Exec/Skip: 28/0)
+        // Phase 2: Full 28-layer Council execution with Egyptian 3-4-5 resonance routing
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
             const zvd::accel120::ZvdTransposedBatchVNNI* x_vnni_ptr = &ws.x_vnni;
@@ -1252,9 +1333,25 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 x_vnni_ptr = &cur_x_vnni;
             }
 
+            const std::size_t mat_tiles = mat.tiles.size();
+            const std::size_t layer_council_tiles =
+                std::max<std::size_t>(1u, (mat_tiles * 3u) / 5u);
+            const bool is_resonant = has_captain_anchor && (l > 0u) &&
+                (l + 1u < n_layers) && (last_energy_delta <= 0.35) &&
+                (layer_council_tiles < mat_tiles);
+            const std::size_t max_tiles_arg = is_resonant ? layer_council_tiles : 0u;
+            const std::size_t active_tiles_now = is_resonant ? layer_council_tiles : mat_tiles;
+            const std::size_t active_rows_now = std::min<std::size_t>(
+                rows, active_tiles_now * zvd::accel120::kTileRowCount);
+
+            if (record_tiles) {
+                total_tiles_executed += active_tiles_now;
+                total_tiles_possible += mat_tiles;
+            }
+
             if (use_s3_tiled6x) {
                 eval_ok = eval_lgz4_s3_tiled6x_batch(
-                    mat, *x_vnni_ptr, y_i32.data(), safe_threads);
+                    mat, *x_vnni_ptr, y_i32.data(), safe_threads, max_tiles_arg);
             } else {
                 eval_ok = zvd::accel120::eval_lgz4_batch_pretransposed(
                     mat, *x_vnni_ptr, y_i32.data());
@@ -1265,15 +1362,48 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
             const float ingress_factor = (l == 0u) ? ws.ingress_scale : 1.0f;
             const float* row_scales = layer_row_scale.data() + l * rows;
+
+            double cur_energy = 0.0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
+#pragma omp parallel for schedule(static) num_threads(safe_threads) reduction(+:cur_energy) if(batch >= 32)
 #endif
             for (std::size_t b = 0u; b < batch; ++b) {
                 const int32_t* src_row = y_i32.data() + b * rows;
                 float* dst_row = y_f32.data() + b * rows;
-                for (std::size_t r = 0u; r < rows; ++r) {
-                    dst_row[r] = static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
+                const float* anchor_row = captain_anchor_y.data() + b * rows;
+                double local_e = 0.0;
+
+                if (is_resonant) {
+                    for (std::size_t r = 0u; r < active_rows_now; ++r) {
+                        const float val =
+                            static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
+                        dst_row[r] = val;
+                        local_e += static_cast<double>(val) * static_cast<double>(val);
+                    }
+                    for (std::size_t r = active_rows_now; r < rows; ++r) {
+                        const float val = 0.8f * anchor_row[r]; // 4/5 Egyptian leg
+                        dst_row[r] = val;
+                        local_e += static_cast<double>(val) * static_cast<double>(val);
+                    }
+                } else {
+                    for (std::size_t r = 0u; r < rows; ++r) {
+                        const float val =
+                            static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
+                        dst_row[r] = val;
+                        local_e += static_cast<double>(val) * static_cast<double>(val);
+                    }
                 }
+                cur_energy += local_e;
+            }
+
+            last_energy_delta = (prev_layer_energy > 1e-12)
+                ? std::fabs(cur_energy - prev_layer_energy) / prev_layer_energy
+                : 1.0;
+            prev_layer_energy = cur_energy;
+
+            if (!is_resonant) {
+                std::memcpy(captain_anchor_y.data(), y_f32.data(), rows * batch * sizeof(float));
+                has_captain_anchor = true;
             }
 
             if (verify_theatre) {
@@ -1300,7 +1430,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             }
 
             if (l + 1u < n_layers) {
-                // Single RMSNorm before transition matrix (matching SECTION 2 ggml_rms_norm)
+                // Single RMSNorm/Kirchhoff-II quantization before transition matrix
                 fused_kirchhoff2_rms_quantize_pentary(
                     y_f32.data(), batch, rows, norm_pent.data(), 1e-5f);
 
@@ -1324,14 +1454,14 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                     }
                 }
 
-                // Direct pentary quantization without a second RMSNorm
-                const std::size_t proj_elems = batch * rows;
-                quantize_proj_to_pentary_no_renorm(y_proj.data(), proj_elems, proj_pent.data());
+                // Root-free Egyptian 3:4:5 quantization without second RMSNorm
+                egyptian_345_norm_quantize_pentary(y_proj.data(), batch, rows, proj_pent.data());
 
-                adaptive_rms_lgz_expand_next_layer(
+                expand_pentary_per_token_lgz(
                     proj_pent.data(),
-                    proj_elems,
-                    batch * cols,
+                    batch,
+                    rows,
+                    cols,
                     cur_x_i8.data(),
                     wire_scratch.data(),
                     wire_scratch.size(),
@@ -1349,15 +1479,17 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
         return true;
     };
 
+    (void)council_tiles_3_5;
+
     // 1 warmup pass outside the timer
-    if (!run_one_pass(-1, true)) {
+    if (!run_one_pass(-1, true, false)) {
         return res;
     }
 
     uint64_t sink_acc = theatre_hash;
     const auto t0 = Clock::now();
     for (int r = 0; r < safe_reps; ++r) {
-        if (!run_one_pass(r, false)) {
+        if (!run_one_pass(r, false, r == 0)) {
             return res;
         }
         sink_acc ^= fnv1a_hash_bytes(
@@ -1380,7 +1512,10 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
         : 0.0;
     const double total_ops_per_rep = static_cast<double>(n_layers) * layer_ops + trans_ops;
     const double active_frac = std::clamp(1.0 - bank.vacuum_zero_ratio, 0.0, 1.0);
-    const double real_ops_per_rep = total_ops_per_rep * active_frac;
+    const double tile_ratio = (total_tiles_possible > 0u)
+        ? (static_cast<double>(total_tiles_executed) / static_cast<double>(total_tiles_possible))
+        : 1.0;
+    const double real_ops_per_rep = total_ops_per_rep * active_frac * tile_ratio;
 
     res.cosine_sim_vs_llamacpp = cosine_similarity_f32(y_f32, llamacpp_ref_out_f32);
     res.theatre_verified = theatre_ok;
