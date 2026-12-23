@@ -416,7 +416,7 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
 
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2: ZVD-62 COMPUTE PIPELINE, EGYPTIAN 3:4:5 & AVX2/FMA KERNEL
+// SECTION 2A: ACTIVATION QUANTIZER & ZMM/YMM PRIMITIVES (ZVD-62)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
@@ -458,12 +458,15 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
 
 #pragma omp parallel for schedule(static) num_threads(threads_clamped)
     for (uint32_t t = 0u; t < tokens; ++t) {
+        thread_local std::vector<float> abs_buf;
+        if (abs_buf.size() < n_cols) {
+            abs_buf.resize(n_cols);
+        }
+
         const float* row = x_row_major + static_cast<std::size_t>(t) * n_cols;
 
-        // Sqrt-free Egyptian 3:4:5 proxy norm audit (retained for telemetry/symmetry)
         double leg_3 = 0.0;
         double leg_4 = 0.0;
-        std::vector<float> abs_buf(n_cols);
         for (std::size_t c = 0u; c < n_cols; ++c) {
             const float av = std::fabs(row[c]);
             abs_buf[c] = av;
@@ -480,15 +483,15 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
 
         std::nth_element(abs_buf.begin(),
                          abs_buf.begin() + static_cast<std::ptrdiff_t>(vac_idx),
-                         abs_buf.end());
+                         abs_buf.begin() + static_cast<std::ptrdiff_t>(n_cols));
         const float tau_x = abs_buf[vac_idx];
 
         std::nth_element(abs_buf.begin() + static_cast<std::ptrdiff_t>(vac_idx),
                          abs_buf.begin() + static_cast<std::ptrdiff_t>(clip_idx),
-                         abs_buf.end());
+                         abs_buf.begin() + static_cast<std::ptrdiff_t>(n_cols));
         const float clip_max = std::max(abs_buf[clip_idx], tau_x + 1e-8f);
 
-        const float scale = std::max((clip_max + tau_x) / 3.0f, 1e-8f);
+        const float scale = std::max(clip_max / 2.25f, 1e-8f);
         const float mid_thresh = 0.5f * (tau_x + clip_max);
         out.act_scales[t] = scale;
 
@@ -541,7 +544,30 @@ inline void unpack_horner_b5_branchless(uint8_t b,
     u2 = static_cast<uint8_t>(r1);
 }
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+// Canonical triad 62-63-64 & Kirchhoff-II ZMM-resident 512-token accumulator
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+inline void zmm_add_signed_col_block(const int8_t* col_q,
+                                     uint32_t n_zmm,
+                                     int weight_val,
+                                     __m512i z_acc[16]) noexcept {
+    if (weight_val == 0) {
+        return;
+    }
+    for (uint32_t z = 0u; z < n_zmm; ++z) {
+        const __m256i q8 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(col_q + z * 32u));
+        __m512i v16 = _mm512_cvtepi8_epi16(q8);
+        if (weight_val == 2 || weight_val == -2) {
+            v16 = _mm512_slli_epi16(v16, 1);
+        }
+        z_acc[z] = (weight_val > 0)
+            ? _mm512_add_epi16(z_acc[z], v16)
+            : _mm512_sub_epi16(z_acc[z], v16);
+    }
+}
+#elif defined(__AVX2__)
 // Canonical triad 62-63-64 & Kirchhoff-II YMM-resident 32-token accumulator
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
@@ -575,6 +601,17 @@ inline void ymm_add_signed_col32(const int8_t* col_q32,
 #endif
 
 } // namespace detail
+
+} // namespace zvd_qwen25_duel
+
+// === END OF SECTION 2A ===
+// ============================================================================
+// SECTION 2B: KIRCHHOFF-II AUDIT & AVX-512 ZMM BATCH KERNEL (ZVD-62)
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+// ============================================================================
+
+namespace zvd_qwen25_duel {
 
 inline bool verify_kirchhoff_ii_layer_audit(const ZvdLayerBank& zlayer) noexcept {
     if (zlayer.row_kirchhoff_sums.size() != zlayer.rows) {
@@ -631,7 +668,7 @@ inline bool verify_kirchhoff_ii_layer_audit(const ZvdLayerBank& zlayer) noexcept
     return true;
 }
 
-// ZVD-62 batch layer kernel (canonical triad 62-63-64 + Kirchhoff-I/II + YMM-resident)
+// ZVD-62 batch layer kernel (single weight pass, 16 ZMM registers for Z_64)
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
@@ -657,44 +694,178 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
         const uint8_t* row_stream_base = zlayer.horner_stream.data() + zlayer.row_stream_offsets[r];
         const uint8_t* row_stream_end = zlayer.horner_stream.data() + zlayer.row_stream_offsets[r + 1u];
 
-        uint32_t t0 = 0u;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+        for (uint32_t t0 = 0u; t0 < tokens; t0 += 512u) {
+            const uint32_t chunk_tokens = std::min<uint32_t>(tokens - t0, 512u);
+            const uint32_t aligned_tokens = chunk_tokens & ~31u;
+            const uint32_t n_zmm = std::min<uint32_t>(aligned_tokens / 32u, 16u);
+
+            __m512 r_acc_lo[16];
+            __m512 r_acc_hi[16];
+            for (uint32_t z = 0u; z < n_zmm; ++z) {
+                r_acc_lo[z] = _mm512_setzero_ps();
+                r_acc_hi[z] = _mm512_setzero_ps();
+            }
+
+            const uint8_t* stream_ptr = row_stream_base;
+
+            for (std::size_t q = 0u; q < quants_per_row; ++q) {
+                const std::size_t q_idx = static_cast<std::size_t>(r) * quants_per_row + q;
+                const uint8_t mask = zlayer.fan_masks[q_idx];
+                const float block_scale = zlayer.block_scales[q_idx];
+
+                __m512i z_acc[16];
+                for (uint32_t z = 0u; z < n_zmm; ++z) {
+                    z_acc[z] = _mm512_setzero_si512();
+                }
+
+                uint32_t rem_mask = static_cast<uint32_t>(mask) & 0x7Fu;
+                while (rem_mask != 0u) {
+                    const uint32_t f = static_cast<uint32_t>(std::countr_zero(rem_mask));
+                    rem_mask &= (rem_mask - 1u);
+                    if (stream_ptr + kTripletsPerFan > row_stream_end) {
+                        rem_mask = 0u;
+                        break;
+                    }
+                    const uint8_t fan_bytes[kTripletsPerFan]{
+                        stream_ptr[0], stream_ptr[1], stream_ptr[2]};
+                    stream_ptr += kTripletsPerFan;
+
+                    const std::size_t fan_col_base =
+                        q * kZvdQuantumCols + static_cast<std::size_t>(f) * kCellsPerFan;
+
+                    for (uint32_t sub = 0u; sub < kTripletsPerFan; ++sub) {
+                        const uint8_t code = fan_bytes[sub];
+                        if (code == kVacuumCenter) {
+                            continue;
+                        }
+                        uint8_t u0 = 0u, u1 = 0u, u2 = 0u;
+                        detail::unpack_horner_b5_branchless(code, u0, u1, u2);
+                        const uint8_t u_vals[3]{u0, u1, u2};
+
+                        for (uint32_t k = 0u; k < 3u; ++k) {
+                            const int w_val = static_cast<int>(u_vals[k]) - 2;
+                            if (w_val == 0) {
+                                continue;
+                            }
+                            const std::size_t col = fan_col_base + sub * 3u + k;
+                            if (col < zlayer.cols && qact.col_has_nonzero[col] != 0u) {
+                                detail::zmm_add_signed_col_block(
+                                    qact.col_major_q8.data() + col * tokens + t0,
+                                    n_zmm,
+                                    w_val,
+                                    z_acc);
+                            }
+                        }
+                    }
+                }
+
+                const int pilot = static_cast<int>(zlayer.kirchhoff_pilots[q_idx]);
+                const std::size_t pilot_col = q * kZvdQuantumCols + (kZvdQuantumCols - 1u);
+                if (pilot != 0 && pilot_col < zlayer.cols && qact.col_has_nonzero[pilot_col] != 0u) {
+                    detail::zmm_add_signed_col_block(
+                        qact.col_major_q8.data() + pilot_col * tokens + t0,
+                        n_zmm,
+                        pilot,
+                        z_acc);
+                }
+
+                const __m512 v_scale = _mm512_set1_ps(block_scale);
+                for (uint32_t z = 0u; z < n_zmm; ++z) {
+                    const __m256i lo16 = _mm512_castsi512_si256(z_acc[z]);
+                    const __m256i hi16 = _mm512_extracti64x4_epi64(z_acc[z], 1);
+                    const __m512 lo_f = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(lo16));
+                    const __m512 hi_f = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(hi16));
+#if defined(__FMA__)
+                    r_acc_lo[z] = _mm512_fmadd_ps(lo_f, v_scale, r_acc_lo[z]);
+                    r_acc_hi[z] = _mm512_fmadd_ps(hi_f, v_scale, r_acc_hi[z]);
+#else
+                    r_acc_lo[z] = _mm512_add_ps(r_acc_lo[z], _mm512_mul_ps(lo_f, v_scale));
+                    r_acc_hi[z] = _mm512_add_ps(r_acc_hi[z], _mm512_mul_ps(hi_f, v_scale));
+#endif
+                }
+            }
+
+            for (uint32_t z = 0u; z < n_zmm; ++z) {
+                _mm512_storeu_ps(row_acc_f32.data() + t0 + z * 32u + 0u, r_acc_lo[z]);
+                _mm512_storeu_ps(row_acc_f32.data() + t0 + z * 32u + 16u, r_acc_hi[z]);
+            }
+
+            for (uint32_t t = t0 + aligned_tokens; t < t0 + chunk_tokens; ++t) {
+                const uint8_t* s_ptr = row_stream_base;
+                double acc_t = 0.0;
+                for (std::size_t q = 0u; q < quants_per_row; ++q) {
+                    const std::size_t q_idx = static_cast<std::size_t>(r) * quants_per_row + q;
+                    const float block_scale = zlayer.block_scales[q_idx];
+                    int32_t q_sum = 0;
+                    uint32_t rem_mask = static_cast<uint32_t>(zlayer.fan_masks[q_idx]) & 0x7Fu;
+                    while (rem_mask != 0u) {
+                        const uint32_t f = static_cast<uint32_t>(std::countr_zero(rem_mask));
+                        rem_mask &= (rem_mask - 1u);
+                        if (s_ptr + kTripletsPerFan > row_stream_end) {
+                            rem_mask = 0u;
+                            break;
+                        }
+                        const std::size_t fan_col_base =
+                            q * kZvdQuantumCols + static_cast<std::size_t>(f) * kCellsPerFan;
+                        for (uint32_t sub = 0u; sub < kTripletsPerFan; ++sub) {
+                            const uint8_t code = s_ptr[sub];
+                            if (code == kVacuumCenter) {
+                                continue;
+                            }
+                            uint8_t u0 = 0u, u1 = 0u, u2 = 0u;
+                            detail::unpack_horner_b5_branchless(code, u0, u1, u2);
+                            const uint8_t u_vals[3]{u0, u1, u2};
+                            for (uint32_t k = 0u; k < 3u; ++k) {
+                                const int w_val = static_cast<int>(u_vals[k]) - 2;
+                                const std::size_t col = fan_col_base + sub * 3u + k;
+                                if (w_val != 0 && col < zlayer.cols) {
+                                    q_sum += static_cast<int32_t>(qact.col_major_q8[col * tokens + t]) * w_val;
+                                }
+                            }
+                        }
+                        s_ptr += kTripletsPerFan;
+                    }
+                    const int pilot = static_cast<int>(zlayer.kirchhoff_pilots[q_idx]);
+                    const std::size_t pilot_col = q * kZvdQuantumCols + (kZvdQuantumCols - 1u);
+                    if (pilot != 0 && pilot_col < zlayer.cols) {
+                        q_sum += static_cast<int32_t>(qact.col_major_q8[pilot_col * tokens + t]) * pilot;
+                    }
+                    acc_t += static_cast<double>(q_sum) * static_cast<double>(block_scale);
+                }
+                row_acc_f32[t] = static_cast<float>(acc_t);
+            }
+        }
+#elif defined(__AVX2__)
         const __m256i v_zero = _mm256_setzero_si256();
-        for (; t0 + 32u <= tokens; t0 += 32u) {
+        for (uint32_t t0 = 0u; t0 + 32u <= tokens; t0 += 32u) {
             __m256 r_acc0 = _mm256_setzero_ps();
             __m256 r_acc1 = _mm256_setzero_ps();
             __m256 r_acc2 = _mm256_setzero_ps();
             __m256 r_acc3 = _mm256_setzero_ps();
 
             const uint8_t* stream_ptr = row_stream_base;
-
             for (std::size_t q = 0u; q < quants_per_row; ++q) {
                 const std::size_t q_idx = static_cast<std::size_t>(r) * quants_per_row + q;
-                const uint8_t mask = zlayer.fan_masks[q_idx];
                 const float block_scale = zlayer.block_scales[q_idx];
-
                 __m256i v_acc0 = _mm256_setzero_si256();
                 __m256i v_acc1 = _mm256_setzero_si256();
                 __m256i v_acc2 = _mm256_setzero_si256();
                 __m256i v_acc3 = _mm256_setzero_si256();
 
-                uint32_t rem_mask = static_cast<uint32_t>(mask) & 0x7Fu;
+                uint32_t rem_mask = static_cast<uint32_t>(zlayer.fan_masks[q_idx]) & 0x7Fu;
                 while (rem_mask != 0u) {
                     const uint32_t f = static_cast<uint32_t>(std::countr_zero(rem_mask));
                     rem_mask &= (rem_mask - 1u);
-
                     if (stream_ptr + kTripletsPerFan > row_stream_end) {
                         rem_mask = 0u;
                         break;
                     }
-
                     const uint8_t fan_bytes[kTripletsPerFan]{
                         stream_ptr[0], stream_ptr[1], stream_ptr[2]};
                     stream_ptr += kTripletsPerFan;
-
                     const std::size_t fan_col_base =
                         q * kZvdQuantumCols + static_cast<std::size_t>(f) * kCellsPerFan;
-
                     for (uint32_t sub = 0u; sub < kTripletsPerFan; ++sub) {
                         const uint8_t code = fan_bytes[sub];
                         if (code == kVacuumCenter) {
@@ -703,83 +874,55 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                         uint8_t u0 = 0u, u1 = 0u, u2 = 0u;
                         detail::unpack_horner_b5_branchless(code, u0, u1, u2);
                         const uint8_t u_vals[3]{u0, u1, u2};
-
                         for (uint32_t k = 0u; k < 3u; ++k) {
                             const int w_val = static_cast<int>(u_vals[k]) - 2;
-                            if (w_val == 0) {
-                                continue;
-                            }
                             const std::size_t col = fan_col_base + sub * 3u + k;
-                            if (col < zlayer.cols && qact.col_has_nonzero[col] != 0u) {
+                            if (w_val != 0 && col < zlayer.cols && qact.col_has_nonzero[col] != 0u) {
                                 detail::ymm_add_signed_col32(
                                     qact.col_major_q8.data() + col * tokens + t0,
-                                    w_val,
-                                    v_zero,
-                                    v_acc0, v_acc1, v_acc2, v_acc3);
+                                    w_val, v_zero, v_acc0, v_acc1, v_acc2, v_acc3);
                             }
                         }
                     }
                 }
-
                 const int pilot = static_cast<int>(zlayer.kirchhoff_pilots[q_idx]);
                 const std::size_t pilot_col = q * kZvdQuantumCols + (kZvdQuantumCols - 1u);
                 if (pilot != 0 && pilot_col < zlayer.cols && qact.col_has_nonzero[pilot_col] != 0u) {
                     detail::ymm_add_signed_col32(
                         qact.col_major_q8.data() + pilot_col * tokens + t0,
-                        pilot,
-                        v_zero,
-                        v_acc0, v_acc1, v_acc2, v_acc3);
+                        pilot, v_zero, v_acc0, v_acc1, v_acc2, v_acc3);
                 }
-
-#if defined(__FMA__)
                 const __m256 v_scale = _mm256_set1_ps(block_scale);
                 r_acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v_acc0), v_scale, r_acc0);
                 r_acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v_acc1), v_scale, r_acc1);
                 r_acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v_acc2), v_scale, r_acc2);
                 r_acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v_acc3), v_scale, r_acc3);
-#else
-                r_acc0 = _mm256_add_ps(r_acc0, _mm256_mul_ps(_mm256_cvtepi32_ps(v_acc0), _mm256_set1_ps(block_scale)));
-                r_acc1 = _mm256_add_ps(r_acc1, _mm256_mul_ps(_mm256_cvtepi32_ps(v_acc1), _mm256_set1_ps(block_scale)));
-                r_acc2 = _mm256_add_ps(r_acc2, _mm256_mul_ps(_mm256_cvtepi32_ps(v_acc2), _mm256_set1_ps(block_scale)));
-                r_acc3 = _mm256_add_ps(r_acc3, _mm256_mul_ps(_mm256_cvtepi32_ps(v_acc3), _mm256_set1_ps(block_scale)));
-#endif
             }
-
             _mm256_storeu_ps(row_acc_f32.data() + t0 + 0u, r_acc0);
             _mm256_storeu_ps(row_acc_f32.data() + t0 + 8u, r_acc1);
             _mm256_storeu_ps(row_acc_f32.data() + t0 + 16u, r_acc2);
             _mm256_storeu_ps(row_acc_f32.data() + t0 + 24u, r_acc3);
         }
-#endif
-
-        if (t0 < tokens) {
-            thread_local std::vector<int32_t> q_acc_tail;
-            if (q_acc_tail.size() < tokens) {
-                q_acc_tail.resize(tokens, 0);
-            }
-            const uint8_t* stream_ptr = row_stream_base;
+#else
+        for (uint32_t t = 0u; t < tokens; ++t) {
+            const uint8_t* s_ptr = row_stream_base;
+            double acc_t = 0.0;
             for (std::size_t q = 0u; q < quants_per_row; ++q) {
                 const std::size_t q_idx = static_cast<std::size_t>(r) * quants_per_row + q;
-                const uint8_t mask = zlayer.fan_masks[q_idx];
                 const float block_scale = zlayer.block_scales[q_idx];
-                std::fill(q_acc_tail.begin() + t0, q_acc_tail.begin() + tokens, 0);
-
-                uint32_t rem_mask = static_cast<uint32_t>(mask) & 0x7Fu;
+                int32_t q_sum = 0;
+                uint32_t rem_mask = static_cast<uint32_t>(zlayer.fan_masks[q_idx]) & 0x7Fu;
                 while (rem_mask != 0u) {
                     const uint32_t f = static_cast<uint32_t>(std::countr_zero(rem_mask));
                     rem_mask &= (rem_mask - 1u);
-                    if (stream_ptr + kTripletsPerFan > row_stream_end) {
+                    if (s_ptr + kTripletsPerFan > row_stream_end) {
                         rem_mask = 0u;
                         break;
                     }
-                    const uint8_t fan_bytes[kTripletsPerFan]{
-                        stream_ptr[0], stream_ptr[1], stream_ptr[2]};
-                    stream_ptr += kTripletsPerFan;
                     const std::size_t fan_col_base =
                         q * kZvdQuantumCols + static_cast<std::size_t>(f) * kCellsPerFan;
-
                     for (uint32_t sub = 0u; sub < kTripletsPerFan; ++sub) {
-                        const uint8_t code = fan_bytes[sub];
+                        const uint8_t code = s_ptr[sub];
                         if (code == kVacuumCenter) {
                             continue;
                         }
@@ -788,34 +931,24 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                         const uint8_t u_vals[3]{u0, u1, u2};
                         for (uint32_t k = 0u; k < 3u; ++k) {
                             const int w_val = static_cast<int>(u_vals[k]) - 2;
-                            if (w_val == 0) {
-                                continue;
-                            }
                             const std::size_t col = fan_col_base + sub * 3u + k;
-                            if (col < zlayer.cols && qact.col_has_nonzero[col] != 0u) {
-                                for (uint32_t t = t0; t < tokens; ++t) {
-                                    q_acc_tail[t] += static_cast<int32_t>(
-                                        qact.col_major_q8[col * tokens + t]) * w_val;
-                                }
+                            if (w_val != 0 && col < zlayer.cols) {
+                                q_sum += static_cast<int32_t>(qact.col_major_q8[col * tokens + t]) * w_val;
                             }
                         }
                     }
+                    s_ptr += kTripletsPerFan;
                 }
-
                 const int pilot = static_cast<int>(zlayer.kirchhoff_pilots[q_idx]);
                 const std::size_t pilot_col = q * kZvdQuantumCols + (kZvdQuantumCols - 1u);
-                if (pilot != 0 && pilot_col < zlayer.cols && qact.col_has_nonzero[pilot_col] != 0u) {
-                    for (uint32_t t = t0; t < tokens; ++t) {
-                        q_acc_tail[t] += static_cast<int32_t>(
-                            qact.col_major_q8[pilot_col * tokens + t]) * pilot;
-                    }
+                if (pilot != 0 && pilot_col < zlayer.cols) {
+                    q_sum += static_cast<int32_t>(qact.col_major_q8[pilot_col * tokens + t]) * pilot;
                 }
-
-                for (uint32_t t = t0; t < tokens; ++t) {
-                    row_acc_f32[t] += static_cast<float>(q_acc_tail[t]) * block_scale;
-                }
+                acc_t += static_cast<double>(q_sum) * static_cast<double>(block_scale);
             }
+            row_acc_f32[t] = static_cast<float>(acc_t);
         }
+#endif
 
         for (uint32_t t = 0u; t < tokens; ++t) {
             out_y_row_major[static_cast<std::size_t>(t) * zlayer.rows + r] =
@@ -826,7 +959,7 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
 
 } // namespace zvd_qwen25_duel
 
-// === END OF SECTION 2 ===
+// === END OF SECTION 2B ===
 // ============================================================================
 // SECTION 3: HONEST DUEL HARNESS, GGML Q8_0 BASELINE, COSINE & CI GATES
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
