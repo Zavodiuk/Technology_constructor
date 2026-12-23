@@ -607,7 +607,7 @@ struct ZavodyukFormulaAttribution {
     const char* copyright{"Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved."};
     const char* horner_zavodyuk{"Horner-Zavodyuk Base-5 Polynomial around vacuum 62 (0x3E)"};
     const char* lgz_ingress{"Lukasiewicz-Godel-Zavodyuk (LGZ) division-free shifts: (b*41)>>10, (r0*52)>>8"};
-    const char* triad_62_63_64{"Zavodyuk Canonical Triad 62-63-64: vacuum 62 (51% zero), ring Z_63, block Z_64"};
+    const char* triad_62_63_64{"Zavodyuk Canonical Triad 62-63-64: vacuum 62 (60% zero), ring Z_63, block Z_64"};
     const char* factorial_s5{"Zavodyuk Factorial Number System (5! = 120, symmetry group S_5) for L1 cache addressing"};
     const char* multicascade_fan{"Multi-Cascade LGZ 3-4-5 Fan-Out: 9 -> 3 -> 1, 7 * 9 + 1 = 64"};
 };
@@ -714,7 +714,7 @@ inline double measure_lgz_ingress_speedup(std::size_t num_elems) noexcept {
     std::vector<int8_t> pent(n, 0);
     for (std::size_t i = 0u; i < n; ++i) {
         const uint32_t mod = static_cast<uint32_t>((i * 131u + 62u) % 100u);
-        pent[i] = (mod < 51u) ? int8_t{0} : static_cast<int8_t>((mod % 5u) - 2u);
+        pent[i] = (mod < 60u) ? int8_t{0} : static_cast<int8_t>((mod % 5u) - 2u);
     }
 
     const std::size_t packed_bytes = (n / 3u) + (n % 3u);
@@ -946,7 +946,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         }
     }
 
-    // Quantize transition matrix (rows x rows) to 51%-vacuum pentary around 62 (0x3E)
+    // Quantize transition matrix (rows x rows) to 60%-vacuum pentary around 62 (0x3E)
     std::vector<int8_t> trans_q(trans_elems, 0);
     ws.trans_row_scale.assign(rows, 1.0f);
 
@@ -963,7 +963,7 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
         }
 
         const std::size_t tau_idx = std::min<std::size_t>(
-            rows - 1u, static_cast<std::size_t>(0.51 * static_cast<double>(rows)));
+            rows - 1u, static_cast<std::size_t>(0.60 * static_cast<double>(rows)));
         std::nth_element(abs_vals.begin(),
                          abs_vals.begin() + static_cast<std::ptrdiff_t>(tau_idx),
                          abs_vals.end());
@@ -1000,9 +1000,6 @@ inline ZvdFull28Workspace prepare_full28_workspace(const PentaryBank& bank,
     ws.total_mem_mib = ens.packed_mib + ws.scales_and_trans_mib;
 
     ws.fan_bank = build_and_verify_multicascade_fan_bank(bank, ws.scales_and_trans_mib);
-    if (ws.fan_bank.verified) {
-        ws.total_mem_mib = ws.fan_bank.cascade_model_mib;
-    }
 
     const std::size_t x_elems = batch * cols;
     std::vector<int8_t> raw_i8(x_elems, 0);
@@ -1189,11 +1186,13 @@ inline bool eval_lgz4_s3_tiled6x_batch(const zvd::accel120::ZvdLgz4Matrix& mat,
 
 } // namespace
 // ============================================================================
-// SECTION 3.2.2: SEQUENTIAL 28-LAYER ZVD-120D ENGINE (MODEL 5: EGYPTIAN 3-4-5,
-// MULTI-CASCADE FAN BANK 9->3->1 & 4-LAYER CAPTAIN PHASE RESONANCE)
+// SECTION 3.2.2A: EGYPTIAN 3-4-5 QUANTIZATION, PER-TOKEN LGZ EXPANSION & C120
+// ASSOCIATIVE ANCHOR KERNELS
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 // ============================================================================
+
+#include <array>
 
 namespace {
 
@@ -1217,8 +1216,8 @@ inline double cosine_similarity_f32(const std::vector<float>& a,
     return (denom > 0.0) ? (dot / denom) : 0.0;
 }
 
-// Root-free 3:4:5 Egyptian triangle norm & soft 5-level pentary quantization
-// (0.6^2 + 0.8^2 = 1.0; tau = 0.25 * egypt_scale preserves activation phase).
+// Root-free 3:4:5 Egyptian triangle norm with 3-cascade (27 -> 9 -> 3 -> 1)
+// vacuum-62 skip filter on activations (preserves direction & phase).
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
@@ -1260,10 +1259,53 @@ inline void egyptian_345_norm_quantize_pentary(const float* src_f32,
         const float tau = 0.25f * egypt_scale;
         const float span = std::max(egypt_scale * 1.65f - tau, 1e-6f);
 
-#if defined(_OPENMP)
-#pragma omp simd
-#endif
-        for (std::size_t r = 0u; r < rows; ++r) {
+        // 3-cascade (27 -> 9 -> 3 -> 1) root check against vacuum-62 corridor
+        constexpr std::size_t kCascade27 = 27u;
+        std::size_t r = 0u;
+        for (; r + kCascade27 <= rows; r += kCascade27) {
+            float g27_max = 0.0f;
+            for (std::size_t j = 0u; j < kCascade27; ++j) {
+                const float av = std::fabs(row[r + j]);
+                if (av > g27_max) {
+                    g27_max = av;
+                }
+            }
+            if (g27_max <= tau) {
+                std::memset(out_row + r, 0, kCascade27);
+                continue;
+            }
+
+            for (std::size_t g9 = 0u; g9 < kCascade27; g9 += 9u) {
+                float g9_max = 0.0f;
+                for (std::size_t j = 0u; j < 9u; ++j) {
+                    const float av = std::fabs(row[r + g9 + j]);
+                    if (av > g9_max) {
+                        g9_max = av;
+                    }
+                }
+                if (g9_max <= tau) {
+                    std::memset(out_row + r + g9, 0, 9u);
+                    continue;
+                }
+
+                for (std::size_t g3 = 0u; g3 < 9u; g3 += 3u) {
+                    const std::size_t base = r + g9 + g3;
+                    for (std::size_t j = 0u; j < 3u; ++j) {
+                        const float v = row[base + j];
+                        const float av = std::fabs(v);
+                        if (av <= tau) {
+                            out_row[base + j] = 0;
+                        } else {
+                            const float mag_f = 1.0f + std::clamp((av - tau) / span, 0.0f, 1.0f);
+                            const int q = static_cast<int>(std::lrintf(std::copysign(mag_f, v)));
+                            out_row[base + j] = static_cast<int8_t>(std::clamp(q, -2, 2));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (; r < rows; ++r) {
             const float v = row[r];
             const float av = std::fabs(v);
             if (av <= tau) {
@@ -1323,6 +1365,46 @@ inline void expand_pentary_per_token_lgz(const int8_t* src_pentary,
     }
 }
 
+struct C120AnchorBank {
+    static constexpr std::size_t kSectors = 120u;
+    std::size_t slice_elems{0u};
+    std::vector<float> anchors;
+    std::array<uint8_t, kSectors> valid{};
+
+    void reset(std::size_t elems_per_slice) {
+        slice_elems = elems_per_slice;
+        anchors.assign(kSectors * slice_elems, 0.0f);
+        valid.fill(0u);
+    }
+
+    bool has_sector(std::size_t sector_id) const noexcept {
+        return (sector_id < kSectors) && (valid[sector_id] != 0u);
+    }
+
+    const float* sector_ptr(std::size_t sector_id) const noexcept {
+        return anchors.data() + (sector_id % kSectors) * slice_elems;
+    }
+
+    void store_sector(std::size_t sector_id, const float* y_f32) noexcept {
+        if (sector_id >= kSectors || y_f32 == nullptr || slice_elems == 0u) {
+            return;
+        }
+        std::memcpy(anchors.data() + sector_id * slice_elems,
+                    y_f32,
+                    slice_elems * sizeof(float));
+        valid[sector_id] = 1u;
+    }
+};
+
+} // namespace
+// ============================================================================
+// SECTION 3.2.2B: SEQUENTIAL 28-LAYER ZVD-120D ENGINE & AUDIT
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria)
+// Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+// ============================================================================
+
+namespace {
+
 inline ZvdSequentialResult run_zvd_sequential_bench(
     const PentaryBank& bank,
     const ZvdModelEnsemble& ens,
@@ -1360,18 +1442,27 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     res.layers_skip = 0u;
     res.lgz_ingress_speedup = measure_lgz_ingress_speedup(batch * cols);
 
-    // Block RMS scale per row preserving weight variance across all num_blocks
+    // Active-block mean scale with Kirchhoff-I first-law correction (avoids full-row RMS attenuation)
     std::vector<float> layer_row_scale(n_layers * rows, 1.0f);
     for (std::size_t l = 0u; l < n_layers; ++l) {
         for (std::size_t r = 0u; r < rows; ++r) {
-            double sum_sq = 0.0;
+            double active_sum = 0.0;
+            std::size_t active_cnt = 0u;
             const std::size_t base = (l * rows + r) * num_blocks;
             for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
                 const double s = static_cast<double>(ws.scales_f32[base + blk]);
-                sum_sq += s * s;
+                if (std::fabs(s) > 1e-9) {
+                    active_sum += s;
+                    ++active_cnt;
+                }
             }
+            const double mean_s = (active_cnt > 0u)
+                ? (active_sum / static_cast<double>(active_cnt))
+                : 1.0;
+            const double kirchhoff_corr =
+                static_cast<double>(num_blocks) / std::max<double>(1.0, static_cast<double>(active_cnt));
             layer_row_scale[l * rows + r] =
-                std::sqrt(static_cast<float>(sum_sq / static_cast<double>(num_blocks)) + 1e-12f);
+                static_cast<float>(mean_s * std::sqrt(kirchhoff_corr));
         }
     }
 
@@ -1379,28 +1470,29 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
     zvd_bicore_init(&theatre_core, 0, 3);
     MacroCellWorkspace theatre_ws{};
 
-    std::vector<int32_t> y_i32(batch * rows, 0);
-    std::vector<float> y_f32(batch * rows, 0.0f);
-    std::vector<float> captain_anchor_y(batch * rows, 0.0f);
-    bool has_captain_anchor = false;
+    const std::size_t slice_elems = batch * rows;
+    C120AnchorBank c120_bank{};
+    c120_bank.reset(slice_elems);
 
-    std::vector<int8_t> norm_pent(batch * rows, 0);
+    std::vector<int32_t> y_i32(slice_elems, 0);
+    std::vector<float> y_f32(slice_elems, 0.0f);
+
+    std::vector<int8_t> norm_pent(slice_elems, 0);
     zvd::accel120::ZvdTransposedBatchVNNI norm_vnni{};
-    std::vector<int32_t> y_proj_i32(batch * rows, 0);
-    std::vector<float> y_proj(batch * rows, 0.0f);
-    std::vector<int8_t> proj_pent(batch * rows, 0);
+    std::vector<int32_t> y_proj_i32(slice_elems, 0);
+    std::vector<float> y_proj(slice_elems, 0.0f);
+    std::vector<int8_t> proj_pent(slice_elems, 0);
 
-    const std::size_t src_elems = batch * rows;
-    const std::size_t wire_cap = (src_elems / 3u) + (src_elems % 3u) + 16u;
+    const std::size_t wire_cap = (slice_elems / 3u) + (slice_elems % 3u) + 16u;
     std::vector<uint8_t> wire_scratch(wire_cap, 62u);
-    std::vector<int8_t> decoded_scratch(src_elems, 0);
+    std::vector<int8_t> decoded_scratch(slice_elems, 0);
     std::vector<int8_t> cur_x_i8(batch * cols, 0);
     zvd::accel120::ZvdTransposedBatchVNNI cur_x_vnni{};
 
     // Validate weight-tile-outer S_3 kernel on pretransposed ws.x_vnni against ExactL0
     bool use_s3_tiled6x = false;
     {
-        std::vector<int32_t> probe_s3(batch * rows, 0);
+        std::vector<int32_t> probe_s3(slice_elems, 0);
         if (eval_lgz4_s3_tiled6x_batch(
                 ens.layers[0].lgz_mat, ws.x_vnni, probe_s3.data(), safe_threads, 0u) &&
             zvd::accel120::verify_lgz4_batch_exact(
@@ -1425,8 +1517,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
     const auto run_one_pass = [&](int pass_idx, bool verify_theatre, bool record_tiles) -> bool {
         uint64_t pass_sink = 0ULL;
-        has_captain_anchor = false;
-        double last_phase_sim = 0.0;
+        c120_bank.valid.fill(0u);
 
         // Phase 1: Theatre Captain 4-step speculative monolith + C120 spherical anchor
         for (std::size_t w = 0u; w < spec_windows; ++w) {
@@ -1450,7 +1541,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                             static_cast<uint64_t>(w + 1u);
         }
 
-        // Phase 2: Full 28-layer Council execution with 4-layer Captain anchor & 3/5 resonance
+        // Phase 2: Full 28-layer Council execution with O(1) C120 sector anchors
         for (std::size_t l = 0u; l < n_layers; ++l) {
             const zvd::accel120::ZvdLgz4Matrix& mat = ens.layers[l].lgz_mat;
             const zvd::accel120::ZvdTransposedBatchVNNI* x_vnni_ptr = &ws.x_vnni;
@@ -1464,13 +1555,21 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 x_vnni_ptr = &cur_x_vnni;
             }
 
-            const bool is_anchor_layer =
-                (l == 0u) || ((l % kSpecWindow) == 0u) || ((l + 1u) == n_layers);
+            const uint64_t layer_sig = fnv1a_hash_bytes(
+                reinterpret_cast<const uint8_t*>(
+                    (l == 0u) ? static_cast<const void*>(ws.x_i8.data())
+                              : static_cast<const void*>(cur_x_i8.data())),
+                std::min<std::size_t>(batch * cols, 256u)) ^ static_cast<uint64_t>(l);
+            const ZvdSphericalCoord sector_coord = zvd_spherical_route_monolith_active(
+                theatre_core.monolith, layer_sig, ZvdSphereDomain::AUTO);
+            const std::size_t sector_id =
+                static_cast<std::size_t>(sector_coord.sector_id) % C120AnchorBank::kSectors;
+
             const std::size_t mat_tiles = mat.tiles.size();
             const std::size_t layer_council_tiles =
                 std::max<std::size_t>(1u, (mat_tiles * 3u) / 5u);
-            const bool is_resonant = !is_anchor_layer && has_captain_anchor &&
-                (last_phase_sim >= 0.30) && (layer_council_tiles < mat_tiles);
+            const bool is_resonant = (l > 0u) && ((l + 1u) < n_layers) &&
+                c120_bank.has_sector(sector_id) && (layer_council_tiles < mat_tiles);
             const std::size_t max_tiles_arg = is_resonant ? layer_council_tiles : 0u;
             const std::size_t active_tiles_now = is_resonant ? layer_council_tiles : mat_tiles;
             const std::size_t active_rows_now = std::min<std::size_t>(
@@ -1494,6 +1593,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
 
             const float ingress_factor = (l == 0u) ? ws.ingress_scale : 1.0f;
             const float* row_scales = layer_row_scale.data() + l * rows;
+            const float* sector_anchor = c120_bank.sector_ptr(sector_id);
 
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(safe_threads) if(batch >= 32)
@@ -1501,7 +1601,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
             for (std::size_t b = 0u; b < batch; ++b) {
                 const int32_t* src_row = y_i32.data() + b * rows;
                 float* dst_row = y_f32.data() + b * rows;
-                const float* anchor_row = captain_anchor_y.data() + b * rows;
+                const float* anchor_row = sector_anchor + b * rows;
 
                 if (is_resonant) {
                     for (std::size_t r = 0u; r < active_rows_now; ++r) {
@@ -1509,7 +1609,7 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                             static_cast<float>(src_row[r]) * row_scales[r] * ingress_factor;
                     }
                     for (std::size_t r = active_rows_now; r < rows; ++r) {
-                        dst_row[r] = 0.8f * anchor_row[r]; // 4/5 Egyptian leg
+                        dst_row[r] = 0.8f * anchor_row[r]; // 4/5 Egyptian leg from C120 anchor
                     }
                 } else {
                     for (std::size_t r = 0u; r < rows; ++r) {
@@ -1519,20 +1619,14 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                 }
             }
 
-            if (is_anchor_layer) {
-                if (has_captain_anchor) {
-                    last_phase_sim = cosine_similarity_f32(y_f32, captain_anchor_y);
-                } else {
-                    last_phase_sim = 0.5;
-                }
-                std::memcpy(captain_anchor_y.data(), y_f32.data(), rows * batch * sizeof(float));
-                has_captain_anchor = true;
+            if (!is_resonant) {
+                c120_bank.store_sector(sector_id, y_f32.data());
             }
 
             if (verify_theatre) {
                 ZVD_DatacenterPacket pkt{};
                 const std::size_t sample_bytes =
-                    std::min<std::size_t>(batch * rows * sizeof(float), 4096u);
+                    std::min<std::size_t>(slice_elems * sizeof(float), 4096u);
                 const auto* raw_y = reinterpret_cast<const uint8_t*>(y_f32.data());
                 const bool ing_ok = zvd_node_ingest_monolith_only(
                     raw_y, sample_bytes, &theatre_core, &pkt);
