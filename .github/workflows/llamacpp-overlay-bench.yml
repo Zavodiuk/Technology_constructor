@@ -134,7 +134,7 @@ jobs:
 
                   w_blocks = w_f32.reshape(rows * num_blocks, block_cols)
                   abs_w = np.abs(w_blocks)
-                  tau = np.quantile(abs_w, 0.51, axis=1, keepdims=True)
+                  tau = np.quantile(abs_w, 0.60, axis=1, keepdims=True)
                   max_abs = np.max(abs_w, axis=1, keepdims=True)
 
                   active = abs_w > tau
