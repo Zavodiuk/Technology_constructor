@@ -1148,8 +1148,10 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
 
     const auto* kv_bytes = reinterpret_cast<const uint8_t*>(all_activations.data());
     const std::size_t kv_len = all_activations.size() * sizeof(float);
+    const std::size_t kv_step_len =
+        std::min<std::size_t>(kv_len, num_streams * cols * sizeof(float));
 
-    // 5. Warmup (outside timer, includes bit-perfect .zvdm/.zvd3 roundtrip verification)
+    // 5. Warmup (outside timer, full KV buffer with bit-perfect .zvdm/.zvd3 roundtrip)
     ZvdOrchestratorTelemetry warmup_tel{};
     if (!execute_zvd_orchestrator_window(
             kv_bytes, kv_len, zvdm_scratch, kv_restore_scratch,
@@ -1166,7 +1168,7 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
         return res;
     }
 
-    // 6. Timed duel window (5-module orchestrator + Captain LGZ-4 draft + 1 batched ggml pass)
+    // 6. Timed duel window (5-module orchestrator on new KV slice + Captain LGZ-4 draft + 1 batched ggml pass)
     ZvdOrchestratorTelemetry last_tel{};
     hook_exec_counter = 0u;
     uint64_t draft_sink = hook_trace_hash;
@@ -1175,7 +1177,7 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
     for (int r = 0; r < safe_reps; ++r) {
         ZvdOrchestratorTelemetry step_tel{};
         if (!execute_zvd_orchestrator_window(
-                kv_bytes, kv_len, zvdm_scratch, kv_restore_scratch,
+                kv_bytes, kv_step_len, zvdm_scratch, kv_restore_scratch,
                 *codec_ws, false, step_tel)) {
             ggml_free(ctx);
             return res;
@@ -1212,7 +1214,8 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
         static_cast<double>(cols);
 
     const std::size_t dram_weights = ubank.total_q8_bytes;
-    const std::size_t dram_kv = last_tel.zvdm_packed_bytes;
+    const std::size_t dram_kv = static_cast<std::size_t>(
+        static_cast<double>(kv_len) / std::max(1.0, last_tel.zvdm_compression_ratio));
 
     const double compute_mj = energy::compute_energy_mj_per_token(
         safe_threads, dt_sec, res.total_tokens);
