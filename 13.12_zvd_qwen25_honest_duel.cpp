@@ -234,7 +234,11 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
         return banks;
     }
     std::rewind(fp);
-    (void)std::fread(hdr, sizeof(uint32_t), 4u, fp);
+    if (std::fread(hdr, sizeof(uint32_t), 4u, fp) != 4u) {
+        std::fclose(fp);
+        std::fprintf(stderr, "ERROR: failed to re-read 16-byte header from %s\n", fp16_path);
+        return banks;
+    }
 
     const std::size_t layer_elems = static_cast<std::size_t>(kRows) * kCols;
     const std::size_t head_elems = static_cast<std::size_t>(kNumLayers) * kHeadRowsAudit * kCols;
