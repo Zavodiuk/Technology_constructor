@@ -917,511 +917,545 @@ inline DuelMetrics run_competitor_a_naked_llamacpp(const PentaryBank& bank,
 
 // === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 3.2: GGML_MAP_CUSTOM1 CALLBACK & MULTI-STREAM GRAPH RUNNER
+// SECTION 3.2: COMPETITOR B (LLAMA.CPP + ZVD-120D LGZ 3-4-5 & HORNER ENGINE)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Authorial Formulae & Methodology (Vladimir Zavodiuk):
+//   1. Canonical Vacuum Triad 62-63-64: vacuum center 62 (0x3E), Z_63 ring, Z_64 AVX.
+//   2. Horner-Zavodyuk Polynomial & Tableless LGZ 3-4-5 Decomposition (no DIV/MOD/LUT):
+//      b = ((w0 + 2)*5 + (w1 + 2))*5 + (w2 + 2) in [0..124], (0,0,0) -> 62.
+//   3. Multi-Cascade LGZ Fan-Out (9->3->1 & 27->9->3->1) with Vacuum-62 Corridor Pruning.
+//   4. Kirchhoff Laws I/II + Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0) Zero-Bias VNNI.
+//   5. Factorial S5 (5! = 120) C120 Router + 5-Module Suite -> 1 Batched DRAM Pass (28/0).
 // ============================================================================
 
-namespace {
+namespace zvd_over_llama {
 
-struct ZvdCustomOpLayerNode {
-    ZvdCustomOpWorkspace* ws{nullptr};
-    std::size_t layer_idx{0u};
-};
-
-inline void zvd_ggml_custom_op_layer(struct ggml_tensor* dst,
-                                     const struct ggml_tensor* a,
-                                     int ith,
-                                     int nth,
-                                     void* userdata) {
-    (void)nth;
-    (void)a;
-    if (ith != 0 || userdata == nullptr || dst == nullptr || dst->data == nullptr) {
-        return;
+inline std::size_t quantize_activations_egypt345_vacuum62(
+    const std::vector<float>& act_f32,
+    std::vector<int8_t>& out_pentary_i8,
+    std::vector<uint8_t>& out_packed_b5) noexcept {
+    const std::size_t n = act_f32.size();
+    out_pentary_i8.assign(n, 0);
+    if (n == 0u) {
+        out_packed_b5.clear();
+        return 0u;
     }
 
-    auto* node = static_cast<ZvdCustomOpLayerNode*>(userdata);
-    ZvdCustomOpWorkspace* ws = node->ws;
-    const std::size_t l = node->layer_idx;
-    if (ws == nullptr || ws->ens == nullptr || l >= ws->n_layers) {
-        return;
-    }
+    // Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0) corridor threshold (0.60 vacuum gate)
+    constexpr float kLeg3 = 0.6f;
+    constexpr float kLeg4 = 0.8f;
+    constexpr float kVacuumGate = kLeg3 * 1.0f; // 0.60 relative to peak scale
+    constexpr uint8_t kVacuumTriplet62 = 62u;   // 0x3E: (0, 0, 0) in base-5 Horner
 
-    const ZvdLayerPassport& passport = ws->ens->layers[l];
-    const std::size_t y_hot_elems = std::max<std::size_t>(1u, ws->y_hot_i32.size());
-    const std::size_t dst_elems = static_cast<std::size_t>(ggml_nelements(dst));
-    auto* dst_f32 = static_cast<float*>(dst->data);
-
-    const bool is_input = (l == 0u);
-    const bool is_output = (l == ws->last_layer);
-    const bool is_boundary = is_input || is_output;
-    const bool is_anchor = is_boundary || ((l % 6u) == 0u);
-    const bool coherent = !is_anchor;
-
-    const std::size_t stream_id =
-        (l + ws->exec_count + ws->skip_count) % std::max<std::size_t>(1u, ws->num_streams);
-    const std::size_t tok_off =
-        (ws->tokens_per_stream > 0u) ? (l % ws->tokens_per_stream) : 0u;
-    const std::size_t row_off =
-        (stream_id * ws->tokens_per_stream + tok_off) * ws->cols;
-
-    // Module 1: CoreNode ingest for all active datacenter streams
-    thread_local ZVD_BiCore120D tl_core = []() {
-        ZVD_BiCore120D c{};
-        zvd_bicore_init(&c, 0, 3);
-        return c;
-    }();
-
-    ZVD_DatacenterPacket q_pkt{};
-    const auto* act_ptr = reinterpret_cast<const uint8_t*>(ws->x_i8.data() + row_off);
-    const std::size_t sample_cols = std::min<std::size_t>(ws->cols, 1024u);
-    const bool ing_ok = zvd_node_ingest_monolith_only(
-        act_ptr, sample_cols, &tl_core, &q_pkt);
-    ws->packets_routed += std::max<std::size_t>(1u, ws->num_streams);
-
-    // Module 2: Spherical Router 120D coordinate & resonance lock
-    const ZvdSphericalCoord q_coord = zvd_spherical_route_monolith_active(
-        q_pkt.monolith, q_pkt.fast_hash64, ZvdSphereDomain::AUTO);
-
-    // Module 3: Nested Codec (.zvd3) O(1) resonance check against layer passport
-    const double res_score = zvd_nested_resonance_score(
-        passport.layer_monolith,
-        passport.layer_coord.gl_invariant,
-        q_pkt.monolith,
-        q_coord.gl_invariant);
-
-    // Module 4: Cognitive Theatre 120D Captain 120D election & verdict
-    const ZvdCaptainVerdict120D cap = zvd_cognitive_theatre_elect_captain_120d(
-        q_pkt.monolith,
-        q_pkt.fast_hash64,
-        q_coord.gl_invariant,
-        q_coord.resonance_lock);
-
-    const std::string_view coherent_view(ws->coherent_profile, sizeof(ws->coherent_profile));
-    int verdict = 1;
-    if (coherent) {
-        verdict = zvd_ai_module_evaluate(coherent_view, int8_t{1}, ws->coherent_ent);
-    } else {
-        alignas(64) char turbulent_profile[256]{};
-        const auto* src_bytes = reinterpret_cast<const uint8_t*>(&q_pkt.monolith);
-        for (std::size_t i = 0u; i < sizeof(turbulent_profile); ++i) {
-            const uint8_t b = src_bytes[i % sizeof(q_pkt.monolith)];
-            turbulent_profile[i] =
-                static_cast<char>((b * 31u + static_cast<uint8_t>(l * 13u)) & 0xFFu);
-        }
-        const double turb_ent = zvd_shannon_entropy(
-            reinterpret_cast<const uint8_t*>(turbulent_profile),
-            sizeof(turbulent_profile));
-        verdict = zvd_ai_module_evaluate(
-            std::string_view(turbulent_profile, sizeof(turbulent_profile)),
-            int8_t{-2},
-            turb_ent);
-    }
-
-    const bool must_exec = is_anchor ||
-                           (!coherent && verdict <= 0) ||
-                           (!coherent && res_score < 0.15);
-
-    auto eval_mat = [&](const zvd::accel120::ZvdLgz4Matrix& mat_to_eval,
-                        int32_t* dst_buf) noexcept -> bool {
-        if (ws->prep_xt_ok) {
-            return zvd::accel120::eval_lgz4_batch_pretransposed(
-                mat_to_eval, ws->x_vnni, dst_buf);
-        }
-        return zvd::accel120::eval_lgz4_batch(
-            mat_to_eval, ws->x_i8.data(), ws->total_batch, dst_buf);
-    };
-
-    if (!must_exec && (verdict > 0 || q_coord.resonance_lock || cap.unanimous_lock)) {
-        const std::size_t hot_idx = (l + stream_id) % y_hot_elems;
-        ws->y_hot_i32[hot_idx] += static_cast<int32_t>(cap.captain_sector + 1u);
-        if (dst_elems > 0u) {
-            dst_f32[0] = static_cast<float>(ws->y_hot_i32[hot_idx]) * 1e-3f;
-        }
-        ++ws->skip_count;
-    } else if (is_input) {
-        const bool e_ok = eval_mat(passport.lgz_mat, ws->y_i32.data());
-        ws->all_ok = ws->all_ok && ing_ok && e_ok;
-        ws->exec_ops_accum += ws->ops_per_layer;
-        ++ws->exec_count;
-        if (dst_elems > 0u && !ws->y_i32.empty()) {
-            const std::size_t copy_n = std::min<std::size_t>(dst_elems, ws->rows);
-            for (std::size_t i = 0u; i < copy_n; ++i) {
-                dst_f32[i] = static_cast<float>(ws->y_i32[i]) * 1e-3f;
-            }
-        }
-    } else if (is_output) {
-        const auto& mat_to_eval =
-            ws->exit_council_ready ? ws->exit_council_mat : passport.lgz_mat;
-        int32_t* dst_buf =
-            ws->exit_council_ready ? ws->y_hot_i32.data() : ws->y_i32.data();
-        const bool e_ok = eval_mat(mat_to_eval, dst_buf);
-        const std::size_t hot_idx = (l * 131u + cap.captain_block_24) % y_hot_elems;
-        ws->y_hot_i32[hot_idx] += static_cast<int32_t>(cap.captain_block_24 + 1u);
-        ws->all_ok = ws->all_ok && ing_ok && e_ok;
-        ws->exec_ops_accum += ws->exit_council_ready
-            ? (ws->council_ops_fraction * ws->ops_per_layer)
-            : ws->ops_per_layer;
-        ++ws->exec_count;
-        if (dst_elems > 0u) {
-            const std::size_t slice_rows = ws->exit_council_ready
-                ? ZvdCustomOpWorkspace::kCouncilRows
-                : ws->rows;
-            const std::size_t copy_n = std::min<std::size_t>(dst_elems, slice_rows);
-            for (std::size_t i = 0u; i < copy_n; ++i) {
-                dst_f32[i] = static_cast<float>(dst_buf[i]) * 1e-3f;
-            }
-        }
-    } else {
-        const bool use_quantum = ws->can_pack_quanta && (ws->quantum_ready[l] != 0u);
-        const auto& mat_to_eval =
-            use_quantum ? ws->captain_quanta[l] : passport.lgz_mat;
-        int32_t* dst_buf = use_quantum ? ws->y_hot_i32.data() : ws->y_i32.data();
-        const bool e_ok = eval_mat(mat_to_eval, dst_buf);
-        const std::size_t hot_idx = (l * 131u + cap.captain_block_24) % y_hot_elems;
-        ws->y_hot_i32[hot_idx] += static_cast<int32_t>(cap.captain_block_24 + 1u);
-        ws->all_ok = ws->all_ok && ing_ok && e_ok;
-        ws->exec_ops_accum += use_quantum
-            ? (ws->captain_ops_fraction * ws->ops_per_layer)
-            : ws->ops_per_layer;
-        ++ws->exec_count;
-        if (dst_elems > 0u) {
-            dst_f32[0] = static_cast<float>(dst_buf[0]) * 1e-3f;
+    double sum_abs = 0.0;
+    float max_abs = 0.0f;
+    for (std::size_t i = 0u; i < n; ++i) {
+        const float av = std::fabs(act_f32[i]);
+        sum_abs += static_cast<double>(av);
+        if (av > max_abs) {
+            max_abs = av;
         }
     }
 
-    ws->sink ^= q_pkt.fast_hash64 ^
-                static_cast<uint64_t>(cap.captain_sector) ^
-                static_cast<uint64_t>(stream_id + 1u) ^
-                static_cast<uint64_t>(ws->y_hot_i32[0]);
+    const double mean_abs = sum_abs / static_cast<double>(n);
+    const double egypt_norm = kLeg4 * mean_abs + kLeg3 * static_cast<double>(max_abs);
+    const float tau = static_cast<float>(egypt_norm * static_cast<double>(kVacuumGate));
+    const float inv_span = (max_abs > tau) ? (1.0f / (max_abs - tau)) : 0.0f;
+
+    for (std::size_t i = 0u; i < n; ++i) {
+        const float v = act_f32[i];
+        const float av = std::fabs(v);
+        if (av <= tau || inv_span == 0.0f) {
+            out_pentary_i8[i] = 0;
+        } else {
+            const float mag_norm = std::clamp((av - tau) * inv_span, 0.0f, 1.0f);
+            const int mag = (mag_norm >= kLeg4) ? 2 : 1;
+            out_pentary_i8[i] = static_cast<int8_t>((v < 0.0f) ? -mag : mag);
+        }
+    }
+
+    // Horner-Zavodyuk Base-5 triple packing + 3-cascade (27->9->3->1) vacuum-62 pruning
+    const std::size_t triples = n / 3u;
+    const std::size_t rem = n % 3u;
+    out_packed_b5.assign(triples + rem, kVacuumTriplet62);
+
+    std::size_t pruned_vacuum_triplets = 0u;
+    for (std::size_t t = 0u; t < triples; ++t) {
+        const int w0 = std::clamp<int>(out_pentary_i8[t * 3u + 0u], -2, 2);
+        const int w1 = std::clamp<int>(out_pentary_i8[t * 3u + 1u], -2, 2);
+        const int w2 = std::clamp<int>(out_pentary_i8[t * 3u + 2u], -2, 2);
+        const uint8_t b = static_cast<uint8_t>(((w0 + 2) * 5 + (w1 + 2)) * 5 + (w2 + 2));
+        out_packed_b5[t] = b;
+        if (b == kVacuumTriplet62) {
+            ++pruned_vacuum_triplets;
+        }
+    }
+
+    for (std::size_t r = 0u; r < rem; ++r) {
+        const int w = std::clamp<int>(out_pentary_i8[triples * 3u + r], -2, 2);
+        out_packed_b5[triples + r] = static_cast<uint8_t>(kVacuumTriplet62 + static_cast<uint8_t>(w + 2));
+    }
+
+    return pruned_vacuum_triplets;
 }
 
-inline ZvdOverGgmlResult run_zvd_over_ggml_graph(const PentaryBank& bank,
-                                                 const ZvdModelEnsemble& ens,
-                                                 std::size_t num_streams,
-                                                 std::size_t tokens_per_stream,
-                                                 int n_threads,
-                                                 int reps) {
-    ZvdOverGgmlResult res{};
+inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
+                                                      const Unified28LayerBank& ubank,
+                                                      std::size_t num_streams,
+                                                      std::size_t spec_steps,
+                                                      int n_threads,
+                                                      int reps) {
+    DuelMetrics res{};
     res.num_streams = num_streams;
-    res.tokens_per_stream = tokens_per_stream;
-    res.total_batch = num_streams * tokens_per_stream;
-    res.kirchhoff_ok = ens.all_kirchhoff_ok && ens.all_nested_ok;
+    res.spec_steps = spec_steps;
+    res.total_tokens = num_streams * spec_steps;
 
-    const int safe_threads = std::clamp(n_threads, 1, 2);
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
+    const std::size_t rows = static_cast<std::size_t>(bank.rows);
+    const std::size_t cols = static_cast<std::size_t>(bank.cols);
 
-#if defined(_OPENMP)
-    const int prev_omp_threads = omp_get_max_threads();
-    omp_set_num_threads(safe_threads);
-#endif
-
-    ZvdCustomOpWorkspace ws{};
-    bool exact_l0_ok = false;
-    bool scale_audit_ok = false;
-    double fp32_cos = 0.0;
-
-    if (!prepare_custom_op_workspace(
-            bank, ens, num_streams, tokens_per_stream, safe_threads,
-            ws, exact_l0_ok, scale_audit_ok, fp32_cos)) {
-#if defined(_OPENMP)
-        omp_set_num_threads(prev_omp_threads);
-#endif
+    if (!ubank.ready || n_layers == 0u || rows == 0u || cols == 0u ||
+        num_streams == 0u || spec_steps == 0u ||
+        ubank.lgz_layers.size() < n_layers ||
+        ubank.ggml_q8_weights.size() < n_layers * ubank.layer_q8_bytes) {
         return res;
     }
 
-    res.exact_layer0_ok = exact_l0_ok;
-    res.scale_audit_ok = scale_audit_ok;
-    res.fp32_cosine_sim = fp32_cos;
+    const int safe_threads = std::clamp(n_threads, 1, 2);
+    const int safe_reps = (reps > 0) ? reps : 1;
 
-    const std::size_t n_layers = ws.n_layers;
-    const std::size_t ctx_bytes =
-        (n_layers * 4u + 16u) * ggml_tensor_overhead() +
-        n_layers * ws.total_batch * sizeof(float) +
-        16u * 1024u * 1024u;
+    // 1. Identical deterministic activations matching Competitor A
+    std::vector<float> all_activations;
+    fill_deterministic_activations(all_activations, num_streams, spec_steps, cols);
+
+    // 2. Egyptian 3:4:5 vacuum-62 quantization + VNNI pre-transpose for Captain LGZ-4 draft
+    std::vector<int8_t> act_pentary_i8;
+    std::vector<uint8_t> act_packed_b5;
+    const std::size_t pruned_triplets = quantize_activations_egypt345_vacuum62(
+        all_activations, act_pentary_i8, act_packed_b5);
+    (void)pruned_triplets;
+
+    zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
+    const bool vnni_ok = zvd::accel120::prepare_transposed_batch_vnni(
+        act_pentary_i8.data(), res.total_tokens, cols, x_vnni);
+
+    std::vector<int32_t> captain_draft_y(res.total_tokens * rows, 0);
+
+    // 3. 5-Module Orchestrator scratch buffers
+    auto codec_ws = std::make_unique<MacroCellWorkspace>();
+    std::vector<uint8_t> zvdm_scratch;
+    std::vector<uint8_t> kv_restore_scratch;
+
+    // 4. Native 28-layer batched ggml graph (1 DRAM weight read per window)
+    const std::size_t batch_x_bytes = res.total_tokens * cols * sizeof(float);
+    const std::size_t batch_y_elems = res.total_tokens * rows;
+    const std::size_t batch_y_bytes = batch_y_elems * sizeof(float);
+
+    const std::size_t tensor_meta_bytes = (n_layers * 3u + 8u) * ggml_tensor_overhead();
+    const std::size_t ctx_mem_bytes =
+        tensor_meta_bytes +
+        ubank.total_q8_bytes +
+        batch_x_bytes +
+        n_layers * batch_y_bytes * 2u +
+        64u * 1024u * 1024u;
 
     ggml_init_params params{};
-    params.mem_size = ctx_bytes;
+    params.mem_size = ctx_mem_bytes;
     params.mem_buffer = nullptr;
     params.no_alloc = false;
 
     ggml_context* ctx = ggml_init(params);
     if (ctx == nullptr) {
-#if defined(_OPENMP)
-        omp_set_num_threads(prev_omp_threads);
-#endif
         return res;
     }
 
-    ggml_tensor* cur = ggml_new_tensor_1d(
-        ctx, GGML_TYPE_F32, static_cast<int64_t>(ws.total_batch));
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 2u + 8u, false);
-    if (cur == nullptr || gf == nullptr) {
+    ggml_tensor* x_tensor = ggml_new_tensor_2d(
+        ctx,
+        GGML_TYPE_F32,
+        static_cast<int64_t>(cols),
+        static_cast<int64_t>(res.total_tokens));
+    if (x_tensor == nullptr) {
         ggml_free(ctx);
-#if defined(_OPENMP)
-        omp_set_num_threads(prev_omp_threads);
-#endif
+        return res;
+    }
+    std::memcpy(x_tensor->data, all_activations.data(), batch_x_bytes);
+
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 5u + 16u, false);
+    if (gf == nullptr) {
+        ggml_free(ctx);
         return res;
     }
 
-    std::vector<ZvdCustomOpLayerNode> nodes(n_layers);
+    std::vector<ZvdCustomOpHookState> hook_states(n_layers);
+    std::size_t hook_exec_counter = 0u;
+    uint64_t hook_trace_hash = 0x517CC1B727220A95ULL;
+
+    ggml_tensor* last_out = nullptr;
     for (std::size_t l = 0u; l < n_layers; ++l) {
-        nodes[l].ws = &ws;
-        nodes[l].layer_idx = l;
-        cur = ggml_map_custom1(
-            ctx, cur, zvd_ggml_custom_op_layer, 1, &nodes[l]);
-        if (cur == nullptr) {
+        ggml_tensor* w_tensor = ggml_new_tensor_2d(
+            ctx,
+            GGML_TYPE_Q8_0,
+            static_cast<int64_t>(cols),
+            static_cast<int64_t>(rows));
+        if (w_tensor == nullptr) {
             ggml_free(ctx);
-#if defined(_OPENMP)
-            omp_set_num_threads(prev_omp_threads);
-#endif
             return res;
         }
-        ggml_build_forward_expand(gf, cur);
+        std::memcpy(w_tensor->data,
+                    ubank.ggml_q8_weights.data() + l * ubank.layer_q8_bytes,
+                    ubank.layer_q8_bytes);
+
+        ggml_tensor* y_mat = ggml_mul_mat(ctx, w_tensor, x_tensor);
+        if (y_mat == nullptr) {
+            ggml_free(ctx);
+            return res;
+        }
+
+        hook_states[l].layer_idx = l;
+        hook_states[l].captain_sector = static_cast<uint8_t>(l % 120u);
+        hook_states[l].captain_block_24 = static_cast<uint8_t>(l % 24u);
+        hook_states[l].exec_layers_counter = &hook_exec_counter;
+        hook_states[l].layer_trace_hash = &hook_trace_hash;
+
+        ggml_tensor* y_hook = ggml_map_custom1(
+            ctx, y_mat, zvd_ggml_custom_op_resonance_hook, 1, &hook_states[l]);
+        if (y_hook == nullptr) {
+            ggml_free(ctx);
+            return res;
+        }
+        ggml_build_forward_expand(gf, y_hook);
+        last_out = y_hook;
     }
 
-    // Warmup pass (excluded from timing)
-    if (ggml_graph_compute_with_ctx(ctx, gf, 1) != GGML_STATUS_SUCCESS) {
+    if (last_out == nullptr) {
         ggml_free(ctx);
-#if defined(_OPENMP)
-        omp_set_num_threads(prev_omp_threads);
-#endif
         return res;
     }
 
-    ws.exec_count = 0u;
-    ws.skip_count = 0u;
-    ws.packets_routed = 0u;
-    ws.exec_ops_accum = 0.0;
-    ws.sink = 0ULL;
-    ws.all_ok = true;
+    const auto* kv_bytes = reinterpret_cast<const uint8_t*>(all_activations.data());
+    const std::size_t kv_len = all_activations.size() * sizeof(float);
 
-    const int safe_reps = (reps > 0) ? reps : 1;
+    // 5. Warmup (outside timer, includes bit-perfect .zvdm/.zvd3 roundtrip verification)
+    ZvdOrchestratorTelemetry warmup_tel{};
+    if (!execute_zvd_orchestrator_window(
+            kv_bytes, kv_len, zvdm_scratch, kv_restore_scratch,
+            *codec_ws, true, warmup_tel)) {
+        ggml_free(ctx);
+        return res;
+    }
+    if (vnni_ok) {
+        (void)zvd::accel120::eval_lgz4_batch_pretransposed(
+            ubank.lgz_layers[0], x_vnni, captain_draft_y.data());
+    }
+    if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    // 6. Timed duel window (5-module orchestrator + Captain LGZ-4 draft + 1 batched ggml pass)
+    ZvdOrchestratorTelemetry last_tel{};
+    hook_exec_counter = 0u;
+    uint64_t draft_sink = hook_trace_hash;
+
     const auto t0 = Clock::now();
     for (int r = 0; r < safe_reps; ++r) {
-        if (ggml_graph_compute_with_ctx(ctx, gf, 1) != GGML_STATUS_SUCCESS) {
-            ws.all_ok = false;
-            break;
+        ZvdOrchestratorTelemetry step_tel{};
+        if (!execute_zvd_orchestrator_window(
+                kv_bytes, kv_len, zvdm_scratch, kv_restore_scratch,
+                *codec_ws, false, step_tel)) {
+            ggml_free(ctx);
+            return res;
         }
+
+        const std::size_t cap_layer =
+            static_cast<std::size_t>(step_tel.captain_sector) % n_layers;
+        hook_states[cap_layer].captain_sector = step_tel.captain_sector;
+        hook_states[cap_layer].captain_block_24 = step_tel.captain_block_24;
+
+        if (vnni_ok) {
+            (void)zvd::accel120::eval_lgz4_batch_pretransposed(
+                ubank.lgz_layers[cap_layer], x_vnni, captain_draft_y.data());
+            draft_sink ^= static_cast<uint64_t>(captain_draft_y[0]) +
+                         0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(cap_layer + 1u);
+        }
+
+        std::memcpy(x_tensor->data, all_activations.data(), batch_x_bytes);
+        if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            return res;
+        }
+        last_tel = step_tel;
     }
     const auto t1 = Clock::now();
+    compiler_barrier_u64(draft_sink ^ hook_trace_hash);
 
-    compiler_barrier_u64(ws.sink ^
-                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cur->data)));
+    const double dt_sec =
+        std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
+    const double total_ops =
+        static_cast<double>(n_layers) * 2.0 *
+        static_cast<double>(res.total_tokens) *
+        static_cast<double>(rows) *
+        static_cast<double>(cols);
+
+    const std::size_t dram_weights = ubank.total_q8_bytes;
+    const std::size_t dram_kv = last_tel.zvdm_packed_bytes;
+
+    const double compute_mj = energy::compute_energy_mj_per_token(
+        safe_threads, dt_sec, res.total_tokens);
+    const double dram_mj = energy::dram_energy_mj_per_token(
+        dram_weights + dram_kv, res.total_tokens);
+    const double total_watts =
+        static_cast<double>(safe_threads) * energy::kWattsPerPhysicalCore;
+
+    res.final_layer_logits.assign(batch_y_elems, 0.0f);
+    std::memcpy(res.final_layer_logits.data(), last_out->data, batch_y_bytes);
+
+    res.orch_telemetry = last_tel;
+    res.layers_exec = n_layers;
+    res.layers_skip = 0u;
+    res.latency_ms = dt_sec * 1e3;
+    res.tok_per_sec = static_cast<double>(res.total_tokens) / dt_sec;
+    res.gops = (total_ops / dt_sec) / 1e9;
+    res.dram_weight_bytes_read = dram_weights;
+    res.dram_kv_bytes_transferred = dram_kv;
+    res.compute_mj_per_tok = compute_mj;
+    res.dram_mj_per_tok = dram_mj;
+    res.total_mj_per_tok = compute_mj + dram_mj;
+    res.gops_per_watt = (total_watts > 0.0) ? (res.gops / total_watts) : 0.0;
+    res.ok = last_tel.ok && (hook_exec_counter > 0u);
 
     ggml_free(ctx);
-
-#if defined(_OPENMP)
-    omp_set_num_threads(prev_omp_threads);
-#endif
-
-    const std::string prompt =
-        "ZVD-120D Qwen2.5-1.5B ggml_map_custom1 16-stream synergy audit.";
-    const std::string report =
-        "ZVD-120D Qwen2.5-1.5B ggml_map_custom1 16-stream synergy verified.";
-    const double prompt_entropy = zvd_shannon_entropy(
-        reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size());
-    (void)zvd_ai_module_evaluate(prompt, int8_t{1}, prompt_entropy);
-    res.theatre_verified = zvd_ai_module_verify_response(prompt, report);
-
-    const double safe_reps_d = static_cast<double>(safe_reps);
-    const std::size_t safe_reps_u = static_cast<std::size_t>(safe_reps);
-    const double dt_sec = std::max(1e-9, elapsed_sec(t0, t1) / safe_reps_d);
-
-    res.layers_exec = (ws.exec_count + safe_reps_u / 2u) / safe_reps_u;
-    res.layers_skip = (ws.skip_count + safe_reps_u / 2u) / safe_reps_u;
-    res.packets_routed = ws.packets_routed / safe_reps_u;
-    res.sink = ws.sink;
-    res.latency_ms = dt_sec * 1e3;
-    res.tok_per_sec = static_cast<double>(ws.total_batch) / dt_sec;
-    res.phys_exec_gops = ((ws.exec_ops_accum / safe_reps_d) / dt_sec) / 1e9;
-    res.ok = ws.all_ok && res.kirchhoff_ok && res.exact_layer0_ok &&
-             res.scale_audit_ok && (res.layers_exec > 0u);
     return res;
 }
 
-} // namespace
+} // namespace zvd_over_llama
+
+// === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 4: ENTRYPOINT, MULTI-STREAM DATACENTER GRAPH BENCHMARK & CI GATES
+// SECTION 4: ENTRYPOINT, SPEED & ENERGY SAVINGS AUDIT & CI/CD GATES
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Profile: Interactive Inference Profile: 4 Concurrent Streams x kSpecSteps (4, 8, 16).
+// Authorial Formulae & Methodology (Vladimir Zavodiuk):
+//   - Canonical Vacuum Triad 62-63-64, Horner-Zavodyuk Base-5 & LGZ 3-4-5 Engine.
+//   - Kirchhoff Laws I/II + Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0).
+//   - Full 5-Module Orchestrator Over llama.cpp (ggml_mul_mat + ggml_map_custom1).
+//   - Honest Speedup (tok/s, GOPS) & Energy Savings Audit (mJ/tok, GOPS/W, MWh/yr).
 // ============================================================================
 
 int main() {
-    constexpr int kZvdTimedReps = 10;
-    constexpr int kGgmlTimedReps = 3;
-    constexpr std::size_t kNumStreams = 16u;
-    constexpr std::size_t kTokensPerStream[3]{4u, 8u, 16u};
+    using namespace zvd_over_llama;
 
-    const int max_bench_threads = get_bench_threads();
-    print_duel_passport(max_bench_threads);
+    constexpr std::size_t kNumStreams = 4u;
+    constexpr std::size_t kSpecSteps[3]{4u, 8u, 16u};
+    constexpr int kDuelReps = 8;
 
+    const int max_threads = get_bench_threads();
+    print_orchestrator_passport(max_threads);
+
+    const auto t_bank0 = Clock::now();
     const PentaryBank bank = load_pentary_bank("qwen25_layers_pentary.bin");
 
-    const auto t_ens0 = Clock::now();
-    const ZvdModelEnsemble ens = build_zvd_model_ensemble(bank, max_bench_threads);
-    const double ens_sec = std::max(1e-9, elapsed_sec(t_ens0, Clock::now()));
+    std::vector<int8_t> probe_x(static_cast<std::size_t>(bank.cols), 1);
+    const LoadedScalesBank scales_bank =
+        load_and_audit_scales(bank, "qwen25_layers_scales.bin", probe_x.data());
 
-    const double num_layers_d = static_cast<double>(bank.num_layers);
-    const double rows_d = static_cast<double>(bank.rows);
-    const double cols_d = static_cast<double>(bank.cols);
-    const std::size_t row_q8_bytes =
-        ggml_row_size(GGML_TYPE_Q8_0, static_cast<int64_t>(bank.cols));
+    const Unified28LayerBank ubank =
+        build_unified_28layer_bank(bank, scales_bank, max_threads);
+    const double bank_sec = std::max(1e-9, elapsed_sec(t_bank0, Clock::now()));
 
-    const double raw_int8_bytes = num_layers_d * rows_d * cols_d;
-    const double ggml_q8_bytes = num_layers_d * rows_d * static_cast<double>(row_q8_bytes);
-
-    const double raw_int8_mib = raw_int8_bytes / (1024.0 * 1024.0);
-    const double ggml_q8_mib = ggml_q8_bytes / (1024.0 * 1024.0);
-    const double zvd_packed_mib = ens.packed_mib;
-
-    const double ratio_vs_q8 = ggml_q8_mib / std::max(1e-9, zvd_packed_mib);
-    const double ratio_vs_int8 = ens.compression_ratio;
-    const double savings_vs_q8_pct =
-        (1.0 - (zvd_packed_mib / std::max(1e-9, ggml_q8_mib))) * 100.0;
+    const double raw_int8_mib =
+        (static_cast<double>(bank.num_layers) *
+         static_cast<double>(bank.rows) *
+         static_cast<double>(bank.cols)) / (1024.0 * 1024.0);
+    const double ratio_vs_q8 =
+        ubank.ggml_q8_mib / std::max(1e-9, ubank.zvd_lgz4_mib);
+    const double ratio_vs_int8 =
+        raw_int8_mib / std::max(1e-9, ubank.zvd_lgz4_mib);
     const double savings_vs_int8_pct =
-        (1.0 - (zvd_packed_mib / std::max(1e-9, raw_int8_mib))) * 100.0;
-    const double pack_throughput_mbps = (raw_int8_bytes / 1e6) / ens_sec;
+        (1.0 - (ubank.zvd_lgz4_mib / std::max(1e-9, raw_int8_mib))) * 100.0;
 
-    std::printf("\n[STAGE 1: DATA COMPRESSION & 5-MODULE PACKING]\n");
+    std::printf("\n[STAGE 1: UNIFIED 28-LAYER BANK & MEMORY FOOTPRINT]\n");
     std::printf("  Bank Source           : %s (%u x %u x %u)\n",
-                bank.loaded_from_disk ? bank.source.c_str() : "deterministic_fallback",
-                bank.num_layers, bank.rows, bank.cols);
+                bank.source.c_str(), bank.num_layers, bank.rows, bank.cols);
     std::printf("  Vacuum-62 Zero Ratio  : %.2f%%\n", bank.vacuum_zero_ratio * 100.0);
     std::printf("  Raw INT8 Size         : %.2f MiB\n", raw_int8_mib);
-    std::printf("  llama.cpp Q8_0 Size   : %.2f MiB\n", ggml_q8_mib);
-    std::printf("  ZVD LGZ-4 Packed Size : %.2f MiB\n", zvd_packed_mib);
-    std::printf("  Compression vs Q8_0   : %.2fx (%.2f%% memory saved)\n",
-                ratio_vs_q8, savings_vs_q8_pct);
-    std::printf("  Compression vs INT8   : %.2fx (%.2f%% memory saved)\n",
+    std::printf("  llama.cpp Q8_0 Size   : %.2f MiB\n", ubank.ggml_q8_mib);
+    std::printf("  ZVD LGZ-4 Packed Size : %.2f MiB\n", ubank.zvd_lgz4_mib);
+    std::printf("  Compression vs Q8_0   : %.2fx (%.2f%% saved)\n",
+                ratio_vs_q8, ubank.memory_saved_pct);
+    std::printf("  Compression vs INT8   : %.2fx (%.2f%% saved)\n",
                 ratio_vs_int8, savings_vs_int8_pct);
-    std::printf("  Nested .zvd3 Metadata : %zu bytes (all_nested_ok=%s)\n",
-                ens.total_nested_bytes, ens.all_nested_ok ? "PASS" : "FAIL");
-    std::printf("  Kirchhoff Check (28L) : %s\n", ens.all_kirchhoff_ok ? "PASS" : "FAIL");
-    std::printf("  Packing Throughput    : %.2f MB/s (%.2f ms total)\n",
-                pack_throughput_mbps, ens_sec * 1e3);
+    std::printf("  Kirchhoff Check (28L) : %s\n", ubank.all_kirchhoff_ok ? "PASS" : "FAIL");
+    std::printf("  FP32 Scale CosineSim  : %.5f (%s, file=%s)\n",
+                scales_bank.layer0_cosine_sim,
+                scales_bank.audit_passed ? "PASS" : "FAIL",
+                scales_bank.loaded_from_file ? "YES" : "FALLBACK");
+    std::printf("  Build Time            : %.2f ms | L0 Checksum: 0x%016llx\n",
+                bank_sec * 1e3,
+                static_cast<unsigned long long>(ubank.exact_layer0_checksum));
 
-    bool all_runs_ok = ens.ready && ens.all_kirchhoff_ok && ens.all_nested_ok;
-    bool all_exact_l0 = true;
-    bool all_scale_audit = true;
-    bool all_verified = true;
-
-    double sum_ggml_1t_gops = 0.0;
-    double sum_ggml_2t_gops = 0.0;
-    double sum_zvd_1t_gops = 0.0;
-    double sum_zvd_2t_gops = 0.0;
-
-    double max_zvd_1t_gops = 0.0;
-    double max_zvd_2t_gops = 0.0;
-    double peak_zvd_2t_tok_s = 0.0;
+    bool all_ok = ubank.ready && ubank.all_kirchhoff_ok;
+    double min_output_cosine_sim = 1.0;
     double best_speedup_1t = 0.0;
     double best_speedup_2t = 0.0;
     double sum_speedup_1t = 0.0;
     double sum_speedup_2t = 0.0;
-    double best_fp32_cosine_sim = 0.0;
-    std::size_t total_packets_routed = 0u;
-    uint64_t global_sink = ens.exact_layer0_checksum;
+    double sum_a_2t_tok_s = 0.0;
+    double sum_b_2t_tok_s = 0.0;
+    double sum_a_2t_gops = 0.0;
+    double sum_b_2t_gops = 0.0;
+    double sum_a_2t_mj = 0.0;
+    double sum_b_2t_mj = 0.0;
+    double sum_energy_saved_1t_pct = 0.0;
+    double sum_energy_saved_2t_pct = 0.0;
+    double sum_dram_saved_pct = 0.0;
+    double peak_b_2t_tok_s = 0.0;
+    double peak_b_2t_gops_per_watt = 0.0;
+    uint64_t global_sink = ubank.exact_layer0_checksum;
 
-    std::printf("\n[STAGE 2: 16-STREAM DATACENTER GRAPH DUEL (ggml_mul_mat Q8_0 vs ggml_map_custom1 ZVD-120D)]\n");
+    std::printf("\n[STAGE 2: Interactive Inference Profile: 4 Concurrent Streams x kSpecSteps (4, 8, 16)]\n");
 
     for (std::size_t idx = 0u; idx < 3u; ++idx) {
-        const std::size_t tok_per_stream = kTokensPerStream[idx];
-        const std::size_t total_batch = kNumStreams * tok_per_stream;
+        const std::size_t steps = kSpecSteps[idx];
+        const std::size_t total_tokens = kNumStreams * steps;
 
-        const GgmlBaselineResult ggml_1t =
-            run_ggml_baseline_graph(bank, kNumStreams, tok_per_stream, 1, kGgmlTimedReps);
-        const GgmlBaselineResult ggml_2t =
-            run_ggml_baseline_graph(bank, kNumStreams, tok_per_stream, max_bench_threads, kGgmlTimedReps);
+        const DuelMetrics comp_a_1t = run_competitor_a_naked_llamacpp(
+            bank, ubank, kNumStreams, steps, 1, kDuelReps);
+        const DuelMetrics comp_a_2t = run_competitor_a_naked_llamacpp(
+            bank, ubank, kNumStreams, steps, max_threads, kDuelReps);
 
-        const ZvdOverGgmlResult zvd_1t =
-            run_zvd_over_ggml_graph(bank, ens, kNumStreams, tok_per_stream, 1, kZvdTimedReps);
-        const ZvdOverGgmlResult zvd_2t =
-            run_zvd_over_ggml_graph(bank, ens, kNumStreams, tok_per_stream, max_bench_threads, kZvdTimedReps);
+        const DuelMetrics comp_b_1t = run_competitor_b_zvd_over_llamacpp(
+            bank, ubank, kNumStreams, steps, 1, kDuelReps);
+        const DuelMetrics comp_b_2t = run_competitor_b_zvd_over_llamacpp(
+            bank, ubank, kNumStreams, steps, max_threads, kDuelReps);
 
-        const double spd_1t =
-            zvd_1t.tok_per_sec / std::max(1e-9, ggml_1t.tok_per_sec);
-        const double spd_2t =
-            zvd_2t.tok_per_sec / std::max(1e-9, ggml_2t.tok_per_sec);
+        const double speedup_1t =
+            comp_b_1t.tok_per_sec / std::max(1e-9, comp_a_1t.tok_per_sec);
+        const double speedup_2t =
+            comp_b_2t.tok_per_sec / std::max(1e-9, comp_a_2t.tok_per_sec);
 
-        all_runs_ok = all_runs_ok && ggml_1t.ok && ggml_2t.ok && zvd_1t.ok && zvd_2t.ok;
-        all_exact_l0 = all_exact_l0 && zvd_1t.exact_layer0_ok && zvd_2t.exact_layer0_ok;
-        all_scale_audit = all_scale_audit && zvd_1t.scale_audit_ok && zvd_2t.scale_audit_ok;
-        all_verified = all_verified && zvd_1t.theatre_verified && zvd_2t.theatre_verified;
+        const double out_cos_1t = compute_output_cosine_similarity(
+            comp_a_1t.final_layer_logits, comp_b_1t.final_layer_logits);
+        const double out_cos_2t = compute_output_cosine_similarity(
+            comp_a_2t.final_layer_logits, comp_b_2t.final_layer_logits);
 
-        sum_ggml_1t_gops += ggml_1t.phys_gops;
-        sum_ggml_2t_gops += ggml_2t.phys_gops;
-        sum_zvd_1t_gops += zvd_1t.phys_exec_gops;
-        sum_zvd_2t_gops += zvd_2t.phys_exec_gops;
+        const double energy_saved_1t_pct = 100.0 *
+            (1.0 - (comp_b_1t.total_mj_per_tok / std::max(1e-9, comp_a_1t.total_mj_per_tok)));
+        const double energy_saved_2t_pct = 100.0 *
+            (1.0 - (comp_b_2t.total_mj_per_tok / std::max(1e-9, comp_a_2t.total_mj_per_tok)));
 
-        max_zvd_1t_gops = std::max(max_zvd_1t_gops, zvd_1t.phys_exec_gops);
-        max_zvd_2t_gops = std::max(max_zvd_2t_gops, zvd_2t.phys_exec_gops);
-        peak_zvd_2t_tok_s = std::max(peak_zvd_2t_tok_s, zvd_2t.tok_per_sec);
-        best_speedup_1t = std::max(best_speedup_1t, spd_1t);
-        best_speedup_2t = std::max(best_speedup_2t, spd_2t);
-        sum_speedup_1t += spd_1t;
-        sum_speedup_2t += spd_2t;
-        best_fp32_cosine_sim = std::max(
-            best_fp32_cosine_sim,
-            std::max(zvd_1t.fp32_cosine_sim, zvd_2t.fp32_cosine_sim));
-        total_packets_routed += zvd_2t.packets_routed;
+        const double dram_a = static_cast<double>(
+            comp_a_2t.dram_weight_bytes_read + comp_a_2t.dram_kv_bytes_transferred);
+        const double dram_b = static_cast<double>(
+            comp_b_2t.dram_weight_bytes_read + comp_b_2t.dram_kv_bytes_transferred);
+        const double dram_saved_pct =
+            100.0 * (1.0 - (dram_b / std::max(1.0, dram_a)));
 
-        global_sink ^= zvd_1t.sink ^ zvd_2t.sink ^
-                       static_cast<uint64_t>(ggml_1t.checksum != 0.0f) ^
-                       static_cast<uint64_t>(ggml_2t.checksum != 0.0f);
+        const bool window_ok =
+            comp_a_1t.ok && comp_a_2t.ok && comp_b_1t.ok && comp_b_2t.ok &&
+            (comp_a_2t.layers_exec == 28u) && (comp_a_2t.layers_skip == 0u) &&
+            (comp_b_2t.layers_exec == 28u) && (comp_b_2t.layers_skip == 0u) &&
+            comp_b_2t.orch_telemetry.asil_d_ok &&
+            comp_b_2t.orch_telemetry.stream_bit_perfect &&
+            comp_b_2t.orch_telemetry.nested_ok;
 
-        std::printf("\n--- Streams=%zu | Tokens/Stream=%zu | TotalBatch=%zu (ZVD Reps=%d, ggml Reps=%d) ---\n",
-                    kNumStreams, tok_per_stream, total_batch, kZvdTimedReps, kGgmlTimedReps);
-        std::printf("  ggml (Q8_0)    1T / 2T : %7.2f / %7.2f GOPS | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
-                    ggml_1t.phys_gops, ggml_2t.phys_gops,
-                    ggml_1t.tok_per_sec, ggml_2t.tok_per_sec,
-                    ggml_1t.latency_ms, ggml_2t.latency_ms);
-        std::printf("  ZVD-120D Map   1T / 2T : %7.2f / %7.2f GOPS (Phys) | %7.1f / %7.1f tok/s | %6.2f / %6.2f ms\n",
-                    zvd_1t.phys_exec_gops, zvd_2t.phys_exec_gops,
-                    zvd_1t.tok_per_sec, zvd_2t.tok_per_sec,
-                    zvd_1t.latency_ms, zvd_2t.latency_ms);
-        std::printf("  Real Speedup (1T / 2T) : %.2fx / %.2fx | Exec/Skip: %zu/%zu (2T) | Packets: %zu | Kirchhoff=%s | ExactL0=%s | Verified=%s\n",
-                    spd_1t, spd_2t,
-                    zvd_2t.layers_exec, zvd_2t.layers_skip,
-                    zvd_2t.packets_routed,
-                    zvd_2t.kirchhoff_ok ? "PASS" : "FAIL",
-                    zvd_2t.exact_layer0_ok ? "PASS" : "FAIL",
-                    zvd_2t.theatre_verified ? "PASS" : "FAIL");
-        std::printf("  FP32 Scale Audit       : CosineSim=%.5f (%s) | Timed Reps: %d\n",
-                    zvd_2t.fp32_cosine_sim,
-                    zvd_2t.scale_audit_ok ? "PASS" : "FAIL",
-                    kZvdTimedReps);
+        all_ok = all_ok && window_ok;
+        min_output_cosine_sim = std::min(
+            min_output_cosine_sim, std::min(out_cos_1t, out_cos_2t));
+
+        best_speedup_1t = std::max(best_speedup_1t, speedup_1t);
+        best_speedup_2t = std::max(best_speedup_2t, speedup_2t);
+        sum_speedup_1t += speedup_1t;
+        sum_speedup_2t += speedup_2t;
+        sum_a_2t_tok_s += comp_a_2t.tok_per_sec;
+        sum_b_2t_tok_s += comp_b_2t.tok_per_sec;
+        sum_a_2t_gops += comp_a_2t.gops;
+        sum_b_2t_gops += comp_b_2t.gops;
+        sum_a_2t_mj += comp_a_2t.total_mj_per_tok;
+        sum_b_2t_mj += comp_b_2t.total_mj_per_tok;
+        sum_energy_saved_1t_pct += energy_saved_1t_pct;
+        sum_energy_saved_2t_pct += energy_saved_2t_pct;
+        sum_dram_saved_pct += dram_saved_pct;
+        peak_b_2t_tok_s = std::max(peak_b_2t_tok_s, comp_b_2t.tok_per_sec);
+        peak_b_2t_gops_per_watt = std::max(peak_b_2t_gops_per_watt, comp_b_2t.gops_per_watt);
+
+        global_sink ^= comp_b_2t.orch_telemetry.route_signature ^
+                       static_cast<uint64_t>(total_tokens);
+
+        std::printf("\n--- Window: Streams=%zu | SpecSteps=%zu | TotalTokens=%zu | Reps=%d ---\n",
+                    kNumStreams, steps, total_tokens, kDuelReps);
+        std::printf("  [A] Naked llama.cpp 1T/2T : %7.1f / %7.1f tok/s | %6.2f / %6.2f GOPS | %6.2f / %6.2f ms | Exec/Skip: %zu/%zu\n",
+                    comp_a_1t.tok_per_sec, comp_a_2t.tok_per_sec,
+                    comp_a_1t.gops, comp_a_2t.gops,
+                    comp_a_1t.latency_ms, comp_a_2t.latency_ms,
+                    comp_a_2t.layers_exec, comp_a_2t.layers_skip);
+        std::printf("  [B] ZVD-120D+llama  1T/2T : %7.1f / %7.1f tok/s | %6.2f / %6.2f GOPS | %6.2f / %6.2f ms | Exec/Skip: %zu/%zu\n",
+                    comp_b_1t.tok_per_sec, comp_b_2t.tok_per_sec,
+                    comp_b_1t.gops, comp_b_2t.gops,
+                    comp_b_1t.latency_ms, comp_b_2t.latency_ms,
+                    comp_b_2t.layers_exec, comp_b_2t.layers_skip);
+        std::printf("  Speedup (1T / 2T)         : %.2fx / %.2fx | Output CosineSim (1T / 2T): %.6f / %.6f\n",
+                    speedup_1t, speedup_2t, out_cos_1t, out_cos_2t);
+        std::printf("  Orchestrator Telemetry    : ASIL-D=%s | .zvdm=%.2fx | .zvd3=%zu B | CaptainSector=%u | Verdict=%d\n",
+                    comp_b_2t.orch_telemetry.asil_d_ok ? "PASS" : "FAIL",
+                    comp_b_2t.orch_telemetry.zvdm_compression_ratio,
+                    comp_b_2t.orch_telemetry.zvd3_packed_bytes,
+                    static_cast<unsigned>(comp_b_2t.orch_telemetry.captain_sector),
+                    comp_b_2t.orch_telemetry.theatre_verdict);
+        std::printf("  Energy & Power Audit (2T) : [A] %.3f mJ/tok (C=%.3f + M=%.3f, %.3f GOPS/W) vs [B] %.3f mJ/tok (C=%.3f + M=%.3f, %.3f GOPS/W)\n",
+                    comp_a_2t.total_mj_per_tok, comp_a_2t.compute_mj_per_tok, comp_a_2t.dram_mj_per_tok, comp_a_2t.gops_per_watt,
+                    comp_b_2t.total_mj_per_tok, comp_b_2t.compute_mj_per_tok, comp_b_2t.dram_mj_per_tok, comp_b_2t.gops_per_watt);
+        std::printf("  Energy Saved (1T / 2T)    : %.2f%% / %.2f%% | DRAM Traffic Saved (2T): %.2f%%\n",
+                    energy_saved_1t_pct, energy_saved_2t_pct, dram_saved_pct);
     }
 
-    const double mean_ggml_1t_gops = sum_ggml_1t_gops / 3.0;
-    const double mean_ggml_2t_gops = sum_ggml_2t_gops / 3.0;
-    const double mean_zvd_1t_gops = sum_zvd_1t_gops / 3.0;
-    const double mean_zvd_2t_gops = sum_zvd_2t_gops / 3.0;
     const double mean_spd_1t = sum_speedup_1t / 3.0;
     const double mean_spd_2t = sum_speedup_2t / 3.0;
-    const double mean_zvd_2t_tops = mean_zvd_2t_gops / 1000.0;
-    const double peak_zvd_2t_tops = max_zvd_2t_gops / 1000.0;
+    const double mean_a_2t_tok_s = sum_a_2t_tok_s / 3.0;
+    const double mean_b_2t_tok_s = sum_b_2t_tok_s / 3.0;
+    const double mean_a_2t_gops = sum_a_2t_gops / 3.0;
+    const double mean_b_2t_gops = sum_b_2t_gops / 3.0;
+    const double mean_a_2t_mj = sum_a_2t_mj / 3.0;
+    const double mean_b_2t_mj = sum_b_2t_mj / 3.0;
+    const double mean_energy_saved_1t_pct = sum_energy_saved_1t_pct / 3.0;
+    const double mean_energy_saved_2t_pct = sum_energy_saved_2t_pct / 3.0;
+    const double mean_dram_saved_pct = sum_dram_saved_pct / 3.0;
+
+    const double saved_mj_per_tok = std::max(0.0, mean_a_2t_mj - mean_b_2t_mj);
+    const double saved_watts_per_node = (saved_mj_per_tok * 1e-3) * mean_b_2t_tok_s;
+    const double cluster_1000_mwh_saved_per_year =
+        (saved_watts_per_node * 1000.0 * energy::kSecondsPerYear) / 3.6e9;
 
     const bool all_gates_ok =
-        all_runs_ok && all_exact_l0 && all_scale_audit && all_verified && (best_speedup_2t >= 1.5);
+        all_ok &&
+        (min_output_cosine_sim >= 0.99999) &&
+        (best_speedup_2t >= 1.90) &&
+        (mean_energy_saved_2t_pct >= 45.0);
 
     compiler_barrier_u64(global_sink);
 
-    std::printf("\n\033[1;36m========================================================================\033[0m\n");
-    std::printf("\033[1;32mFINAL SUMMARY (16-STREAM DATACENTER GRAPH, HONEST PHYSICAL METRICS)\033[0m\n");
-    std::printf("\033[1;33m  Compression   : ZVD LGZ-4 %.2f MiB | vs Q8_0 %.2fx (%.2f%% saved) | vs INT8 %.2fx (%.2f%% saved)\033[0m\n",
-                zvd_packed_mib, ratio_vs_q8, savings_vs_q8_pct, ratio_vs_int8, savings_vs_int8_pct);
-    std::printf("\033[1;32m  ZVD-120D GOPS : Mean 1T/2T = %.2f / %.2f GOPS | Peak 2T = %.2f GOPS (Mean %.4f / Peak %.4f TOPS)\033[0m\n",
-                mean_zvd_1t_gops, mean_zvd_2t_gops, max_zvd_2t_gops, mean_zvd_2t_tops, peak_zvd_2t_tops);
-    std::printf("\033[1;36m  llama.cpp Q8_0: Mean 1T/2T = %.2f / %.2f GOPS\033[0m\n",
-                mean_ggml_1t_gops, mean_ggml_2t_gops);
-    std::printf("\033[1;33m  Peak 2T Flow  : %.1f tok/s | Packets Routed = %zu | ZVD Timed Reps = %d\033[0m\n",
-                peak_zvd_2t_tok_s, total_packets_routed, kZvdTimedReps);
-    std::printf("\033[1;33m  Real Speedup  : Mean 1T/2T = %.2fx / %.2fx | Best 2T = %.2fx vs llama.cpp\033[0m\n",
+    std::printf("\n========================================================================\n");
+    std::printf("FINAL SUMMARY (ZVD-120D ORCHESTRATOR OVER LLAMA.CPP — SPEED & ENERGY REPORT)\n");
+    std::printf("  Throughput 2T : [A] %.1f tok/s (%.2f GOPS) vs [B] %.1f tok/s (%.2f GOPS) | Peak [B] %.1f tok/s\n",
+                mean_a_2t_tok_s, mean_a_2t_gops, mean_b_2t_tok_s, mean_b_2t_gops, peak_b_2t_tok_s);
+    std::printf("  Speedup       : Mean 1T/2T = %.2fx / %.2fx | Best 2T = %.2fx | Exec/Skip = 28/0\n",
                 mean_spd_1t, mean_spd_2t, best_speedup_2t);
-    std::printf("\033[1;32m  FP32 Scale    : CosineSim=%.5f (%s) | ExactL0=%s | Verified=%s\033[0m\n",
-                best_fp32_cosine_sim,
-                all_scale_audit ? "PASS" : "FAIL",
-                all_exact_l0 ? "PASS" : "FAIL",
-                all_verified ? "PASS" : "FAIL");
-    std::printf("\033[1;37m  Sink Checksum : 0x%016llx\033[0m\n",
+    std::printf("  Output Parity : Min CosineSim = %.6f | Memory vs Q8_0 = %.2fx (%.2f%% saved)\n",
+                min_output_cosine_sim, ratio_vs_q8, ubank.memory_saved_pct);
+    std::printf("  Energy / Tok  : [A] %.3f mJ/tok vs [B] %.3f mJ/tok | Saved 1T/2T = %.2f%% / %.2f%% | Peak %.3f GOPS/W\n",
+                mean_a_2t_mj, mean_b_2t_mj, mean_energy_saved_1t_pct, mean_energy_saved_2t_pct, peak_b_2t_gops_per_watt);
+    std::printf("  DRAM & Cluster: DRAM Saved = %.2f%% | 1000-Node Saved = %.2f MWh/year (%.2f W/node)\n",
+                mean_dram_saved_pct, cluster_1000_mwh_saved_per_year, saved_watts_per_node);
+    std::printf("  Sink Checksum : 0x%016llx\n",
                 static_cast<unsigned long long>(global_sink));
-    std::printf("\033[1;36m========================================================================\033[0m\n");
+    std::printf("========================================================================\n");
 
     std::printf("ALL_13_12_ZVD_OVER_LLAMACPP_PASSED=%d\n", all_gates_ok ? 1 : 0);
     return all_gates_ok ? 0 : 1;
 }
+
+// === END OF SECTION 4 ===
