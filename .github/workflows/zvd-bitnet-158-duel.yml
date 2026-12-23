@@ -1,11 +1,11 @@
 name: ZVD-120D vs Microsoft BitNet b1.58 & llama.cpp 3-Way Duel
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  OMP_NUM_THREADS: 2
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  OMP_NUM_THREADS: "2"
   OMP_PROC_BIND: close
   OMP_PLACES: cores
-  ZVD_BENCH_THREADS: 2
+  ZVD_BENCH_THREADS: "2"
 
 on:
   workflow_dispatch:
@@ -47,7 +47,7 @@ permissions:
   contents: read
 
 jobs:
-  zvd-bitnet-158-duel-x64:
+  zvd-bitnet-duel-x64:
     runs-on: ${{ inputs.runner_label || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
@@ -107,7 +107,7 @@ jobs:
           import re
           import ml_dtypes
           import numpy as np
-          from huggingface_hub import hf_hub_download, HfApi
+          from huggingface_hub import hf_hub_download
           from safetensors import safe_open
 
           candidates = [
@@ -150,7 +150,7 @@ jobs:
                   if not m:
                       continue
                   l_idx = int(m.group(1))
-                  shape = f.get_shape(key)
+                  shape = f.get_slice(key).get_shape()
                   if len(shape) != 2:
                       continue
                   r_dim, c_dim = int(shape[0]), int(shape[1])
@@ -185,7 +185,6 @@ jobs:
                   denom_gamma = gamma + 1e-8
                   q_w = np.clip(np.round(w / denom_gamma), -1.0, 1.0).astype(np.int8)
 
-                  # Pad cols to a multiple of block_cols if needed for uniform block scales
                   num_blocks = max(1, (cols + block_cols - 1) // block_cols)
                   padded_cols = num_blocks * block_cols
                   if padded_cols != cols:
@@ -261,7 +260,6 @@ jobs:
           while IFS= read -r -d '' lib; do
             GGML_LIBS+=("$lib")
           done < <(find third_party/llama.cpp/build -name 'libggml*.a' -print0 | sort -z)
-
           if [ "${#GGML_LIBS[@]}" -eq 0 ]; then
             echo "ERROR: No libggml*.a archives found under third_party/llama.cpp/build"
             exit 1
@@ -280,13 +278,11 @@ jobs:
       - name: Run ZVD-120D BitNet b1.58 3-Way Duel
         run: |
           set -euo pipefail
-          set -o pipefail
           ulimit -s unlimited || true
           export OMP_STACKSIZE=32M
           export OMP_NUM_THREADS=2
           export OMP_PROC_BIND=close
           export OMP_PLACES=cores
-
           PHYS_CORES="$(
             lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
               !/^#/ && NF >= 2 {
@@ -304,7 +300,13 @@ jobs:
             '
           )"
           echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
-
           taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_bitnet_158_duel | tee duel_output.log
           grep -q "ALL_13_12_ZVD_BITNET_158_DUEL_PASSED=1" duel_output.log
+
+      - name: Upload duel report artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zvd-bitnet-158-duel-report
+          path: duel_output.log
           
