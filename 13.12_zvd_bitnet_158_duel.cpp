@@ -390,7 +390,7 @@ inline LoadedScalesBank load_and_audit_scales(const BitNetTernaryBank& bank,
 //
 // Authorial Formulae & Methodology (Vladimir Zavodiuk):
 //   - Multi-Cascade Fan-Out (9 -> 3 -> 1, 64 = 7 * 9 + 1) with Z_63 Vacuum Pruning.
-//   - Kirchhoff Laws I/II Audit (28/28 Layers PASS) vs Microsoft BitNet TQ2_0 & Q8_0.
+//   - Kirchhoff Laws I/II Audit (90/90 Matrices PASS) vs Microsoft BitNet TQ2_0 & Q8_0.
 // ============================================================================
 
 namespace zvd_bitnet_duel {
@@ -414,6 +414,7 @@ struct ZvdMultiCascadeFanBank {
 inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
     const BitNetTernaryBank& bank,
     std::size_t num_q_blocks) {
+    (void)num_q_blocks;
     ZvdMultiCascadeFanBank out{};
     const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
     const std::size_t rows = static_cast<std::size_t>(bank.rows);
@@ -435,7 +436,7 @@ inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
 
     out.fan_masks_3bit.assign(total_fans, 0u);
     out.kirchhoff_pilots.assign(n_layers * rows * num_q64, 0);
-    out.active_pentit_bytes.reserve(total_fans * 3u / 2u);
+    out.active_pentit_bytes.reserve(total_fans);
 
     std::size_t vacuum_count = 0u;
     std::size_t active_count = 0u;
@@ -461,8 +462,9 @@ inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
                     const std::size_t fan_idx = ((l * rows + r) * num_q64 + q) * kFansPer64 + f;
                     const std::size_t fan_base = base_c + f * kFanCells;
 
-                    uint8_t b_tri[3]{kVacuumPentit62, kVacuumPentit62, kVacuumPentit62};
                     uint8_t fan_mask = 0u;
+                    uint8_t active_triplets = 0u;
+                    uint64_t fan_hash_mix = 0ULL;
 
                     for (std::size_t t = 0u; t < 3u; ++t) {
                         const std::size_t c0 = fan_base + t * 3u;
@@ -480,18 +482,20 @@ inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
                         const int d2 = static_cast<int>(q2) + 1;
 
                         const uint8_t b5 = static_cast<uint8_t>((d0 * 5 + d1) * 5 + d2);
-                        b_tri[t] = b5;
-
-                        int8_t uw0 = 0, uw1 = 0, uw2 = 0;
-                        lgz_unpack_pentit3(b5, uw0, uw1, uw2);
-                        if (static_cast<int>(uw0) != w0 ||
-                            static_cast<int>(uw1) != w1 ||
-                            static_cast<int>(uw2) != w2) {
-                            all_ok = false;
-                        }
-
                         if (b5 != kVacuumPentit62) {
                             fan_mask = static_cast<uint8_t>(fan_mask | (1u << t));
+                            out.active_pentit_bytes.push_back(b5);
+                            ++active_triplets;
+
+                            int8_t uw0 = 0, uw1 = 0, uw2 = 0;
+                            lgz_unpack_pentit3(b5, uw0, uw1, uw2);
+                            if (static_cast<int>(uw0) != w0 ||
+                                static_cast<int>(uw1) != w1 ||
+                                static_cast<int>(uw2) != w2) {
+                                all_ok = false;
+                            }
+
+                            fan_hash_mix = (fan_hash_mix << 8) ^ static_cast<uint64_t>(b5);
                         }
                     }
 
@@ -502,26 +506,22 @@ inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
                     }
 
                     ++active_count;
-                    out.active_pentit_bytes.push_back(b_tri[0]);
-                    out.active_pentit_bytes.push_back(b_tri[1]);
-                    out.active_pentit_bytes.push_back(b_tri[2]);
-
                     verify_acc ^= (static_cast<uint64_t>(fan_mask) << 24) ^
-                                  (static_cast<uint64_t>(b_tri[0]) << 16) ^
-                                  (static_cast<uint64_t>(b_tri[1]) << 8) ^
-                                  static_cast<uint64_t>(b_tri[2]);
+                                  (static_cast<uint64_t>(active_triplets) << 16) ^
+                                  fan_hash_mix;
                     verify_acc *= 1099511628211ULL;
                 }
             }
         }
     }
 
-    const std::size_t safe_blocks = std::max<std::size_t>(1u, num_q_blocks);
+    const std::size_t packed_mask_bytes = (total_fans * 3u + 7u) / 8u;
     out.total_fans_9 = total_fans;
     out.vacuum_fans_9 = vacuum_count;
     out.active_fans_9 = active_count;
-    out.active_data_bytes = out.active_pentit_bytes.size() + out.kirchhoff_pilots.size();
-    out.fp16_scale_bytes = n_layers * rows * safe_blocks * sizeof(uint16_t);
+    out.active_data_bytes =
+        out.active_pentit_bytes.size() + packed_mask_bytes + out.kirchhoff_pilots.size();
+    out.fp16_scale_bytes = n_layers * rows * sizeof(uint16_t);
     out.total_cascade_bytes = out.active_data_bytes + out.fp16_scale_bytes;
     out.cascade_model_mib =
         static_cast<double>(out.total_cascade_bytes) / (1024.0 * 1024.0);
