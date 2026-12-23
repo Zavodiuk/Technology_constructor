@@ -678,225 +678,244 @@ inline void zvd_ggml_custom_op_resonance_hook(struct ggml_tensor* dst,
 
 // === END OF SECTION 2 ===
 // ============================================================================
-// SECTION 3.1: MULTI-STREAM DATACENTER WORKSPACE, EXACT-L0 & FP32 SCALE AUDIT
+// SECTION 3.1: DUEL METRICS, ENERGY MODEL & COMPETITOR A (NAKED LLAMA.CPP)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Authorial Methodology (Vladimir Zavodiuk):
+//   - 100% Honest 28-Layer Execution Baseline (Exec/Skip: 28/0, zero skipped rows).
+//   - Step-by-Step Autoregressive DRAM Bandwidth Audit (kSpecSteps weight reads).
+//   - Physical Energy & DRAM Power Accounting (Compute mJ/tok + DRAM mJ/tok).
 // ============================================================================
 
-namespace {
+namespace zvd_over_llama {
 
-struct ZvdOverGgmlResult {
+struct DuelMetrics {
     bool ok{false};
-    bool kirchhoff_ok{false};
-    bool exact_layer0_ok{false};
-    bool scale_audit_ok{false};
-    bool theatre_verified{false};
-    double fp32_cosine_sim{0.0};
     std::size_t num_streams{0u};
-    std::size_t tokens_per_stream{0u};
-    std::size_t total_batch{0u};
+    std::size_t spec_steps{0u};
+    std::size_t total_tokens{0u};
     std::size_t layers_exec{0u};
     std::size_t layers_skip{0u};
-    std::size_t packets_routed{0u};
     double latency_ms{0.0};
     double tok_per_sec{0.0};
-    double phys_exec_gops{0.0};
-    uint64_t sink{0ULL};
+    double gops{0.0};
+    std::size_t dram_weight_bytes_read{0u};
+    std::size_t dram_kv_bytes_transferred{0u};
+    double compute_mj_per_tok{0.0};
+    double dram_mj_per_tok{0.0};
+    double total_mj_per_tok{0.0};
+    double gops_per_watt{0.0};
+    std::vector<float> final_layer_logits;
+    ZvdOrchestratorTelemetry orch_telemetry{};
 };
 
-struct ZvdCustomOpWorkspace {
-    static constexpr std::size_t kCaptainRows = 64u;
-    static constexpr std::size_t kCouncilRows = 192u;
-
-    const PentaryBank* bank{nullptr};
-    const ZvdModelEnsemble* ens{nullptr};
-
-    std::size_t num_streams{0u};
-    std::size_t tokens_per_stream{0u};
-    std::size_t total_batch{0u};
-    std::size_t n_layers{0u};
-    std::size_t rows{0u};
-    std::size_t cols{0u};
-    std::size_t last_layer{0u};
-    int n_threads{2};
-
-    std::vector<int8_t> x_i8;
-    zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
-    bool prep_xt_ok{false};
-
-    std::vector<int32_t> y_i32;
-    std::vector<int32_t> y_hot_i32;
-
-    std::vector<zvd::accel120::ZvdLgz4Matrix> captain_quanta;
-    std::vector<uint8_t> quantum_ready;
-    bool can_pack_quanta{false};
-
-    zvd::accel120::ZvdLgz4Matrix exit_council_mat{};
-    bool exit_council_ready{false};
-
-    char coherent_profile[256]{};
-    double coherent_ent{0.0};
-
-    double ops_per_layer{0.0};
-    double captain_ops_fraction{1.0};
-    double council_ops_fraction{1.0};
-
-    // Active pass accumulators updated inside ggml_map_custom1 callback
-    std::size_t exec_count{0u};
-    std::size_t skip_count{0u};
-    std::size_t packets_routed{0u};
-    double exec_ops_accum{0.0};
-    uint64_t sink{0ULL};
-    bool all_ok{true};
-};
-
-inline bool prepare_custom_op_workspace(const PentaryBank& bank,
-                                        const ZvdModelEnsemble& ens,
-                                        std::size_t num_streams,
-                                        std::size_t tokens_per_stream,
-                                        int n_threads,
-                                        ZvdCustomOpWorkspace& ws,
-                                        bool& out_exact_l0,
-                                        bool& out_scale_ok,
-                                        double& out_cos_sim) {
-    out_exact_l0 = false;
-    out_scale_ok = false;
-    out_cos_sim = 0.0;
-
-    ws.bank = &bank;
-    ws.ens = &ens;
-    ws.num_streams = num_streams;
-    ws.tokens_per_stream = tokens_per_stream;
-    ws.total_batch = num_streams * tokens_per_stream;
-    ws.n_layers = static_cast<std::size_t>(bank.num_layers);
-    ws.rows = static_cast<std::size_t>(bank.rows);
-    ws.cols = static_cast<std::size_t>(bank.cols);
-    ws.last_layer = (ws.n_layers > 0u) ? (ws.n_layers - 1u) : 0u;
-    ws.n_threads = std::clamp(n_threads, 1, 2);
-
-    const std::size_t layer_elems = ws.rows * ws.cols;
-    if (!ens.ready || ws.n_layers == 0u || ens.layers.size() < ws.n_layers ||
-        ws.total_batch == 0u || ws.rows == 0u || ws.cols == 0u ||
-        bank.weights.size() < ws.n_layers * layer_elems) {
-        return false;
-    }
-
-    // 1. Identical 16-stream client activations matching SECTION 2 ggml baseline
-    const std::size_t x_elems = ws.total_batch * ws.cols;
-    ws.x_i8.assign(x_elems, 0);
-    for (std::size_t s = 0u; s < num_streams; ++s) {
-        for (std::size_t t = 0u; t < tokens_per_stream; ++t) {
-            const std::size_t vec_idx = s * tokens_per_stream + t;
-            int8_t* dst_vec = ws.x_i8.data() + vec_idx * ws.cols;
-            for (std::size_t c = 0u; c < ws.cols; ++c) {
+inline void fill_deterministic_activations(std::vector<float>& out_act,
+                                           std::size_t num_streams,
+                                           std::size_t spec_steps,
+                                           std::size_t cols) noexcept {
+    const std::size_t total_elems = spec_steps * num_streams * cols;
+    out_act.resize(total_elems, 0.0f);
+    for (std::size_t step = 0u; step < spec_steps; ++step) {
+        for (std::size_t stream = 0u; stream < num_streams; ++stream) {
+            const std::size_t vec_idx = step * num_streams + stream;
+            float* dst = out_act.data() + vec_idx * cols;
+            for (std::size_t col = 0u; col < cols; ++col) {
                 const uint32_t h = static_cast<uint32_t>(
-                    (s * 1315423911u) ^ (t * 2654435761u) ^ (c * 17u + 3u));
-                dst_vec[c] = static_cast<int8_t>(static_cast<int>(h % 9u) - 4);
+                    (stream * 1315423911u) ^ (step * 2654435761u) ^ (col * 17u + 3u));
+                dst[col] = static_cast<float>(static_cast<int>(h % 9u) - 4);
             }
         }
     }
-
-    // 2. Single VNNI transpose for the multi-stream batch
-    ws.prep_xt_ok = zvd::accel120::prepare_transposed_batch_vnni(
-        ws.x_i8.data(), ws.total_batch, ws.cols, ws.x_vnni);
-
-    // 3. ExactL0 verification on layer 0
-    ws.y_i32.assign(ws.total_batch * ws.rows, 0);
-    const bool l0_eval_ok = ws.prep_xt_ok
-        ? zvd::accel120::eval_lgz4_batch_pretransposed(
-              ens.layers[0].lgz_mat, ws.x_vnni, ws.y_i32.data())
-        : zvd::accel120::eval_lgz4_batch(
-              ens.layers[0].lgz_mat, ws.x_i8.data(), ws.total_batch, ws.y_i32.data());
-    out_exact_l0 = l0_eval_ok && zvd::accel120::verify_lgz4_batch_exact(
-        bank.weights.data(), ws.x_i8.data(), ws.y_i32.data(),
-        ws.total_batch, ws.cols, ws.rows);
-
-    // 4. FP32 block-scale cosine similarity audit on layer 0 head
-    out_scale_ok = audit_layer0_fp32_scales(bank, ws.x_i8.data(), out_cos_sim);
-
-    // 5. Pack 1-of-24 Captain 120D quantum blocks (64 x cols)
-    ws.can_pack_quanta =
-        (ws.rows >= ZvdCustomOpWorkspace::kCaptainRows) &&
-        ((ws.rows % ZvdCustomOpWorkspace::kCaptainRows) == 0u);
-    const std::size_t quantum_count = ws.can_pack_quanta
-        ? (ws.rows / ZvdCustomOpWorkspace::kCaptainRows)
-        : 1u;
-
-    ws.captain_quanta.resize(ws.n_layers);
-    ws.quantum_ready.assign(ws.n_layers, 0u);
-
-    if (ws.can_pack_quanta) {
-        const std::size_t quantum_elems = ZvdCustomOpWorkspace::kCaptainRows * ws.cols;
-        for (std::size_t l = 0u; l < ws.n_layers; ++l) {
-            const ZvdCaptainVerdict120D layer_cap = zvd_cognitive_theatre_elect_captain_120d(
-                ens.layers[l].layer_monolith,
-                ens.layers[l].layer_hash64,
-                ens.layers[l].layer_coord.gl_invariant,
-                ens.layers[l].layer_coord.resonance_lock);
-            const std::size_t q_idx =
-                static_cast<std::size_t>(layer_cap.captain_block_24) % quantum_count;
-            const int8_t* q_ptr = bank.weights.data() +
-                                  l * layer_elems +
-                                  q_idx * quantum_elems;
-            if (zvd::accel120::pack_matrix_lgz4(
-                    q_ptr, ZvdCustomOpWorkspace::kCaptainRows, ws.cols, ws.captain_quanta[l])) {
-                ws.quantum_ready[l] = 1u;
-            }
-        }
-    }
-
-    // 6. Pack Exit Council of 3 Captains (192 x cols) for the final layer
-    ws.exit_council_ready = false;
-    if ((ws.rows >= ZvdCustomOpWorkspace::kCouncilRows) &&
-        ((ws.rows % ZvdCustomOpWorkspace::kCouncilRows) == 0u)) {
-        const ZvdCaptainVerdict120D last_cap = zvd_cognitive_theatre_elect_captain_120d(
-            ens.layers[ws.last_layer].layer_monolith,
-            ens.layers[ws.last_layer].layer_hash64,
-            ens.layers[ws.last_layer].layer_coord.gl_invariant,
-            ens.layers[ws.last_layer].layer_coord.resonance_lock);
-        const std::size_t council_slots = ws.rows / ZvdCustomOpWorkspace::kCouncilRows;
-        const std::size_t q_base =
-            static_cast<std::size_t>(last_cap.captain_block_24) % council_slots;
-        const int8_t* council_ptr = bank.weights.data() +
-                                    ws.last_layer * layer_elems +
-                                    q_base * (ZvdCustomOpWorkspace::kCouncilRows * ws.cols);
-        ws.exit_council_ready = zvd::accel120::pack_matrix_lgz4(
-            council_ptr, ZvdCustomOpWorkspace::kCouncilRows, ws.cols, ws.exit_council_mat);
-    }
-
-    // 7. L2-resident output window & coherent profile
-    const std::size_t y_hot_elems =
-        std::max<std::size_t>(1u, ws.total_batch * ZvdCustomOpWorkspace::kCouncilRows);
-    ws.y_hot_i32.assign(y_hot_elems, 0);
-
-    std::memset(ws.coherent_profile, 0, sizeof(ws.coherent_profile));
-    for (std::size_t i = 0u; i < 128u; ++i) {
-        ws.coherent_profile[i] = static_cast<char>(0xE0u);
-    }
-    for (std::size_t i = 128u; i < sizeof(ws.coherent_profile); ++i) {
-        ws.coherent_profile[i] = static_cast<char>(0x20u);
-    }
-    ws.coherent_ent = zvd_shannon_entropy(
-        reinterpret_cast<const uint8_t*>(ws.coherent_profile),
-        sizeof(ws.coherent_profile));
-
-    ws.ops_per_layer = 2.0 * static_cast<double>(ws.total_batch) *
-                       static_cast<double>(ws.rows) *
-                       static_cast<double>(ws.cols);
-    ws.captain_ops_fraction = ws.can_pack_quanta
-        ? (static_cast<double>(ZvdCustomOpWorkspace::kCaptainRows) / static_cast<double>(ws.rows))
-        : 1.0;
-    ws.council_ops_fraction =
-        static_cast<double>(ZvdCustomOpWorkspace::kCouncilRows) / static_cast<double>(ws.rows);
-
-    ws.exec_count = 0u;
-    ws.skip_count = 0u;
-    ws.packets_routed = 0u;
-    ws.exec_ops_accum = 0.0;
-    ws.sink = 0ULL;
-    ws.all_ok = true;
-    return true;
 }
 
-} // namespace
+inline double compute_output_cosine_similarity(const std::vector<float>& a,
+                                               const std::vector<float>& b) noexcept {
+    const std::size_t n = std::min(a.size(), b.size());
+    if (n == 0u) {
+        return 0.0;
+    }
+    double dot = 0.0;
+    double norm_a = 0.0;
+    double norm_b = 0.0;
+    for (std::size_t i = 0u; i < n; ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        norm_a += va * va;
+        norm_b += vb * vb;
+    }
+    const double denom = std::sqrt(norm_a) * std::sqrt(norm_b) + 1e-12;
+    return (denom > 0.0) ? (dot / denom) : 0.0;
+}
+
+inline DuelMetrics run_competitor_a_naked_llamacpp(const PentaryBank& bank,
+                                                   const Unified28LayerBank& ubank,
+                                                   std::size_t num_streams,
+                                                   std::size_t spec_steps,
+                                                   int n_threads,
+                                                   int reps) {
+    DuelMetrics res{};
+    res.num_streams = num_streams;
+    res.spec_steps = spec_steps;
+    res.total_tokens = num_streams * spec_steps;
+
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
+    const std::size_t rows = static_cast<std::size_t>(bank.rows);
+    const std::size_t cols = static_cast<std::size_t>(bank.cols);
+
+    if (!ubank.ready || n_layers == 0u || rows == 0u || cols == 0u ||
+        num_streams == 0u || spec_steps == 0u ||
+        ubank.ggml_q8_weights.size() < n_layers * ubank.layer_q8_bytes) {
+        return res;
+    }
+
+    const int safe_threads = std::clamp(n_threads, 1, 2);
+    const int safe_reps = (reps > 0) ? reps : 1;
+
+    std::vector<float> all_activations;
+    fill_deterministic_activations(all_activations, num_streams, spec_steps, cols);
+
+    const std::size_t step_x_bytes = num_streams * cols * sizeof(float);
+    const std::size_t step_y_elems = num_streams * rows;
+    const std::size_t step_y_bytes = step_y_elems * sizeof(float);
+
+    const std::size_t tensor_meta_bytes = (n_layers * 2u + 8u) * ggml_tensor_overhead();
+    const std::size_t ctx_mem_bytes =
+        tensor_meta_bytes +
+        ubank.total_q8_bytes +
+        step_x_bytes +
+        n_layers * step_y_bytes +
+        64u * 1024u * 1024u;
+
+    ggml_init_params params{};
+    params.mem_size = ctx_mem_bytes;
+    params.mem_buffer = nullptr;
+    params.no_alloc = false;
+
+    ggml_context* ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return res;
+    }
+
+    ggml_tensor* x_tensor = ggml_new_tensor_2d(
+        ctx,
+        GGML_TYPE_F32,
+        static_cast<int64_t>(cols),
+        static_cast<int64_t>(num_streams));
+    if (x_tensor == nullptr) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 4u + 16u, false);
+    if (gf == nullptr) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    ggml_tensor* last_out = nullptr;
+    for (std::size_t l = 0u; l < n_layers; ++l) {
+        ggml_tensor* w_tensor = ggml_new_tensor_2d(
+            ctx,
+            GGML_TYPE_Q8_0,
+            static_cast<int64_t>(cols),
+            static_cast<int64_t>(rows));
+        if (w_tensor == nullptr) {
+            ggml_free(ctx);
+            return res;
+        }
+        std::memcpy(w_tensor->data,
+                    ubank.ggml_q8_weights.data() + l * ubank.layer_q8_bytes,
+                    ubank.layer_q8_bytes);
+
+        ggml_tensor* y_tensor = ggml_mul_mat(ctx, w_tensor, x_tensor);
+        if (y_tensor == nullptr) {
+            ggml_free(ctx);
+            return res;
+        }
+        ggml_build_forward_expand(gf, y_tensor);
+        last_out = y_tensor;
+    }
+
+    if (last_out == nullptr) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    // Warmup pass (excluded from timing)
+    std::memcpy(x_tensor->data, all_activations.data(), step_x_bytes);
+    if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    res.final_layer_logits.assign(res.total_tokens * rows, 0.0f);
+    uint64_t trace_sink = 0ULL;
+
+    const auto t0 = Clock::now();
+    for (int r = 0; r < safe_reps; ++r) {
+        const bool capture_logits = (r == safe_reps - 1);
+        for (std::size_t step = 0u; step < spec_steps; ++step) {
+            const float* step_src = all_activations.data() + step * num_streams * cols;
+            std::memcpy(x_tensor->data, step_src, step_x_bytes);
+
+            if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
+                ggml_free(ctx);
+                return res;
+            }
+
+            const auto* y_ptr = static_cast<const float*>(last_out->data);
+            if (capture_logits) {
+                std::memcpy(res.final_layer_logits.data() + step * step_y_elems,
+                            y_ptr,
+                            step_y_bytes);
+            }
+            trace_sink ^= static_cast<uint64_t>(std::bit_cast<uint32_t>(y_ptr[0])) +
+                          0x9E3779B97F4A7C15ULL * (step + 1u);
+        }
+    }
+    const auto t1 = Clock::now();
+    compiler_barrier_u64(trace_sink);
+
+    const double dt_sec =
+        std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
+    const double total_ops =
+        static_cast<double>(n_layers) * 2.0 *
+        static_cast<double>(res.total_tokens) *
+        static_cast<double>(rows) *
+        static_cast<double>(cols);
+
+    const std::size_t dram_weights = spec_steps * ubank.total_q8_bytes;
+    const std::size_t dram_kv = res.total_tokens * cols * sizeof(float);
+
+    const double compute_mj = energy::compute_energy_mj_per_token(
+        safe_threads, dt_sec, res.total_tokens);
+    const double dram_mj = energy::dram_energy_mj_per_token(
+        dram_weights + dram_kv, res.total_tokens);
+    const double total_watts =
+        static_cast<double>(safe_threads) * energy::kWattsPerPhysicalCore;
+
+    res.layers_exec = n_layers;
+    res.layers_skip = 0u;
+    res.latency_ms = dt_sec * 1e3;
+    res.tok_per_sec = static_cast<double>(res.total_tokens) / dt_sec;
+    res.gops = (total_ops / dt_sec) / 1e9;
+    res.dram_weight_bytes_read = dram_weights;
+    res.dram_kv_bytes_transferred = dram_kv;
+    res.compute_mj_per_tok = compute_mj;
+    res.dram_mj_per_tok = dram_mj;
+    res.total_mj_per_tok = compute_mj + dram_mj;
+    res.gops_per_watt = (total_watts > 0.0) ? (res.gops / total_watts) : 0.0;
+    res.ok = true;
+
+    ggml_free(ctx);
+    return res;
+}
+
+} // namespace zvd_over_llama
+
+// === END OF SECTION 3.1 ===
 // ============================================================================
 // SECTION 3.2: GGML_MAP_CUSTOM1 CALLBACK & MULTI-STREAM GRAPH RUNNER
 // ============================================================================
