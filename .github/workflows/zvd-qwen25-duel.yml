@@ -1,0 +1,238 @@
+name: ZVD-62 Qwen2.5-1.5B Honest Duel (ggml)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache_bust:
+        description: 'Optional cache-bust tag for Qwen2.5-1.5B FP16 extract cache'
+        required: false
+        default: 'v1'
+  push:
+    paths:
+      - .github/workflows/zvd-qwen25-duel.yml
+      - zvd_qwen25_honest_duel.cpp
+  pull_request:
+    paths:
+      - .github/workflows/zvd-qwen25-duel.yml
+      - zvd_qwen25_honest_duel.cpp
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zvd-qwen25-honest-duel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_NUM_THREADS: 2
+  OMP_PROC_BIND: close
+  OMP_PLACES: cores
+  ZVD_BENCH_THREADS: 2
+
+jobs:
+  zvd-qwen25-honest-duel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Strong CPU & 2-Core Silicon Gate
+        run: |
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|MHz|L1d|L2|L3|Flags" || true
+          g++ --version
+
+          nproc_avail="$(nproc)"
+          echo "Available CPU count: ${nproc_avail}"
+          if [ "${nproc_avail}" -lt 2 ]; then
+            echo "ERROR: At least 2 CPU cores are required for 2-core benchmark gate."
+            exit 1
+          fi
+
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          for req_flag in avx2 bmi1 bmi2 fma; do
+            if ! echo "${flags_line}" | grep -qw "${req_flag}"; then
+              echo "ERROR: Required CPU flag '${req_flag}' is missing."
+              exit 1
+            fi
+          done
+
+      - name: Build Official llama.cpp Core (ggml)
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
+          fi
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+          cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DGGML_OPENMP=ON
+          cmake --build third_party/llama.cpp/build --target ggml ggml-cpu ggml-base -j"$(nproc)"
+
+      - name: Cache Qwen2.5-1.5B FP16 Down-Proj Artifact
+        id: fp16-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            qwen25_downproj_28L_fp16.bin
+            qwen25_downproj_28L_fp16.bin.sha256
+          key: qwen25-1.5b-fp16-raw-${{ hashFiles('.github/workflows/zvd-qwen25-duel.yml') }}-${{ github.event.inputs.cache_bust || 'v1' }}
+          restore-keys: |
+            qwen25-1.5b-fp16-raw-
+
+      - name: Extract Neutral FP16 Bank (28 x 1536 x 8960) on Cache Miss
+        if: steps.fp16-cache.outputs.cache-hit != 'true' || !hashFiles('qwen25_downproj_28L_fp16.bin')
+        run: |
+          set -euo pipefail
+          export HF_HOME=/tmp/hf_cache
+          trap 'rm -rf /tmp/hf_cache' EXIT
+
+          pip install -q --no-cache-dir huggingface_hub safetensors numpy
+          python3 - << 'EOF'
+          import hashlib
+          import struct
+          import numpy as np
+          from huggingface_hub import hf_hub_download
+          from safetensors import safe_open
+
+          MAGIC = 0x5A564431
+          NUM_LAYERS = 28
+          ROWS = 1536
+          COLS = 8960
+          OUT_BIN = "qwen25_downproj_28L_fp16.bin"
+          OUT_SHA = "qwen25_downproj_28L_fp16.bin.sha256"
+
+          path = hf_hub_download("Qwen/Qwen2.5-1.5B", "model.safetensors")
+
+          hasher = hashlib.sha256()
+          header = struct.pack("<IIII", MAGIC, NUM_LAYERS, ROWS, COLS)
+
+          with open(OUT_BIN, "wb") as out, safe_open(path, framework="numpy") as f:
+              out.write(header)
+              hasher.update(header)
+
+              for layer_idx in range(NUM_LAYERS):
+                  name = f"model.layers.{layer_idx}.mlp.down_proj.weight"
+                  w = f.get_tensor(name)
+                  if w.shape != (ROWS, COLS):
+                      raise RuntimeError(f"Unexpected shape for {name}: {w.shape}")
+                  w_f16 = np.ascontiguousarray(w, dtype=np.float16)
+                  raw = w_f16.tobytes()
+                  out.write(raw)
+                  hasher.update(raw)
+
+          digest = hasher.hexdigest()
+          with open(OUT_SHA, "w", encoding="utf-8") as sf:
+              sf.write(f"{digest}  {OUT_BIN}\n")
+
+          print(f"[FP16 BANK] Wrote {OUT_BIN} (28x{ROWS}x{COLS}) | SHA-256: {digest}")
+          EOF
+
+      - name: Verify FP16 Bank Header & SHA-256
+        run: |
+          set -euo pipefail
+          test -s qwen25_downproj_28L_fp16.bin
+          test -s qwen25_downproj_28L_fp16.bin.sha256
+          sha256sum -c qwen25_downproj_28L_fp16.bin.sha256
+
+          python3 - << 'EOF'
+          import os
+          import struct
+
+          MAGIC = 0x5A564431
+          NUM_LAYERS, ROWS, COLS = 28, 1536, 8960
+          expected_size = 16 + NUM_LAYERS * ROWS * COLS * 2
+          actual_size = os.path.getsize("qwen25_downproj_28L_fp16.bin")
+          if actual_size != expected_size:
+              raise SystemExit(f"Size mismatch: got {actual_size}, expected {expected_size}")
+
+          with open("qwen25_downproj_28L_fp16.bin", "rb") as f:
+              magic, n_l, r, c = struct.unpack("<IIII", f.read(16))
+          if (magic, n_l, r, c) != (MAGIC, NUM_LAYERS, ROWS, COLS):
+              raise SystemExit(f"Header mismatch: {(hex(magic), n_l, r, c)}")
+          print(f"Verified header: magic={hex(magic)}, shape={n_l}x{r}x{c}, size={actual_size} bytes")
+          EOF
+
+      - name: Compile zvd_qwen25_honest_duel.cpp (Strict C++20, AVX2/BMI/FMA)
+        run: |
+          set -euo pipefail
+          test -f zvd_qwen25_honest_duel.cpp
+
+          GGML_LIBS=()
+          while IFS= read -r -d '' lib; do
+            GGML_LIBS+=("$lib")
+          done < <(find third_party/llama.cpp/build -name 'libggml*.a' -print0 | sort -z)
+
+          if [ "${#GGML_LIBS[@]}" -eq 0 ]; then
+            echo "ERROR: No libggml*.a archives found."
+            exit 1
+          fi
+
+          g++ -O3 -mavx2 -mbmi -mbmi2 -mfma -fopenmp -std=c++20 \
+            -Wall -Wextra -Werror -pedantic -pthread \
+            -Ithird_party/llama.cpp/ggml/include \
+            -Ithird_party/llama.cpp/ggml/src \
+            -Ithird_party/llama.cpp/ggml/src/ggml-cpu \
+            zvd_qwen25_honest_duel.cpp \
+            -Wl,--start-group "${GGML_LIBS[@]}" -Wl,--end-group \
+            -lm -ldl -o ./zvd_qwen25_honest_duel
+
+      - name: Run Honest Duel on 2 Physical Cores
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          ulimit -s unlimited || true
+          export OMP_STACKSIZE=32M
+
+          PHYS_CORES="$(
+            lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
+              !/^#/ && NF >= 2 {
+                core = $1 + 0; cpu = $2 + 0;
+                if (!(core in seen)) {
+                  seen[core] = cpu;
+                  order[++n] = core;
+                }
+              }
+              END {
+                if (n >= 2) printf "%d,%d\n", seen[order[1]], seen[order[2]];
+                else if (n == 1) printf "%d\n", seen[order[1]];
+                else print "0,1";
+              }
+            '
+          )"
+          echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
+
+          taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_qwen25_honest_duel | tee zvd_qwen25_honest_duel.log
+          grep -q "ALL_ZVD_QWEN25_HONEST_DUEL_PASSED=1" zvd_qwen25_honest_duel.log
+
+      - name: Publish Summary to GITHUB_STEP_SUMMARY
+        if: always()
+        run: |
+          {
+            echo "## ZVD-62 Qwen2.5-1.5B Honest Duel Summary"
+            echo ""
+            echo "- Cache hit: \`${{ steps.fp16-cache.outputs.cache-hit || 'false' }}\`"
+            echo "- Cache bust: \`${{ inputs.cache_bust || 'v1' }}\`"
+            echo "- Threads: \`${OMP_NUM_THREADS}\` (\`OMP_PROC_BIND=${OMP_PROC_BIND}\`)"
+            echo ""
+            if [ -f zvd_qwen25_honest_duel.log ]; then
+              echo '```text'
+              tail -n 40 zvd_qwen25_honest_duel.log
+              echo '```'
+            else
+              echo "Log file not produced."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Duel Log Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zvd-qwen25-honest-duel-log
+          path: zvd_qwen25_honest_duel.log
+          
