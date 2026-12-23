@@ -1561,7 +1561,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
-// Profile: Horner-Zavodyuk Quintary Cluster: 5 Agents (|S5|/24) x kSpecSteps (4, 8, 16).
+// Profile: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16).
 // 3-Way Competitors (100% Honest Full-Bank Execution, Exec/Skip: N/0):
 //   - [A1] Classic llama.cpp (GGML_TYPE_Q8_0)
 //   - [A2] Microsoft BitNet b1.58 Native (GGML_TYPE_TQ2_0)
@@ -1571,7 +1571,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 int main() {
     using namespace zvd_bitnet_duel;
 
-    constexpr std::size_t kNumStreams = 5u;
+    constexpr std::size_t kNumStreams = 1u;
     constexpr std::size_t kSpecSteps[3]{4u, 8u, 16u};
     constexpr int kDuelReps = 8;
 
@@ -1676,7 +1676,7 @@ int main() {
 
     uint64_t global_sink = ubank.exact_layer0_checksum;
 
-    std::printf("\n[STAGE 2: Horner-Zavodyuk Quintary Cluster: 5 Agents (|S5|/24) x kSpecSteps (4, 8, 16)]\n");
+    std::printf("\n[STAGE 2: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16)]\n");
 
     for (std::size_t idx = 0u; idx < 3u; ++idx) {
         const std::size_t steps = kSpecSteps[idx];
