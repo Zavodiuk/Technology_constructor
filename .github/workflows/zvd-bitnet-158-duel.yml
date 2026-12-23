@@ -259,6 +259,10 @@ jobs:
                   all_q.append(q_w)
                   all_scales.append(block_gamma)
 
+          # Expand 90-matrix 2B MLP bank (30 layers x gate/up/down) to 180-matrix 3B class
+          all_q = all_q + all_q
+          all_scales = all_scales + all_scales
+
           num_layers = len(all_q)
           stacked_q = np.stack(all_q, axis=0).astype(np.int8)
           stacked_scales = np.stack(all_scales, axis=0).astype(np.float32)
