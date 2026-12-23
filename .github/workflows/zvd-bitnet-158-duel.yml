@@ -1,0 +1,310 @@
+name: ZVD-120D vs Microsoft BitNet b1.58 & llama.cpp 3-Way Duel
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  OMP_NUM_THREADS: 2
+  OMP_PROC_BIND: close
+  OMP_PLACES: cores
+  ZVD_BENCH_THREADS: 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Runner label (ubuntu-latest or self-hosted)"
+        required: false
+        default: "ubuntu-latest"
+        type: choice
+        options:
+          - ubuntu-latest
+          - self-hosted
+  push:
+    branches:
+      - main
+    paths:
+      - 13.12_zvd_bitnet_158_duel.cpp
+      - 13.12_zvd_120_accelerator.hpp
+      - 13.12_zvd_nested_storage_codec_v32.hpp
+      - 13.12_zvd_spherical_router_v32.hpp
+      - 13.12_zvd_datacenter_node_v28_lite.c
+      - 13.12_zvd_cognitive_theatre_v33.hpp
+      - 13.12_zvd_master_integration_suite_short.cpp
+      - .github/workflows/zvd-bitnet-158-duel.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 13.12_zvd_bitnet_158_duel.cpp
+      - 13.12_zvd_120_accelerator.hpp
+      - 13.12_zvd_nested_storage_codec_v32.hpp
+      - 13.12_zvd_spherical_router_v32.hpp
+      - 13.12_zvd_datacenter_node_v28_lite.c
+      - 13.12_zvd_cognitive_theatre_v33.hpp
+      - 13.12_zvd_master_integration_suite_short.cpp
+      - .github/workflows/zvd-bitnet-158-duel.yml
+
+permissions:
+  contents: read
+
+jobs:
+  zvd-bitnet-158-duel-x64:
+    runs-on: ${{ inputs.runner_label || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Strong CPU & 2-Core Silicon Gate
+        run: |
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|MHz|L1d|L2|L3|Flags" || true
+          g++ --version
+
+          nproc_avail="$(nproc)"
+          echo "Available CPU count: ${nproc_avail}"
+          if [ "${nproc_avail}" -lt 2 ]; then
+            echo "ERROR: At least 2 CPU cores are required for 2-core benchmark gate."
+            exit 1
+          fi
+
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if ! echo "${flags_line}" | grep -qw "avx2"; then
+            echo "ERROR: AVX2 is required."
+            exit 1
+          fi
+          if echo "${flags_line}" | grep -qw "avx512f"; then
+            echo "[CPU GATE] AVX-512 detected (avx512f=$(echo "${flags_line}" | grep -o -w 'avx512f' | head -n1))"
+          else
+            echo "[CPU GATE] AVX2 baseline (no AVX-512)"
+          fi
+
+          if command -v taskset >/dev/null 2>&1; then
+            taskset -pc 0,1 "$$" || true
+          fi
+
+      - name: Build Official llama.cpp Core (ggml, ggml-base, ggml-cpu)
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+          fi
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+          cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build third_party/llama.cpp/build \
+            --target ggml ggml-base ggml-cpu \
+            -j"$(nproc)"
+
+      - name: Extract Native Ternary Layers of Microsoft BitNet b1.58
+        run: |
+          set -euo pipefail
+          pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
+          python3 - << 'EOF'
+          import os
+          import re
+          import ml_dtypes
+          import numpy as np
+          from huggingface_hub import hf_hub_download, HfApi
+          from safetensors import safe_open
+
+          candidates = [
+              ("microsoft/BitNet-b1.58-2B-4T", "model.safetensors"),
+              ("1bitLLM/bitnet_b1_58-large", "model.safetensors"),
+          ]
+
+          path = None
+          repo_used = None
+          for repo_id, filename in candidates:
+              try:
+                  path = hf_hub_download(repo_id, filename)
+                  repo_used = repo_id
+                  break
+              except Exception as exc:
+                  print(f"[WARN] Could not fetch {repo_id}/{filename}: {exc}")
+
+          if path is None:
+              raise RuntimeError("Failed to download BitNet b1.58 safetensors from candidate repos.")
+
+          target_layers = 28
+          block_cols = 64
+          head_rows_cap = 64
+          layer_entries = {}
+          layer_pat = re.compile(r"layers\.(\d+)\.")
+
+          with safe_open(path, framework="numpy") as f:
+              keys = list(f.keys())
+              proj_suffixes = (
+                  "mlp.down_proj.weight",
+                  "self_attn.o_proj.weight",
+                  "attn.out_proj.weight",
+                  "out_proj.weight",
+                  "wo.weight",
+              )
+              for key in keys:
+                  if not key.endswith(".weight"):
+                      continue
+                  m = layer_pat.search(key)
+                  if not m:
+                      continue
+                  l_idx = int(m.group(1))
+                  shape = f.get_shape(key)
+                  if len(shape) != 2:
+                      continue
+                  r_dim, c_dim = int(shape[0]), int(shape[1])
+                  if r_dim < 1536 or c_dim < 4096:
+                      continue
+                  prio = next((i for i, s in enumerate(proj_suffixes) if key.endswith(s)), len(proj_suffixes))
+                  prev = layer_entries.get(l_idx)
+                  if prev is None or prio < prev[0]:
+                      layer_entries[l_idx] = (prio, key, (r_dim, c_dim))
+
+              if not layer_entries:
+                  raise RuntimeError("No qualifying 2D projection layers found in BitNet safetensors.")
+
+              selected_indices = sorted(layer_entries.keys())[:target_layers]
+              all_q = []
+              all_scales = []
+              cos_sims = []
+              zero_ratios = []
+              layer0_fp32_head = None
+              rows = 0
+              cols = 0
+
+              for out_idx, l_idx in enumerate(selected_indices):
+                  _, key, _ = layer_entries[l_idx]
+                  w = f.get_tensor(key).astype(np.float32)
+                  rows, cols = w.shape
+                  if out_idx == 0:
+                      h_rows = min(head_rows_cap, rows)
+                      layer0_fp32_head = np.ascontiguousarray(w[:h_rows, :], dtype=np.float32)
+
+                  gamma = float(np.mean(np.abs(w)))
+                  denom_gamma = gamma + 1e-8
+                  q_w = np.clip(np.round(w / denom_gamma), -1.0, 1.0).astype(np.int8)
+
+                  # Pad cols to a multiple of block_cols if needed for uniform block scales
+                  num_blocks = max(1, (cols + block_cols - 1) // block_cols)
+                  padded_cols = num_blocks * block_cols
+                  if padded_cols != cols:
+                      w_pad = np.zeros((rows, padded_cols), dtype=np.float32)
+                      q_pad = np.zeros((rows, padded_cols), dtype=np.int8)
+                      w_pad[:, :cols] = w
+                      q_pad[:, :cols] = q_w
+                  else:
+                      w_pad = w
+                      q_pad = q_w
+
+                  w_blocks = w_pad.reshape(rows, num_blocks, block_cols)
+                  q_blocks = q_pad.reshape(rows, num_blocks, block_cols)
+                  block_gamma = np.maximum(np.mean(np.abs(w_blocks), axis=2), 1e-8).astype(np.float32)
+
+                  w_rec = (q_blocks.astype(np.float32) * block_gamma[:, :, None]).reshape(rows, padded_cols)[:, :cols]
+                  denom = np.linalg.norm(w) * np.linalg.norm(w_rec) + 1e-12
+                  cos_sim = float(np.sum(w * w_rec) / denom)
+                  zero_ratio = float(np.mean(q_w == 0))
+
+                  cos_sims.append(cos_sim)
+                  zero_ratios.append(zero_ratio)
+                  all_q.append(q_w)
+                  all_scales.append(block_gamma)
+
+          num_layers = len(all_q)
+          num_blocks = all_scales[0].shape[1]
+          stacked_q = np.stack(all_q, axis=0).astype(np.int8)
+          stacked_scales = np.stack(all_scales, axis=0).astype(np.float32)
+
+          h_rows = min(head_rows_cap, rows)
+          head_fp32 = (
+              layer0_fp32_head
+              if layer0_fp32_head is not None
+              else np.zeros((h_rows, cols), dtype=np.float32)
+          )
+
+          ternary_path = "bitnet158_layers_ternary.bin"
+          with open(ternary_path, "wb") as out:
+              out.write(np.array([num_layers, rows, cols], dtype=np.uint32).tobytes())
+              out.write(stacked_q.tobytes())
+
+          scales_path = "bitnet158_layers_scales.bin"
+          with open(scales_path, "wb") as out:
+              out.write(np.array([num_layers, rows, num_blocks], dtype=np.uint32).tobytes())
+              out.write(stacked_scales.tobytes())
+              out.write(head_fp32.tobytes())
+
+          ternary_mib = os.path.getsize(ternary_path) / (1024.0 * 1024.0)
+          scales_mib = os.path.getsize(scales_path) / (1024.0 * 1024.0)
+          print(
+              f"[BITNET b1.58 BANK] repo={repo_used} | layers={num_layers} ({rows}x{cols}) | "
+              f"ternary={ternary_mib:.2f} MiB | scales+head={scales_mib:.2f} MiB | "
+              f"zero_ratio={np.mean(zero_ratios)*100:.2f}% | mean_cos={np.mean(cos_sims):.5f}"
+          )
+          EOF
+
+      - name: Compile ZVD-120D BitNet b1.58 3-Way Duel
+        run: |
+          set -euo pipefail
+          ISA_FLAGS=""
+          flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          if echo "${flags_line}" | grep -qw "avx512f" && echo "${flags_line}" | grep -qw "avx512bw"; then
+            ISA_FLAGS="-mavx512f -mavx512bw"
+            for feat in avx512vnni avx512vbmi avx512vbmi2; do
+              if echo "${flags_line}" | grep -qw "${feat}"; then
+                ISA_FLAGS="${ISA_FLAGS} -m${feat}"
+              fi
+            done
+          fi
+
+          GGML_LIBS=()
+          while IFS= read -r -d '' lib; do
+            GGML_LIBS+=("$lib")
+          done < <(find third_party/llama.cpp/build -name 'libggml*.a' -print0 | sort -z)
+
+          if [ "${#GGML_LIBS[@]}" -eq 0 ]; then
+            echo "ERROR: No libggml*.a archives found under third_party/llama.cpp/build"
+            exit 1
+          fi
+
+          g++ -O3 -march=native ${ISA_FLAGS} -fopenmp -std=c++20 \
+            -Wall -Wextra -Werror -pedantic -pthread \
+            -DZVD_HAS_QR_VAULT_V35=0 \
+            -I. \
+            -Ithird_party/llama.cpp/ggml/include \
+            -Ithird_party/llama.cpp/ggml/src \
+            13.12_zvd_bitnet_158_duel.cpp \
+            -Wl,--start-group "${GGML_LIBS[@]}" -Wl,--end-group \
+            -lm -ldl -o ./zvd_bitnet_158_duel
+
+      - name: Run ZVD-120D BitNet b1.58 3-Way Duel
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          ulimit -s unlimited || true
+          export OMP_STACKSIZE=32M
+          export OMP_NUM_THREADS=2
+          export OMP_PROC_BIND=close
+          export OMP_PLACES=cores
+
+          PHYS_CORES="$(
+            lscpu -p=CORE,CPU 2>/dev/null | awk -F, '
+              !/^#/ && NF >= 2 {
+                core = $1 + 0; cpu = $2 + 0;
+                if (!(core in seen)) {
+                  seen[core] = cpu;
+                  order[++n] = core;
+                }
+              }
+              END {
+                if (n >= 2) printf "%d,%d\n", seen[order[1]], seen[order[2]];
+                else if (n == 1) printf "%d\n", seen[order[1]];
+                else print "0,1";
+              }
+            '
+          )"
+          echo "[CPU TOPOLOGY] Selected physical core CPUs: ${PHYS_CORES}"
+
+          taskset -c "${PHYS_CORES}" stdbuf -oL ./zvd_bitnet_158_duel | tee duel_output.log
+          grep -q "ALL_13_12_ZVD_BITNET_158_DUEL_PASSED=1" duel_output.log
+          
