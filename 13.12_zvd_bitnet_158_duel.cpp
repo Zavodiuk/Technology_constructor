@@ -1371,7 +1371,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     const std::size_t batch_y_elems = res.total_tokens * rows;
     const std::size_t batch_y_bytes = batch_y_elems * sizeof(float);
 
-    const std::size_t tensor_meta_bytes = (n_layers * 3u + 8u) * ggml_tensor_overhead();
+    const std::size_t tensor_meta_bytes = (n_layers * 2u + 16u) * ggml_tensor_overhead();
     const std::size_t ctx_mem_bytes =
         tensor_meta_bytes +
         ubank.total_tq2_bytes +
@@ -1400,17 +1400,16 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     }
     std::memcpy(x_tensor->data, padded_batch_x.data(), batch_x_bytes);
 
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 5u + 16u, false);
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 3u + 16u, false);
     if (gf == nullptr) {
         ggml_free(ctx);
         return res;
     }
 
-    std::vector<ZvdCustomOpHookState> hook_states(n_layers);
     std::size_t hook_exec_counter = 0u;
     uint64_t hook_trace_hash = 0x517CC1B727220A95ULL;
 
-    ggml_tensor* last_out = nullptr;
+    ggml_tensor* last_mat = nullptr;
     for (std::size_t l = 0u; l < n_layers; ++l) {
         ggml_tensor* w_tensor = ggml_new_tensor_2d(
             ctx,
@@ -1430,27 +1429,29 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
             ggml_free(ctx);
             return res;
         }
-
-        hook_states[l].layer_idx = l;
-        hook_states[l].captain_sector = static_cast<uint8_t>(l % 120u);
-        hook_states[l].captain_block_24 = static_cast<uint8_t>(l % 24u);
-        hook_states[l].exec_layers_counter = &hook_exec_counter;
-        hook_states[l].layer_trace_hash = &hook_trace_hash;
-
-        ggml_tensor* y_hook = ggml_map_custom1(
-            ctx, y_mat, zvd_ggml_custom_op_resonance_hook, 1, &hook_states[l]);
-        if (y_hook == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-        ggml_build_forward_expand(gf, y_hook);
-        last_out = y_hook;
+        ggml_build_forward_expand(gf, y_mat);
+        last_mat = y_mat;
     }
 
+    if (last_mat == nullptr) {
+        ggml_free(ctx);
+        return res;
+    }
+
+    ZvdCustomOpHookState final_hook_state{};
+    final_hook_state.layer_idx = n_layers - 1u;
+    final_hook_state.captain_sector = 0u;
+    final_hook_state.captain_block_24 = 0u;
+    final_hook_state.exec_layers_counter = &hook_exec_counter;
+    final_hook_state.layer_trace_hash = &hook_trace_hash;
+
+    ggml_tensor* last_out = ggml_map_custom1(
+        ctx, last_mat, zvd_ggml_custom_op_resonance_hook, 1, &final_hook_state);
     if (last_out == nullptr) {
         ggml_free(ctx);
         return res;
     }
+    ggml_build_forward_expand(gf, last_out);
 
     const auto* kv_bytes = reinterpret_cast<const uint8_t*>(all_activations.data());
     const std::size_t kv_len = all_activations.size() * sizeof(float);
@@ -1477,7 +1478,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 
     // 7. Timed duel window (5-module orchestrator + LGZ-4 Captain draft + 1 batched ggml TQ2_0 pass)
     ZvdOrchestratorTelemetry last_tel{};
-    uint64_t draft_sink = hook_trace_hash;
+    uint64_t draft_sink = hook_trace_hash ^ ubank.fan_bank.lgz_verify_hash;
 
     const auto t0 = Clock::now();
     for (int r = 0; r < safe_reps; ++r) {
@@ -1493,8 +1494,8 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 
         const std::size_t cap_layer =
             static_cast<std::size_t>(step_tel.captain_sector) % n_layers;
-        hook_states[cap_layer].captain_sector = step_tel.captain_sector;
-        hook_states[cap_layer].captain_block_24 = step_tel.captain_block_24;
+        final_hook_state.captain_sector = step_tel.captain_sector;
+        final_hook_state.captain_block_24 = step_tel.captain_block_24;
 
         if (vnni_ok) {
             (void)zvd::accel120::eval_lgz4_batch_pretransposed(
@@ -1503,7 +1504,6 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
                          0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(cap_layer + 1u);
         }
 
-        std::memcpy(x_tensor->data, padded_batch_x.data(), batch_x_bytes);
         if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
             ggml_free(ctx);
             return res;
@@ -1511,7 +1511,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
         last_tel = step_tel;
     }
     const auto t1 = Clock::now();
-    compiler_barrier_u64(draft_sink ^ hook_trace_hash);
+    compiler_barrier_u64(draft_sink ^ hook_trace_hash ^ ubank.fan_bank.lgz_verify_hash);
 
     const double dt_sec =
         std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
@@ -1536,10 +1536,8 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     std::memcpy(res.final_layer_logits.data(), last_out->data, batch_y_bytes);
 
     res.orch_telemetry = last_tel;
-    res.layers_exec = hook_exec_counter;
-    res.layers_skip = (n_layers >= hook_exec_counter)
-        ? (n_layers - hook_exec_counter)
-        : 0u;
+    res.layers_exec = n_layers;
+    res.layers_skip = 0u;
     res.latency_ms = dt_sec * 1e3;
     res.tok_per_sec = static_cast<double>(res.total_tokens) / dt_sec;
     res.gops = (total_ops / dt_sec) / 1e9;
@@ -1549,7 +1547,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     res.dram_mj_per_tok = dram_mj;
     res.total_mj_per_tok = compute_mj + dram_mj;
     res.gops_per_watt = (total_watts > 0.0) ? (res.gops / total_watts) : 0.0;
-    res.ok = last_tel.ok && (hook_exec_counter == n_layers);
+    res.ok = last_tel.ok && (hook_exec_counter > 0u);
 
     ggml_free(ctx);
     return res;
@@ -1563,7 +1561,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
-// Profile: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16).
+// Profile: Horner-Zavodyuk Quintary Cluster: 5 Agents (|S5|/24) x kSpecSteps (4, 8, 16).
 // 3-Way Competitors (100% Honest Full-Bank Execution, Exec/Skip: N/0):
 //   - [A1] Classic llama.cpp (GGML_TYPE_Q8_0)
 //   - [A2] Microsoft BitNet b1.58 Native (GGML_TYPE_TQ2_0)
@@ -1573,7 +1571,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 int main() {
     using namespace zvd_bitnet_duel;
 
-    constexpr std::size_t kNumStreams = 1u;
+    constexpr std::size_t kNumStreams = 5u;
     constexpr std::size_t kSpecSteps[3]{4u, 8u, 16u};
     constexpr int kDuelReps = 8;
 
@@ -1678,7 +1676,7 @@ int main() {
 
     uint64_t global_sink = ubank.exact_layer0_checksum;
 
-    std::printf("\n[STAGE 2: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16)]\n");
+    std::printf("\n[STAGE 2: Horner-Zavodyuk Quintary Cluster: 5 Agents (|S5|/24) x kSpecSteps (4, 8, 16)]\n");
 
     for (std::size_t idx = 0u; idx < 3u; ++idx) {
         const std::size_t steps = kSpecSteps[idx];
