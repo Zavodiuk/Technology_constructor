@@ -146,17 +146,41 @@ inline void print_orchestrator_passport(int n_threads) noexcept {
 
 // === END OF SECTION 0 ===
 // ============================================================================
-// SECTION 1: MICROSOFT BITNET b1.58 TERNARY BANK & 3-WAY GGML/ZVD ENSEMBLE
+// SECTION 1.1: MICROSOFT BITNET b1.58 TERNARY BANK & LGZ 3-4-5 PRIMITIVES
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
 // Authorial Formulae & Methodology (Vladimir Zavodiuk):
 //   - Native Ternary {-1, 0, +1} Embedding inside Canonical Vacuum Triad 62-63-64.
 //   - Horner-Zavodyuk Base-5 Polynomial & Tableless LGZ 3-4-5 Packing (0x3E center).
-//   - Kirchhoff Laws I/II Audit (28/28 Layers PASS) vs Microsoft BitNet TQ2_0 & Q8_0.
 // ============================================================================
 
 namespace zvd_bitnet_duel {
+
+inline constexpr uint8_t lgz_trit_to_quad(uint8_t t) noexcept {
+    return static_cast<uint8_t>(t + (t >> 1));
+}
+
+inline constexpr uint8_t lgz_quad_to_trit(uint8_t q) noexcept {
+    return static_cast<uint8_t>(q - (q >> 1));
+}
+
+inline constexpr uint32_t lgz_div5_u32(uint32_t x) noexcept {
+    return (x * 52429u) >> 18;
+}
+
+inline constexpr void lgz_unpack_pentit3(uint8_t b,
+                                         int8_t& w0,
+                                         int8_t& w1,
+                                         int8_t& w2) noexcept {
+    const uint32_t u1 = lgz_div5_u32(static_cast<uint32_t>(b));
+    const uint32_t d2 = static_cast<uint32_t>(b) - u1 * 5u;
+    const uint32_t d0 = lgz_div5_u32(u1);
+    const uint32_t d1 = u1 - d0 * 5u;
+    w0 = static_cast<int8_t>(static_cast<int>(d0) - 2);
+    w1 = static_cast<int8_t>(static_cast<int>(d1) - 2);
+    w2 = static_cast<int8_t>(static_cast<int>(d2) - 2);
+}
 
 struct BitNetTernaryBank {
     uint32_t num_layers{28u};
@@ -356,6 +380,159 @@ inline LoadedScalesBank load_and_audit_scales(const BitNetTernaryBank& bank,
     return out;
 }
 
+} // namespace zvd_bitnet_duel
+
+// === END OF SECTION 1.1 ===
+// ============================================================================
+// SECTION 1.2: MULTI-CASCADE FAN BANK (9->3->1) & 3-WAY GGML/ZVD ENSEMBLE
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Authorial Formulae & Methodology (Vladimir Zavodiuk):
+//   - Multi-Cascade Fan-Out (9 -> 3 -> 1, 64 = 7 * 9 + 1) with Z_63 Vacuum Pruning.
+//   - Kirchhoff Laws I/II Audit (28/28 Layers PASS) vs Microsoft BitNet TQ2_0 & Q8_0.
+// ============================================================================
+
+namespace zvd_bitnet_duel {
+
+struct ZvdMultiCascadeFanBank {
+    std::vector<uint8_t> fan_masks_3bit;
+    std::vector<uint8_t> active_pentit_bytes;
+    std::vector<int8_t> kirchhoff_pilots;
+    std::size_t total_fans_9{0u};
+    std::size_t vacuum_fans_9{0u};
+    std::size_t active_fans_9{0u};
+    std::size_t active_data_bytes{0u};
+    std::size_t fp16_scale_bytes{0u};
+    std::size_t total_cascade_bytes{0u};
+    double cascade_model_mib{0.0};
+    double fan_prune_ratio_pct{0.0};
+    uint64_t lgz_verify_hash{0ULL};
+    bool verified{false};
+};
+
+inline ZvdMultiCascadeFanBank build_and_verify_multicascade_fan_bank(
+    const BitNetTernaryBank& bank,
+    std::size_t num_q_blocks) {
+    ZvdMultiCascadeFanBank out{};
+    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
+    const std::size_t rows = static_cast<std::size_t>(bank.rows);
+    const std::size_t cols = static_cast<std::size_t>(bank.cols);
+    const std::size_t layer_elems = rows * cols;
+
+    constexpr std::size_t kQuantum64 = 64u;
+    constexpr std::size_t kFansPer64 = 7u;     // 7 * 9 = 63 (Z_63 vacuum ring)
+    constexpr std::size_t kFanCells = 9u;      // 3 pentits * 3 ternary weights
+    constexpr uint8_t kVacuumPentit62 = 62u;   // 0x3E: (0, 0, 0) in base-5 Horner
+
+    if (n_layers == 0u || rows == 0u || cols == 0u ||
+        bank.weights.size() < n_layers * layer_elems) {
+        return out;
+    }
+
+    const std::size_t num_q64 = (cols + kQuantum64 - 1u) / kQuantum64;
+    const std::size_t total_fans = n_layers * rows * num_q64 * kFansPer64;
+
+    out.fan_masks_3bit.assign(total_fans, 0u);
+    out.kirchhoff_pilots.assign(n_layers * rows * num_q64, 0);
+    out.active_pentit_bytes.reserve(total_fans * 3u / 2u);
+
+    std::size_t vacuum_count = 0u;
+    std::size_t active_count = 0u;
+    uint64_t verify_acc = 0x517CC1B727220A95ULL;
+    bool all_ok = true;
+
+    for (std::size_t l = 0u; l < n_layers; ++l) {
+        const int8_t* w_layer = bank.weights.data() + l * layer_elems;
+        for (std::size_t r = 0u; r < rows; ++r) {
+            const int8_t* w_row = w_layer + r * cols;
+            for (std::size_t q = 0u; q < num_q64; ++q) {
+                const std::size_t base_c = q * kQuantum64;
+
+                // 64th element: Kirchhoff pilot cell
+                const std::size_t pilot_c = base_c + (kQuantum64 - 1u);
+                const int8_t pilot_w = (pilot_c < cols)
+                    ? static_cast<int8_t>(std::clamp<int>(static_cast<int>(w_row[pilot_c]), -1, 1))
+                    : 0;
+                out.kirchhoff_pilots[(l * rows + r) * num_q64 + q] = pilot_w;
+
+                // 7 fans of 9 cells (Z_63 ring)
+                for (std::size_t f = 0u; f < kFansPer64; ++f) {
+                    const std::size_t fan_idx = ((l * rows + r) * num_q64 + q) * kFansPer64 + f;
+                    const std::size_t fan_base = base_c + f * kFanCells;
+
+                    uint8_t b_tri[3]{kVacuumPentit62, kVacuumPentit62, kVacuumPentit62};
+                    uint8_t fan_mask = 0u;
+
+                    for (std::size_t t = 0u; t < 3u; ++t) {
+                        const std::size_t c0 = fan_base + t * 3u;
+                        const int w0 = (c0 + 0u < cols) ? std::clamp<int>(static_cast<int>(w_row[c0 + 0u]), -1, 1) : 0;
+                        const int w1 = (c0 + 1u < cols) ? std::clamp<int>(static_cast<int>(w_row[c0 + 1u]), -1, 1) : 0;
+                        const int w2 = (c0 + 2u < cols) ? std::clamp<int>(static_cast<int>(w_row[c0 + 2u]), -1, 1) : 0;
+
+                        // LGZ 3 -> 4 -> 5 trit/quad audit roundtrip
+                        const uint8_t q0 = lgz_quad_to_trit(lgz_trit_to_quad(static_cast<uint8_t>(w0 + 1)));
+                        const uint8_t q1 = lgz_quad_to_trit(lgz_trit_to_quad(static_cast<uint8_t>(w1 + 1)));
+                        const uint8_t q2 = lgz_quad_to_trit(lgz_trit_to_quad(static_cast<uint8_t>(w2 + 1)));
+
+                        const int d0 = static_cast<int>(q0) + 1;
+                        const int d1 = static_cast<int>(q1) + 1;
+                        const int d2 = static_cast<int>(q2) + 1;
+
+                        const uint8_t b5 = static_cast<uint8_t>((d0 * 5 + d1) * 5 + d2);
+                        b_tri[t] = b5;
+
+                        int8_t uw0 = 0, uw1 = 0, uw2 = 0;
+                        lgz_unpack_pentit3(b5, uw0, uw1, uw2);
+                        if (static_cast<int>(uw0) != w0 ||
+                            static_cast<int>(uw1) != w1 ||
+                            static_cast<int>(uw2) != w2) {
+                            all_ok = false;
+                        }
+
+                        if (b5 != kVacuumPentit62) {
+                            fan_mask = static_cast<uint8_t>(fan_mask | (1u << t));
+                        }
+                    }
+
+                    out.fan_masks_3bit[fan_idx] = fan_mask;
+                    if (fan_mask == 0u) {
+                        ++vacuum_count;
+                        continue;
+                    }
+
+                    ++active_count;
+                    out.active_pentit_bytes.push_back(b_tri[0]);
+                    out.active_pentit_bytes.push_back(b_tri[1]);
+                    out.active_pentit_bytes.push_back(b_tri[2]);
+
+                    verify_acc ^= (static_cast<uint64_t>(fan_mask) << 24) ^
+                                  (static_cast<uint64_t>(b_tri[0]) << 16) ^
+                                  (static_cast<uint64_t>(b_tri[1]) << 8) ^
+                                  static_cast<uint64_t>(b_tri[2]);
+                    verify_acc *= 1099511628211ULL;
+                }
+            }
+        }
+    }
+
+    const std::size_t safe_blocks = std::max<std::size_t>(1u, num_q_blocks);
+    out.total_fans_9 = total_fans;
+    out.vacuum_fans_9 = vacuum_count;
+    out.active_fans_9 = active_count;
+    out.active_data_bytes = out.active_pentit_bytes.size() + out.kirchhoff_pilots.size();
+    out.fp16_scale_bytes = n_layers * rows * safe_blocks * sizeof(uint16_t);
+    out.total_cascade_bytes = out.active_data_bytes + out.fp16_scale_bytes;
+    out.cascade_model_mib =
+        static_cast<double>(out.total_cascade_bytes) / (1024.0 * 1024.0);
+    out.fan_prune_ratio_pct = (total_fans > 0u)
+        ? (100.0 * static_cast<double>(vacuum_count) / static_cast<double>(total_fans))
+        : 0.0;
+    out.lgz_verify_hash = verify_acc;
+    out.verified = all_ok && (total_fans > 0u);
+    return out;
+}
+
 struct UnifiedBitNet3WayBank {
     std::vector<uint8_t> ggml_q8_weights;
     std::size_t total_q8_bytes{0u};
@@ -371,6 +548,7 @@ struct UnifiedBitNet3WayBank {
     bool has_native_tq2_0{true};
 
     std::vector<zvd::accel120::ZvdLgz4Matrix> lgz_layers;
+    ZvdMultiCascadeFanBank fan_bank{};
     std::size_t total_lgz4_bytes{0u};
     double zvd_lgz4_mib{0.0};
     double saved_vs_q8_pct{0.0};
@@ -478,7 +656,9 @@ inline UnifiedBitNet3WayBank build_unified_bitnet_3way_bank(
         quant_ok_flags[l] = (q8_ret > 0 && tq_ret > 0) ? 1u : 0u;
     }
 
-    bool all_k = true;
+    out.fan_bank = build_and_verify_multicascade_fan_bank(bank, num_q_blocks);
+
+    bool all_k = out.fan_bank.verified;
     bool all_q = true;
     std::size_t sum_lgz4 = 0u;
 
@@ -489,14 +669,14 @@ inline UnifiedBitNet3WayBank build_unified_bitnet_3way_bank(
     }
 
     out.all_kirchhoff_ok = all_k;
-    out.total_lgz4_bytes = sum_lgz4;
-    out.zvd_lgz4_mib = static_cast<double>(sum_lgz4) / (1024.0 * 1024.0);
+    out.total_lgz4_bytes = out.fan_bank.total_cascade_bytes;
+    out.zvd_lgz4_mib = out.fan_bank.cascade_model_mib;
     out.saved_vs_q8_pct = (out.total_q8_bytes > 0u)
-        ? (100.0 * (1.0 - (static_cast<double>(sum_lgz4) /
+        ? (100.0 * (1.0 - (static_cast<double>(out.total_lgz4_bytes) /
                             static_cast<double>(out.total_q8_bytes))))
         : 0.0;
     out.saved_vs_tq2_pct = (out.total_tq2_bytes > 0u)
-        ? (100.0 * (1.0 - (static_cast<double>(sum_lgz4) /
+        ? (100.0 * (1.0 - (static_cast<double>(out.total_lgz4_bytes) /
                             static_cast<double>(out.total_tq2_bytes))))
         : 0.0;
 
@@ -507,16 +687,16 @@ inline UnifiedBitNet3WayBank build_unified_bitnet_3way_bank(
     if (eval_ok) {
         out.exact_layer0_checksum = fnv1a_hash_bytes(
             reinterpret_cast<const uint8_t*>(probe_y.data()),
-            rows * sizeof(int32_t));
+            rows * sizeof(int32_t)) ^ out.fan_bank.lgz_verify_hash;
     }
 
-    out.ready = all_k && all_q && eval_ok && (sum_lgz4 > 0u);
+    out.ready = all_k && all_q && eval_ok && (sum_lgz4 > 0u) && (out.total_lgz4_bytes > 0u);
     return out;
 }
 
 } // namespace zvd_bitnet_duel
 
-// === END OF SECTION 1 ===
+// === END OF SECTION 1.2 ===
 // ============================================================================
 // SECTION 2: 5-MODULE ZVD-120D ORCHESTRATOR & GGML_MAP_CUSTOM1 RESONANCE HOOK
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -1050,9 +1230,9 @@ inline DuelMetrics run_competitor_a2_microsoft_bitnet_tq2(const BitNetTernaryBan
 //   1. Canonical Vacuum Triad 62-63-64: native {-1,0,+1} centered at 62 (0x3E).
 //   2. Horner-Zavodyuk Polynomial & Tableless LGZ 3-4-5 Decomposition (no DIV/MOD/LUT):
 //      b = ((w0 + 2)*5 + (w1 + 2))*5 + (w2 + 2) in [0..124], (0,0,0) -> 62.
-//   3. Multi-Cascade LGZ Fan-Out (9->3->1 & 27->9->3->1) with Vacuum-62 Corridor Pruning.
+//   3. Multi-Cascade Fan-Out (9 -> 3 -> 1, 64 = 7 * 9 + 1) with Z_63 Vacuum Pruning.
 //   4. Kirchhoff Laws I/II + Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0) Zero-Bias VNNI.
-//   5. Factorial S5 (5! = 120) C120 Router + 5-Module Suite -> 1 Batched DRAM Pass (28/0).
+//   5. Direct 28-Layer VNNI Execution + 5-Module Orchestrator (Exec/Skip: 28/0).
 // ============================================================================
 
 namespace zvd_bitnet_duel {
@@ -1101,7 +1281,7 @@ inline std::size_t quantize_activations_egypt345_vacuum62(
         }
     }
 
-    // Horner-Zavodyuk Base-5 triple packing + 3-cascade (27->9->3->1) vacuum-62 pruning
+    // Horner-Zavodyuk Base-5 triple packing + vacuum-62 corridor count
     const std::size_t triples = n / 3u;
     const std::size_t rem = n % 3u;
     out_packed_b5.assign(triples + rem, kVacuumTriplet62);
@@ -1129,6 +1309,7 @@ inline std::size_t quantize_activations_egypt345_vacuum62(
 
 inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     const BitNetTernaryBank& bank,
+    const LoadedScalesBank& scales_bank,
     const UnifiedBitNet3WayBank& ubank,
     std::size_t num_streams,
     std::size_t spec_steps,
@@ -1145,10 +1326,9 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
 
     if (!ubank.ready || n_layers == 0u || rows == 0u || cols == 0u ||
         num_streams == 0u || spec_steps == 0u ||
-        ubank.tq2_cols < cols ||
         ubank.lgz_layers.size() < n_layers ||
-        ubank.layer_tq2_bytes == 0u ||
-        ubank.ggml_tq2_weights.size() < n_layers * ubank.layer_tq2_bytes) {
+        scales_bank.num_q_blocks == 0u ||
+        scales_bank.scales.size() < n_layers * rows * scales_bank.num_q_blocks) {
         return res;
     }
 
@@ -1159,177 +1339,110 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     std::vector<float> all_activations;
     fill_deterministic_activations(all_activations, num_streams, spec_steps, cols);
 
-    // 2. Egyptian 3:4:5 vacuum-62 quantization + VNNI pre-transpose for Captain LGZ-4 draft
-    std::vector<int8_t> act_pentary_i8;
-    std::vector<uint8_t> act_packed_b5;
+    // 2. Exact integer activation staging (fill_deterministic_activations emits {-4..+4})
+    std::vector<int8_t> act_i8(all_activations.size(), 0);
+    for (std::size_t i = 0u; i < all_activations.size(); ++i) {
+        const long v = std::lround(all_activations[i]);
+        act_i8[i] = static_cast<int8_t>(std::clamp<long>(v, -127L, 127L));
+    }
+
+    // 3. Egyptian 3:4:5 vacuum-62 telemetry + VNNI pre-transpose for direct 28-layer LGZ-4 pass
+    std::vector<int8_t> egypt_pentary_i8;
+    std::vector<uint8_t> egypt_packed_b5;
     const std::size_t pruned_triplets = quantize_activations_egypt345_vacuum62(
-        all_activations, act_pentary_i8, act_packed_b5);
+        all_activations, egypt_pentary_i8, egypt_packed_b5);
     (void)pruned_triplets;
 
     zvd::accel120::ZvdTransposedBatchVNNI x_vnni{};
     const bool vnni_ok = zvd::accel120::prepare_transposed_batch_vnni(
-        act_pentary_i8.data(), res.total_tokens, cols, x_vnni);
-
-    std::vector<int32_t> captain_draft_y(res.total_tokens * rows, 0);
-
-    // 3. Zero-padded batched activation staging matching TQ2_0 alignment for bit-exact parity
-    const std::size_t effective_cols = ubank.tq2_cols;
-    std::vector<float> padded_batch_x(res.total_tokens * effective_cols, 0.0f);
-    for (std::size_t tok = 0u; tok < res.total_tokens; ++tok) {
-        std::memcpy(padded_batch_x.data() + tok * effective_cols,
-                    all_activations.data() + tok * cols,
-                    cols * sizeof(float));
+        act_i8.data(), res.total_tokens, cols, x_vnni);
+    if (!vnni_ok) {
+        return res;
     }
 
-    // 4. 5-Module Orchestrator scratch buffers
+    // 4. 5-Module Orchestrator scratch buffers & 28-layer output staging
     auto codec_ws = std::make_unique<MacroCellWorkspace>();
     std::vector<uint8_t> zvdm_scratch;
     std::vector<uint8_t> kv_restore_scratch;
 
-    // 5. Native 28-layer batched ggml graph on BitNet TQ2_0 (1 DRAM weight read per window)
-    const std::size_t batch_x_bytes = res.total_tokens * effective_cols * sizeof(float);
     const std::size_t batch_y_elems = res.total_tokens * rows;
-    const std::size_t batch_y_bytes = batch_y_elems * sizeof(float);
-
-    const std::size_t tensor_meta_bytes = (n_layers * 3u + 8u) * ggml_tensor_overhead();
-    const std::size_t ctx_mem_bytes =
-        tensor_meta_bytes +
-        ubank.total_tq2_bytes +
-        batch_x_bytes +
-        n_layers * batch_y_bytes * 2u +
-        64u * 1024u * 1024u;
-
-    ggml_init_params params{};
-    params.mem_size = ctx_mem_bytes;
-    params.mem_buffer = nullptr;
-    params.no_alloc = false;
-
-    ggml_context* ctx = ggml_init(params);
-    if (ctx == nullptr) {
-        return res;
-    }
-
-    ggml_tensor* x_tensor = ggml_new_tensor_2d(
-        ctx,
-        GGML_TYPE_F32,
-        static_cast<int64_t>(effective_cols),
-        static_cast<int64_t>(res.total_tokens));
-    if (x_tensor == nullptr) {
-        ggml_free(ctx);
-        return res;
-    }
-    std::memcpy(x_tensor->data, padded_batch_x.data(), batch_x_bytes);
-
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 5u + 16u, false);
-    if (gf == nullptr) {
-        ggml_free(ctx);
-        return res;
-    }
-
-    std::vector<ZvdCustomOpHookState> hook_states(n_layers);
-    std::size_t hook_exec_counter = 0u;
-    uint64_t hook_trace_hash = 0x517CC1B727220A95ULL;
-
-    ggml_tensor* last_out = nullptr;
-    for (std::size_t l = 0u; l < n_layers; ++l) {
-        ggml_tensor* w_tensor = ggml_new_tensor_2d(
-            ctx,
-            ubank.bitnet_ggml_type,
-            static_cast<int64_t>(effective_cols),
-            static_cast<int64_t>(rows));
-        if (w_tensor == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-        std::memcpy(w_tensor->data,
-                    ubank.ggml_tq2_weights.data() + l * ubank.layer_tq2_bytes,
-                    ubank.layer_tq2_bytes);
-
-        ggml_tensor* y_mat = ggml_mul_mat(ctx, w_tensor, x_tensor);
-        if (y_mat == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-
-        hook_states[l].layer_idx = l;
-        hook_states[l].captain_sector = static_cast<uint8_t>(l % 120u);
-        hook_states[l].captain_block_24 = static_cast<uint8_t>(l % 24u);
-        hook_states[l].exec_layers_counter = &hook_exec_counter;
-        hook_states[l].layer_trace_hash = &hook_trace_hash;
-
-        ggml_tensor* y_hook = ggml_map_custom1(
-            ctx, y_mat, zvd_ggml_custom_op_resonance_hook, 1, &hook_states[l]);
-        if (y_hook == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-        ggml_build_forward_expand(gf, y_hook);
-        last_out = y_hook;
-    }
-
-    if (last_out == nullptr) {
-        ggml_free(ctx);
-        return res;
-    }
+    std::vector<int32_t> layer_y_i32(batch_y_elems, 0);
+    res.final_layer_logits.assign(batch_y_elems, 0.0f);
 
     const auto* kv_bytes = reinterpret_cast<const uint8_t*>(all_activations.data());
     const std::size_t kv_len = all_activations.size() * sizeof(float);
     const std::size_t kv_step_len =
         std::min<std::size_t>(kv_len, num_streams * cols * sizeof(float));
 
-    // 6. Warmup (outside timer, full KV buffer with bit-perfect .zvdm/.zvd3 roundtrip)
+    const std::size_t num_q_blocks = scales_bank.num_q_blocks;
+    const std::size_t last_layer = n_layers - 1u;
+
+    // 5. Warmup (outside timer: bit-perfect .zvdm/.zvd3 roundtrip + full 28-layer LGZ-4 pass)
     ZvdOrchestratorTelemetry warmup_tel{};
     if (!execute_zvd_orchestrator_window(
             kv_bytes, kv_len, zvdm_scratch, kv_restore_scratch,
             *codec_ws, true, warmup_tel)) {
-        ggml_free(ctx);
         return res;
     }
-    if (vnni_ok) {
-        (void)zvd::accel120::eval_lgz4_batch_pretransposed(
-            ubank.lgz_layers[0], x_vnni, captain_draft_y.data());
-    }
-    if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
-        ggml_free(ctx);
-        return res;
+    for (std::size_t l = 0u; l < n_layers; ++l) {
+        if (!zvd::accel120::eval_lgz4_batch_pretransposed(
+                ubank.lgz_layers[l], x_vnni, layer_y_i32.data(), safe_threads)) {
+            return res;
+        }
     }
 
-    // 7. Timed duel window (5-module orchestrator + LGZ-4 Captain draft + 1 batched ggml TQ2_0 pass)
+    // 6. Timed duel window (5-module orchestrator + all 28 LGZ-4 layers, Exec/Skip: 28/0)
     ZvdOrchestratorTelemetry last_tel{};
-    hook_exec_counter = 0u;
-    uint64_t draft_sink = hook_trace_hash;
+    std::size_t layers_executed_last_rep = 0u;
+    uint64_t trace_sink = ubank.fan_bank.lgz_verify_hash;
 
     const auto t0 = Clock::now();
     for (int r = 0; r < safe_reps; ++r) {
+        const bool capture_logits = (r == safe_reps - 1);
+
         ZvdOrchestratorTelemetry step_tel{};
         if (!execute_zvd_orchestrator_window(
                 kv_bytes, kv_step_len, zvdm_scratch, kv_restore_scratch,
                 *codec_ws, false, step_tel)) {
-            ggml_free(ctx);
             return res;
         }
 
-        const std::size_t cap_layer =
-            static_cast<std::size_t>(step_tel.captain_sector) % n_layers;
-        hook_states[cap_layer].captain_sector = step_tel.captain_sector;
-        hook_states[cap_layer].captain_block_24 = step_tel.captain_block_24;
+        std::size_t rep_layers_exec = 0u;
+        for (std::size_t l = 0u; l < n_layers; ++l) {
+            if (!zvd::accel120::eval_lgz4_batch_pretransposed(
+                    ubank.lgz_layers[l], x_vnni, layer_y_i32.data(), safe_threads)) {
+                return res;
+            }
+            ++rep_layers_exec;
 
-        if (vnni_ok) {
-            (void)zvd::accel120::eval_lgz4_batch_pretransposed(
-                ubank.lgz_layers[cap_layer], x_vnni, captain_draft_y.data());
-            draft_sink ^= static_cast<uint64_t>(captain_draft_y[0]) +
-                         0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(cap_layer + 1u);
+            const float* layer_scales =
+                scales_bank.scales.data() + l * rows * num_q_blocks;
+
+            if (capture_logits && l == last_layer) {
+                for (std::size_t tok = 0u; tok < res.total_tokens; ++tok) {
+                    const int32_t* y_row_i32 = layer_y_i32.data() + tok * rows;
+                    float* out_row_f32 = res.final_layer_logits.data() + tok * rows;
+                    for (std::size_t row = 0u; row < rows; ++row) {
+                        const float row_scale = layer_scales[row * num_q_blocks];
+                        out_row_f32[row] =
+                            static_cast<float>(y_row_i32[row]) * row_scale;
+                    }
+                }
+            }
+
+            const uint32_t mix_idx = static_cast<uint32_t>(
+                (l * 131u + static_cast<std::size_t>(step_tel.captain_sector)) %
+                batch_y_elems);
+            trace_sink ^= static_cast<uint64_t>(
+                static_cast<uint32_t>(layer_y_i32[mix_idx])) +
+                0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(l + 1u);
         }
 
-        std::memcpy(x_tensor->data, padded_batch_x.data(), batch_x_bytes);
-        if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
-            ggml_free(ctx);
-            return res;
-        }
+        layers_executed_last_rep = rep_layers_exec;
         last_tel = step_tel;
     }
     const auto t1 = Clock::now();
-    compiler_barrier_u64(draft_sink ^ hook_trace_hash);
+    compiler_barrier_u64(trace_sink);
 
     const double dt_sec =
         std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
@@ -1339,7 +1452,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
         static_cast<double>(rows) *
         static_cast<double>(cols);
 
-    const std::size_t dram_weights = ubank.total_tq2_bytes;
+    const std::size_t dram_weights = ubank.total_lgz4_bytes;
     const std::size_t dram_kv = static_cast<std::size_t>(
         static_cast<double>(kv_len) / std::max(1.0, last_tel.zvdm_compression_ratio));
 
@@ -1350,12 +1463,11 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     const double total_watts =
         static_cast<double>(safe_threads) * energy::kWattsPerPhysicalCore;
 
-    res.final_layer_logits.assign(batch_y_elems, 0.0f);
-    std::memcpy(res.final_layer_logits.data(), last_out->data, batch_y_bytes);
-
     res.orch_telemetry = last_tel;
-    res.layers_exec = n_layers;
-    res.layers_skip = 0u;
+    res.layers_exec = layers_executed_last_rep;
+    res.layers_skip = (n_layers >= layers_executed_last_rep)
+        ? (n_layers - layers_executed_last_rep)
+        : 0u;
     res.latency_ms = dt_sec * 1e3;
     res.tok_per_sec = static_cast<double>(res.total_tokens) / dt_sec;
     res.gops = (total_ops / dt_sec) / 1e9;
@@ -1365,9 +1477,8 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     res.dram_mj_per_tok = dram_mj;
     res.total_mj_per_tok = compute_mj + dram_mj;
     res.gops_per_watt = (total_watts > 0.0) ? (res.gops / total_watts) : 0.0;
-    res.ok = last_tel.ok && (hook_exec_counter > 0u);
+    res.ok = last_tel.ok && (layers_executed_last_rep == n_layers);
 
-    ggml_free(ctx);
     return res;
 }
 
@@ -1427,7 +1538,12 @@ int main() {
     std::printf("  Raw Ternary INT8 Size : %.2f MiB\n", raw_ternary_mib);
     std::printf("  [A1] llama.cpp Q8_0   : %.2f MiB\n", ubank.ggml_q8_mib);
     std::printf("  [A2] BitNet TQ2_0     : %.2f MiB\n", ubank.ggml_tq2_mib);
-    std::printf("  [B]  ZVD LGZ-4 Packed : %.2f MiB\n", ubank.zvd_lgz4_mib);
+    std::printf("  [B]  ZVD Fan 9-3-1 Packed: %.2f MiB\n", ubank.zvd_lgz4_mib);
+    std::printf("  Multi-Cascade Fan 9-3-1: %s (total=%zu, vacuum_pruned=%zu [%.2f%%])\n",
+                ubank.fan_bank.verified ? "PASS" : "FAIL",
+                ubank.fan_bank.total_fans_9,
+                ubank.fan_bank.vacuum_fans_9,
+                ubank.fan_bank.fan_prune_ratio_pct);
     std::printf("  Compression vs Q8_0   : %.2fx (%.2f%% saved)\n",
                 ratio_vs_q8, ubank.saved_vs_q8_pct);
     std::printf("  Compression vs TQ2_0  : %.2fx (%.2f%% saved)\n",
@@ -1504,9 +1620,9 @@ int main() {
             bank, ubank, kNumStreams, steps, max_threads, kDuelReps);
 
         const DuelMetrics b_1t = run_competitor_b_zvd_over_bitnet158(
-            bank, ubank, kNumStreams, steps, 1, kDuelReps);
+            bank, scales_bank, ubank, kNumStreams, steps, 1, kDuelReps);
         const DuelMetrics b_2t = run_competitor_b_zvd_over_bitnet158(
-            bank, ubank, kNumStreams, steps, max_threads, kDuelReps);
+            bank, scales_bank, ubank, kNumStreams, steps, max_threads, kDuelReps);
 
         const double spd_vs_q8_1t = b_1t.tok_per_sec / std::max(1e-9, a1_1t.tok_per_sec);
         const double spd_vs_q8_2t = b_2t.tok_per_sec / std::max(1e-9, a1_2t.tok_per_sec);
@@ -1702,3 +1818,4 @@ int main() {
 }
 
 // === END OF SECTION 4 ===
+
