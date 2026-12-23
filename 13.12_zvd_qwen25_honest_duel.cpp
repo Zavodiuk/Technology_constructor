@@ -527,7 +527,7 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
                 if (std::fabs(v) <= tau_x) {
                     dst_row[idx + k] = 0;
                 } else {
-                    const long q_val = std::clamp(std::llround(v * inv_scale), -127L, 127L);
+                    const long q_val = std::clamp(std::lround(v * inv_scale), -127L, 127L);
                     dst_row[idx + k] = static_cast<int8_t>(q_val);
                 }
             }
@@ -537,7 +537,7 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
             if (std::fabs(v) <= tau_x) {
                 dst_row[idx] = 0;
             } else {
-                const long q_val = std::clamp(std::llround(v * inv_scale), -127L, 127L);
+                const long q_val = std::clamp(std::lround(v * inv_scale), -127L, 127L);
                 dst_row[idx] = static_cast<int8_t>(q_val);
             }
         }
