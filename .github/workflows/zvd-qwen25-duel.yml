@@ -52,12 +52,18 @@ jobs:
           fi
 
           flags_line="$(grep -m1 '^flags' /proc/cpuinfo || true)"
-          for req_flag in avx512f avx512dq avx512bw avx512vl avx512_vnni bmi1 bmi2 fma; do
+          for req_flag in avx2 bmi1 bmi2 fma; do
             if ! echo "${flags_line}" | grep -qw "${req_flag}"; then
               echo "ERROR: Required CPU flag '${req_flag}' is missing."
               exit 1
             fi
           done
+
+          if echo "${flags_line}" | grep -qw "avx512_vnni"; then
+            echo "[ISA] AVX-512 VNNI detected (avx512_vnni)."
+          else
+            echo "[ISA] AVX-512 VNNI not present; falling back to AVX2/FMA profile."
+          fi
 
       - name: Build Official llama.cpp Core (ggml)
         run: |
@@ -159,7 +165,7 @@ jobs:
           print(f"Verified header: magic={hex(magic)}, shape={n_l}x{r}x{c}, size={actual_size} bytes")
           EOF
 
-      - name: Compile 13.12_zvd_qwen25_honest_duel.cpp (Strict C++20, AVX-512 DQ/VNNI/BMI/FMA)
+      - name: Compile 13.12_zvd_qwen25_honest_duel.cpp (Strict C++20, -march=native)
         run: |
           set -euo pipefail
           test -f 13.12_zvd_qwen25_honest_duel.cpp
@@ -174,7 +180,7 @@ jobs:
             exit 1
           fi
 
-          g++ -O3 -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512vnni -mbmi -mbmi2 -mfma -fopenmp -std=c++20 \
+          g++ -O3 -march=native -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -pedantic -pthread \
             -Ithird_party/llama.cpp/ggml/include \
             -Ithird_party/llama.cpp/ggml/src \
