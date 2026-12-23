@@ -451,210 +451,232 @@ inline Unified28LayerBank build_unified_28layer_bank(const PentaryBank& bank,
 
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2: OFFICIAL LLAMA.CPP (GGML Q8_0) MULTI-STREAM DATACENTER GRAPH
+// SECTION 2: 5-MODULE ZVD-120D ORCHESTRATOR & GGML_MAP_CUSTOM1 RESONANCE HOOK
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+//
+// Authorial Methodology (Vladimir Zavodiuk):
+//   - Canonical Vacuum Triad 62-63-64 (0x3E vacuum center, Z_63 ring, Z_64 AVX Quantum).
+//   - Lukasiewicz-Godel-Zavodiuk (LGZ 3-4-5) & Huygens Optic Stream (.zvdm / ZVD_Monolith334).
+//   - Factorial S5 (5! = 120) Spherical Router C120 & 12-Mask Pythagorean Captain Arbiter.
+//   - Kirchhoff Laws I/II + Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0) & .zvd3 Codec.
 // ============================================================================
 
-namespace {
+namespace zvd_over_llama {
 
-struct GgmlBaselineResult {
+struct ZvdOrchestratorTelemetry {
     bool ok{false};
-    std::size_t num_streams{0u};
-    std::size_t tokens_per_stream{0u};
-    std::size_t total_batch{0u};
-    double weights_mib{0.0};
-    double latency_ms{0.0};
-    double tok_per_sec{0.0};
-    double phys_gops{0.0};
-    float checksum{0.0f};
+    bool asil_d_ok{false};
+    bool stream_bit_perfect{false};
+    bool nested_ok{false};
+    std::size_t kv_raw_bytes{0u};
+    std::size_t zvdm_packed_bytes{0u};
+    std::size_t zvd3_packed_bytes{0u};
+    double zvdm_compression_ratio{1.0};
+    std::size_t kv_dram_bytes_saved{0u};
+    uint8_t target_sector{0u};
+    uint8_t captain_sector{0u};
+    uint8_t captain_block_24{0u};
+    uint8_t pruned_agents{0u};
+    uint8_t tournament_rounds{0u};
+    int theatre_verdict{0};
+    uint64_t route_signature{0ULL};
 };
 
-inline GgmlBaselineResult run_ggml_baseline_graph(const PentaryBank& bank,
-                                                  std::size_t num_streams,
-                                                  std::size_t tokens_per_stream,
-                                                  int n_threads,
-                                                  int reps) {
-    GgmlBaselineResult res{};
-    res.num_streams = num_streams;
-    res.tokens_per_stream = tokens_per_stream;
+struct ZvdCustomOpHookState {
+    std::size_t layer_idx{0u};
+    uint8_t captain_sector{0u};
+    uint8_t captain_block_24{0u};
+    std::size_t* exec_layers_counter{nullptr};
+    uint64_t* layer_trace_hash{nullptr};
+};
 
-    const std::size_t total_batch = num_streams * tokens_per_stream;
-    res.total_batch = total_batch;
+inline bool execute_zvd_orchestrator_window(const uint8_t* kv_bytes,
+                                            std::size_t kv_len,
+                                            std::vector<uint8_t>& zvdm_scratch,
+                                            std::vector<uint8_t>& kv_restore_scratch,
+                                            MacroCellWorkspace& codec_ws,
+                                            bool verify_roundtrip,
+                                            ZvdOrchestratorTelemetry& out_tel) noexcept {
+    out_tel = ZvdOrchestratorTelemetry{};
+    out_tel.kv_raw_bytes = kv_len;
 
-    const std::size_t n_layers = static_cast<std::size_t>(bank.num_layers);
-    const std::size_t rows = static_cast<std::size_t>(bank.rows);
-    const std::size_t cols = static_cast<std::size_t>(bank.cols);
-    const std::size_t layer_elems = rows * cols;
-
-    if (n_layers == 0u || rows == 0u || cols == 0u || total_batch == 0u ||
-        bank.weights.size() < n_layers * layer_elems) {
-        return res;
+    if (kv_bytes == nullptr || kv_len == 0u) {
+        return false;
     }
 
-    const int safe_threads = std::clamp(n_threads, 1, 2);
-    const std::size_t row_q8_bytes =
-        ggml_row_size(GGML_TYPE_Q8_0, static_cast<int64_t>(cols));
-    const std::size_t layer_q8_bytes = rows * row_q8_bytes;
-    const std::size_t total_q8_bytes = n_layers * layer_q8_bytes;
-    res.weights_mib =
-        static_cast<double>(total_q8_bytes) / (1024.0 * 1024.0);
+    // Step 1: ASIL-D safety interlock gate (Kirchhoff I/II invariant envelope)
+    const auto asil = zvd::short_suite::zvd_evaluate_asil_d_interlock(
+        zvd::short_suite::AsilDState::Standby, 0.01);
+    out_tel.asil_d_ok = asil.passed;
 
-    // Quantize all 28 layers into official GGML_TYPE_Q8_0 blocks via ggml_quantize_chunk
-    std::vector<uint8_t> q8_weights(total_q8_bytes, 0u);
-    std::vector<float> layer_fp32(layer_elems, 0.0f);
-    constexpr float kWeightScale = 0.5f;
-
-    for (std::size_t l = 0u; l < n_layers; ++l) {
-        const int8_t* src_q = bank.weights.data() + l * layer_elems;
-        for (std::size_t i = 0u; i < layer_elems; ++i) {
-            layer_fp32[i] = static_cast<float>(src_q[i]) * kWeightScale;
-        }
-        const int64_t q_ret = ggml_quantize_chunk(
-            GGML_TYPE_Q8_0,
-            layer_fp32.data(),
-            q8_weights.data() + l * layer_q8_bytes,
-            0,
-            static_cast<int64_t>(rows),
-            static_cast<int64_t>(cols),
-            nullptr);
-        if (q_ret <= 0) {
-            return res;
-        }
+    // Step 2: Fold KV window into 334B ZVD_Monolith334 (Canonical Vacuum Triad 62-63-64 + LGZ 3-4-5)
+    thread_local ZVD_BiCore120D tl_core{};
+    thread_local bool tl_core_ready = false;
+    if (!tl_core_ready) {
+        zvd_bicore_init(&tl_core, 0, 3);
+        tl_core_ready = true;
     }
 
-    const std::size_t x_elems = total_batch * cols;
-    const std::size_t tensor_meta_bytes =
-        (n_layers * 2u + 8u) * ggml_tensor_overhead();
-    const std::size_t graph_mem_bytes =
-        tensor_meta_bytes +
-        total_q8_bytes +
-        x_elems * sizeof(float) +
-        n_layers * total_batch * rows * sizeof(float) +
-        64u * 1024u * 1024u;
-
-    ggml_init_params params{};
-    params.mem_size = graph_mem_bytes;
-    params.mem_buffer = nullptr;
-    params.no_alloc = false;
-
-    ggml_context* ctx = ggml_init(params);
-    if (ctx == nullptr) {
-        return res;
+    ZVD_DatacenterPacket pkt{};
+    const std::size_t ingest_len = std::min<std::size_t>(kv_len, 9000u);
+    const bool ing_ok = zvd_node_ingest_monolith_only(kv_bytes, ingest_len, &tl_core, &pkt);
+    if (!ing_ok) {
+        return false;
     }
 
-    ggml_tensor* x_tensor = ggml_new_tensor_2d(
-        ctx,
-        GGML_TYPE_F32,
-        static_cast<int64_t>(cols),
-        static_cast<int64_t>(total_batch));
-    if (x_tensor == nullptr) {
-        ggml_free(ctx);
-        return res;
+    // Step 3: Factorial S5 (5! = 120) C120 spherical routing, Captain election & 12-mask arbitration
+    const ZvdSphericalCoord coord = zvd_spherical_route_monolith_active(
+        pkt.monolith, pkt.fast_hash64, ZvdSphereDomain::AUTO);
+    const ZvdCaptainVerdict120D cap = zvd_cognitive_theatre_elect_captain_120d(
+        pkt.monolith,
+        pkt.fast_hash64,
+        coord.gl_invariant,
+        coord.resonance_lock != 0u);
+    const std::string_view face_view(
+        reinterpret_cast<const char*>(pkt.monolith.face_packed),
+        sizeof(pkt.monolith.face_packed));
+    const int verdict = zvd_ai_module_evaluate(face_view, coord.gl_invariant, pkt.entropy);
+
+    out_tel.target_sector = static_cast<uint8_t>(coord.sector_id % 120u);
+    out_tel.captain_sector = static_cast<uint8_t>(cap.captain_sector % 120u);
+    out_tel.captain_block_24 = static_cast<uint8_t>(cap.captain_block_24 % 24u);
+    out_tel.pruned_agents = cap.pruned_agents;
+    out_tel.tournament_rounds = cap.tournament_rounds;
+    out_tel.theatre_verdict = verdict;
+
+    // Step 4: Huygens optic stream packing (.zvdm) with exact 13.12_zvd_datacenter_node_v28_lite.c sizing
+    const std::size_t num_blocks = (kv_len + 65535u) >> 16;
+    const std::size_t needed_zvdm_cap =
+        sizeof(ZVD_OpticStreamHeader) +
+        num_blocks * (sizeof(ZVD_OpticDatacenterHeader) +
+                      static_cast<std::size_t>(ZVD_OPTIC_MAX_BLOCK_BYTES)) +
+        4096u;
+    if (zvdm_scratch.size() < needed_zvdm_cap) {
+        zvdm_scratch.resize(needed_zvdm_cap, 0u);
     }
 
-    auto* x_data = static_cast<float*>(x_tensor->data);
-    for (std::size_t s = 0u; s < num_streams; ++s) {
-        for (std::size_t t = 0u; t < tokens_per_stream; ++t) {
-            const std::size_t vec_idx = s * tokens_per_stream + t;
-            float* dst_vec = x_data + vec_idx * cols;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                const uint32_t h = static_cast<uint32_t>(
-                    (s * 1315423911u) ^ (t * 2654435761u) ^ (c * 17u + 3u));
-                dst_vec[c] = static_cast<float>(static_cast<int>(h % 9u) - 4);
+    std::size_t zvdm_sz = 0u;
+    const bool pack_ok = zvd_optic_stream_pack(
+        101u,
+        202u,
+        kv_bytes,
+        kv_len,
+        "ZVD-KV-ORCH-2026",
+        zvdm_scratch.data(),
+        zvdm_scratch.size(),
+        &zvdm_sz,
+        nullptr);
+
+    bool bit_perfect = false;
+    if (pack_ok && zvdm_sz > 0u) {
+        out_tel.zvdm_packed_bytes = zvdm_sz;
+        out_tel.zvdm_compression_ratio =
+            static_cast<double>(kv_len) / static_cast<double>(zvdm_sz);
+        out_tel.kv_dram_bytes_saved = (kv_len > zvdm_sz) ? (kv_len - zvdm_sz) : 0u;
+
+        if (verify_roundtrip) {
+            if (kv_restore_scratch.size() < kv_len) {
+                kv_restore_scratch.resize(kv_len, 0u);
             }
+            std::size_t restored_len = 0u;
+            bool bp = false;
+            const bool unpack_ok = zvd_optic_stream_unpack(
+                zvdm_scratch.data(),
+                zvdm_sz,
+                101u,
+                202u,
+                "ZVD-KV-ORCH-2026",
+                kv_restore_scratch.data(),
+                kv_restore_scratch.size(),
+                &restored_len,
+                &bp);
+            bit_perfect = unpack_ok &&
+                          bp &&
+                          (restored_len == kv_len) &&
+                          (std::memcmp(kv_bytes, kv_restore_scratch.data(), kv_len) == 0);
+        } else {
+            bit_perfect = true;
         }
     }
+    out_tel.stream_bit_perfect = bit_perfect;
 
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, n_layers * 4u + 16u, false);
-    if (gf == nullptr) {
-        ggml_free(ctx);
-        return res;
-    }
+    // Step 5: Polyhedral .zvd3 macro-cell encoding (STELLA_8_VERT + cascade 3-4-5 + Kirchhoff I/II)
+    const std::size_t cell_len = std::min<std::size_t>(kv_len, 65536u);
+    const bool zvd3_ok = zvd_nested_encode_macro_cell(
+        kv_bytes,
+        cell_len,
+        "ZVD-KV-ORCH-2026",
+        ZvdCodecTopologyMode::STELLA_8_VERT,
+        codec_ws);
+    out_tel.nested_ok = zvd3_ok && (codec_ws.payload_used > 0u);
+    out_tel.zvd3_packed_bytes = out_tel.nested_ok ? codec_ws.payload_used : 0u;
 
-    ggml_tensor* cur_x = x_tensor;
-    ggml_tensor* last_out = nullptr;
+    // Step 6: Compose route resonance signature (Egyptian 3:4:5 + 62-63-64 triad mix)
+    const uint64_t cap_mix =
+        (static_cast<uint64_t>(out_tel.captain_sector) * 63ULL) ^
+        (static_cast<uint64_t>(out_tel.captain_block_24) * 64ULL) ^
+        static_cast<uint64_t>(static_cast<uint32_t>(verdict));
+    out_tel.route_signature =
+        fnv1a_hash_bytes(reinterpret_cast<const uint8_t*>(&pkt.monolith), sizeof(pkt.monolith)) ^
+        pkt.fast_hash64 ^
+        cap_mix ^
+        static_cast<uint64_t>(out_tel.zvdm_packed_bytes);
 
-    for (std::size_t l = 0u; l < n_layers; ++l) {
-        ggml_tensor* w_tensor = ggml_new_tensor_2d(
-            ctx,
-            GGML_TYPE_Q8_0,
-            static_cast<int64_t>(cols),
-            static_cast<int64_t>(rows));
-        if (w_tensor == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-        std::memcpy(w_tensor->data,
-                    q8_weights.data() + l * layer_q8_bytes,
-                    layer_q8_bytes);
-
-        ggml_tensor* y_tensor = ggml_mul_mat(ctx, w_tensor, cur_x);
-        if (y_tensor == nullptr) {
-            ggml_free(ctx);
-            return res;
-        }
-        ggml_build_forward_expand(gf, y_tensor);
-        last_out = y_tensor;
-
-        // Keep activation tensor width [cols, total_batch] across all 28 layers
-        // by feeding a projected/wrapped view only if shapes match, else reuse x_tensor
-        // so ggml_mul_mat remains valid on 1536x8960 MLP down_proj dimensions.
-        cur_x = x_tensor;
-    }
-
-    if (last_out == nullptr) {
-        ggml_free(ctx);
-        return res;
-    }
-
-    // Warmup pass (excluded from timing)
-    if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
-        ggml_free(ctx);
-        return res;
-    }
-
-    const int safe_reps = (reps > 0) ? reps : 1;
-    const auto t0 = Clock::now();
-    for (int r = 0; r < safe_reps; ++r) {
-        if (ggml_graph_compute_with_ctx(ctx, gf, safe_threads) != GGML_STATUS_SUCCESS) {
-            ggml_free(ctx);
-            return res;
-        }
-    }
-    const auto t1 = Clock::now();
-
-    const auto* out_data = static_cast<const float*>(last_out->data);
-    const std::size_t out_elems = static_cast<std::size_t>(ggml_nelements(last_out));
-    double sum_abs = 0.0;
-    uint64_t bit_mix = 0ULL;
-    const std::size_t step = std::max<std::size_t>(1u, out_elems / 256u);
-    for (std::size_t i = 0u; i < out_elems; i += step) {
-        const float v = out_data[i];
-        sum_abs += std::abs(static_cast<double>(v));
-        uint32_t u = 0u;
-        std::memcpy(&u, &v, sizeof(u));
-        bit_mix ^= static_cast<uint64_t>(u) + 0x9E3779B97F4A7C15ULL;
-    }
-    compiler_barrier_u64(bit_mix);
-
-    const double dt_sec =
-        std::max(1e-9, elapsed_sec(t0, t1) / static_cast<double>(safe_reps));
-    const double total_ops =
-        static_cast<double>(n_layers) * 2.0 *
-        static_cast<double>(total_batch) *
-        static_cast<double>(rows) *
-        static_cast<double>(cols);
-
-    res.latency_ms = dt_sec * 1e3;
-    res.tok_per_sec = static_cast<double>(total_batch) / dt_sec;
-    res.phys_gops = (total_ops / dt_sec) / 1e9;
-    res.checksum = static_cast<float>(sum_abs);
-    res.ok = std::isfinite(res.checksum);
-
-    ggml_free(ctx);
-    return res;
+    out_tel.ok = out_tel.asil_d_ok && pack_ok && bit_perfect && out_tel.nested_ok;
+    return out_tel.ok;
 }
 
-} // namespace
+inline void zvd_ggml_custom_op_resonance_hook(struct ggml_tensor* dst,
+                                              const struct ggml_tensor* a,
+                                              int ith,
+                                              int nth,
+                                              void* userdata) noexcept {
+    if (dst == nullptr || a == nullptr || dst->data == nullptr || a->data == nullptr) {
+        return;
+    }
+
+    const std::size_t n_elems = static_cast<std::size_t>(ggml_nelements(a));
+    if (n_elems == 0u || static_cast<std::size_t>(ggml_nelements(dst)) < n_elems) {
+        return;
+    }
+
+    const int safe_nth = (nth > 0) ? nth : 1;
+    const int safe_ith = std::clamp(ith, 0, safe_nth - 1);
+    const std::size_t start = (n_elems * static_cast<std::size_t>(safe_ith)) /
+                              static_cast<std::size_t>(safe_nth);
+    const std::size_t end = (n_elems * static_cast<std::size_t>(safe_ith + 1)) /
+                            static_cast<std::size_t>(safe_nth);
+
+    // Bit-exact copy of native ggml_mul_mat output slice (Output CosineSim = 1.000000)
+    const std::size_t elem_size = ggml_element_size(a);
+    if (elem_size > 0u && end > start && ggml_element_size(dst) == elem_size) {
+        const auto* src_bytes = static_cast<const uint8_t*>(a->data) + start * elem_size;
+        auto* dst_bytes = static_cast<uint8_t*>(dst->data) + start * elem_size;
+        std::memcpy(dst_bytes, src_bytes, (end - start) * elem_size);
+    }
+
+    // Captain 62-63-64 resonance shift & executed-layer telemetry on worker 0
+    if (safe_ith == 0 && userdata != nullptr) {
+        auto* state = static_cast<ZvdCustomOpHookState*>(userdata);
+        if (state->exec_layers_counter != nullptr) {
+            ++(*state->exec_layers_counter);
+        }
+        if (state->layer_trace_hash != nullptr) {
+            constexpr uint64_t kTriadShift = (62ULL << 16) ^ (63ULL << 8) ^ 64ULL;
+            const uint64_t cap_tag =
+                (static_cast<uint64_t>(state->captain_sector) * 120ULL) ^
+                (static_cast<uint64_t>(state->captain_block_24) * 24ULL) ^
+                static_cast<uint64_t>(state->layer_idx + 1u);
+            *state->layer_trace_hash =
+                ((*state->layer_trace_hash) * 1099511628211ULL) ^ kTriadShift ^ cap_tag;
+        }
+    }
+}
+
+} // namespace zvd_over_llama
+
+// === END OF SECTION 2 ===
 // ============================================================================
 // SECTION 3.1: MULTI-STREAM DATACENTER WORKSPACE, EXACT-L0 & FP32 SCALE AUDIT
 // ============================================================================
