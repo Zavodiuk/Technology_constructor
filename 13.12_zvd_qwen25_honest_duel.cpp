@@ -178,7 +178,7 @@ inline bool is_kirchhoff_ii_balanced_fan(const int8_t* fan9) noexcept {
     return (sum == 0) && (l1 <= 2);
 }
 
-inline float quantile_abs_018(const float* src,
+inline float quantile_abs_051(const float* src,
                               std::size_t n,
                               std::array<float, kZvdQuantumCols>& scratch) noexcept {
     if (n == 0u) {
@@ -188,7 +188,7 @@ inline float quantile_abs_018(const float* src,
     for (std::size_t i = 0u; i < count; ++i) {
         scratch[i] = std::fabs(src[i]);
     }
-    const std::size_t k = (count * 18u) / 100u;
+    const std::size_t k = (count * 51u) / 100u;
     std::nth_element(scratch.begin(),
                      scratch.begin() + static_cast<std::ptrdiff_t>(k),
                      scratch.begin() + static_cast<std::ptrdiff_t>(count));
@@ -305,21 +305,30 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
 
             for (std::size_t q = 0u; q < quants_per_row; ++q) {
                 const std::size_t q_base = q * kZvdQuantumCols;
-                const float tau = detail::quantile_abs_018(w_row + q_base, kZvdQuantumCols, q_scratch);
+                const float tau = detail::quantile_abs_051(w_row + q_base, kZvdQuantumCols, q_scratch);
 
-                float max_abs = 1e-8f;
+                double sum_sq = 0.0;
+                double sum_nz_abs = 0.0;
+                std::size_t nz_count = 0u;
                 for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
-                    max_abs = std::max(max_abs, std::fabs(w_row[q_base + i]));
+                    const float av = std::fabs(w_row[q_base + i]);
+                    sum_sq += static_cast<double>(av) * static_cast<double>(av);
+                    if (av > tau) {
+                        sum_nz_abs += static_cast<double>(av);
+                        ++nz_count;
+                    }
                 }
 
-                // MMSE-aligned scale & mid-band threshold for 5-level ZVD-62 quantization
-                // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-                // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
-                const float scale = std::max(max_abs / 2.35f, 1e-8f);
-                const float mid_thresh = 0.5f * (tau + max_abs);
-                zlayer.block_scales[static_cast<std::size_t>(r) * quants_per_row + q] = scale;
+                const float rms_block = static_cast<float>(
+                    std::sqrt(sum_sq / static_cast<double>(kZvdQuantumCols)));
+                const float mean_nz_abs = (nz_count > 0u)
+                    ? static_cast<float>(sum_nz_abs / static_cast<double>(nz_count))
+                    : rms_block;
+                const float mid_thresh = tau + 0.55f * std::max(mean_nz_abs - tau, 0.0f);
 
                 std::array<int8_t, kZvdQuantumCols> q_weights{};
+                double sum_abs_wq = 0.0;
+                double sum_q_sq = 0.0;
                 for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
                     const float v = w_row[q_base + i];
                     const float av = std::fabs(v);
@@ -327,9 +336,20 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
                         q_weights[i] = 0;
                     } else {
                         const int mag = (av >= mid_thresh) ? 2 : 1;
-                        q_weights[i] = static_cast<int8_t>((v < 0.0f) ? -mag : mag);
+                        const int qv = (v < 0.0f) ? -mag : mag;
+                        q_weights[i] = static_cast<int8_t>(qv);
+                        sum_abs_wq += static_cast<double>(av) * static_cast<double>(mag);
+                        sum_q_sq += static_cast<double>(mag * mag);
                     }
                 }
+
+                // Analytical MMSE quantum scale: argmin_s ||W - s*Q||_2^2
+                // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
+                // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+                const float scale = (sum_q_sq > 0.0)
+                    ? std::max(static_cast<float>(sum_abs_wq / sum_q_sq), 1e-8f)
+                    : 1e-8f;
+                zlayer.block_scales[static_cast<std::size_t>(r) * quants_per_row + q] = scale;
 
                 // 64th pilot element (Kirchhoff audit anchor)
                 const int8_t pilot = q_weights[kZvdQuantumCols - 1u];
