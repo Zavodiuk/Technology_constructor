@@ -128,6 +128,18 @@ jobs:
           if path is None:
               raise RuntimeError("Failed to download BitNet b1.58 safetensors from candidate repos.")
 
+          def unpack_uint8_ternary(packed_u8: np.ndarray) -> np.ndarray:
+              # Microsoft BitNet-b1.58-2B-4T packs 4 ternary values {-1, 0, +1} per uint8 byte
+              # Mapping in packed 2-bit codes: 0 -> -1, 1 -> 0, 2 -> +1 (or signed 2-bit)
+              r_p, c = packed_u8.shape
+              out = np.empty((r_p * 4, c), dtype=np.int8)
+              for shift_idx in range(4):
+                  code = (packed_u8 >> (2 * shift_idx)) & 0x03
+                  # 0 -> -1, 1 -> 0, 2 -> +1, 3 -> 0
+                  vals = np.where(code == 0, -1, np.where(code == 2, 1, 0)).astype(np.int8)
+                  out[shift_idx::4, :] = vals
+              return out
+
           target_layers = 28
           block_cols = 64
           head_rows_cap = 64
@@ -136,6 +148,7 @@ jobs:
 
           with safe_open(path, framework="numpy") as f:
               keys = list(f.keys())
+              key_set = set(keys)
               proj_suffixes = (
                   "mlp.down_proj.weight",
                   "self_attn.o_proj.weight",
@@ -150,18 +163,23 @@ jobs:
                   if not m:
                       continue
                   l_idx = int(m.group(1))
-                  shape = f.get_slice(key).get_shape()
+                  sl = f.get_slice(key)
+                  shape = sl.get_shape()
                   if len(shape) != 2:
                       continue
                   r_dim, c_dim = int(shape[0]), int(shape[1])
-                  if r_dim < 1536 or c_dim < 4096:
+                  dtype_str = str(sl.get_dtype()).upper()
+                  is_packed_u8 = ("U8" in dtype_str or "UINT8" in dtype_str)
+                  real_rows = r_dim * 4 if is_packed_u8 else r_dim
+                  if real_rows < 1536 or c_dim < 4096:
                       continue
                   prio = next((i for i, s in enumerate(proj_suffixes) if key.endswith(s)), len(proj_suffixes))
                   prev = layer_entries.get(l_idx)
                   if prev is None or prio < prev[0]:
-                      layer_entries[l_idx] = (prio, key, (r_dim, c_dim))
+                      layer_entries[l_idx] = (prio, key, is_packed_u8)
 
               if not layer_entries:
+                  print("[DEBUG] Sample keys:", keys[:20])
                   raise RuntimeError("No qualifying 2D projection layers found in BitNet safetensors.")
 
               selected_indices = sorted(layer_entries.keys())[:target_layers]
@@ -174,16 +192,24 @@ jobs:
               cols = 0
 
               for out_idx, l_idx in enumerate(selected_indices):
-                  _, key, _ = layer_entries[l_idx]
-                  w = f.get_tensor(key).astype(np.float32)
-                  rows, cols = w.shape
+                  _, key, is_packed_u8 = layer_entries[l_idx]
+                  raw_t = f.get_tensor(key)
+                  if is_packed_u8:
+                      q_w = unpack_uint8_ternary(raw_t.astype(np.uint8))
+                      scale_key = key + "_scale"
+                      w_scale = float(np.mean(f.get_tensor(scale_key).astype(np.float32))) if scale_key in key_set else 1.0
+                      if not np.isfinite(w_scale) or w_scale <= 0.0:
+                          w_scale = 1.0
+                      w = q_w.astype(np.float32) * w_scale
+                  else:
+                      w = raw_t.astype(np.float32)
+                      gamma = float(np.mean(np.abs(w)))
+                      q_w = np.clip(np.round(w / (gamma + 1e-8)), -1.0, 1.0).astype(np.int8)
+
+                  rows, cols = q_w.shape
                   if out_idx == 0:
                       h_rows = min(head_rows_cap, rows)
                       layer0_fp32_head = np.ascontiguousarray(w[:h_rows, :], dtype=np.float32)
-
-                  gamma = float(np.mean(np.abs(w)))
-                  denom_gamma = gamma + 1e-8
-                  q_w = np.clip(np.round(w / denom_gamma), -1.0, 1.0).astype(np.int8)
 
                   num_blocks = max(1, (cols + block_cols - 1) // block_cols)
                   padded_cols = num_blocks * block_cols
@@ -198,7 +224,10 @@ jobs:
 
                   w_blocks = w_pad.reshape(rows, num_blocks, block_cols)
                   q_blocks = q_pad.reshape(rows, num_blocks, block_cols)
-                  block_gamma = np.maximum(np.mean(np.abs(w_blocks), axis=2), 1e-8).astype(np.float32)
+                  if is_packed_u8:
+                      block_gamma = np.full((rows, num_blocks), w_scale, dtype=np.float32)
+                  else:
+                      block_gamma = np.maximum(np.mean(np.abs(w_blocks), axis=2), 1e-8).astype(np.float32)
 
                   w_rec = (q_blocks.astype(np.float32) * block_gamma[:, :, None]).reshape(rows, padded_cols)[:, :cols]
                   denom = np.linalg.norm(w) * np.linalg.norm(w_rec) + 1e-12
