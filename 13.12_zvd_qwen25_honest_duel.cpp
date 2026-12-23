@@ -311,17 +311,22 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
                 for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
                     max_abs = std::max(max_abs, std::fabs(w_row[q_base + i]));
                 }
-                const float scale = std::max(max_abs / 2.0f, 1e-8f);
+
+                // MMSE-aligned scale & mid-band threshold for 5-level ZVD-62 quantization
+                // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
+                // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
+                const float scale = std::max((max_abs + tau) / 3.0f, 1e-8f);
+                const float mid_thresh = 0.5f * (tau + max_abs);
                 zlayer.block_scales[static_cast<std::size_t>(r) * quants_per_row + q] = scale;
 
                 std::array<int8_t, kZvdQuantumCols> q_weights{};
                 for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
                     const float v = w_row[q_base + i];
-                    if (std::fabs(v) <= tau) {
+                    const float av = std::fabs(v);
+                    if (av <= tau) {
                         q_weights[i] = 0;
                     } else {
-                        const int mag = std::clamp(
-                            static_cast<int>(std::llround(std::fabs(v) / scale)), 1, 2);
+                        const int mag = (av >= mid_thresh) ? 2 : 1;
                         q_weights[i] = static_cast<int8_t>((v < 0.0f) ? -mag : mag);
                     }
                 }
@@ -884,15 +889,22 @@ struct GgmlQ8Runner {
     bool ok{false};
 
     GgmlQ8Runner(const DuelWeightBanks& banks, uint32_t tokens) {
+        const std::size_t x_bytes = static_cast<std::size_t>(tokens) * kCols * sizeof(float);
+        const std::size_t y_bytes = static_cast<std::size_t>(tokens) * kRows * sizeof(float);
         const std::size_t tensor_meta_bytes =
             (static_cast<std::size_t>(kNumLayers) * 2u + 4u) * ggml_tensor_overhead() +
             ggml_graph_overhead();
-        ctx_buf.resize(tensor_meta_bytes + 65536u);
+        const std::size_t slack_bytes = 64u * 1024u * 1024u;
+        const std::size_t total_ctx_bytes =
+            tensor_meta_bytes + banks.total_q8_bytes + x_bytes +
+            static_cast<std::size_t>(kNumLayers) * y_bytes + slack_bytes;
+
+        ctx_buf.resize(total_ctx_bytes);
 
         ggml_init_params params{};
         params.mem_size = ctx_buf.size();
         params.mem_buffer = ctx_buf.data();
-        params.no_alloc = true;
+        params.no_alloc = false;
 
         ctx = ggml_init(params);
         if (ctx == nullptr) {
@@ -901,7 +913,7 @@ struct GgmlQ8Runner {
 
         // ggml_mul_mat(ctx, src0=weight[ne0=cols, ne1=rows], src1=x[ne0=cols, ne1=tokens])
         x_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kCols, tokens);
-        if (x_tensor == nullptr) {
+        if (x_tensor == nullptr || x_tensor->data == nullptr) {
             return;
         }
 
@@ -914,11 +926,12 @@ struct GgmlQ8Runner {
 
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, kCols, kRows);
-            if (w == nullptr) {
+            if (w == nullptr || w->data == nullptr) {
                 return;
             }
-            w->data = const_cast<uint8_t*>(banks.q8_data.data()) +
-                      static_cast<std::size_t>(l) * banks.q8_layer_bytes;
+            std::memcpy(w->data,
+                        banks.q8_data.data() + static_cast<std::size_t>(l) * banks.q8_layer_bytes,
+                        banks.q8_layer_bytes);
             weights[l] = w;
 
             ggml_tensor* y = ggml_mul_mat(ctx, w, x_tensor);
@@ -941,22 +954,20 @@ struct GgmlQ8Runner {
                   uint32_t tokens,
                   int n_threads,
                   std::vector<float>& out_all_layers) const {
-        if (!ok || x_tensor == nullptr || gf == nullptr) {
+        if (!ok || ctx == nullptr || x_tensor == nullptr || x_tensor->data == nullptr || gf == nullptr) {
             return false;
         }
-        x_tensor->data = const_cast<float*>(x_f32);
 
-        const std::size_t layer_out_elems = static_cast<std::size_t>(tokens) * kRows;
-        out_all_layers.resize(static_cast<std::size_t>(kNumLayers) * layer_out_elems);
+        const std::size_t x_bytes = static_cast<std::size_t>(tokens) * kCols * sizeof(float);
+        std::memcpy(x_tensor->data, x_f32, x_bytes);
 
-        ggml_cplan cplan = ggml_graph_plan(gf, n_threads, nullptr);
-        std::vector<uint8_t> work_buf(cplan.work_size > 0u ? cplan.work_size : 64u, 0u);
-        cplan.work_data = work_buf.data();
-
-        const ggml_status st = ggml_graph_compute(gf, &cplan);
+        const ggml_status st = ggml_graph_compute_with_ctx(ctx, gf, n_threads);
         if (st != GGML_STATUS_SUCCESS) {
             return false;
         }
+
+        const std::size_t layer_out_elems = static_cast<std::size_t>(tokens) * kRows;
+        out_all_layers.resize(static_cast<std::size_t>(kNumLayers) * layer_out_elems);
 
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             const ggml_tensor* y = outputs[l];
@@ -1112,6 +1123,8 @@ inline BatchDuelReport run_batch_duel(const DuelWeightBanks& banks,
 int main() {
     using namespace zvd_qwen25_duel;
 
+    ggml_cpu_init();
+
     const int n_threads = get_bench_threads();
     std::printf("[INIT] Threads (clamped 1..2): %d | Layers: %u (%ux%u)\n",
                 n_threads, kNumLayers, kRows, kCols);
@@ -1182,4 +1195,3 @@ int main() {
 }
 
 // === END OF SECTION 3 ===
-
