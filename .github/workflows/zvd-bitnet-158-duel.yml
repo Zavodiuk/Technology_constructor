@@ -130,13 +130,12 @@ jobs:
 
           def unpack_uint8_ternary(packed_u8: np.ndarray) -> np.ndarray:
               # Microsoft BitNet-b1.58-2B-4T packs 4 ternary values {-1, 0, +1} per uint8 byte
-              # Mapping in packed 2-bit codes: 0 -> -1, 1 -> 0, 2 -> +1 (or signed 2-bit)
+              # Mapping in packed 2-bit codes: 0 -> 0, 1 -> +1, 2 -> -1, 3 -> 0
               r_p, c = packed_u8.shape
               out = np.empty((r_p * 4, c), dtype=np.int8)
               for shift_idx in range(4):
                   code = (packed_u8 >> (2 * shift_idx)) & 0x03
-                  # 0 -> -1, 1 -> 0, 2 -> +1, 3 -> 0
-                  vals = np.where(code == 0, -1, np.where(code == 2, 1, 0)).astype(np.int8)
+                  vals = np.where(code == 1, 1, np.where(code == 2, -1, 0)).astype(np.int8)
                   out[shift_idx::4, :] = vals
               return out
 
