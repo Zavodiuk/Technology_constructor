@@ -1386,7 +1386,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
     }
     for (std::size_t l = 0u; l < n_layers; ++l) {
         if (!zvd::accel120::eval_lgz4_batch_pretransposed(
-                ubank.lgz_layers[l], x_vnni, layer_y_i32.data(), safe_threads)) {
+                ubank.lgz_layers[l], x_vnni, layer_y_i32.data())) {
             return res;
         }
     }
@@ -1410,7 +1410,7 @@ inline DuelMetrics run_competitor_b_zvd_over_bitnet158(
         std::size_t rep_layers_exec = 0u;
         for (std::size_t l = 0u; l < n_layers; ++l) {
             if (!zvd::accel120::eval_lgz4_batch_pretransposed(
-                    ubank.lgz_layers[l], x_vnni, layer_y_i32.data(), safe_threads)) {
+                    ubank.lgz_layers[l], x_vnni, layer_y_i32.data())) {
                 return res;
             }
             ++rep_layers_exec;
