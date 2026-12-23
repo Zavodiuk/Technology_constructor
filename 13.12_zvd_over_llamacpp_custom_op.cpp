@@ -1253,7 +1253,7 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
 //
-// Profile: Interactive Inference Profile: 4 Concurrent Streams x kSpecSteps (4, 8, 16).
+// Profile: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16).
 // Authorial Formulae & Methodology (Vladimir Zavodiuk):
 //   - Canonical Vacuum Triad 62-63-64, Horner-Zavodyuk Base-5 & LGZ 3-4-5 Engine.
 //   - Kirchhoff Laws I/II + Egyptian Triangle 3:4:5 (0.6^2 + 0.8^2 = 1.0).
@@ -1264,7 +1264,7 @@ inline DuelMetrics run_competitor_b_zvd_over_llamacpp(const PentaryBank& bank,
 int main() {
     using namespace zvd_over_llama;
 
-    constexpr std::size_t kNumStreams = 4u;
+    constexpr std::size_t kNumStreams = 1u;
     constexpr std::size_t kSpecSteps[3]{4u, 8u, 16u};
     constexpr int kDuelReps = 8;
 
@@ -1328,11 +1328,16 @@ int main() {
     double sum_energy_saved_1t_pct = 0.0;
     double sum_energy_saved_2t_pct = 0.0;
     double sum_dram_saved_pct = 0.0;
+    double peak_a_1t_gops = 0.0;
+    double peak_b_1t_gops = 0.0;
+    double peak_a_2t_gops = 0.0;
+    double peak_b_2t_gops = 0.0;
+    double peak_b_1t_tok_s = 0.0;
     double peak_b_2t_tok_s = 0.0;
     double peak_b_2t_gops_per_watt = 0.0;
     uint64_t global_sink = ubank.exact_layer0_checksum;
 
-    std::printf("\n[STAGE 2: Interactive Inference Profile: 4 Concurrent Streams x kSpecSteps (4, 8, 16)]\n");
+    std::printf("\n[STAGE 2: Single-Stream Interactive Profile: 1 Stream x kSpecSteps (4, 8, 16)]\n");
 
     for (std::size_t idx = 0u; idx < 3u; ++idx) {
         const std::size_t steps = kSpecSteps[idx];
@@ -1395,6 +1400,12 @@ int main() {
         sum_energy_saved_1t_pct += energy_saved_1t_pct;
         sum_energy_saved_2t_pct += energy_saved_2t_pct;
         sum_dram_saved_pct += dram_saved_pct;
+
+        peak_a_1t_gops = std::max(peak_a_1t_gops, comp_a_1t.gops);
+        peak_b_1t_gops = std::max(peak_b_1t_gops, comp_b_1t.gops);
+        peak_a_2t_gops = std::max(peak_a_2t_gops, comp_a_2t.gops);
+        peak_b_2t_gops = std::max(peak_b_2t_gops, comp_b_2t.gops);
+        peak_b_1t_tok_s = std::max(peak_b_1t_tok_s, comp_b_1t.tok_per_sec);
         peak_b_2t_tok_s = std::max(peak_b_2t_tok_s, comp_b_2t.tok_per_sec);
         peak_b_2t_gops_per_watt = std::max(peak_b_2t_gops_per_watt, comp_b_2t.gops_per_watt);
 
@@ -1448,8 +1459,8 @@ int main() {
     const bool all_gates_ok =
         all_ok &&
         (min_output_cosine_sim >= 0.99999) &&
-        (best_speedup_2t >= 1.90) &&
-        (mean_energy_saved_2t_pct >= 45.0);
+        (best_speedup_2t >= 2.20) &&
+        (mean_energy_saved_2t_pct >= 50.0);
 
     compiler_barrier_u64(global_sink);
 
@@ -1468,6 +1479,17 @@ int main() {
     std::printf("  Sink Checksum : 0x%016llx\n",
                 static_cast<unsigned long long>(global_sink));
     std::printf("========================================================================\n");
+
+    std::printf("\n\033[1;96m########################################################################\033[0m\n");
+    std::printf("\033[1;92m  >>> PEAK EFFECTIVE GOPS (1 CORE / 1T) : %.2f GOPS  (vs %.2f GOPS Naked llama.cpp | %.2fx)\033[0m\n",
+                peak_b_1t_gops, peak_a_1t_gops, best_speedup_1t);
+    std::printf("\033[1;92m  >>> PEAK EFFECTIVE GOPS (2 CORES / 2T): %.2f GOPS  (vs %.2f GOPS Naked llama.cpp | %.2fx)\033[0m\n",
+                peak_b_2t_gops, peak_a_2t_gops, best_speedup_2t);
+    std::printf("\033[1;93m  >>> PEAK THROUGHPUT (1T / 2T)         : %.1f tok/s (1T) | %.1f tok/s (2T)\033[0m\n",
+                peak_b_1t_tok_s, peak_b_2t_tok_s);
+    std::printf("\033[1;91m  >>> ENERGY SAVED (1T / 2T)            : %.2f%% (1T) | %.2f%% (2T) | %.2f MWh/yr (1000 nodes)\033[0m\n",
+                mean_energy_saved_1t_pct, mean_energy_saved_2t_pct, cluster_1000_mwh_saved_per_year);
+    std::printf("\033[1;96m########################################################################\033[0m\n");
 
     std::printf("ALL_13_12_ZVD_OVER_LLAMACPP_PASSED=%d\n", all_gates_ok ? 1 : 0);
     return all_gates_ok ? 0 : 1;
