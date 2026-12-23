@@ -10,11 +10,11 @@ on:
   push:
     paths:
       - .github/workflows/zvd-qwen25-duel.yml
-      - zvd_qwen25_honest_duel.cpp
+      - 13.12_zvd_qwen25_honest_duel.cpp
   pull_request:
     paths:
       - .github/workflows/zvd-qwen25-duel.yml
-      - zvd_qwen25_honest_duel.cpp
+      - 13.12_zvd_qwen25_honest_duel.cpp
 
 permissions:
   contents: read
@@ -86,16 +86,17 @@ jobs:
             qwen25-1.5b-fp16-raw-
 
       - name: Extract Neutral FP16 Bank (28 x 1536 x 8960) on Cache Miss
-        if: steps.fp16-cache.outputs.cache-hit != 'true' || !hashFiles('qwen25_downproj_28L_fp16.bin')
+        if: steps.fp16-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           export HF_HOME=/tmp/hf_cache
           trap 'rm -rf /tmp/hf_cache' EXIT
 
-          pip install -q --no-cache-dir huggingface_hub safetensors numpy
+          pip install -q --no-cache-dir huggingface_hub safetensors numpy ml-dtypes
           python3 - << 'EOF'
           import hashlib
           import struct
+          import ml_dtypes
           import numpy as np
           from huggingface_hub import hf_hub_download
           from safetensors import safe_open
@@ -121,7 +122,7 @@ jobs:
                   w = f.get_tensor(name)
                   if w.shape != (ROWS, COLS):
                       raise RuntimeError(f"Unexpected shape for {name}: {w.shape}")
-                  w_f16 = np.ascontiguousarray(w, dtype=np.float16)
+                  w_f16 = np.ascontiguousarray(w.astype(np.float32), dtype=np.float16)
                   raw = w_f16.tobytes()
                   out.write(raw)
                   hasher.update(raw)
@@ -158,10 +159,10 @@ jobs:
           print(f"Verified header: magic={hex(magic)}, shape={n_l}x{r}x{c}, size={actual_size} bytes")
           EOF
 
-      - name: Compile zvd_qwen25_honest_duel.cpp (Strict C++20, AVX2/BMI/FMA)
+      - name: Compile 13.12_zvd_qwen25_honest_duel.cpp (Strict C++20, AVX2/BMI/FMA)
         run: |
           set -euo pipefail
-          test -f zvd_qwen25_honest_duel.cpp
+          test -f 13.12_zvd_qwen25_honest_duel.cpp
 
           GGML_LIBS=()
           while IFS= read -r -d '' lib; do
@@ -178,7 +179,7 @@ jobs:
             -Ithird_party/llama.cpp/ggml/include \
             -Ithird_party/llama.cpp/ggml/src \
             -Ithird_party/llama.cpp/ggml/src/ggml-cpu \
-            zvd_qwen25_honest_duel.cpp \
+            13.12_zvd_qwen25_honest_duel.cpp \
             -Wl,--start-group "${GGML_LIBS[@]}" -Wl,--end-group \
             -lm -ldl -o ./zvd_qwen25_honest_duel
 
