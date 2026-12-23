@@ -598,7 +598,7 @@ inline void unpack_horner_b5_branchless(uint8_t b,
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk. All rights reserved.
 inline void ymm_maddubs_pair_block(const uint8_t* pair_u_x,
-                                   uint32_t num_pairs_16,
+                                   uint32_t num_ymm_i32,
                                    int8_t w0,
                                    int8_t w1,
                                    __m256i* acc_i32) noexcept {
@@ -606,14 +606,15 @@ inline void ymm_maddubs_pair_block(const uint8_t* pair_u_x,
         static_cast<uint16_t>(static_cast<uint8_t>(w0)) |
         static_cast<uint16_t>(static_cast<uint8_t>(w1) << 8);
     const __m256i v_w = _mm256_set1_epi16(static_cast<int16_t>(packed_w));
-    const __m256i v_one = _mm256_set1_epi16(1);
 
-    for (uint32_t i = 0u; i < num_pairs_16; ++i) {
+    for (uint32_t i = 0u; i + 1u < num_ymm_i32; i += 2u) {
         const __m256i v_u = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(pair_u_x + static_cast<std::size_t>(i) * 32u));
+            reinterpret_cast<const __m256i*>(pair_u_x + (static_cast<std::size_t>(i) / 2u) * 32u));
         const __m256i prod_i16 = _mm256_maddubs_epi16(v_u, v_w);
-        const __m256i prod_i32 = _mm256_madd_epi16(prod_i16, v_one);
-        acc_i32[i] = _mm256_add_epi32(acc_i32[i], prod_i32);
+        const __m256i lo32 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(prod_i16));
+        const __m256i hi32 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(prod_i16, 1));
+        acc_i32[i + 0u] = _mm256_add_epi32(acc_i32[i + 0u], lo32);
+        acc_i32[i + 1u] = _mm256_add_epi32(acc_i32[i + 1u], hi32);
     }
 }
 #endif
