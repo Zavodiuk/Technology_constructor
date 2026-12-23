@@ -1561,7 +1561,8 @@ inline ZvdSequentialResult run_zvd_sequential_bench(
                               : static_cast<const void*>(cur_x_i8.data())),
                 std::min<std::size_t>(batch * cols, 256u)) ^ static_cast<uint64_t>(l);
             const ZvdSphericalCoord sector_coord = zvd_spherical_route_monolith_active(
-                theatre_core.monolith, layer_sig, ZvdSphereDomain::AUTO);
+                 ens.layers[l].layer_monolith, layer_sig, ZvdSphereDomain::AUTO);
+            
             const std::size_t sector_id =
                 static_cast<std::size_t>(sector_coord.sector_id) % C120AnchorBank::kSectors;
 
