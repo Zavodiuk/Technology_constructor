@@ -1,6 +1,6 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D HYPERSCALE DATACENTER PROD CORE LITE (PRODUCTION READY)
- *              (13.12_zvd_datacenter_node_v28_lite.c - V29.0-13.12-FACTORIAL-C17)
+ *              (13.12_zvd_over_llamacpp_custom_op.cpp - V29.0-13.12-FACTORIAL-C17)
  *  FILENAME:   13.12_zvd_over_llamacpp_custom_op.cpp
  *  VERSION:    2026.12-V29.0-13.12-FACTORIAL-C17
  *
@@ -48,6 +48,18 @@
 #include "ggml-cpu.h"
 
 #include "13.12_zvd_master_integration_suite_short.cpp"
+
+#if !defined(ZVD_HAS_PIPELINE_CONTEXT)
+#define ZVD_HAS_PIPELINE_CONTEXT 1
+struct ZvdPipelineContext {
+    std::string_view prompt{};
+    int8_t gl_invariant{0};
+    double entropy{0.0};
+    std::string routing_directive{};
+    uint8_t target_sector{0u};
+};
+#endif
+
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
 #include "13.12_zvd_120_accelerator.hpp"
 
