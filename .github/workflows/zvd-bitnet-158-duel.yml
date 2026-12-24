@@ -195,6 +195,8 @@ jobs:
           set -euo pipefail
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
           GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
 
           g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra \
@@ -202,7 +204,9 @@ jobs:
             -Ithird_party/BitNet/include \
             ${GGML_INC:+-I"$GGML_INC"} \
             ${GGML_SRC:+-I"$GGML_SRC"} \
+            ${BITNET_INC:+-I"$BITNET_INC"} \
             13.12_zvd_bitnet_158_duel.cpp \
+            ${BITNET_SRCS} \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./zvd_bitnet_158_duel
 
