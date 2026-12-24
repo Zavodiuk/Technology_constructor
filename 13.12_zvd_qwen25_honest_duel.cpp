@@ -825,22 +825,22 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
         }
     }
 
-        __m128i col[16];
+            __m128i col[16];
     col[0]  = _mm_unpacklo_epi64(t3[0], t3[8]);
-    col[1]  = _mm_unpacklo_epi64(t3[1], t3[9]);
+    col[1]  = _mm_unpackhi_epi64(t3[0], t3[8]);
     col[2]  = _mm_unpacklo_epi64(t3[4], t3[12]);
-    col[3]  = _mm_unpacklo_epi64(t3[5], t3[13]);
-    col[4]  = _mm_unpackhi_epi64(t3[0], t3[8]);
+    col[3]  = _mm_unpackhi_epi64(t3[4], t3[12]);
+    col[4]  = _mm_unpacklo_epi64(t3[1], t3[9]);
     col[5]  = _mm_unpackhi_epi64(t3[1], t3[9]);
-    col[6]  = _mm_unpackhi_epi64(t3[4], t3[12]);
+    col[6]  = _mm_unpacklo_epi64(t3[5], t3[13]);
     col[7]  = _mm_unpackhi_epi64(t3[5], t3[13]);
     col[8]  = _mm_unpacklo_epi64(t3[2], t3[10]);
-    col[9]  = _mm_unpacklo_epi64(t3[3], t3[11]);
+    col[9]  = _mm_unpackhi_epi64(t3[2], t3[10]);
     col[10] = _mm_unpacklo_epi64(t3[6], t3[14]);
-    col[11] = _mm_unpacklo_epi64(t3[7], t3[15]);
-    col[12] = _mm_unpackhi_epi64(t3[2], t3[10]);
+    col[11] = _mm_unpackhi_epi64(t3[6], t3[14]);
+    col[12] = _mm_unpacklo_epi64(t3[3], t3[11]);
     col[13] = _mm_unpackhi_epi64(t3[3], t3[11]);
-    col[14] = _mm_unpackhi_epi64(t3[6], t3[14]);
+    col[14] = _mm_unpacklo_epi64(t3[7], t3[15]);
     col[15] = _mm_unpackhi_epi64(t3[7], t3[15]);
   
     for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
