@@ -995,51 +995,59 @@ inline double compute_head_weight_cosine(const DuelWeightBanks& banks) noexcept 
 
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         const ZvdLayerBank& zlayer = banks.zvd_layers[l];
+        const std::size_t expected_quants = static_cast<std::size_t>(zlayer.rows) * quants_per_row;
+        if (zlayer.nz_masks.size() != expected_quants || zlayer.bhaskara_stream_3b.empty()) {
+            continue;
+        }
+
+        const bool has_sub_scales = zlayer.sub_scales.size() == expected_quants * 2u;
+        const uint64_t max_bits = static_cast<uint64_t>(zlayer.bhaskara_stream_3b.size()) * 8u;
+        uint64_t bit_cursor = 0u;
+
         const float* ref_base = banks.ref_fp32_head.data() + static_cast<std::size_t>(l) * layer_stride;
 
-        for (std::size_t r = 0u; r < head_rows; ++r) {
-            const uint8_t* stream_ptr = zlayer.horner_stream.data() + zlayer.row_stream_offsets[r];
-            const uint8_t* stream_end = zlayer.horner_stream.data() + zlayer.row_stream_offsets[r + 1u];
+        for (std::size_t r = 0u; r < static_cast<std::size_t>(zlayer.rows); ++r) {
+            const bool audit_row = (r < head_rows);
 
             for (std::size_t q = 0u; q < quants_per_row; ++q) {
                 const std::size_t q_idx = r * quants_per_row + q;
-                const float scale = zlayer.block_scales[q_idx];
-                std::array<float, kZvdQuantumCols> rec{};
+                const float s_lo = has_sub_scales
+                    ? zlayer.sub_scales[q_idx * 2u + 0u]
+                    : zlayer.block_scales[q_idx];
+                const float s_hi = has_sub_scales
+                    ? zlayer.sub_scales[q_idx * 2u + 1u]
+                    : zlayer.block_scales[q_idx];
 
-                uint32_t rem_mask = static_cast<uint32_t>(zlayer.fan_masks[q_idx]) & 0x7Fu;
-                while (rem_mask != 0u) {
-                    const uint32_t f = static_cast<uint32_t>(std::countr_zero(rem_mask));
-                    rem_mask &= (rem_mask - 1u);
-                    if (stream_ptr + kTripletsPerFan > stream_end) {
-                        rem_mask = 0u;
+                std::array<float, kZvdQuantumCols> rec{};
+                uint64_t mask = zlayer.nz_masks[q_idx];
+
+                while (mask != 0u) {
+                    const uint32_t lane = static_cast<uint32_t>(std::countr_zero(mask));
+                    mask &= (mask - 1u);
+                    if (bit_cursor + 3u > max_bits) {
+                        mask = 0u;
                         break;
                     }
-                    const std::size_t fan_base = f * kCellsPerFan;
-                    for (uint32_t sub = 0u; sub < kTripletsPerFan; ++sub) {
-                        const uint8_t code = stream_ptr[sub];
-                        if (code == kVacuumCenter) {
-                            continue;
-                        }
-                        uint8_t u0 = 0u, u1 = 0u, u2 = 0u;
-                        unpack_horner_b5_branchless(code, u0, u1, u2);
-                        const uint8_t u_vals[3]{u0, u1, u2};
-                        for (uint32_t k = 0u; k < 3u; ++k) {
-                            const int w = static_cast<int>(u_vals[k]) - 2;
-                            rec[fan_base + sub * 3u + k] = static_cast<float>(w) * scale;
-                        }
-                    }
-                    stream_ptr += kTripletsPerFan;
-                }
-                rec[kZvdQuantumCols - 1u] =
-                    static_cast<float>(zlayer.kirchhoff_pilots[q_idx]) * scale;
+                    const uint8_t code3 = read_bhaskara_code3(
+                        zlayer.bhaskara_stream_3b.data(), bit_cursor);
+                    bit_cursor += 3u;
 
-                const float* ref_q = ref_base + r * kCols + q * kZvdQuantumCols;
-                for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
-                    const double vr = static_cast<double>(ref_q[i]);
-                    const double vc = static_cast<double>(rec[i]);
-                    dot += vr * vc;
-                    norm_ref += vr * vr;
-                    norm_rec += vc * vc;
+                    if (audit_row && lane < kZvdQuantumCols) {
+                        const int8_t lvl = decode_bhaskara_3b_level(code3);
+                        const float scale = (lane < kHalfQuantumCols) ? s_lo : s_hi;
+                        rec[lane] = static_cast<float>(lvl) * scale;
+                    }
+                }
+
+                if (audit_row) {
+                    const float* ref_q = ref_base + r * kCols + q * kZvdQuantumCols;
+                    for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
+                        const double vr = static_cast<double>(ref_q[i]);
+                        const double vc = static_cast<double>(rec[i]);
+                        dot += vr * vc;
+                        norm_ref += vr * vr;
+                        norm_rec += vc * vc;
+                    }
                 }
             }
         }
@@ -1340,7 +1348,7 @@ int main() {
 
     std::printf("[AUDIT] Kirchhoff-II: %u/%u PASS | Head Weight Cosine: %.6f\n",
                 kirchhoff_pass, kNumLayers, head_cos);
-    std::printf("[MEMORY] Q8_0: %.2f MiB | ZVD-62: %.2f MiB | Ratio: %.2fx | Skipped Fans: %.2f%%\n",
+    std::printf("[MEMORY] Q8_0: %.2f MiB | \033[1;31mZVD-62\033[0m: %.2f MiB | Ratio: %.2fx | Skipped Fans: %.2f%%\n",
                 q8_mib, zvd_mib, ratio, skipped_pct);
 
     const detail::BatchDuelReport rep_256 = detail::run_batch_duel(banks, 256u, 6u, 101u, n_threads);
@@ -1349,7 +1357,7 @@ int main() {
     auto print_rep = [](const detail::BatchDuelReport& r) {
         std::printf(
             "[DUEL T=%u reps=%u Exec/Skip: 28/0] A=%.4fs (%.2f GOPS, %.3f mJ/tok) | "
-            "B=%.4fs (%.2f GOPS, %.3f mJ/tok) | Speedup=%.2fx | EnergySave=%.2f%% | "
+            "\033[1;31mZVD=%.4fs (%.2f GOPS, %.3f mJ/tok)\033[0m | Speedup=%.2fx | EnergySave=%.2f%% | "
             "MinCos=%.6f FinalCos=%.6f Guard=0x%llx\n",
             r.tokens, r.reps, r.dt_a_sec, r.gops_a, r.energy_a_mj_tok,
             r.dt_b_sec, r.gops_b, r.energy_b_mj_tok, r.speedup, r.energy_savings_pct,
