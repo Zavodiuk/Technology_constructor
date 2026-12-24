@@ -85,7 +85,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install extractor dependencies
-        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy
+        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy ml_dtypes
 
       - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin)
         env:
@@ -94,6 +94,7 @@ jobs:
           python - <<'PY'
           import os
           import struct
+          import ml_dtypes  # noqa: F401 - registers bfloat16 dtype for numpy/safetensors
           import numpy as np
           from huggingface_hub import hf_hub_download
           from safetensors import safe_open
@@ -136,6 +137,10 @@ jobs:
                           if packed.shape == (TARGET_ROWS // 4, TARGET_COLS) or (
                               packed.ndim == 2 and packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS
                           ):
+                              mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
+                              for b in range(4):
+                                  mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
+                          elif packed.ndim == 2 and packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS:
                               mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
                               for b in range(4):
                                   mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
