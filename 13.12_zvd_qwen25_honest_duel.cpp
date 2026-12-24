@@ -831,7 +831,6 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
         col[2 * j + 1] = _mm_unpackhi_epi64(t3[j], t3[j + 8]);
     }
 
-    constexpr int kShuf0213 = _MM_SHUFFLE(3, 1, 2, 0); // 0xD8u
     for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
         const __m128i c0 = col[q4 * 4u + 0u];
         const __m128i c1 = col[q4 * 4u + 1u];
@@ -843,10 +842,10 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
         const __m128i lo23 = _mm_unpacklo_epi8(c2, c3);
         const __m128i hi23 = _mm_unpackhi_epi8(c2, c3);
 
-        const __m128i r0_3   = _mm_shuffle_epi32(_mm_unpacklo_epi16(lo01, lo23), kShuf0213);
-        const __m128i r4_7   = _mm_shuffle_epi32(_mm_unpackhi_epi16(lo01, lo23), kShuf0213);
-        const __m128i r8_11  = _mm_shuffle_epi32(_mm_unpacklo_epi16(hi01, hi23), kShuf0213);
-        const __m128i r12_15 = _mm_shuffle_epi32(_mm_unpackhi_epi16(hi01, hi23), kShuf0213);
+        const __m128i r0_3   = _mm_unpacklo_epi16(lo01, lo23);
+        const __m128i r4_7   = _mm_unpackhi_epi16(lo01, lo23);
+        const __m128i r8_11  = _mm_unpacklo_epi16(hi01, hi23);
+        const __m128i r12_15 = _mm_unpackhi_epi16(hi01, hi23);
 
         uint8_t* q_dst = dst_quads + static_cast<std::size_t>(q4) * 256u;
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q_dst + 0u),  r0_3);
@@ -982,7 +981,7 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
 
 // === END OF SECTION 2A ===
 // ============================================================================
-// SECTION 2B: KIRCHHOFF-II AUDIT, COMBINED UNPACKER & 4-ROW QUANTUM KERNEL
+// SECTION 2B: KIRCHHOFF-II AUDIT, LUT-125 UNPACKER & 4-ROW QUANTUM KERNEL
 // Project:   ZVD-120D / Technology Constructor
 // Author & Inventor:
 //            Vladimir Zavodiuk
@@ -994,10 +993,6 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
 
 namespace zvd_qwen25_duel {
 
-// Kirchhoff-II layer audit verifying Stage-1 & Stage-2 Horner streams,
-// 9->3->1 fan masks, pilots, and total row invariants.
-// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline bool verify_kirchhoff_ii_layer_audit(const ZvdLayerBank& zlayer) noexcept {
     const std::size_t quants_per_row = static_cast<std::size_t>(zlayer.quants_per_row);
     const std::size_t expected_quants = static_cast<std::size_t>(zlayer.rows) * quants_per_row;
@@ -1083,10 +1078,31 @@ inline bool verify_kirchhoff_ii_layer_audit(const ZvdLayerBank& zlayer) noexcept
 
 namespace detail {
 
-// Unpacks Stage-1 & Stage-2 into combined int8 weights (32*w1 + 11*w2) and
-// builds per-quantum 16-bit non-zero quad masks (1 bit per 4 cols in Z_64).
-// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
+struct HornerLutBundle {
+    int8_t base[125][3]{};
+    int8_t mul32[125][3]{};
+    int8_t mul11[125][3]{};
+
+    constexpr HornerLutBundle() {
+        for (int c = 0; c < 125; ++c) {
+            const int q0 = c / 5;
+            const int r0 = c - q0 * 5;
+            const int q1 = q0 / 5;
+            const int r1 = q0 - q1 * 5;
+            const int r2 = q1 % 5;
+
+            const int w[3]{r2 - 2, r1 - 2, r0 - 2};
+            for (int k = 0; k < 3; ++k) {
+                base[c][k] = static_cast<int8_t>(w[k]);
+                mul32[c][k] = static_cast<int8_t>(w[k] * 32);
+                mul11[c][k] = static_cast<int8_t>(w[k] * 11);
+            }
+        }
+    }
+};
+
+inline constexpr HornerLutBundle kHornerLut{};
+
 inline void unpack_zvd_row_combined(
     const ZvdLayerBank& zlayer,
     uint32_t r,
@@ -1099,57 +1115,55 @@ inline void unpack_zvd_row_combined(
     std::size_t cur1 = zlayer.row_stream_offsets_s1[r];
     std::size_t cur2 = zlayer.row_stream_offsets_s2[r];
 
-    std::array<int32_t, kCols> acc_w{};
-    std::memset(acc_w.data(), 0, sizeof(acc_w));
-    std::memset(nz_quad_masks.data(), 0, sizeof(nz_quad_masks));
-
     for (std::size_t q = 0u; q < quants_per_row; ++q) {
         const std::size_t q_idx = static_cast<std::size_t>(r) * zlayer.quants_per_row + q;
         const std::size_t q_col = q * kZvdQuantumCols;
 
+        int32_t q_acc_w[kZvdQuantumCols]{};
+
         for (uint32_t f = 0u; f < kFansPerQuantum; ++f) {
+            const std::size_t f_col = static_cast<std::size_t>(f) * kCellsPerFan;
+
             const uint8_t m1 = zlayer.fan_masks_s1[q_idx * kFansPerQuantum + f];
             if (m1 != 0u) {
-                const std::size_t f_col = q_col + static_cast<std::size_t>(f) * kCellsPerFan;
                 for (uint32_t tr = 0u; tr < kTripletsPerFan; ++tr) {
                     if ((m1 & static_cast<uint8_t>(1u << tr)) != 0u && cur1 < s1_end) {
-                        int8_t d0 = 0, d1 = 0, d2 = 0;
-                        unpack_horner_b5_branchless(zlayer.horner_stream_s1[cur1++], d0, d1, d2);
+                        const uint8_t code = zlayer.horner_stream_s1[cur1++];
+                        const uint8_t idx = (code < 125u) ? code : 0u;
                         const std::size_t off = f_col + static_cast<std::size_t>(tr) * 3u;
-                        acc_w[off + 0u] += static_cast<int32_t>(d0) * 32;
-                        acc_w[off + 1u] += static_cast<int32_t>(d1) * 32;
-                        acc_w[off + 2u] += static_cast<int32_t>(d2) * 32;
+                        q_acc_w[off + 0u] += static_cast<int32_t>(kHornerLut.mul32[idx][0]);
+                        q_acc_w[off + 1u] += static_cast<int32_t>(kHornerLut.mul32[idx][1]);
+                        q_acc_w[off + 2u] += static_cast<int32_t>(kHornerLut.mul32[idx][2]);
                     }
                 }
             }
 
             const uint8_t m2 = zlayer.fan_masks_s2[q_idx * kFansPerQuantum + f];
             if (m2 != 0u) {
-                const std::size_t f_col = q_col + static_cast<std::size_t>(f) * kCellsPerFan;
                 for (uint32_t tr = 0u; tr < kTripletsPerFan; ++tr) {
                     if ((m2 & static_cast<uint8_t>(1u << tr)) != 0u && cur2 < s2_end) {
-                        int8_t d0 = 0, d1 = 0, d2 = 0;
-                        unpack_horner_b5_branchless(zlayer.horner_stream_s2[cur2++], d0, d1, d2);
+                        const uint8_t code = zlayer.horner_stream_s2[cur2++];
+                        const uint8_t idx = (code < 125u) ? code : 0u;
                         const std::size_t off = f_col + static_cast<std::size_t>(tr) * 3u;
-                        acc_w[off + 0u] += static_cast<int32_t>(d0) * 11;
-                        acc_w[off + 1u] += static_cast<int32_t>(d1) * 11;
-                        acc_w[off + 2u] += static_cast<int32_t>(d2) * 11;
+                        q_acc_w[off + 0u] += static_cast<int32_t>(kHornerLut.mul11[idx][0]);
+                        q_acc_w[off + 1u] += static_cast<int32_t>(kHornerLut.mul11[idx][1]);
+                        q_acc_w[off + 2u] += static_cast<int32_t>(kHornerLut.mul11[idx][2]);
                     }
                 }
             }
         }
 
-        const std::size_t p_col = q_col + (kZvdQuantumCols - 1u);
-        acc_w[p_col] += static_cast<int32_t>(zlayer.pilots_s1[q_idx]) * 32;
-        acc_w[p_col] += static_cast<int32_t>(zlayer.pilots_s2[q_idx]) * 11;
+        const std::size_t p_local = kZvdQuantumCols - 1u;
+        q_acc_w[p_local] += static_cast<int32_t>(zlayer.pilots_s1[q_idx]) * 32;
+        q_acc_w[p_local] += static_cast<int32_t>(zlayer.pilots_s2[q_idx]) * 11;
 
         uint16_t q_mask = 0u;
         for (uint32_t b = 0u; b < 16u; ++b) {
-            const std::size_t base = q_col + static_cast<std::size_t>(b) * 4u;
+            const uint32_t base = b * 4u;
             int32_t any_nz = 0;
             for (uint32_t lane = 0u; lane < 4u; ++lane) {
-                const int32_t v = std::clamp(acc_w[base + lane], -127, 127);
-                w_comb_out[base + lane] = static_cast<int8_t>(v);
+                const int32_t v = std::clamp(q_acc_w[base + lane], -127, 127);
+                w_comb_out[q_col + base + lane] = static_cast<int8_t>(v);
                 any_nz |= v;
             }
             if (any_nz != 0) {
@@ -1162,10 +1176,6 @@ inline void unpack_zvd_row_combined(
 
 } // namespace detail
 
-// Single-pass 4-row ZVD-62 layer batch compute with per-quantum scales and
-// exact Kirchhoff-I (+128) bias compensation.
-// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                                     const QuantizedActivations& qact,
                                     uint32_t tokens,
@@ -1333,7 +1343,7 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                                 continue;
                             }
                             for (uint32_t ti = 0u; ti < t_count; ++ti) {
-                                const uint8_t u = tile_base[(col & ~static_cast<std::size_t>(3u)) * tile_size +
+                                const uint8_t u = tile_base[(col / 4u) * 256u +
                                                             static_cast<std::size_t>(ti) * 4u + (col & 3u)];
                                 q_acc[ri][ti] += static_cast<int32_t>(u) * wv;
                             }
