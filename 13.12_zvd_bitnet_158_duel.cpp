@@ -728,10 +728,10 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Multiplier-free Polar Zero matrix-swarm kernel. Skips empty
-//              Z_64 quanta in O(1), unpacks pos/neg masks via _mm512_movm_epi8
-//              into {-1, 0, +1}, and accumulates via _mm512_dpbusd_epi32 with
-//              exact Kirchhoff bias correction (-128 * (popcount(pos) - popcount(neg))).
+// Description: Multiplier-free Polar Zero matrix-swarm kernel. Unpacks each
+//              Z_64 quantum once via _mm512_movm_epi8 into {-1, 0, +1}, skips
+//              empty quanta in O(1), accumulates across all 64 agents with
+//              _mm512_dpbusd_epi32, and applies exact Kirchhoff bias correction.
 // ----------------------------------------------------------------------------
 inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                                              const uint8_t* x_u8,
@@ -758,41 +758,40 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
         if (x_u8 != nullptr && (cols % kQuantum64) == 0u) {
+            __m512i acc_i32[64];
             for (uint32_t b = 0u; b < agents; ++b) {
-                const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
-                __m512i acc_i32 = _mm512_setzero_si512();
-                int64_t kirchhoff_bias_sum = 0;
+                acc_i32[b] = _mm512_setzero_si512();
+            }
+            int64_t kirchhoff_bias_sum = 0;
 
-                for (uint32_t q = 0u; q < qpr; ++q) {
-                    const PolarZeroQuantum64 pq = row_q[q];
-                    const uint64_t union_mask = pq.pos | pq.neg;
-                    if (union_mask == 0u) {
-                        continue;
-                    }
+            for (uint32_t q = 0u; q < qpr; ++q) {
+                const PolarZeroQuantum64 pq = row_q[q];
+                if ((pq.pos | pq.neg) == 0u) {
+                    continue;
+                }
 
-                    const __m512i v_pos = _mm512_movm_epi8(pq.pos);
-                    const __m512i v_neg = _mm512_movm_epi8(pq.neg);
-                    const __m512i w_s8 = _mm512_sub_epi8(v_neg, v_pos);
+                const __m512i v_pos = _mm512_movm_epi8(pq.pos);
+                const __m512i v_neg = _mm512_movm_epi8(pq.neg);
+                const __m512i w_s8 = _mm512_sub_epi8(v_neg, v_pos);
 
+                kirchhoff_bias_sum +=
+                    static_cast<int64_t>(std::popcount(pq.pos)) -
+                    static_cast<int64_t>(std::popcount(pq.neg));
+
+                const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                for (uint32_t b = 0u; b < agents; ++b) {
                     const __m512i x_vec = _mm512_loadu_si512(
-                        reinterpret_cast<const __m512i*>(x_row + static_cast<std::size_t>(q) * kQuantum64));
-                    acc_i32 = _mm512_dpbusd_epi32(acc_i32, x_vec, w_s8);
-
-                    kirchhoff_bias_sum +=
-                        static_cast<int64_t>(std::popcount(pq.pos)) -
-                        static_cast<int64_t>(std::popcount(pq.neg));
+                        reinterpret_cast<const __m512i*>(
+                            x_u8 + (static_cast<std::size_t>(b) * cols) + col_off));
+                    acc_i32[b] = _mm512_dpbusd_epi32(acc_i32[b], x_vec, w_s8);
                 }
+            }
 
-                alignas(64) int32_t lanes[16];
-                _mm512_store_si512(reinterpret_cast<__m512i*>(lanes), acc_i32);
-                int64_t dot_u8 = 0;
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    dot_u8 += static_cast<int64_t>(lanes[k]);
-                }
-
-                const int64_t exact_dot = dot_u8 - 128LL * kirchhoff_bias_sum;
+            const int64_t bias_corr = 128LL * kirchhoff_bias_sum;
+            for (uint32_t b = 0u; b < agents; ++b) {
+                const int64_t dot_u8 = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[b]));
                 out_y_i32[static_cast<std::size_t>(b) * rows + r] =
-                    static_cast<int32_t>(exact_dot);
+                    static_cast<int32_t>(dot_u8 - bias_corr);
             }
             continue;
         }
