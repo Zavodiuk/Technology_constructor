@@ -890,7 +890,9 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
 
     const std::size_t quants_per_row = static_cast<std::size_t>(zlayer.quants_per_row);
     const std::size_t n_tokens = static_cast<std::size_t>(tokens);
+    (void)n_tokens;
     const std::size_t col_pairs = static_cast<std::size_t>(zlayer.cols) / 2u;
+  
     const uint32_t tile_size = (qact.batch_tile != 0u) ? qact.batch_tile : kBatchTile;
     const uint32_t num_tiles = (tokens + tile_size - 1u) / tile_size;
 
