@@ -211,6 +211,7 @@ jobs:
             ${BITNET_INC:+-I"$BITNET_INC"} \
             13.12_zvd_bitnet_158_duel.cpp \
             ${BITNET_SRCS} \
+            -Wl,--allow-multiple-definition \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./zvd_bitnet_158_duel
 
