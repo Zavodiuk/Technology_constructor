@@ -602,7 +602,7 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
 
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2A: ACTIVATION WORKSPACE, 27->9->3->1 CASCADE & 16x16 SIMD TRANSPOSE
+// SECTION 2A: ACTIVATION WORKSPACE, 27->9->3->1 CASCADE & QUADRANT SIMD TRANSPOSE
 // Project:   ZVD-120D / Technology Constructor
 // Author & Inventor:
 //            Vladimir Zavodiuk
@@ -620,8 +620,8 @@ namespace zvd_qwen25_duel {
 inline constexpr uint32_t kBatchTile = 64u;
 
 // Reusable zero-allocation activation workspace for the timed duel loop.
-// Holds transposed [num_tiles * cols * kBatchTile] u8 buffers (XOR 0x80u),
-// per-token scales, and padded int8 staging storage for 16x16 SIMD transpose.
+// Holds quadrant-packed [num_tiles * (cols / 4) * kBatchTile * 4] u8 buffers
+// (XOR 0x80u), per-token scales, and padded int8 staging storage.
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 struct ActivationWorkspace {
@@ -673,41 +673,44 @@ struct QuantizedActivations {
 
 namespace detail {
 
-// 16x16 u8 matrix transpose with +128 sign-flip (^ 0x80u) for unsigned/signed
-// dot-product kernels (maddubs / dpbusd). Zero-padded tail rows become 0x80u.
+// Scalar 16x16 int8->u8(^0x80) transpose into 4 quadrant strips:
+// [q4 = 0..3][r = 0..15][lane = 0..3], stride = 256 bytes per q4.
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void transpose_16x16_u8_xor80_scalar(const int8_t* src_rows,
                                             std::size_t src_stride_cols,
-                                            uint8_t* dst_cols,
-                                            std::size_t dst_stride_tile,
+                                            uint8_t* dst_quads,
                                             uint32_t valid_rows,
                                             uint32_t valid_cols) noexcept {
-    for (uint32_t c = 0u; c < 16u; ++c) {
-        uint8_t* dst_col = dst_cols + static_cast<std::size_t>(c) * dst_stride_tile;
-        if (c >= valid_cols) {
-            std::memset(dst_col, 0x80u, 16u);
-            continue;
-        }
+    for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+        const uint32_t c_base = q4 * 4u;
+        uint8_t* q_dst = dst_quads + static_cast<std::size_t>(q4) * 256u;
         for (uint32_t r = 0u; r < 16u; ++r) {
-            const uint8_t u = (r < valid_rows)
-                ? (static_cast<uint8_t>(src_rows[static_cast<std::size_t>(r) * src_stride_cols + c]) ^ 0x80u)
-                : 0x80u;
-            dst_col[r] = u;
+            uint8_t* d = q_dst + static_cast<std::size_t>(r) * 4u;
+            const int8_t* s = src_rows + static_cast<std::size_t>(r) * src_stride_cols + c_base;
+            for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                const uint32_t c = c_base + lane;
+                d[lane] = (r < valid_rows && c < valid_cols)
+                    ? static_cast<uint8_t>(static_cast<uint8_t>(s[lane]) ^ 0x80u)
+                    : 0x80u;
+            }
         }
     }
 }
 
 #if defined(__AVX2__)
+// AVX2 16x16 int8->u8(^0x80) transpose into 4 quadrant strips of 64 bytes
+// (16 tokens x 4 columns interleaved per q4), placed at q4 * 256u offset.
+// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
                                          std::size_t src_stride_cols,
-                                         uint8_t* dst_cols,
-                                         std::size_t dst_stride_tile,
+                                         uint8_t* dst_quads,
                                          uint32_t valid_rows,
                                          uint32_t valid_cols) noexcept {
     if (valid_rows < 16u || valid_cols < 16u) {
         transpose_16x16_u8_xor80_scalar(
-            src_rows, src_stride_cols, dst_cols, dst_stride_tile, valid_rows, valid_cols);
+            src_rows, src_stride_cols, dst_quads, valid_rows, valid_cols);
         return;
     }
 
@@ -747,15 +750,34 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
     }
 
     // Stage 4: 64-bit interleaving -> transposed columns [0..15]
+    __m128i col[16];
     for (int j = 0; j < 8; ++j) {
-        const __m128i c0 = _mm_unpacklo_epi64(t3[j], t3[j + 8]);
-        const __m128i c1 = _mm_unpackhi_epi64(t3[j], t3[j + 8]);
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst_cols + static_cast<std::size_t>(2 * j + 0) * dst_stride_tile),
-            c0);
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst_cols + static_cast<std::size_t>(2 * j + 1) * dst_stride_tile),
-            c1);
+        col[2 * j + 0] = _mm_unpacklo_epi64(t3[j], t3[j + 8]);
+        col[2 * j + 1] = _mm_unpackhi_epi64(t3[j], t3[j + 8]);
+    }
+
+    // Pack each 4-column quadrant into [tokens 0..3, 4..7, 8..11, 12..15] x 4 cols
+    for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+        const __m128i c0 = col[q4 * 4u + 0u];
+        const __m128i c1 = col[q4 * 4u + 1u];
+        const __m128i c2 = col[q4 * 4u + 2u];
+        const __m128i c3 = col[q4 * 4u + 3u];
+
+        const __m128i lo01 = _mm_unpacklo_epi8(c0, c1);
+        const __m128i hi01 = _mm_unpackhi_epi8(c0, c1);
+        const __m128i lo23 = _mm_unpacklo_epi8(c2, c3);
+        const __m128i hi23 = _mm_unpackhi_epi8(c2, c3);
+
+        const __m128i r0_3   = _mm_unpacklo_epi16(lo01, lo23);
+        const __m128i r4_7   = _mm_unpackhi_epi16(lo01, lo23);
+        const __m128i r8_11  = _mm_unpacklo_epi16(hi01, hi23);
+        const __m128i r12_15 = _mm_unpackhi_epi16(hi01, hi23);
+
+        uint8_t* q_dst = dst_quads + static_cast<std::size_t>(q4) * 256u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q_dst + 0u),  r0_3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q_dst + 16u), r4_7);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q_dst + 32u), r8_11);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q_dst + 48u), r12_15);
     }
 }
 #endif
@@ -763,7 +785,7 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
 } // namespace detail
 
 // Egyptian 3:4:5 sqrt-free norm + triple-cascade (27 -> 9 -> 3 -> 1) activation
-// quantizer with 16x16 SIMD transpose into L1d-resident [tile][col][token_in_tile].
+// quantizer with quadrant VNNI packing: [bt][c / 4][ti * 4 + lane].
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline QuantizedActivations quantize_and_transpose_activations_345(
@@ -802,28 +824,38 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
         const float* row = x_row_major + static_cast<std::size_t>(t) * n_cols;
         int8_t* dst_row = ws.scratch_q.data() + static_cast<std::size_t>(t) * n_cols;
 
-        // Egyptian 3:4:5 legs (0.6^2 + 0.8^2 = 1.0) without sqrt + AVX2 max_abs
+        // Single-pass AVX2 max_abs + Egyptian 3:4:5 legs (0.6^2 + 0.8^2 = 1.0)
         double leg3_sq = 0.0;
         double leg4_sq = 0.0;
         float max_abs = 1e-8f;
 
+        std::size_t i = 0u;
 #if defined(__AVX2__)
         __m256 v_max = _mm256_setzero_ps();
         const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-        std::size_t c_vec = 0u;
-        for (; c_vec + 8u <= n_cols; c_vec += 8u) {
-            const __m256 xv = _mm256_loadu_ps(row + c_vec);
+        for (; i + 8u <= n_cols; i += 8u) {
+            const __m256 xv = _mm256_loadu_ps(row + i);
             v_max = _mm256_max_ps(v_max, _mm256_and_ps(xv, v_abs_mask));
+            alignas(32) float lanes[8];
+            _mm256_store_ps(lanes, _mm256_and_ps(xv, v_abs_mask));
+            for (int k = 0; k < 8; ++k) {
+                const double d = static_cast<double>(lanes[k]);
+                if (((i + static_cast<std::size_t>(k)) & 1u) == 0u) {
+                    leg3_sq += 0.36 * d * d;
+                } else {
+                    leg4_sq += 0.64 * d * d;
+                }
+            }
         }
-        alignas(32) float lanes[8];
-        _mm256_store_ps(lanes, v_max);
-        for (int i = 0; i < 8; ++i) {
-            if (lanes[i] > max_abs) {
-                max_abs = lanes[i];
+        alignas(32) float max_lanes[8];
+        _mm256_store_ps(max_lanes, v_max);
+        for (int k = 0; k < 8; ++k) {
+            if (max_lanes[k] > max_abs) {
+                max_abs = max_lanes[k];
             }
         }
 #endif
-        for (std::size_t i = 0u; i < n_cols; ++i) {
+        for (; i < n_cols; ++i) {
             const float av = std::fabs(row[i]);
             if (av > max_abs) {
                 max_abs = av;
@@ -897,7 +929,7 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
         }
     }
 
-    // 16x16 SIMD transpose into L1d tile layout [tile][col][token_in_tile]
+    // Quadrant VNNI packing: [bt][c / 4][ti * 4 + lane]
 #pragma omp parallel for schedule(static) num_threads(threads_clamped)
     for (uint32_t bt = 0u; bt < num_tiles; ++bt) {
         const uint32_t t_start = bt * kBatchTile;
@@ -912,13 +944,15 @@ inline QuantizedActivations quantize_and_transpose_activations_345(
 
             for (uint32_t c = 0u; c < cols; c += 16u) {
                 const uint32_t valid_c = std::min<uint32_t>(cols - c, 16u);
-                uint8_t* dst_cols = tile_dst + static_cast<std::size_t>(c) * kBatchTile + sub_t;
+                uint8_t* dst_quads = tile_dst +
+                    static_cast<std::size_t>(c / 4u) * 256u +
+                    static_cast<std::size_t>(sub_t) * 4u;
 #if defined(__AVX2__)
                 detail::transpose_16x16_u8_xor80_xmm(
-                    src_rows + c, n_cols, dst_cols, kBatchTile, valid_r, valid_c);
+                    src_rows + c, n_cols, dst_quads, valid_r, valid_c);
 #else
                 detail::transpose_16x16_u8_xor80_scalar(
-                    src_rows + c, n_cols, dst_cols, kBatchTile, valid_r, valid_c);
+                    src_rows + c, n_cols, dst_quads, valid_r, valid_c);
 #endif
             }
         }
@@ -1107,53 +1141,8 @@ inline void unpack_zvd_row_dual_stage(
 }
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-// Packs 4 column vectors of 64 u8 tokens into 4 zmm registers of [tok][c0..c3]
-// layout for _mm512_dpbusd_epi32 (eval_col_quad_avx512 style).
-// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
-inline void pack_4cols_64tok_zmm(const uint8_t* tile_base,
-                                 std::size_t c0,
-                                 __m512i out_quad[4]) noexcept {
-    const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(tile_base + (c0 + 0u) * kBatchTile));
-    const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(tile_base + (c0 + 1u) * kBatchTile));
-    const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(tile_base + (c0 + 2u) * kBatchTile));
-    const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(tile_base + (c0 + 3u) * kBatchTile));
-
-    const __m512i lo01 = _mm512_unpacklo_epi8(x0, x1);
-    const __m512i hi01 = _mm512_unpackhi_epi8(x0, x1);
-    const __m512i lo23 = _mm512_unpacklo_epi8(x2, x3);
-    const __m512i hi23 = _mm512_unpackhi_epi8(x2, x3);
-
-    const __m512i q0 = _mm512_unpacklo_epi16(lo01, lo23);
-    const __m512i q1 = _mm512_unpackhi_epi16(lo01, lo23);
-    const __m512i q2 = _mm512_unpacklo_epi16(hi01, hi23);
-    const __m512i q3 = _mm512_unpackhi_epi16(hi01, hi23);
-
-    // Reorder 128-bit lanes so indices 0..63 match token_in_tile strictly
-    const __m512i idx_even = _mm512_set_epi32(
-        14, 12, 10, 8, 6, 4, 2, 0,
-        14, 12, 10, 8, 6, 4, 2, 0);
-    const __m512i idx_odd = _mm512_set_epi32(
-        15, 13, 11, 9, 7, 5, 3, 1,
-        15, 13, 11, 9, 7, 5, 3, 1);
-
-    const __m512i q0_e = _mm512_permutexvar_epi32(idx_even, q0);
-    const __m512i q1_e = _mm512_permutexvar_epi32(idx_even, q1);
-    const __m512i q2_e = _mm512_permutexvar_epi32(idx_even, q2);
-    const __m512i q3_e = _mm512_permutexvar_epi32(idx_even, q3);
-
-    const __m512i q0_o = _mm512_permutexvar_epi32(idx_odd, q0);
-    const __m512i q1_o = _mm512_permutexvar_epi32(idx_odd, q1);
-    const __m512i q2_o = _mm512_permutexvar_epi32(idx_odd, q2);
-    const __m512i q3_o = _mm512_permutexvar_epi32(idx_odd, q3);
-
-    out_quad[0] = _mm512_mask_blend_epi32(0xFF00u, q0_e, q2_e); // tokens 0..15
-    out_quad[1] = _mm512_mask_blend_epi32(0xFF00u, q0_o, q2_o); // tokens 16..31
-    out_quad[2] = _mm512_mask_blend_epi32(0xFF00u, q1_e, q3_e); // tokens 32..47
-    out_quad[3] = _mm512_mask_blend_epi32(0xFF00u, q1_o, q3_o); // tokens 48..63
-}
-
-// AVX-512 VNNI quantum accumulator across 64 tokens (acc_i32[4], 16 tokens each).
+// AVX-512 VNNI quantum accumulator over direct quadrant-packed tile_u_x
+// [bt][c / 4][ti * 4 + lane] with zero runtime permutations.
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void accum_quantum_stage_vnni512(const uint8_t* tile_base,
@@ -1161,108 +1150,63 @@ inline void accum_quantum_stage_vnni512(const uint8_t* tile_base,
                                         const int8_t* w_q,
                                         __m512i acc_i32[4]) noexcept {
     for (uint32_t i = 0u; i < kZvdQuantumCols; i += 4u) {
-        const int32_t w_pack =
-            (static_cast<int32_t>(static_cast<uint8_t>(w_q[i + 0u]))      ) |
-            (static_cast<int32_t>(static_cast<uint8_t>(w_q[i + 1u])) <<  8) |
-            (static_cast<int32_t>(static_cast<uint8_t>(w_q[i + 2u])) << 16) |
-            (static_cast<int32_t>(static_cast<uint8_t>(w_q[i + 3u])) << 24);
+        int32_t w_pack = 0;
+        std::memcpy(&w_pack, w_q + i, sizeof(int32_t));
         if (w_pack == 0) {
             continue;
         }
-        __m512i quad[4];
-        pack_4cols_64tok_zmm(tile_base, q_col + i, quad);
+        const uint8_t* q_ptr = tile_base + (q_col + i) * kBatchTile;
         const __m512i v_w = _mm512_set1_epi32(w_pack);
         for (uint32_t seg = 0u; seg < 4u; ++seg) {
-            acc_i32[seg] = _mm512_dpbusd_epi32(acc_i32[seg], quad[seg], v_w);
+            const __m512i v_u = _mm512_loadu_si512(
+                reinterpret_cast<const __m512i*>(q_ptr + static_cast<std::size_t>(seg) * 64u));
+            acc_i32[seg] = _mm512_dpbusd_epi32(acc_i32[seg], v_u, v_w);
         }
     }
 }
 #elif defined(__AVX2__)
-// Flushes int16 pair accumulators into 8 int32 vectors (8 tokens per register = 64 tokens)
-// preserving exact token order after _mm256_unpacklo/hi_epi8 (flush_i16_to_i32_avx2).
-// Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
-// Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
-inline void flush_pair_i16_to_i32_avx2(const __m256i pair_acc_i16[4],
-                                       __m256i acc_i32[8]) noexcept {
-    // pair_acc_i16[0]: p0 -> lo128 = tok 0..7,  hi128 = tok 16..23
-    // pair_acc_i16[1]: p1 -> lo128 = tok 8..15, hi128 = tok 24..31
-    // pair_acc_i16[2]: p2 -> lo128 = tok 32..39, hi128 = tok 48..55
-    // pair_acc_i16[3]: p3 -> lo128 = tok 40..47, hi128 = tok 56..63
-    const __m128i p0_lo = _mm256_castsi256_si128(pair_acc_i16[0]);
-    const __m128i p0_hi = _mm256_extracti128_si256(pair_acc_i16[0], 1);
-    const __m128i p1_lo = _mm256_castsi256_si128(pair_acc_i16[1]);
-    const __m128i p1_hi = _mm256_extracti128_si256(pair_acc_i16[1], 1);
-    const __m128i p2_lo = _mm256_castsi256_si128(pair_acc_i16[2]);
-    const __m128i p2_hi = _mm256_extracti128_si256(pair_acc_i16[2], 1);
-    const __m128i p3_lo = _mm256_castsi256_si128(pair_acc_i16[3]);
-    const __m128i p3_hi = _mm256_extracti128_si256(pair_acc_i16[3], 1);
-
-    acc_i32[0] = _mm256_add_epi32(acc_i32[0], _mm256_cvtepi16_epi32(p0_lo));
-    acc_i32[1] = _mm256_add_epi32(acc_i32[1], _mm256_cvtepi16_epi32(p1_lo));
-    acc_i32[2] = _mm256_add_epi32(acc_i32[2], _mm256_cvtepi16_epi32(p0_hi));
-    acc_i32[3] = _mm256_add_epi32(acc_i32[3], _mm256_cvtepi16_epi32(p1_hi));
-    acc_i32[4] = _mm256_add_epi32(acc_i32[4], _mm256_cvtepi16_epi32(p2_lo));
-    acc_i32[5] = _mm256_add_epi32(acc_i32[5], _mm256_cvtepi16_epi32(p3_lo));
-    acc_i32[6] = _mm256_add_epi32(acc_i32[6], _mm256_cvtepi16_epi32(p2_hi));
-    acc_i32[7] = _mm256_add_epi32(acc_i32[7], _mm256_cvtepi16_epi32(p3_hi));
-}
-
-// AVX2 quantum accumulator across 64 tokens (acc_i32[8], 8 tokens per register).
+// AVX2 quantum accumulator over direct quadrant-packed tile_u_x
+// [bt][c / 4][ti * 4 + lane] (8 tokens per register = 64 tokens across acc_i32[8]).
 // Author & Inventor: Vladimir Zavodiuk (Varna, Bulgaria).
 // Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). All rights reserved.
 inline void accum_quantum_stage_avx2(const uint8_t* tile_base,
                                      std::size_t q_col,
                                      const int8_t* w_q,
                                      __m256i acc_i32[8]) noexcept {
-    __m256i pair_acc_i16[4]{
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-        _mm256_setzero_si256(), _mm256_setzero_si256()
-    };
-    uint32_t active_pairs = 0u;
+    const __m256i mask_c0 = _mm256_set1_epi32(0x000000FF);
+    const __m256i mask_c1 = _mm256_set1_epi32(0x0000FF00);
+    const __m256i mask_c2 = _mm256_set1_epi32(0x00FF0000);
+    const __m256i mask_c3 = _mm256_set1_epi32(0xFF000000);
 
-    for (uint32_t p = 0u; p < 32u; ++p) {
-        const int8_t w0 = w_q[p * 2u + 0u];
-        const int8_t w1 = w_q[p * 2u + 1u];
-        if ((static_cast<uint8_t>(w0) | static_cast<uint8_t>(w1)) == 0u) {
+    for (uint32_t i = 0u; i < kZvdQuantumCols; i += 4u) {
+        int32_t w_pack = 0;
+        std::memcpy(&w_pack, w_q + i, sizeof(int32_t));
+        if (w_pack == 0) {
             continue;
         }
+        const uint16_t w_e = static_cast<uint16_t>(static_cast<uint8_t>(w_q[i + 0u])) |
+                             static_cast<uint16_t>(static_cast<uint8_t>(w_q[i + 2u]) << 8);
+        const uint16_t w_o = static_cast<uint16_t>(static_cast<uint8_t>(w_q[i + 1u])) |
+                             static_cast<uint16_t>(static_cast<uint8_t>(w_q[i + 3u]) << 8);
+        const __m256i vw_e = _mm256_set1_epi16(static_cast<int16_t>(w_e));
+        const __m256i vw_o = _mm256_set1_epi16(static_cast<int16_t>(w_o));
 
-        const uint16_t w_pair =
-            static_cast<uint16_t>(static_cast<uint8_t>(w0)) |
-            static_cast<uint16_t>(static_cast<uint8_t>(w1) << 8);
-        const __m256i v_w = _mm256_set1_epi16(static_cast<int16_t>(w_pair));
-
-        const std::size_t c0 = q_col + static_cast<std::size_t>(p) * 2u;
-        const uint8_t* col0 = tile_base + c0 * kBatchTile;
-        const uint8_t* col1 = tile_base + (c0 + 1u) * kBatchTile;
-
-        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col0 + 0u));
-        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col1 + 0u));
-        const __m256i p0 = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(a0, b0), v_w);
-        const __m256i p1 = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(a0, b0), v_w);
-
-        const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col0 + 32u));
-        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col1 + 32u));
-        const __m256i p2 = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(a1, b1), v_w);
-        const __m256i p3 = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(a1, b1), v_w);
-
-        pair_acc_i16[0] = _mm256_adds_epi16(pair_acc_i16[0], p0);
-        pair_acc_i16[1] = _mm256_adds_epi16(pair_acc_i16[1], p1);
-        pair_acc_i16[2] = _mm256_adds_epi16(pair_acc_i16[2], p2);
-        pair_acc_i16[3] = _mm256_adds_epi16(pair_acc_i16[3], p3);
-        ++active_pairs;
-
-        if (active_pairs == 16u) {
-            flush_pair_i16_to_i32_avx2(pair_acc_i16, acc_i32);
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                pair_acc_i16[k] = _mm256_setzero_si256();
-            }
-            active_pairs = 0u;
+        const uint8_t* q_ptr = tile_base + (q_col + i) * kBatchTile;
+        for (uint32_t seg = 0u; seg < 8u; ++seg) {
+            const __m256i v_u = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(q_ptr + static_cast<std::size_t>(seg) * 32u));
+            const __m256i u_e = _mm256_or_si256(
+                _mm256_and_si256(v_u, mask_c0),
+                _mm256_srli_epi32(_mm256_and_si256(v_u, mask_c2), 8));
+            const __m256i u_o = _mm256_or_si256(
+                _mm256_srli_epi32(_mm256_and_si256(v_u, mask_c1), 8),
+                _mm256_srli_epi32(_mm256_and_si256(v_u, mask_c3), 16));
+            const __m256i pe = _mm256_maddubs_epi16(u_e, vw_e);
+            const __m256i po = _mm256_maddubs_epi16(u_o, vw_o);
+            const __m256i sum16 = _mm256_add_epi16(pe, po);
+            const __m256i sum32 = _mm256_srai_epi32(_mm256_slli_epi32(sum16, 16), 16);
+            acc_i32[seg] = _mm256_add_epi32(acc_i32[seg], sum32);
         }
-    }
-
-    if (active_pairs > 0u) {
-        flush_pair_i16_to_i32_avx2(pair_acc_i16, acc_i32);
     }
 }
 #endif
