@@ -32,8 +32,8 @@
 extern "C" {
 #include "ggml.h"
 #include "ggml-cpu.h"
-#include "ggml-bitnet.h"
 }
+#include "ggml-bitnet.h"
 
 #include "13.12_zvd_120_accelerator.hpp"
 
