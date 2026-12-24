@@ -1423,7 +1423,9 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                     const std::size_t q_col = q * kZvdQuantumCols;
                     int32_t s10 = 0, s20 = 0, s11 = 0, s21 = 0;
                     for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
-                        const uint8_t u = tile_base[(q_col + i) * tile_size + ti];
+                        const std::size_t col = q_col + i;
+                        const uint8_t u = tile_base[(col & ~static_cast<std::size_t>(3u)) * tile_size + ti * 4u + (col & 3u)];
+
                         const int32_t x_q = static_cast<int32_t>(u) - 128;
                         s10 += x_q * static_cast<int32_t>(w1_r0[q_col + i]);
                         s11 += x_q * static_cast<int32_t>(w1_r1[q_col + i]);
@@ -1467,7 +1469,11 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                     const std::size_t q_col = q * kZvdQuantumCols;
                     int32_t s1 = 0, s2 = 0;
                     for (std::size_t i = 0u; i < kZvdQuantumCols; ++i) {
-                        const int32_t x_q = static_cast<int32_t>(tile_base[(q_col + i) * tile_size + ti]) - 128;
+                        const std::size_t col = q_col + i;
+                        const uint8_t u = tile_base[(col & ~static_cast<std::size_t>(3u)) * tile_size + ti * 4u + (col & 3u)];
+                        const int32_t x_q = static_cast<int32_t>(u) - 128;
+
+
                         s1 += x_q * static_cast<int32_t>(w1_r[q_col + i]);
                         if (s2_act_r[q] != 0u) {
                             s2 += x_q * static_cast<int32_t>(w2_r[q_col + i]);
