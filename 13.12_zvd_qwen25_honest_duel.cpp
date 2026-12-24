@@ -1355,7 +1355,8 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                         _mm256_storeu_si256(
                             reinterpret_cast<__m256i*>(q_acc[ri] + seg * 8u), acc_ymm[ri][seg]);
                     }
-
+                }
+              
                 #else
                 uint16_t m_iter = mask4;
                 while (m_iter != 0u) {
