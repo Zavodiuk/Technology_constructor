@@ -22,7 +22,9 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -1495,7 +1497,7 @@ ZVD_ALWAYS_INLINE void eval_2rows_avx512_4x(const ZvdLgz4Matrix& mat,
         }
 
         const int union_pop = std::popcount(union_mask);
-        if (rem_cols >= kQuantum64 && union_pop >= 24) {
+        if (rem_cols >= kQuantum64 && union_pop >= 48) {
             // Dense Z_64 fast path (full quanta only): linear 4-column VNNI pass
             for (std::size_t c = 0u; c < kQuantum64; c += 4u) {
                 uint32_t w0_u32 = 0u;
@@ -2560,15 +2562,6 @@ using zvd::accel120::zvd_accel_120d_eval_batch;
 using zvd::accel120::zvd_accel_120d_verify_batch_exact;
 } // namespace zvd::short_bench
 
-inline bool zvd_accel_120d_eval_batch(
-    const int8_t* x_batch,
-    std::size_t batch_size,
-    std::size_t cols,
-    std::size_t rows,
-    int32_t* y_batch,
-    double* out_ratio_vs_int8 = nullptr) noexcept {
-    return zvd::accel120::zvd_accel_120d_eval_batch(
-        x_batch, batch_size, cols, rows, y_batch, out_ratio_vs_int8);
-}
+
 
 // === END OF SECTION 4.2 ===
