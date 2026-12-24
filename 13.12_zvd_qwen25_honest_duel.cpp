@@ -519,8 +519,7 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
 
                 const uint64_t egypt_energy = detail::hypot2d_egypt345_u64(
                     res_energy_acc, static_cast<uint64_t>(active_s2_cells) * 4ULL);
-
-                    if (active_s2_cells < 8u || egypt_energy < 64ULL) {
+                    if (active_s2_cells < 18u || egypt_energy < 96ULL) {              
                     zlayer.pilots_s2[q_idx] = 0;
                     zlayer.quant_kirchhoff_s2[q_idx] = 0;
                     for (uint32_t f = 0u; f < kFansPerQuantum; ++f) {
@@ -748,14 +747,7 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
             t3[base + j + 4] = _mm_unpackhi_epi32(t2[base + j], t2[base + j + 4]);
         }
     }
-
-    // Stage 4: 64-bit interleaving -> transposed columns [0..15]
-    __m128i col[16];
-    for (int j = 0; j < 8; ++j) {
-        col[2 * j + 0] = _mm_unpacklo_epi64(t3[j], t3[j + 8]);
-        col[2 * j + 1] = _mm_unpackhi_epi64(t3[j], t3[j + 8]);
-    }
-
+  
     // Pack each 4-column quadrant into [tokens 0..3, 4..7, 8..11, 12..15] x 4 cols
     for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
         const __m128i c0 = col[q4 * 4u + 0u];
