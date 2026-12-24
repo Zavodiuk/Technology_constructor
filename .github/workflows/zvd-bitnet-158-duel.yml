@@ -201,7 +201,7 @@ jobs:
           BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
 
-          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra \
+          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra -DGGML_BITNET_X86_TL2 \
             -I. \
             -Ithird_party/BitNet/include \
             ${GGML_INC:+-I"$GGML_INC"} \
