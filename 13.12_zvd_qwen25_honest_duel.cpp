@@ -1355,19 +1355,20 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                         _mm256_storeu_si256(
                             reinterpret_cast<__m256i*>(q_acc[ri] + seg * 8u), acc_ymm[ri][seg]);
                     }
-                }
-#else
+
+                #else
                 uint16_t m_iter = mask4;
                 while (m_iter != 0u) {
-                const int32_t wv = static_cast<int32_t>(zlayer.cached_w_comb[static_cast<std::size_t>(r_base + ri) * cols + col]);
-                  
+                    const uint32_t b = static_cast<uint32_t>(std::countr_zero(m_iter));
                     m_iter = static_cast<uint16_t>(m_iter & static_cast<uint16_t>(m_iter - 1u));
                     const std::size_t base_col = q_col + static_cast<std::size_t>(b) * 4u;
 
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        const int8_t* w_row = zlayer.cached_w_comb.data() +
+                            static_cast<std::size_t>(r_base + ri) * cols;
                         for (uint32_t lane = 0u; lane < 4u; ++lane) {
                             const std::size_t col = base_col + lane;
-                            const int32_t wv = static_cast<int32_t>(w_comb_tls[ri][col]);
+                            const int32_t wv = static_cast<int32_t>(w_row[col]);
                             if (wv == 0) {
                                 continue;
                             }
