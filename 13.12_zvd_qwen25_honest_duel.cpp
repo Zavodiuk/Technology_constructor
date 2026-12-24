@@ -176,6 +176,9 @@ struct ZvdLayerBank {
     uint64_t total_triplets{0u};
     uint64_t skipped_vacuum_fans{0u};
     uint64_t skipped_kirchhoff_fans{0u};
+    mutable std::vector<int8_t> cached_w_comb;
+    mutable std::vector<uint16_t> cached_nz_quad_masks;
+
 };
 
 // Weight Bank Container for Honest Duel ([A] GGML Q8_0 vs [B] ZVD-62 Dual-Stage Cascade).
@@ -1206,15 +1209,25 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
     const std::size_t tile_bytes = static_cast<std::size_t>(cols) * tile_size;
     const int threads_clamped = (n_threads < 1) ? 1 : ((n_threads > 2) ? 2 : n_threads);
 
+    if (zlayer.cached_w_comb.empty()) {
+        zlayer.cached_w_comb.resize(static_cast<std::size_t>(rows) * cols, 0);
+        zlayer.cached_nz_quad_masks.resize(static_cast<std::size_t>(rows) * quants_per_row, 0u);
+#pragma omp parallel for schedule(static) num_threads(threads_clamped)
+        for (uint32_t r = 0u; r < rows; ++r) {
+            std::array<int8_t, kCols> row_w{};
+            std::array<uint16_t, kQuantsPerRow> row_m{};
+            detail::unpack_zvd_row_combined(zlayer, r, row_w, row_m);
+            std::memcpy(zlayer.cached_w_comb.data() + static_cast<std::size_t>(r) * cols,
+                        row_w.data(), cols * sizeof(int8_t));
+            std::memcpy(zlayer.cached_nz_quad_masks.data() + static_cast<std::size_t>(r) * quants_per_row,
+                        row_m.data(), quants_per_row * sizeof(uint16_t));
+        }
+    }
+
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads_clamped)
     for (uint32_t r_base = 0u; r_base < rows; r_base += 4u) {
-        thread_local std::array<int8_t, kCols> w_comb_tls[4]{};
-        thread_local std::array<uint16_t, kQuantsPerRow> masks_tls[4]{};
-
         const uint32_t rows_this = std::min<uint32_t>(rows - r_base, 4u);
-        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-            detail::unpack_zvd_row_combined(zlayer, r_base + ri, w_comb_tls[ri], masks_tls[ri]);
-        }
+      
 
         for (uint32_t bt = 0u; bt < num_tiles; ++bt) {
             const uint32_t t_start = bt * tile_size;
@@ -1226,7 +1239,8 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
             for (uint32_t q = 0u; q < quants_per_row; ++q) {
                 uint16_t mask4 = 0u;
                 for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                    mask4 = static_cast<uint16_t>(mask4 | masks_tls[ri][q]);
+                mask4 = static_cast<uint16_t>(mask4 | zlayer.cached_nz_quad_masks[static_cast<std::size_t>(r_base + ri) * quants_per_row + q]);
+                  
                 }
                 if (mask4 == 0u) {
                     continue;
@@ -1259,7 +1273,8 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
 
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                         int32_t w_pack = 0;
-                        std::memcpy(&w_pack, w_comb_tls[ri].data() + col, sizeof(int32_t));
+                        std::memcpy(&w_pack, zlayer.cached_w_comb.data() + static_cast<std::size_t>(r_base + ri) * cols + col, sizeof(int32_t));
+                      
                         if (w_pack == 0) {
                             continue;
                         }
@@ -1311,7 +1326,8 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
                     }
 
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        const int8_t* wp = w_comb_tls[ri].data() + col;
+                        const int8_t* wp = zlayer.cached_w_comb.data() + static_cast<std::size_t>(r_base + ri) * cols + col;
+                  
                         int32_t w_pack = 0;
                         std::memcpy(&w_pack, wp, sizeof(int32_t));
                         if (w_pack == 0) {
@@ -1343,7 +1359,8 @@ inline void compute_zvd_layer_batch(const ZvdLayerBank& zlayer,
 #else
                 uint16_t m_iter = mask4;
                 while (m_iter != 0u) {
-                    const uint32_t b = static_cast<uint32_t>(std::countr_zero(m_iter));
+                const int32_t wv = static_cast<int32_t>(zlayer.cached_w_comb[static_cast<std::size_t>(r_base + ri) * cols + col]);
+                  
                     m_iter = static_cast<uint16_t>(m_iter & static_cast<uint16_t>(m_iter - 1u));
                     const std::size_t base_col = q_col + static_cast<std::size_t>(b) * 4u;
 
