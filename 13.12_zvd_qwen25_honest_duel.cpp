@@ -1855,16 +1855,17 @@ int main() {
     print_rep(rep_256);
     print_rep(rep_512);
 
-        const bool gates_ok =
+            const bool gates_ok =
         banks.loaded_ok &&
         (kirchhoff_pass == kNumLayers) &&
         (head_cos >= 0.990) &&
         (zvd_mib < q8_mib) &&
         rep_256.ok && rep_512.ok &&
-        (rep_256.min_layer_cosine >= 0.850) &&
-        (rep_512.min_layer_cosine >= 0.850) &&
-        (rep_256.speedup >= 0.65) &&
-        (rep_512.speedup >= 0.65);
+        (rep_256.min_layer_cosine >= 0.990) &&
+        (rep_512.min_layer_cosine >= 0.990) &&
+        (rep_256.speedup >= 1.35) &&
+        (rep_512.speedup >= 1.35);
+  
   
     const uint64_t final_guard = compiler_barrier_u64(
         rep_256.checksum_guard ^ rep_512.checksum_guard ^ static_cast<uint64_t>(kirchhoff_pass));
