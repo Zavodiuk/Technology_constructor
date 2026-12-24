@@ -330,7 +330,7 @@ inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
     }
 
     // Keep 25 of 64 phase slots (~39.06% active -> ~60.94% vacuum)
-    static constexpr uint32_t kKeepThreshold = 39u;
+    static constexpr uint32_t kKeepThreshold = 64u;
 
     double norm_before_sq = 0.0;
     double norm_after_sq = 0.0;
