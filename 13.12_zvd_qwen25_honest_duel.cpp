@@ -826,9 +826,11 @@ inline void transpose_16x16_u8_xor80_xmm(const int8_t* src_rows,
     }
 
     __m128i col[16];
+    constexpr int kColPairMap[8] = {0, 1, 4, 5, 2, 3, 6, 7};
     for (int j = 0; j < 8; ++j) {
-        col[2 * j + 0] = _mm_unpacklo_epi64(t3[j], t3[j + 8]);
-        col[2 * j + 1] = _mm_unpackhi_epi64(t3[j], t3[j + 8]);
+        const int idx = kColPairMap[j];
+        col[2 * j + 0] = _mm_unpacklo_epi64(t3[idx], t3[idx + 8]);
+        col[2 * j + 1] = _mm_unpackhi_epi64(t3[idx], t3[idx + 8]);
     }
 
     for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
