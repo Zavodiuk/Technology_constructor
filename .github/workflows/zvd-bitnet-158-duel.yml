@@ -4,12 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label (self-hosted or ubuntu-latest)"
+        description: "Runner label (ubuntu-latest)"
         required: true
-        default: "self-hosted"
+        default: "ubuntu-latest"
         type: choice
         options:
-          - self-hosted
           - ubuntu-latest
   push:
     branches: [main]
@@ -30,11 +29,11 @@ env:
   OMP_PLACES: "cores"
   ZVD_BENCH_THREADS: "2"
   DUEL_GEN_TOKENS: "128"
-  DUEL_SWARM_AGENTS: "32"
+  DUEL_SWARM_AGENTS: "64"
 
 jobs:
   duel:
-    runs-on: ${{ inputs.runner || 'self-hosted' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
