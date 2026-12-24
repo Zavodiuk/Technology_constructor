@@ -520,7 +520,7 @@ inline DuelWeightBanks load_and_pack_banks(const char* fp16_path, int n_threads)
                 const uint64_t egypt_energy = detail::hypot2d_egypt345_u64(
                     res_energy_acc, static_cast<uint64_t>(active_s2_cells) * 4ULL);
 
-                if (active_s2_cells == 0u || egypt_energy < 6ULL) {
+                    if (active_s2_cells < 8u || egypt_energy < 64ULL) {
                     zlayer.pilots_s2[q_idx] = 0;
                     zlayer.quant_kirchhoff_s2[q_idx] = 0;
                     for (uint32_t f = 0u; f < kFansPerQuantum; ++f) {
