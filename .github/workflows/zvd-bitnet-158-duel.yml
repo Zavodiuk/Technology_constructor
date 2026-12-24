@@ -1,0 +1,215 @@
+name: ZVD-120D vs Official Microsoft BitNet b1.58 Duel
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (self-hosted or ubuntu-latest)"
+        required: true
+        default: "self-hosted"
+        type: choice
+        options:
+          - self-hosted
+          - ubuntu-latest
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-bitnet-158-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_bitnet_158_duel.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-bitnet-158-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_bitnet_158_duel.cpp"
+
+env:
+  OMP_NUM_THREADS: "2"
+  OMP_PROC_BIND: "close"
+  OMP_PLACES: "cores"
+  ZVD_BENCH_THREADS: "2"
+  DUEL_GEN_TOKENS: "128"
+  DUEL_SWARM_AGENTS: "32"
+
+jobs:
+  duel:
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect CPU and pick 2 physical cores
+        id: cpu_topo
+        run: |
+          set -euo pipefail
+          MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo || true)
+          FLAGS=$(awk -F: '/flags/{print tolower($2); exit}' /proc/cpuinfo || true)
+          echo "CPU Model: ${MODEL:-unknown}"
+          echo "AVX-512 flags: $(tr ' ' '\n' <<<"$FLAGS" | grep -E '^avx512' | sort -u | tr '\n' ' ' || true)"
+
+          if ! grep -qw "avx2" <<<"$FLAGS"; then
+            echo "ERROR: avx2 is required" >&2
+            exit 1
+          fi
+
+          CORES=$(
+            lscpu -p=CORE,CPU \
+              | grep -v '^#' \
+              | sort -t, -k1,1n -k2,2n \
+              | awk -F, '!seen[$1]++ {print $2}' \
+              | head -n 2 \
+              | paste -sd, -
+          )
+          if [ -z "$CORES" ]; then
+            CORES="0,1"
+          fi
+          echo "Selected physical cores: $CORES"
+          echo "cores=$CORES" >> "$GITHUB_OUTPUT"
+
+      - name: Build official Microsoft BitNet static libraries
+        run: |
+          set -euo pipefail
+          rm -rf third_party/BitNet
+          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
+
+          cmake -S third_party/BitNet -B third_party/BitNet/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF
+
+          cmake --build third_party/BitNet/build -j"$(nproc)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install extractor dependencies
+        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy
+
+      - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          import struct
+          import numpy as np
+          from huggingface_hub import hf_hub_download
+          from safetensors import safe_open
+
+          REPO_ID = "microsoft/BitNet-b1.58-2B-4T"
+          TARGET_ROWS = 2560
+          TARGET_COLS = 6912
+          MAGIC = 0x424E3135
+          LUT = np.array([-1, 0, 1, 0], dtype=np.int8)
+
+          token = os.environ.get("HF_TOKEN") or None
+          weights_path = hf_hub_download(
+              repo_id=REPO_ID,
+              filename="model.safetensors",
+              token=token,
+          )
+
+          scales = []
+          weights = []
+
+          with safe_open(weights_path, framework="numpy", device="cpu") as f:
+              keys = list(f.keys())
+              key_set = set(keys)
+
+              for layer_idx in range(30):
+                  for proj in ("gate_proj", "up_proj", "down_proj"):
+                      w_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight",
+                          f"layers.{layer_idx}.mlp.{proj}.weight",
+                      ]
+                      w_key = next((k for k in w_candidates if k in key_set), None)
+                      if w_key is None:
+                          print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
+                          continue
+
+                      raw = f.get_tensor(w_key)
+
+                      if raw.dtype == np.uint8:
+                          packed = raw
+                          if packed.shape == (TARGET_ROWS // 4, TARGET_COLS) or (
+                              packed.ndim == 2 and packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS
+                          ):
+                              mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
+                              for b in range(4):
+                                  mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
+                          elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
+                              codes = np.stack([(packed >> (2 * b)) & 0x3 for b in range(4)], axis=-1)
+                              mat = LUT[codes.reshape(packed.shape[0], -1)]
+                          else:
+                              print(f"[SKIP] Unexpected uint8 shape {packed.shape} for {w_key}")
+                              continue
+                      else:
+                          mat = np.clip(np.rint(raw), -1, 1).astype(np.int8)
+
+                      if mat.shape == (TARGET_COLS, TARGET_ROWS):
+                          mat = mat.T
+
+                      if mat.shape != (TARGET_ROWS, TARGET_COLS):
+                          print(f"[SKIP] Unsupported shape {mat.shape} for {w_key}")
+                          continue
+
+                      s_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight_scale",
+                          f"layers.{layer_idx}.mlp.{proj}.weight_scale",
+                      ]
+                      s_key = next((k for k in s_candidates if k in key_set), None)
+                      if s_key is not None:
+                          s_arr = np.asarray(f.get_tensor(s_key), dtype=np.float32)
+                          scale_val = float(np.mean(s_arr)) if s_arr.size > 0 else 1.0
+                      else:
+                          scale_val = 1.0
+
+                      scales.append(scale_val)
+                      weights.append(np.ascontiguousarray(mat, dtype=np.int8))
+
+          num_matrices = len(weights)
+          print(f"Collected {num_matrices} MLP matrices ({TARGET_ROWS}x{TARGET_COLS}).")
+
+          scales_arr = np.asarray(scales, dtype=np.float32)
+          weights_arr = (
+              np.stack(weights, axis=0).astype(np.int8, copy=False)
+              if num_matrices > 0
+              else np.empty((0, TARGET_ROWS, TARGET_COLS), dtype=np.int8)
+          )
+
+          with open("bitnet158_bank.bin", "wb") as out:
+              out.write(struct.pack("<4I", MAGIC, num_matrices, TARGET_ROWS, TARGET_COLS))
+              out.write(scales_arr.tobytes(order="C"))
+              out.write(weights_arr.tobytes(order="C"))
+          PY
+
+      - name: Compile and run duel on 2 physical cores
+        run: |
+          set -euo pipefail
+          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
+          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+
+          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra \
+            -I. \
+            -Ithird_party/BitNet/include \
+            ${GGML_INC:+-I"$GGML_INC"} \
+            ${GGML_SRC:+-I"$GGML_SRC"} \
+            13.12_zvd_bitnet_158_duel.cpp \
+            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+            -lm -ldl -pthread -o ./zvd_bitnet_158_duel
+
+          taskset -c "${{ steps.cpu_topo.outputs.cores }}" ./zvd_bitnet_158_duel | tee duel_output.log
+          grep -q "ALL_ZVD_BITNET_158_DUEL_PASSED=1" duel_output.log
+
+      - name: Upload duel log artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zvd-bitnet-158-duel-log
+          path: duel_output.log
+          if-no-files-found: ignore
+          
