@@ -1,0 +1,39 @@
+name: Cleanup Old Workflow Runs (> 14 days)
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Delete runs older than N days"
+        required: true
+        default: "14"
+        type: string
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete workflow runs older than 14 days
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DAYS_OLD: ${{ inputs.days || '14' }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          CUTOFF=$(date -u -d "${DAYS_OLD} days ago" +"%Y-%m-%dT%H:%M:%SZ")
+          echo "Cleaning workflow runs created before: $CUTOFF"
+
+          RUN_IDS=$(gh api --paginate "/repos/${{ github.repository }}/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\" and .created_at < \"$CUTOFF\" and (.id | tostring) != \"$CURRENT_RUN_ID\") | .id")
+
+          COUNT=0
+          for id in $RUN_IDS; do
+            gh api -X DELETE "/repos/${{ github.repository }}/actions/runs/$id" >/dev/null && COUNT=$((COUNT + 1)) || true
+          done
+          echo "Deleted $COUNT old workflow runs."
+          
