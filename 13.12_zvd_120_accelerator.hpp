@@ -1636,7 +1636,7 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
             out_scales[b] = scale_x;
         }
 
-        uint32_t c = 0u;
+        c = 0u;
         if ((cols % kCube27) == 0u) {
             const uint32_t num_cubes = cols / kCube27;
 #if defined(__AVX512F__)
