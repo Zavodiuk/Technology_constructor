@@ -215,7 +215,8 @@ jobs:
               out.write(weights_arr.tobytes(order="C"))
           PY
           echo "[TIMER] Extract end: $(date -u +"%H:%M:%S")"
-                - name: Install profiling tools (best effort)
+
+      - name: Install profiling tools (best effort)
         run: |
           set -euo pipefail
           if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
