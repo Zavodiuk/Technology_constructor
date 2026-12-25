@@ -1,27 +1,40 @@
 #pragma once
+#ifndef ZVD_120_ACCELERATOR_HPP_INCLUDED
+#define ZVD_120_ACCELERATOR_HPP_INCLUDED
+
 // ============================================================================
 // SECTION 0: FILE HEADER, INCLUDES & COMPILER INTRINSICS
-// ZVD-120D UNIVERSAL QUADRANT ACCELERATOR (LGZ 3-4-5 & 62-63-64 RESONANCE METHOD)
+// ZVD-120D TRI-MODE POLAR ZERO & LGZ-4 UNIVERSAL ACCELERATOR
 // File:      13.12_zvd_120_accelerator.hpp
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 //
-// Methodology (Vladimir Zavodiuk):
-//   - Unified C++20 & SIMD header consolidation (zero scattered includes below).
-//   - L1d-resident horizontal row tiling with exact non-zero bitmasks, LGZ-4
-//     quadrant packing, 62-63-64 resonance method, and Kirchhoff-sum
-//     zero-bias accumulation with explicit ASIL-D veto handling.
+// Architecture (Vladimir Zavodiuk):
+//   - Tri-Mode Hardware-Aware Dispatcher (strict if / else if selection):
+//       Mode 1 (BinaryLgz4)        : Binary input stream (0 / 1) -> LGZ-4
+//                                    quadrant algebraic contour {-2,-1,0,+1,+2}.
+//       Mode 2 (TernaryPolarZero1) : Ternary weights {-1, 0, +1} -> Single
+//                                    Polar Zero (-0 / 0 / +0), 16-byte Z_64
+//                                    orthogonal masks {pos, neg} (2.00 bit/w).
+//       Mode 3 (PentaryPolarZero2) : Pentary weights {-2, -1, 0, +1, +2} ->
+//                                    Double Polar Zero (--0 / -0 / 0 / +0 / ++0),
+//                                    32-byte Z_64 orthogonal masks {pos1, neg1,
+//                                    pos2, neg2} with shift << 1 (no multiplier).
 // ============================================================================
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
@@ -30,6 +43,22 @@
 #include <omp.h>
 #endif
 
+// Integration & compatibility guards for standalone and monolith builds
+#if defined(ZVD_DATACENTER_NODE_V28_INCLUDED) && !defined(ZVD_HAS_DATACENTER_CORE)
+#define ZVD_HAS_DATACENTER_CORE 1
+#endif
+
+#if !defined(ZVD_HAS_DATACENTER_CORE)
+#define ZVD_HAS_DATACENTER_CORE 0
+#endif
+
+#if defined(ZVD_MONOLITH334_DEFINED)
+#define ZVD_ACCEL120_HAS_MONOLITH334 1
+#else
+#define ZVD_ACCEL120_HAS_MONOLITH334 0
+#endif
+
+#ifndef ZVD_ALWAYS_INLINE
 #if defined(__GNUC__) || defined(__clang__)
 #define ZVD_ALWAYS_INLINE __attribute__((always_inline)) inline
 #elif defined(_MSC_VER)
@@ -37,40 +66,167 @@
 #else
 #define ZVD_ALWAYS_INLINE inline
 #endif
+#endif
+
+#ifndef ZVD_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define ZVD_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define ZVD_NOINLINE __declspec(noinline)
+#else
+#define ZVD_NOINLINE
+#endif
+#endif
 
 // === END OF SECTION 0 ===
 // ============================================================================
-// SECTION 1: AUTHORIAL MATHEMATICAL CANON (ZAVODIUK 62-63-64, LGZ 3-4-5 & KIRCHHOFF)
+// SECTION 1: CANONICAL MATHEMATICS, POLAR ZERO STRUCTURES & TRI-MODE TYPES
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 //
 // Canon Summary (Vladimir Zavodiuk):
-//   - Resonance Triad 62-63-64: vacuum base-5 triplet 62 (0x3E), shift mask
-//     63 (Z_64), and L1d/ZMM quantum 64 (kQuantum64); veto threshold 125 (5^3).
-//   - LGZ 3-4-5 Algebra (Lukasiewicz-Godel-Zavodiuk): branchless zero-LUT
-//     conversion between base-5 digits, 2-bit quadrant codes, and signed
-//     pentary weights {-2, -1, +1, +2} packed 4-to-1 into 256-state bytes.
-//   - Kirchhoff First Law: exact zero-bias compensation (-128 * sum(w)) and
-//     row-level weight-sum verification.
+//   - Resonance Triad 62-63-64: vacuum center 62 (0x3E), ring mask 63 (Z_64),
+//     and vector/L1d quantum 64 (kQuantum64); ASIL-D veto threshold 125 (5^3).
+//   - Horner-Zavodiuk Power Law (b^b): 2^2=4 -> 3^3=27 -> 4^4=256 -> 5^5=3125.
+//   - Canonical Polar Zero Scale: --0 / -0 / 0 / +0 / ++0 with indivisible
+//     vacuum 0 at center and strict bitwise pole orthogonality.
 // ============================================================================
 
 namespace zvd::accel120 {
 
-// Resonance Triad 62-63-64 & ASIL-D bounds (Vladimir Zavodiuk)
+// Canonical 62-63-64 Triad & ASIL-D bounds (Vladimir Zavodiuk)
 inline constexpr uint8_t     kResonanceVacuum62     = 62u; // 0x3E: neutral triplet (0,0,0) in Base-5
 inline constexpr uint8_t     kPentaryZeroTriplet    = kResonanceVacuum62;
-inline constexpr uint8_t     kResonanceMask63       = 63u; // 2^6 - 1: Z_64 shift ring & int16 pair bound
+inline constexpr uint8_t     kResonanceMask63       = 63u; // 2^6 - 1: Z_64 shift ring & int16 bound
 inline constexpr std::size_t kBatchQuarter          = 16u; // 1/4 of a 512-bit ZMM register
-inline constexpr std::size_t kQuantum64             = 4u * kBatchQuarter; // 64u: L1d line, mask, ZMM
+inline constexpr std::size_t kQuantum64             = 4u * kBatchQuarter; // 64u: L1d line & ZMM quantum
 inline constexpr std::size_t kTileRows              = kQuantum64;
 inline constexpr std::size_t kBatchTile             = kQuantum64;
 inline constexpr uint8_t     kPentaryVetoCode       = 125u; // 5^3: ASIL-D veto threshold
 inline constexpr std::size_t kMaxInt16SafePairs     = kResonanceMask63; // 63 * 510 = 32130 <= 32767
 inline constexpr std::size_t kMaxInt16SafeSignedNz  = 2u * kResonanceMask63; // 126 * 256 = 32256 <= 32767
 
+// Horner-Zavodiuk Power Law (b^b) Invariants (Vladimir Zavodiuk)
+inline constexpr uint32_t kPowerLawQuad4            = 4u;    // 2^2 = 4
+inline constexpr uint32_t kPowerLawCube27           = 27u;   // 3^3 = 27
+inline constexpr uint32_t kTernaryVacuumIdx13       = 13u;   // (0,0,0) center in base-3 cube
+inline constexpr uint32_t kPowerLawByte256          = 256u;  // 4^4 = 256
+inline constexpr uint32_t kPowerLawQuint3125        = 3125u; // 5^5 = 3125
+
+// ----------------------------------------------------------------------------
+// Enum       : ZvdAccelMode
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Strict operational mode selector for ZVD-120D Tri-Mode Engine.
+// ----------------------------------------------------------------------------
+enum class ZvdAccelMode : uint8_t {
+    BinaryLgz4        = 1u, // Mode 1: Binary stream (0/1) -> LGZ-4 symmetric pentary contour
+    TernaryPolarZero1 = 2u, // Mode 2: Ternary weights {-1,0,+1} -> Single Polar Zero (-0 / 0 / +0)
+    PentaryPolarZero2 = 3u  // Mode 3: Pentary weights {-2,-1,0,+1,+2} -> Double Polar Zero (--0 / -0 / 0 / +0 / ++0)
+};
+
+// ----------------------------------------------------------------------------
+// Structure  : PolarZeroQuantum64 (Single Polar Zero: -0 / 0 / +0)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: 16-byte aligned Z_64 quantum holding two orthogonal bit masks
+//              for ternary weights {-1, 0, +1}: pos (+1) and neg (-1).
+//              Invariant: (pos & neg) == 0.
+// ----------------------------------------------------------------------------
+struct alignas(16) PolarZeroQuantum64 {
+    uint64_t pos{0u};
+    uint64_t neg{0u};
+
+    ZVD_ALWAYS_INLINE constexpr bool is_orthogonal() const noexcept {
+        return (pos & neg) == 0u;
+    }
+
+    ZVD_ALWAYS_INLINE constexpr bool is_vacuum() const noexcept {
+        return (pos | neg) == 0u;
+    }
+
+    ZVD_ALWAYS_INLINE constexpr int32_t kirchhoff_balance() const noexcept {
+        return static_cast<int32_t>(std::popcount(pos)) -
+               static_cast<int32_t>(std::popcount(neg));
+    }
+};
+
+static_assert(sizeof(PolarZeroQuantum64) == 16u, "PolarZeroQuantum64 must be 16 bytes");
+static_assert(alignof(PolarZeroQuantum64) == 16u, "PolarZeroQuantum64 must be 16-byte aligned");
+
+// ----------------------------------------------------------------------------
+// Structure  : PolarZero2Quantum64 (Double Polar Zero: --0 / -0 / 0 / +0 / ++0)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: 32-byte aligned Z_64 quantum holding four pairwise-orthogonal
+//              bit masks for symmetric pentary weights {-2, -1, 0, +1, +2}:
+//                pos1 (+1), neg1 (-1), pos2 (+2 via << 1), neg2 (-2 via << 1).
+//              Invariant: all 4 masks are pairwise disjoint (bit-orthogonal).
+// ----------------------------------------------------------------------------
+struct alignas(32) PolarZero2Quantum64 {
+    uint64_t pos1{0u}; // +0 (+1)
+    uint64_t neg1{0u}; // -0 (-1)
+    uint64_t pos2{0u}; // ++0 (+2 = +1 << 1)
+    uint64_t neg2{0u}; // --0 (-2 = -1 << 1)
+
+    ZVD_ALWAYS_INLINE constexpr bool is_orthogonal() const noexcept {
+        const uint64_t p1_n1 = pos1 & neg1;
+        const uint64_t p2_n2 = pos2 & neg2;
+        const uint64_t l1_l2 = (pos1 | neg1) & (pos2 | neg2);
+        return (p1_n1 | p2_n2 | l1_l2) == 0u;
+    }
+
+    ZVD_ALWAYS_INLINE constexpr bool is_vacuum() const noexcept {
+        return (pos1 | neg1 | pos2 | neg2) == 0u;
+    }
+
+    ZVD_ALWAYS_INLINE constexpr int32_t kirchhoff_balance() const noexcept {
+        const int32_t b1 = static_cast<int32_t>(std::popcount(pos1)) -
+                           static_cast<int32_t>(std::popcount(neg1));
+        const int32_t b2 = static_cast<int32_t>(std::popcount(pos2)) -
+                           static_cast<int32_t>(std::popcount(neg2));
+        return b1 + (b2 * 2);
+    }
+};
+
+static_assert(sizeof(PolarZero2Quantum64) == 32u, "PolarZero2Quantum64 must be 32 bytes");
+static_assert(alignof(PolarZero2Quantum64) == 32u, "PolarZero2Quantum64 must be 32-byte aligned");
+
+// Matrix containers for Mode 2 (Single Polar Zero) & Mode 3 (Double Polar Zero)
+struct ZvdPolarZero1Matrix {
+    uint32_t rows{0u};
+    uint32_t cols{0u};
+    uint32_t quanta_per_row{0u};
+    std::vector<PolarZeroQuantum64> quanta;
+    std::vector<int32_t> row_kirchhoff_sums;
+    uint64_t total_packed_bytes{0u};
+    double ratio_vs_int8{1.0};
+};
+
+struct ZvdPolarZero2Matrix {
+    uint32_t rows{0u};
+    uint32_t cols{0u};
+    uint32_t quanta_per_row{0u};
+    std::vector<PolarZero2Quantum64> quanta;
+    std::vector<float> block_scales;
+    std::vector<int32_t> row_kirchhoff_sums;
+    uint64_t total_packed_bytes{0u};
+    double ratio_vs_int8{1.0};
+};
+
 namespace canon {
 
-// Exact Base-5 division for u < 125 via reciprocal shift (Vladimir Zavodiuk).
+// ----------------------------------------------------------------------------
+// Formula    : div5_u16
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Exact Base-5 division for u < 125 via reciprocal shift.
+// ----------------------------------------------------------------------------
 ZVD_ALWAYS_INLINE constexpr void div5_u16(unsigned u,
                                           unsigned& out_q,
                                           unsigned& out_r) noexcept {
@@ -78,19 +234,37 @@ ZVD_ALWAYS_INLINE constexpr void div5_u16(unsigned u,
     out_r = u - ((out_q << 2) + out_q);
 }
 
-// LGZ 3-4-5 zero-LUT fold: non-zero base-5 digit {0,1,3,4} -> quadrant {0,1,2,3}.
+// ----------------------------------------------------------------------------
+// Formula    : trit_to_quad
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: LGZ 3-4-5 zero-LUT fold: non-zero base-5 digit -> quadrant.
+// ----------------------------------------------------------------------------
 ZVD_ALWAYS_INLINE constexpr uint8_t trit_to_quad(unsigned d) noexcept {
     return static_cast<uint8_t>((d - ((d + 1u) >> 2)) & 0x03u);
 }
 
-// LGZ 3-4-5 zero-LUT weight: quadrant {0,1,2,3} -> signed weight {-2,-1,+1,+2}.
+// ----------------------------------------------------------------------------
+// Formula    : quad_to_weight
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: LGZ 3-4-5 zero-LUT weight: quadrant -> signed {-2,-1,+1,+2}.
+// ----------------------------------------------------------------------------
 ZVD_ALWAYS_INLINE constexpr int16_t quad_to_weight(unsigned q) noexcept {
     const unsigned q2 = q & 0x03u;
     return static_cast<int16_t>(
         static_cast<int>(q2) - 2 + static_cast<int>(q2 >> 1));
 }
 
-// Validates pentary weight w in [-2, 2] (ASIL-D veto outside) and encodes LGZ quadrant.
+// ----------------------------------------------------------------------------
+// Formula    : encode_pentary_weight
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: ASIL-D pentary validation [-2, 2] and LGZ quadrant encoding.
+// ----------------------------------------------------------------------------
 ZVD_ALWAYS_INLINE constexpr bool encode_pentary_weight(int8_t w,
                                                        uint8_t& out_q2,
                                                        bool& out_is_nz) noexcept {
@@ -130,14 +304,24 @@ ZVD_ALWAYS_INLINE constexpr uint8_t unpack_quad_at(const uint8_t* q_ptr,
 
 // Branchless unpack of 1 quadrant byte into 4 signed pentary weights.
 ZVD_ALWAYS_INLINE constexpr void unpack_quad4_weights(uint8_t qb,
-                                                        int16_t out_w[4]) noexcept {
+                                                      int16_t out_w[4]) noexcept {
     out_w[0] = quad_to_weight(static_cast<unsigned>(qb & 0x03u));
     out_w[1] = quad_to_weight(static_cast<unsigned>((qb >> 2u) & 0x03u));
     out_w[2] = quad_to_weight(static_cast<unsigned>((qb >> 4u) & 0x03u));
     out_w[3] = quad_to_weight(static_cast<unsigned>((qb >> 6u) & 0x03u));
 }
 
-// First Kirchhoff Law bias correction for +128 shifted uint8 activations.
+// ----------------------------------------------------------------------------
+// Formula    : kirchhoff_bias_corr / kirchhoff_bias_corr64
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: First Kirchhoff Law bias correction for +128 shifted activations.
+// ----------------------------------------------------------------------------
+ZVD_ALWAYS_INLINE constexpr int64_t kirchhoff_bias_corr64(int64_t k_sum) noexcept {
+    return 128LL * k_sum;
+}
+
 ZVD_ALWAYS_INLINE constexpr int32_t kirchhoff_bias_corr(int32_t k_sum) noexcept {
     return 128 * k_sum;
 }
@@ -164,2404 +348,1938 @@ inline constexpr uint8_t pack_quadrant_byte(const uint8_t q[4],
 } // namespace zvd::accel120
 
 // === END OF SECTION 1 ===
+#endif // ZVD_120_ACCELERATOR_HPP_INCLUDED
 // ============================================================================
-// SECTION 2.1: L1D-TILED MATRIX STRUCTURES, KIRCHHOFF VERIFIER & INT8 PACKER
+// SECTION 2.1: LGZ-4 TILES, BASE-5 (3-IN-1) & MONOLITH334 PACKERS (MODE 1)
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - L1d-resident horizontal row tiling (kQuantum64 = 64 rows) with exact
-//     non-zero bitmasks and 4-to-1 LGZ-4 quadrant byte packing.
-//   - Zero-LUT delegation to zvd::accel120::canon and First Kirchhoff Law
-//     row-sum verification without duplicated math primitives.
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd::accel120 {
 
+// ----------------------------------------------------------------------------
+// Structure  : ZvdLgz4Tile & ZvdLgz4Matrix
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: L1d-resident 64-row LGZ-4 tile descriptor and full matrix
+//              container supporting arbitrary column widths cols > 0.
+// ----------------------------------------------------------------------------
 struct ZvdLgz4Tile {
-    std::size_t row_begin{0u};
-    std::size_t row_count{0u};
-    std::vector<uint64_t> nz_masks;
-    std::vector<uint8_t> quad_bytes;
-    std::vector<std::size_t> row_quad_offsets;
-    std::vector<int32_t> row_kirchhoff_sums;
+    uint32_t row_begin{0u};
+    uint32_t row_end{0u};
+    uint32_t nz_begin{0u};
+    uint32_t nz_end{0u};
 };
 
 struct ZvdLgz4Matrix {
-    std::size_t rows{0u};
-    std::size_t cols{0u};
+    uint32_t rows{0u};
+    uint32_t cols{0u};
+    uint32_t quanta_per_row{0u};
     std::vector<ZvdLgz4Tile> tiles;
-    std::size_t total_packed_bytes{0u};
+    std::vector<uint32_t> row_offsets;
+    std::vector<uint32_t> nz_counts;
+    std::vector<uint64_t> nz_masks;
+    std::vector<uint8_t> quad_bytes;
+    std::vector<int32_t> row_kirchhoff_sums;
+    uint64_t total_packed_bytes{0u};
     double ratio_vs_int8{1.0};
 };
 
-namespace detail {
+#pragma pack(push, 1)
+struct ZvdMonolith334Record {
+    uint8_t half_a[167];
+    uint8_t half_b[167];
+};
+#pragma pack(pop)
+static_assert(sizeof(ZvdMonolith334Record) == 334u, "Monolith334 record must be 334 bytes");
 
-inline void finalize_lgz4_stats(ZvdLgz4Matrix& out_mat) noexcept {
-    std::size_t bytes = 0u;
-    for (const auto& t : out_mat.tiles) {
-        bytes += t.nz_masks.size() * sizeof(uint64_t);
-        bytes += t.quad_bytes.size() * sizeof(uint8_t);
-        bytes += t.row_quad_offsets.size() * sizeof(std::size_t);
-        bytes += t.row_kirchhoff_sums.size() * sizeof(int32_t);
+// ----------------------------------------------------------------------------
+// Formula    : verify_lgz4_kirchhoff
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Verifies tile bounds, Z_64 mask popcounts, and exact per-row
+//              Kirchhoff balance sums for arbitrary column widths.
+// ----------------------------------------------------------------------------
+inline bool verify_lgz4_kirchhoff(const ZvdLgz4Matrix& mat) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u) {
+        return false;
     }
-    out_mat.total_packed_bytes = bytes;
-    const std::size_t raw_bytes = out_mat.rows * out_mat.cols;
-    if (bytes > 0u && raw_bytes > 0u) {
-        out_mat.ratio_vs_int8 =
-            static_cast<double>(raw_bytes) / static_cast<double>(bytes);
-    } else {
-        out_mat.ratio_vs_int8 = 1.0;
+    const std::size_t total_quanta = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
+    if (mat.row_offsets.size() != static_cast<std::size_t>(mat.rows) + 1u ||
+        mat.nz_counts.size() != total_quanta || mat.nz_masks.size() != total_quanta ||
+        mat.row_kirchhoff_sums.size() != mat.rows) {
+        return false;
+    }
+    const uint32_t total_nz = mat.row_offsets[mat.rows];
+    if (mat.quad_bytes.size() < ((static_cast<std::size_t>(total_nz) + 3u) >> 2u)) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < mat.rows; ++r) {
+        const std::size_t q_base = static_cast<std::size_t>(r) * mat.quanta_per_row;
+        uint32_t row_nz = 0u;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < mat.quanta_per_row; ++q) {
+            const uint64_t mask = mat.nz_masks[q_base + q];
+            const uint32_t cnt = static_cast<uint32_t>(std::popcount(mask));
+            if (cnt != mat.nz_counts[q_base + q]) {
+                return false;
+            }
+            const std::size_t nz_base = static_cast<std::size_t>(mat.row_offsets[r]) + row_nz;
+            uint64_t m = mask;
+            for (uint32_t k = 0u; m != 0u; m &= (m - 1u), ++k) {
+                row_k += canon::quad_to_weight(
+                    canon::unpack_quad_at(mat.quad_bytes.data(), mat.quad_bytes.size(), nz_base + k));
+            }
+            row_nz += cnt;
+        }
+        if ((mat.row_offsets[r] + row_nz) != mat.row_offsets[r + 1u] ||
+            row_k != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
+            return false;
+        }
+    }
+    for (const auto& t : mat.tiles) {
+        if (t.row_begin >= t.row_end || t.row_end > mat.rows ||
+            t.nz_begin > t.nz_end || t.nz_end > total_nz) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_lgz4
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs signed pentary weights {-2..+2} into tiled ZvdLgz4Matrix
+//              for any cols > 0 with ASIL-D bounds checking.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_lgz4(const int8_t* weights, uint32_t rows, uint32_t cols,
+                             ZvdLgz4Matrix& out_mat) {
+    if (weights == nullptr || rows == 0u || cols == 0u) {
+        return false;
+    }
+    const uint32_t qpr = (cols + static_cast<uint32_t>(kQuantum64) - 1u) /
+                         static_cast<uint32_t>(kQuantum64);
+    const std::size_t total_quanta = static_cast<std::size_t>(rows) * qpr;
+    out_mat = ZvdLgz4Matrix{};
+    out_mat.rows = rows;
+    out_mat.cols = cols;
+    out_mat.quanta_per_row = qpr;
+    out_mat.row_offsets.assign(static_cast<std::size_t>(rows) + 1u, 0u);
+    out_mat.nz_counts.assign(total_quanta, 0u);
+    out_mat.nz_masks.assign(total_quanta, 0u);
+    out_mat.row_kirchhoff_sums.assign(rows, 0);
+
+    std::vector<uint8_t> quads;
+    quads.reserve(static_cast<std::size_t>(rows) * cols / 2u);
+    uint32_t running_nz = 0u;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        out_mat.row_offsets[r] = running_nz;
+        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < qpr; ++q) {
+            const uint32_t c_begin = q * static_cast<uint32_t>(kQuantum64);
+            const uint32_t c_end = std::min<uint32_t>(cols, c_begin + static_cast<uint32_t>(kQuantum64));
+            uint64_t mask = 0u;
+            uint32_t cnt = 0u;
+            for (uint32_t c = c_begin; c < c_end; ++c) {
+                uint8_t q2 = 0u;
+                bool is_nz = false;
+                if (!canon::encode_pentary_weight(row_w[c], q2, is_nz)) {
+                    return false;
+                }
+                if (is_nz) {
+                    mask |= (1ULL << (c - c_begin));
+                    ++cnt;
+                    quads.push_back(q2);
+                    row_k += canon::quad_to_weight(q2);
+                }
+            }
+            const std::size_t qi = static_cast<std::size_t>(r) * qpr + q;
+            out_mat.nz_masks[qi] = mask;
+            out_mat.nz_counts[qi] = cnt;
+            running_nz += cnt;
+        }
+        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
+    }
+    out_mat.row_offsets[rows] = running_nz;
+
+    out_mat.quad_bytes.assign((quads.size() + 3u) >> 2u, 0u);
+    for (std::size_t i = 0u; i < quads.size(); i += 4u) {
+        const uint8_t q0 = quads[i];
+        const uint8_t q1 = (i + 1u < quads.size()) ? quads[i + 1u] : 0u;
+        const uint8_t q2 = (i + 2u < quads.size()) ? quads[i + 2u] : 0u;
+        const uint8_t q3 = (i + 3u < quads.size()) ? quads[i + 3u] : 0u;
+        out_mat.quad_bytes[i >> 2u] = canon::pack_quad4(q0, q1, q2, q3);
+    }
+
+    const uint32_t tile_h = static_cast<uint32_t>(kTileRows);
+    for (uint32_t r0 = 0u; r0 < rows; r0 += tile_h) {
+        const uint32_t r1 = std::min<uint32_t>(rows, r0 + tile_h);
+        out_mat.tiles.push_back(ZvdLgz4Tile{r0, r1, out_mat.row_offsets[r0], out_mat.row_offsets[r1]});
+    }
+
+    out_mat.total_packed_bytes = static_cast<uint64_t>(
+        out_mat.nz_masks.size() * sizeof(uint64_t) +
+        out_mat.nz_counts.size() * sizeof(uint32_t) +
+        out_mat.quad_bytes.size() * sizeof(uint8_t) +
+        out_mat.tiles.size() * sizeof(ZvdLgz4Tile));
+    const double raw_bytes = static_cast<double>(static_cast<uint64_t>(rows) * cols);
+    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
+        ? (raw_bytes / static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_base5_to_lgz4
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks 3-in-1 Base-5 stream (0..124, vacuum 62, ASIL-D veto
+//              125) into LGZ-4 with AVX-512 vacuum-62 filter when available.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5, uint32_t rows, uint32_t cols,
+                                      std::size_t stride_b5, ZvdLgz4Matrix& out_mat) {
+    if (packed_b5 == nullptr || rows == 0u || cols == 0u) {
+        return false;
+    }
+    const std::size_t triplets_per_row = (static_cast<std::size_t>(cols) + 2u) / 3u;
+    if (stride_b5 < triplets_per_row) {
+        return false;
+    }
+    std::vector<int8_t> signed_w(static_cast<std::size_t>(rows) * cols, 0);
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint8_t* src = packed_b5 + static_cast<std::size_t>(r) * stride_b5;
+        int8_t* dst = signed_w.data() + static_cast<std::size_t>(r) * cols;
+        std::size_t t = 0u;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
+        const __m512i v_vac  = _mm512_set1_epi8(static_cast<char>(kResonanceVacuum62));
+        for (; t + 64u <= triplets_per_row; t += 64u) {
+            const __m512i blk = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + t));
+            if (_mm512_cmpge_epu8_mask(blk, v_veto) != 0u) {
+                return false;
+            }
+            const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(blk, v_vac);
+            alignas(64) uint8_t tmp[64];
+            _mm512_store_si512(reinterpret_cast<__m512i*>(tmp), blk);
+            uint64_t m = nz_mask;
+            while (m != 0u) {
+                const uint32_t i = static_cast<uint32_t>(std::countr_zero(m));
+                m &= (m - 1u);
+                unsigned q = 0u, rem = 0u, d0 = 0u, d1 = 0u;
+                canon::div5_u16(tmp[i], q, rem);
+                canon::div5_u16(q, d1, d0);
+                const std::size_t col = (t + i) * 3u;
+                if (col + 0u < cols) dst[col + 0u] = static_cast<int8_t>(static_cast<int>(d0) - 2);
+                if (col + 1u < cols) dst[col + 1u] = static_cast<int8_t>(static_cast<int>(d1) - 2);
+                if (col + 2u < cols) dst[col + 2u] = static_cast<int8_t>(static_cast<int>(rem) - 2);
+            }
+        }
+#endif
+        for (; t < triplets_per_row; ++t) {
+            const uint8_t code = src[t];
+            if (code >= kPentaryVetoCode) {
+                return false;
+            }
+            if (code == kResonanceVacuum62) {
+                continue;
+            }
+            unsigned q = 0u, rem = 0u, d0 = 0u, d1 = 0u;
+            canon::div5_u16(code, q, rem);
+            canon::div5_u16(q, d1, d0);
+            const std::size_t col = t * 3u;
+            if (col + 0u < cols) dst[col + 0u] = static_cast<int8_t>(static_cast<int>(d0) - 2);
+            if (col + 1u < cols) dst[col + 1u] = static_cast<int8_t>(static_cast<int>(d1) - 2);
+            if (col + 2u < cols) dst[col + 2u] = static_cast<int8_t>(static_cast<int>(rem) - 2);
+        }
+    }
+    return pack_matrix_lgz4(signed_w.data(), rows, cols, out_mat);
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_monolith334_to_lgz4
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks num_monoliths x 334-byte records (167 + 167 -> 1000
+//              signed pentary weights via Base-5 div5_u16, 166*3 + 2 = 500
+//              trits per half with r2 == 0 check on byte 166) into LGZ-4.
+// ----------------------------------------------------------------------------
+inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes, uint32_t num_monoliths,
+                                     ZvdLgz4Matrix& out_mat) {
+    if (monolith_bytes == nullptr || num_monoliths == 0u) {
+        return false;
+    }
+    constexpr uint32_t kColsPerMonolith = 1000u;
+    std::vector<int8_t> weights(static_cast<std::size_t>(num_monoliths) * kColsPerMonolith, 0);
+
+    const auto decode_half = [](const uint8_t half[167], int8_t* dst) noexcept -> bool {
+        uint32_t out_idx = 0u;
+        for (uint32_t b = 0u; b < 167u; ++b) {
+            const uint8_t code = half[b];
+            if (code >= kPentaryVetoCode) {
+                return false;
+            }
+            unsigned q = 0u, r0 = 0u, r1 = 0u, r2 = 0u;
+            canon::div5_u16(code, q, r0);
+            canon::div5_u16(q, r2, r1);
+            if (b < 166u) {
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r0) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r1) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r2) - 2);
+            } else {
+                if (r2 != 0u) {
+                    return false;
+                }
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r0) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r1) - 2);
+            }
+        }
+        return out_idx == 500u;
+    };
+
+    for (uint32_t m = 0u; m < num_monoliths; ++m) {
+        const auto* rec = reinterpret_cast<const ZvdMonolith334Record*>(
+            monolith_bytes + static_cast<std::size_t>(m) * sizeof(ZvdMonolith334Record));
+        int8_t* dst = weights.data() + static_cast<std::size_t>(m) * kColsPerMonolith;
+        if (!decode_half(rec->half_a, dst) || !decode_half(rec->half_b, dst + 500u)) {
+            return false;
+        }
+    }
+    return pack_matrix_lgz4(weights.data(), num_monoliths, kColsPerMonolith, out_mat);
+}
+
+} // namespace zvd::accel120
+// === END OF SECTION 2.1 ===
+// ============================================================================
+// SECTION 2.2: BINARY-TO-LGZ4 & POLAR ZERO 1/2 PACKERS & VERIFIERS
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+
+namespace detail {
+template <typename PolarMatrixT>
+inline bool verify_polar_zero_common(const PolarMatrixT& mat,
+                                     std::size_t quantum_bytes) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        mat.row_kirchhoff_sums.size() != mat.rows || quantum_bytes == 0u) {
+        return false;
+    }
+    const std::size_t expected = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
+    if (mat.quanta.size() != expected) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < mat.rows; ++r) {
+        const std::size_t off = static_cast<std::size_t>(r) * mat.quanta_per_row;
+        int64_t row_sum = 0;
+        for (uint32_t q = 0u; q < mat.quanta_per_row; ++q) {
+            const auto& pz = mat.quanta[off + q];
+            if (!pz.is_orthogonal()) {
+                return false;
+            }
+            row_sum += static_cast<int64_t>(pz.kirchhoff_balance());
+        }
+        if (row_sum != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_binary_stream_to_lgz4 (Mode 1: LSB-first Binary -> LGZ-4)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks LSB-first packed bits (cols/8 bytes/row for bipolar_1bit
+//              V3: {-1,+1}; cols/4 bytes/row for V1 2-bit: {-2,-1,+1,+2}) into
+//              tiled ZvdLgz4Matrix with zero Kirchhoff bias drift.
+// ----------------------------------------------------------------------------
+inline bool pack_binary_stream_to_lgz4(const uint8_t* packed_bits, uint32_t rows, uint32_t cols,
+                                       std::size_t stride_bytes, bool bipolar_1bit,
+                                       ZvdLgz4Matrix& out_mat) {
+    if (packed_bits == nullptr || rows == 0u || cols == 0u) {
+        return false;
+    }
+    const std::size_t req_stride = bipolar_1bit
+        ? ((static_cast<std::size_t>(cols) + 7u) >> 3u)
+        : ((static_cast<std::size_t>(cols) + 3u) >> 2u);
+    if (stride_bytes < req_stride) {
+        return false;
+    }
+    std::vector<int8_t> signed_w(static_cast<std::size_t>(rows) * cols, 0);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint8_t* src = packed_bits + static_cast<std::size_t>(r) * stride_bytes;
+        int8_t* dst = signed_w.data() + static_cast<std::size_t>(r) * cols;
+        if (bipolar_1bit) {
+            for (uint32_t c = 0u; c < cols; ++c) {
+                const uint8_t bit = (src[c >> 3u] >> (c & 7u)) & 0x01u;
+                dst[c] = static_cast<int8_t>(bit ? 1 : -1);
+            }
+        } else {
+            for (uint32_t c = 0u; c < cols; ++c) {
+                const uint8_t q = static_cast<uint8_t>((src[c >> 2u] >> ((c & 3u) << 1u)) & 0x03u);
+                dst[c] = static_cast<int8_t>(canon::quad_to_weight(q));
+            }
+        }
+    }
+    return pack_matrix_lgz4(signed_w.data(), rows, cols, out_mat);
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_polar_zero1 (Mode 2: Ternary -> PolarZero1)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs ternary weights {-1, 0, +1} into 16-byte Z_64
+//              PolarZeroQuantum64 {pos, neg} with exact row Kirchhoff sums.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_polar_zero1(const int8_t* weights, uint32_t rows, uint32_t cols,
+                                    ZvdPolarZero1Matrix& out_mat) {
+    if (weights == nullptr || rows == 0u || cols == 0u || (cols % kQuantum64) != 0u) {
+        return false;
+    }
+    const uint32_t qpr = cols / static_cast<uint32_t>(kQuantum64);
+    out_mat.rows = rows;
+    out_mat.cols = cols;
+    out_mat.quanta_per_row = qpr;
+    out_mat.quanta.assign(static_cast<std::size_t>(rows) * qpr, PolarZeroQuantum64{});
+    out_mat.row_kirchhoff_sums.assign(rows, 0);
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+        const std::size_t row_q = static_cast<std::size_t>(r) * qpr;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < qpr; ++q) {
+            uint64_t pos = 0u, neg = 0u;
+            const uint32_t base = q * static_cast<uint32_t>(kQuantum64);
+            for (uint32_t bit = 0u; bit < kQuantum64; ++bit) {
+                const int w = static_cast<int>(row_w[base + bit]);
+                if (w < -1 || w > 1) return false;
+                const uint64_t m = (1ULL << bit);
+                if (w > 0) pos |= m;
+                else if (w < 0) neg |= m;
+            }
+            PolarZeroQuantum64 pz{pos, neg};
+            out_mat.quanta[row_q + q] = pz;
+            row_k += static_cast<int64_t>(pz.kirchhoff_balance());
+        }
+        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
+    }
+    out_mat.total_packed_bytes =
+        static_cast<uint64_t>(out_mat.quanta.size()) * sizeof(PolarZeroQuantum64);
+    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
+        ? (static_cast<double>(static_cast<uint64_t>(rows) * cols) /
+           static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : verify_polar_zero1_kirchhoff
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Verifies orthogonality and row Kirchhoff balance for PolarZero1.
+// ----------------------------------------------------------------------------
+inline bool verify_polar_zero1_kirchhoff(const ZvdPolarZero1Matrix& mat) noexcept {
+    return detail::verify_polar_zero_common(mat, sizeof(PolarZeroQuantum64));
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_polar_zero2 (Mode 3: Pentary -> PolarZero2)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs symmetric pentary weights {-2,-1,0,+1,+2} into 32-byte
+//              PolarZero2Quantum64 {pos1,neg1,pos2,neg2} with optional
+//              per-quantum block_scales sidecar and weighted Kirchhoff sums.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_polar_zero2(const int8_t* weights, uint32_t rows, uint32_t cols,
+                                    ZvdPolarZero2Matrix& out_mat,
+                                    const float* quantum_scales = nullptr) {
+    if (weights == nullptr || rows == 0u || cols == 0u || (cols % kQuantum64) != 0u) {
+        return false;
+    }
+    const uint32_t qpr = cols / static_cast<uint32_t>(kQuantum64);
+    const std::size_t total_q = static_cast<std::size_t>(rows) * qpr;
+    out_mat.rows = rows;
+    out_mat.cols = cols;
+    out_mat.quanta_per_row = qpr;
+    out_mat.quanta.assign(total_q, PolarZero2Quantum64{});
+    out_mat.row_kirchhoff_sums.assign(rows, 0);
+    if (quantum_scales != nullptr) out_mat.block_scales.resize(total_q);
+    else out_mat.block_scales.clear();
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+        const std::size_t row_q = static_cast<std::size_t>(r) * qpr;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < qpr; ++q) {
+            uint64_t pos1 = 0u, neg1 = 0u, pos2 = 0u, neg2 = 0u;
+            const uint32_t base = q * static_cast<uint32_t>(kQuantum64);
+            for (uint32_t bit = 0u; bit < kQuantum64; ++bit) {
+                const int w = static_cast<int>(row_w[base + bit]);
+                if (w < -2 || w > 2) return false;
+                const uint64_t m = (1ULL << bit);
+                if (w == 1) pos1 |= m;
+                else if (w == -1) neg1 |= m;
+                else if (w == 2) pos2 |= m;
+                else if (w == -2) neg2 |= m;
+            }
+            const std::size_t qi = row_q + q;
+            PolarZero2Quantum64 pz2{pos1, neg1, pos2, neg2};
+            out_mat.quanta[qi] = pz2;
+            row_k += static_cast<int64_t>(pz2.kirchhoff_balance());
+            if (quantum_scales != nullptr) out_mat.block_scales[qi] = quantum_scales[qi];
+        }
+        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
+    }
+    out_mat.total_packed_bytes =
+        static_cast<uint64_t>(out_mat.quanta.size()) * sizeof(PolarZero2Quantum64);
+    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
+        ? (static_cast<double>(static_cast<uint64_t>(rows) * cols) /
+           static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : verify_polar_zero2_kirchhoff
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Verifies 4-mask orthogonality, block_scales size, and weighted
+//              Kirchhoff balance (b1 + 2*b2) for ZvdPolarZero2Matrix.
+// ----------------------------------------------------------------------------
+inline bool verify_polar_zero2_kirchhoff(const ZvdPolarZero2Matrix& mat) noexcept {
+    const std::size_t expected = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
+    if (!mat.block_scales.empty() && mat.block_scales.size() != expected) {
+        return false;
+    }
+    return detail::verify_polar_zero_common(mat, sizeof(PolarZero2Quantum64));
+}
+
+} // namespace zvd::accel120
+// === END OF SECTION 2.2 ===
+// ============================================================================
+// SECTION 3.1: 16x16 XOR-0x80 TRANSPOSE & VNNI BATCH SLICE PACKERS (MODE 1)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+namespace kernels {
+
+// ----------------------------------------------------------------------------
+// Formula    : transpose_16x16_u8_xor80_xmm
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Transposes a 16x16 uint8 tile (rows -> lanes) and applies
+//              +128 bias shift (^ 0x80) for unsigned-signed VNNI dot products.
+// ----------------------------------------------------------------------------
+ZVD_ALWAYS_INLINE void transpose_16x16_u8_xor80_xmm(const uint8_t* src,
+                                                    std::size_t src_stride,
+                                                    uint8_t* dst,
+                                                    std::size_t dst_stride) noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m128i bias = _mm_set1_epi8(static_cast<char>(0x80));
+    __m128i r[16];
+    for (int i = 0; i < 16; ++i) {
+        r[i] = _mm_xor_si128(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + static_cast<std::size_t>(i) * src_stride)),
+            bias);
+    }
+
+    // Stage 1: 8-bit interleaves (16x16 -> 8x2 blocks)
+    __m128i t0[16];
+    for (int i = 0; i < 8; ++i) {
+        t0[2 * i + 0] = _mm_unpacklo_epi8(r[2 * i + 0], r[2 * i + 1]);
+        t0[2 * i + 1] = _mm_unpackhi_epi8(r[2 * i + 0], r[2 * i + 1]);
+    }
+
+    // Stage 2: 16-bit interleaves
+    __m128i t1[16];
+    for (int i = 0; i < 4; ++i) {
+        const int b = 4 * i;
+        t1[b + 0] = _mm_unpacklo_epi16(t0[b + 0], t0[b + 2]);
+        t1[b + 1] = _mm_unpackhi_epi16(t0[b + 0], t0[b + 2]);
+        t1[b + 2] = _mm_unpacklo_epi16(t0[b + 1], t0[b + 3]);
+        t1[b + 3] = _mm_unpackhi_epi16(t0[b + 1], t0[b + 3]);
+    }
+
+    // Stage 3: 32-bit interleaves
+    __m128i t2[16];
+    for (int g = 0; g < 2; ++g) {
+        const int base = 8 * g;
+        for (int i = 0; i < 2; ++i) {
+            t2[base + 0 + 2 * i] = _mm_unpacklo_epi32(t1[base + i], t1[base + i + 2]);
+            t2[base + 1 + 2 * i] = _mm_unpackhi_epi32(t1[base + i], t1[base + i + 2]);
+            t2[base + 4 + 2 * i] = _mm_unpacklo_epi32(t1[base + i + 4], t1[base + i + 6]);
+            t2[base + 5 + 2 * i] = _mm_unpackhi_epi32(t1[base + i + 4], t1[base + i + 6]);
+        }
+    }
+
+    // Stage 4: 64-bit interleaves -> transposed 16x16 output
+    for (int i = 0; i < 8; ++i) {
+        const __m128i o0 = _mm_unpacklo_epi64(t2[i], t2[i + 8]);
+        const __m128i o1 = _mm_unpackhi_epi64(t2[i], t2[i + 8]);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<std::size_t>(2 * i + 0) * dst_stride), o0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<std::size_t>(2 * i + 1) * dst_stride), o1);
+    }
+#else
+    for (std::size_t r = 0u; r < 16u; ++r) {
+        for (std::size_t c = 0u; c < 16u; ++c) {
+            dst[c * dst_stride + r] = static_cast<uint8_t>(src[r * src_stride + c] ^ 0x80u);
+        }
+    }
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : transpose_batch_slice_u8_vnni
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs [batch_rows x cols] uint8 activations into VNNI-ready
+//              transposed tiles (kQuantum64 columns -> 64x64 biased blocks)
+//              with zero-padded tail lanes for partial batches.
+// ----------------------------------------------------------------------------
+inline void transpose_batch_slice_u8_vnni(const uint8_t* x_u8,
+                                          uint32_t batch_rows,
+                                          uint32_t cols,
+                                          std::size_t x_stride,
+                                          uint8_t* out_t64,
+                                          std::size_t out_stride_bytes) noexcept {
+    if (x_u8 == nullptr || out_t64 == nullptr || batch_rows == 0u || cols == 0u) {
+        return;
+    }
+
+    const uint32_t qpr = (cols + static_cast<uint32_t>(kQuantum64) - 1u) /
+                         static_cast<uint32_t>(kQuantum64);
+    const uint32_t padded_batch = ((batch_rows + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                   static_cast<uint32_t>(kQuantum64)) *
+                                  static_cast<uint32_t>(kQuantum64);
+
+    alignas(64) uint8_t src_tile[kQuantum64 * kQuantum64];
+    alignas(64) uint8_t dst_tile[kQuantum64 * kQuantum64];
+
+    for (uint32_t b0 = 0u; b0 < padded_batch; b0 += static_cast<uint32_t>(kQuantum64)) {
+        for (uint32_t q = 0u; q < qpr; ++q) {
+            const uint32_t c0 = q * static_cast<uint32_t>(kQuantum64);
+            std::memset(src_tile, 0, sizeof(src_tile));
+
+            for (uint32_t br = 0u; br < kQuantum64; ++br) {
+                const uint32_t r = b0 + br;
+                if (r >= batch_rows) {
+                    break;
+                }
+                const uint32_t copy_cols = std::min<uint32_t>(
+                    static_cast<uint32_t>(kQuantum64), cols - c0);
+                std::memcpy(src_tile + static_cast<std::size_t>(br) * kQuantum64,
+                            x_u8 + static_cast<std::size_t>(r) * x_stride + c0,
+                            copy_cols);
+            }
+
+            for (uint32_t tr = 0u; tr < kQuantum64; tr += 16u) {
+                for (uint32_t tc = 0u; tc < kQuantum64; tc += 16u) {
+                    transpose_16x16_u8_xor80_xmm(
+                        src_tile + static_cast<std::size_t>(tr) * kQuantum64 + tc,
+                        kQuantum64,
+                        dst_tile + static_cast<std::size_t>(tc) * kQuantum64 + tr,
+                        kQuantum64);
+                }
+            }
+
+            uint8_t* dst_slice = out_t64 +
+                (static_cast<std::size_t>(b0 / static_cast<uint32_t>(kQuantum64)) * qpr + q) *
+                out_stride_bytes;
+            std::memcpy(dst_slice, dst_tile, sizeof(dst_tile));
+        }
     }
 }
 
-inline void flush_quad_acc_byte(uint64_t& q_acc,
-                                unsigned& q_bits,
-                                std::vector<uint8_t>& quad_bytes) {
-    while (q_bits >= 8u) {
-        quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
-        q_acc >>= 8u;
-        q_bits -= 8u;
+} // namespace kernels
+} // namespace zvd::accel120
+// === END OF SECTION 3.1 ===
+// ============================================================================
+// SECTION 3.2: LGZ-4 VNNI DOT KERNELS & TILE DISPATCH (MODE 1)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+namespace kernels {
+
+namespace detail {
+
+ZVD_ALWAYS_INLINE int32_t pack_quad4_i8_to_u32(const int8_t w0,
+                                              const int8_t w1,
+                                              const int8_t w2,
+                                              const int8_t w3) noexcept {
+    const uint32_t b0 = static_cast<uint8_t>(w0);
+    const uint32_t b1 = static_cast<uint8_t>(w1);
+    const uint32_t b2 = static_cast<uint8_t>(w2);
+    const uint32_t b3 = static_cast<uint8_t>(w3);
+    return static_cast<int32_t>(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+}
+
+} // namespace detail
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_col_quad_avx512
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Interleaves 4 column slices (64 lanes each) from a transposed
+//              64x64 u8 tile and accumulates a 4-in-1 VNNI dot product across
+//              64 batch lanes.
+// ----------------------------------------------------------------------------
+ZVD_ALWAYS_INLINE void eval_col_quad_avx512(const uint8_t* tile_t64,
+                                            const uint32_t cols_grp[4],
+                                            const int8_t w_grp[4],
+                                            int32_t acc_i32[64]) noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const __m512i c0 = _mm512_loadu_si512(tile_t64 + static_cast<std::size_t>(cols_grp[0]) * kQuantum64);
+    const __m512i c1 = _mm512_loadu_si512(tile_t64 + static_cast<std::size_t>(cols_grp[1]) * kQuantum64);
+    const __m512i c2 = _mm512_loadu_si512(tile_t64 + static_cast<std::size_t>(cols_grp[2]) * kQuantum64);
+    const __m512i c3 = _mm512_loadu_si512(tile_t64 + static_cast<std::size_t>(cols_grp[3]) * kQuantum64);
+
+    const __m512i lo01 = _mm512_unpacklo_epi8(c0, c1);
+    const __m512i hi01 = _mm512_unpackhi_epi8(c0, c1);
+    const __m512i lo23 = _mm512_unpacklo_epi8(c2, c3);
+    const __m512i hi23 = _mm512_unpackhi_epi8(c2, c3);
+
+    const __m512i q0 = _mm512_unpacklo_epi16(lo01, lo23);
+    const __m512i q1 = _mm512_unpackhi_epi16(lo01, lo23);
+    const __m512i q2 = _mm512_unpacklo_epi16(hi01, hi23);
+    const __m512i q3 = _mm512_unpackhi_epi16(hi01, hi23);
+
+    const __m512i w_vec = _mm512_set1_epi32(
+        detail::pack_quad4_i8_to_u32(w_grp[0], w_grp[1], w_grp[2], w_grp[3]));
+
+    __m512i a0 = _mm512_loadu_si512(acc_i32 + 0u);
+    __m512i a1 = _mm512_loadu_si512(acc_i32 + 16u);
+    __m512i a2 = _mm512_loadu_si512(acc_i32 + 32u);
+    __m512i a3 = _mm512_loadu_si512(acc_i32 + 48u);
+
+    a0 = _mm512_dpbusd_epi32(a0, q0, w_vec);
+    a1 = _mm512_dpbusd_epi32(a1, q1, w_vec);
+    a2 = _mm512_dpbusd_epi32(a2, q2, w_vec);
+    a3 = _mm512_dpbusd_epi32(a3, q3, w_vec);
+
+    _mm512_storeu_si512(acc_i32 + 0u, a0);
+    _mm512_storeu_si512(acc_i32 + 16u, a1);
+    _mm512_storeu_si512(acc_i32 + 32u, a2);
+    _mm512_storeu_si512(acc_i32 + 48u, a3);
+#else
+    for (uint32_t lane = 0u; lane < kQuantum64; ++lane) {
+        int32_t sum = 0;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint8_t x_u8 = tile_t64[static_cast<std::size_t>(cols_grp[k]) * kQuantum64 + lane];
+            sum += static_cast<int32_t>(x_u8) * static_cast<int32_t>(w_grp[k]);
+        }
+        acc_i32[lane] += sum;
+    }
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_lgz4_row_tile64
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Evaluates one LGZ-4 row across all Z_64 quanta for a 64-lane
+//              transposed batch slice and applies Kirchhoff +128 bias removal.
+// ----------------------------------------------------------------------------
+inline void eval_lgz4_row_tile64(const ZvdLgz4Matrix& mat,
+                                 uint32_t row,
+                                 const uint8_t* slice_t64,
+                                 std::size_t slice_stride_bytes,
+                                 int64_t* out_row_acc,
+                                 uint32_t active_lanes) noexcept {
+    if (row >= mat.rows || slice_t64 == nullptr || out_row_acc == nullptr || active_lanes == 0u) {
+        return;
+    }
+
+    alignas(64) int32_t acc_i32[kQuantum64]{};
+    const uint32_t qpr = mat.quanta_per_row;
+    const std::size_t q_base = static_cast<std::size_t>(row) * qpr;
+    uint32_t nz_cursor = mat.row_offsets[row];
+
+    for (uint32_t q = 0u; q < qpr; ++q) {
+        const uint64_t mask = mat.nz_masks[q_base + q];
+        const uint32_t cnt = mat.nz_counts[q_base + q];
+        if (cnt == 0u) {
+            continue;
+        }
+
+        const uint8_t* tile_t64 = slice_t64 + static_cast<std::size_t>(q) * slice_stride_bytes;
+        uint64_t m = mask;
+        uint32_t k = 0u;
+
+        while (k + 4u <= cnt) {
+            uint32_t cols_grp[4]{};
+            int8_t w_grp[4]{};
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(m));
+                m &= (m - 1u);
+                cols_grp[g] = bit;
+                const uint8_t q2 = canon::unpack_quad_at(
+                    mat.quad_bytes.data(), mat.quad_bytes.size(), nz_cursor + k + g);
+                w_grp[g] = static_cast<int8_t>(canon::quad_to_weight(q2));
+            }
+            eval_col_quad_avx512(tile_t64, cols_grp, w_grp, acc_i32);
+            k += 4u;
+        }
+
+        while (k < cnt && m != 0u) {
+            const uint32_t bit = static_cast<uint32_t>(std::countr_zero(m));
+            m &= (m - 1u);
+            const uint8_t q2 = canon::unpack_quad_at(
+                mat.quad_bytes.data(), mat.quad_bytes.size(), nz_cursor + k);
+            const int32_t w = static_cast<int32_t>(canon::quad_to_weight(q2));
+            const uint8_t* col_ptr = tile_t64 + static_cast<std::size_t>(bit) * kQuantum64;
+            for (uint32_t lane = 0u; lane < kQuantum64; ++lane) {
+                acc_i32[lane] += static_cast<int32_t>(col_ptr[lane]) * w;
+            }
+            ++k;
+        }
+
+        nz_cursor += cnt;
+    }
+
+    const int64_t bias_corr = canon::kirchhoff_bias_corr64(
+        static_cast<int64_t>(mat.row_kirchhoff_sums[row]));
+    const uint32_t lanes_n = std::min<uint32_t>(active_lanes, static_cast<uint32_t>(kQuantum64));
+    for (uint32_t lane = 0u; lane < lanes_n; ++lane) {
+        out_row_acc[lane] += static_cast<int64_t>(acc_i32[lane]) - bias_corr;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_lgz4_tile_batch64
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Dispatches one ZvdLgz4Tile across a transposed batch slice
+//              [batch_slice x rows] accumulating into row-major int64 output.
+// ----------------------------------------------------------------------------
+inline void eval_lgz4_tile_batch64(const ZvdLgz4Matrix& mat,
+                                   const ZvdLgz4Tile& tile,
+                                   const uint8_t* batch_t64,
+                                   std::size_t slice_stride_bytes,
+                                   uint32_t batch_slice_idx,
+                                   uint32_t active_lanes,
+                                   int64_t* out_acc,
+                                   uint32_t out_ld) noexcept {
+    if (out_acc == nullptr || batch_t64 == nullptr || active_lanes == 0u) {
+        return;
+    }
+    const std::size_t slices_per_batch = mat.quanta_per_row;
+    const uint8_t* slice_base = batch_t64 +
+        static_cast<std::size_t>(batch_slice_idx) * slices_per_batch * slice_stride_bytes;
+
+    int64_t row_buf[kQuantum64];
+    for (uint32_t r = tile.row_begin; r < tile.row_end; ++r) {
+        std::memset(row_buf, 0, sizeof(row_buf));
+        eval_lgz4_row_tile64(mat, r, slice_base, slice_stride_bytes, row_buf, active_lanes);
+        int64_t* dst = out_acc + static_cast<std::size_t>(batch_slice_idx) * kQuantum64 * out_ld + r;
+        const uint32_t lanes_n = std::min<uint32_t>(active_lanes, static_cast<uint32_t>(kQuantum64));
+        for (uint32_t lane = 0u; lane < lanes_n; ++lane) {
+            dst[static_cast<std::size_t>(lane) * out_ld] += row_buf[lane];
+        }
+    }
+}
+
+} // namespace kernels
+} // namespace zvd::accel120
+// === END OF SECTION 3.2 ===
+// ============================================================================
+// SECTION 3.3: POLAR ZERO 1 & 2 SILICON 3x8 VNNI KERNELS (MODES 2 & 3)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+namespace kernels {
+
+namespace detail {
+
+ZVD_ALWAYS_INLINE void accumulate_polar_scalar(const uint8_t* x_u8_q,
+                                               uint64_t pos_mask,
+                                               uint64_t neg_mask,
+                                               int32_t scale_mul,
+                                               uint32_t agents,
+                                               uint32_t x_ld,
+                                               int32_t* acc_b) noexcept {
+    uint64_t active = pos_mask | neg_mask;
+    while (active != 0u) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(active));
+        active &= (active - 1u);
+        const int32_t w = (((pos_mask >> bit) & 1u) ? 1 : -1) * scale_mul;
+        for (uint32_t b = 0u; b < agents; ++b) {
+            acc_b[b] += static_cast<int32_t>(x_u8_q[static_cast<std::size_t>(b) * x_ld + bit]) * w;
+        }
     }
 }
 
 } // namespace detail
 
-// ASIL-D integrity check (Vladimir Zavodiuk): verifies nz_masks popcount
-// matches packed quadrant span and First Kirchhoff Law row sums.
-inline bool verify_lgz4_kirchhoff(const ZvdLgz4Matrix& mat) noexcept {
-    const std::size_t words_per_row = (mat.cols + kResonanceMask63) >> 6u;
-
-    for (const auto& tile : mat.tiles) {
-        if (tile.row_quad_offsets.size() != tile.row_count + 1u ||
-            tile.row_kirchhoff_sums.size() != tile.row_count ||
-            tile.nz_masks.size() != tile.row_count * words_per_row) {
-            return false;
-        }
-
-        for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
-            const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-            std::size_t mask_nz = 0u;
-            for (std::size_t w = 0u; w < words_per_row; ++w) {
-                mask_nz += static_cast<std::size_t>(std::popcount(mask_row[w]));
-            }
-
-            const std::size_t q_start = tile.row_quad_offsets[lr];
-            const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-            if (q_end < q_start || q_end > tile.quad_bytes.size()) {
-                return false;
-            }
-
-            const std::size_t q_span = q_end - q_start;
-            const std::size_t max_possible_nz = q_span << 2u;
-            const std::size_t min_possible_nz =
-                (q_span == 0u) ? 0u : (((q_span - 1u) << 2u) + 1u);
-            if (mask_nz < min_possible_nz || mask_nz > max_possible_nz) {
-                return false;
-            }
-
-            const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-            int64_t sum_w = 0;
-            for (std::size_t idx = 0u; idx < mask_nz; ++idx) {
-                const uint8_t q = canon::unpack_quad_at(q_ptr, q_span, idx);
-                sum_w += static_cast<int64_t>(canon::quad_to_weight(q));
-            }
-
-            if (sum_w != static_cast<int64_t>(tile.row_kirchhoff_sums[lr])) {
-                return false;
-            }
-        }
-    }
-
-    return true;
-}
-
-// Packs a dense row-major int8_t pentary weight matrix into L1d-resident LGZ-4 tiles.
-// Guaranteed not to throw or call std::terminate; returns false on invalid weights or OOM.
-inline bool pack_matrix_lgz4(const int8_t* weights,
-                             std::size_t rows,
-                             std::size_t cols,
-                             ZvdLgz4Matrix& out_mat) noexcept {
-    try {
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.tiles.clear();
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-
-        if (rows == 0u || cols == 0u) {
-            return true;
-        }
-        if (!weights) {
-            return false;
-        }
-
-        const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
-        const std::size_t num_tiles = (rows + kTileRows - 1u) / kTileRows;
-        out_mat.tiles.reserve(num_tiles);
-
-        for (std::size_t t_idx = 0u; t_idx < num_tiles; ++t_idx) {
-            const std::size_t r_begin = t_idx * kTileRows;
-            const std::size_t r_count = std::min<std::size_t>(kTileRows, rows - r_begin);
-
-            ZvdLgz4Tile tile;
-            tile.row_begin = r_begin;
-            tile.row_count = r_count;
-            tile.nz_masks.assign(r_count * words_per_row, 0ULL);
-            tile.row_quad_offsets.assign(r_count + 1u, 0u);
-            tile.row_kirchhoff_sums.assign(r_count, 0);
-
-            for (std::size_t lr = 0u; lr < r_count; ++lr) {
-                tile.row_quad_offsets[lr] = tile.quad_bytes.size();
-                const int8_t* row_ptr = weights + (r_begin + lr) * cols;
-                uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-
-                uint64_t q_acc = 0ULL;
-                unsigned q_bits = 0u;
-                int64_t k_sum = 0;
-
-                for (std::size_t c = 0u; c < cols; ++c) {
-                    uint8_t q2 = 0u;
-                    bool is_nz = false;
-                    if (!canon::encode_pentary_weight(row_ptr[c], q2, is_nz)) {
-                        return false;
-                    }
-                    if (is_nz) {
-                        const std::size_t w_idx = c >> 6u;
-                        const unsigned b_idx = static_cast<unsigned>(c & kResonanceMask63);
-                        mask_row[w_idx] |= (1ULL << b_idx);
-
-                        q_acc |= (static_cast<uint64_t>(q2) << q_bits);
-                        q_bits += 2u;
-                        detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
-                        k_sum += static_cast<int64_t>(canon::quad_to_weight(q2));
-                    }
-                }
-                if (q_bits > 0u) {
-                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
-                }
-                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
-            }
-            tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
-            out_mat.tiles.push_back(std::move(tile));
-        }
-
-        out_mat.rows = rows;
-        out_mat.cols = cols;
-        detail::finalize_lgz4_stats(out_mat);
-        return true;
-    } catch (...) {
-        out_mat.tiles.clear();
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-        return false;
-    }
-}
-
-} // namespace zvd::accel120
-
-// === END OF SECTION 2.1 ===
-// ============================================================================
-// SECTION 2.2: ZERO-LUT BASE-5 & MONOLITH-334 PACKERS (AVX-512 62-FILTER & CANON)
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Parallel L1d-tiled packing of native Base-5 3-in-1 streams and
-//     ZVD_Monolith334 (334-byte face/vertex) buffers into LGZ-4 tiles.
-//   - AVX-512BW 64-byte vacuum-62 skip (kResonanceVacuum62) and ASIL-D veto
-//     (kPentaryVetoCode = 125) with atomic early exit.
-//   - Zero-LUT delegation to zvd::accel120::canon (div5_u16, trit_to_quad,
-//     quad_to_weight) and Z_64 ring constants (kQuantum64, kResonanceMask63).
-// ============================================================================
-
-namespace zvd::accel120 {
-
-// Packs a native base-5 3-in-1 stream (stride_b5 packed bytes per row; each byte
-// encodes 3 pentary digits in 0..124 as 25*d0 + 5*d1 + d2, with 62 representing
-// (0, 0, 0) and >= 125 triggering an ASIL-D veto) into L1d-resident LGZ-4 tiles.
-inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5,
-                                      std::size_t rows,
-                                      std::size_t cols,
-                                      std::size_t stride_b5,
-                                      ZvdLgz4Matrix& out_mat) noexcept {
-    try {
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.tiles.clear();
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-
-        if (rows == 0u || cols == 0u) {
-            return true;
-        }
-        const std::size_t needed_bytes_per_row = (cols + 2u) / 3u;
-        if (!packed_b5 || stride_b5 < needed_bytes_per_row) {
-            return false;
-        }
-
-        const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
-        const std::size_t num_tiles = (rows + kTileRows - 1u) / kTileRows;
-        out_mat.tiles.resize(num_tiles);
-
-        std::atomic<bool> veto_triggered{false};
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(num_tiles >= 2u)
-#endif
-        for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_tiles); ++t_i) {
-            if (veto_triggered.load(std::memory_order_relaxed)) {
-                continue;
-            }
-
-            const std::size_t t_idx = static_cast<std::size_t>(t_i);
-            const std::size_t r_begin = t_idx * kTileRows;
-            const std::size_t r_count = std::min<std::size_t>(kTileRows, rows - r_begin);
-
-            ZvdLgz4Tile tile;
-            tile.row_begin = r_begin;
-            tile.row_count = r_count;
-            tile.nz_masks.assign(r_count * words_per_row, 0ULL);
-            tile.row_quad_offsets.assign(r_count + 1u, 0u);
-            tile.row_kirchhoff_sums.assign(r_count, 0);
-            tile.quad_bytes.reserve((r_count * words_per_row) << 1u);
-
-            bool tile_veto = false;
-
-            for (std::size_t lr = 0u; lr < r_count; ++lr) {
-                tile.row_quad_offsets[lr] = tile.quad_bytes.size();
-                const uint8_t* b5_row = packed_b5 + (r_begin + lr) * stride_b5;
-                uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-
-                uint64_t q_acc = 0ULL;
-                unsigned q_bits = 0u;
-                int64_t k_sum = 0;
-                std::size_t b_idx = 0u;
-                std::size_t c = 0u;
-
-#if defined(__AVX512BW__)
-                const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
-                const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kResonanceVacuum62));
-                const __m512i v_mask_ff = _mm512_set1_epi16(0x00FF);
-                const __m512i v_mul_205 = _mm512_set1_epi16(205);
-                const __m512i v_mul_5 = _mm512_set1_epi16(5);
-
-                for (; b_idx + kQuantum64 <= needed_bytes_per_row && c + 192u <= cols;
-                     b_idx += kQuantum64, c += 192u) {
-                    const __m512i v64 = _mm512_loadu_si512(
-                        reinterpret_cast<const void*>(b5_row + b_idx));
-                    if (_mm512_cmpge_epu8_mask(v64, v_veto) != 0ULL) {
-                        tile_veto = true;
-                        break;
-                    }
-
-                    uint64_t active_mask = _mm512_cmpneq_epu8_mask(v64, v_zero62);
-                    if (active_mask == 0ULL) {
-                        continue; // Vacuum-62 64-byte quantum skip.
-                    }
-
-                    const __m512i u_lo = _mm512_and_si512(v64, v_mask_ff);
-                    const __m512i u_hi = _mm512_srli_epi16(v64, 8);
-
-                    const __m512i q1_lo = _mm512_srli_epi16(_mm512_mullo_epi16(u_lo, v_mul_205), 10);
-                    const __m512i r0_lo = _mm512_sub_epi16(u_lo, _mm512_mullo_epi16(q1_lo, v_mul_5));
-                    const __m512i q2_lo = _mm512_srli_epi16(_mm512_mullo_epi16(q1_lo, v_mul_205), 10);
-                    const __m512i r1_lo = _mm512_sub_epi16(q1_lo, _mm512_mullo_epi16(q2_lo, v_mul_5));
-
-                    const __m512i q1_hi = _mm512_srli_epi16(_mm512_mullo_epi16(u_hi, v_mul_205), 10);
-                    const __m512i r0_hi = _mm512_sub_epi16(u_hi, _mm512_mullo_epi16(q1_hi, v_mul_5));
-                    const __m512i q2_hi = _mm512_srli_epi16(_mm512_mullo_epi16(q1_hi, v_mul_205), 10);
-                    const __m512i r1_hi = _mm512_sub_epi16(q1_hi, _mm512_mullo_epi16(q2_hi, v_mul_5));
-
-                    alignas(64) uint16_t r0_buf[32];
-                    alignas(64) uint16_t r1_buf[32];
-                    alignas(64) uint16_t r2_buf[32];
-                    _mm512_store_si512(reinterpret_cast<void*>(r0_buf),
-                        _mm512_packus_epi16(r0_lo, r0_hi));
-                    _mm512_store_si512(reinterpret_cast<void*>(r1_buf),
-                        _mm512_packus_epi16(r1_lo, r1_hi));
-                    _mm512_store_si512(reinterpret_cast<void*>(r2_buf),
-                        _mm512_packus_epi16(q2_lo, q2_hi));
-
-                    const uint8_t* r0_bytes = reinterpret_cast<const uint8_t*>(r0_buf);
-                    const uint8_t* r1_bytes = reinterpret_cast<const uint8_t*>(r1_buf);
-                    const uint8_t* r2_bytes = reinterpret_cast<const uint8_t*>(r2_buf);
-
-                    while (active_mask != 0ULL) {
-                        const unsigned byte_pos = static_cast<unsigned>(
-                            std::countr_zero(active_mask));
-                        active_mask &= (active_mask - 1ULL);
-
-                        const unsigned digits[3]{
-                            static_cast<unsigned>(r2_bytes[byte_pos]),
-                            static_cast<unsigned>(r1_bytes[byte_pos]),
-                            static_cast<unsigned>(r0_bytes[byte_pos]),
-                        };
-                        const std::size_t trit_base = c + static_cast<std::size_t>(byte_pos) * 3u;
-
-                        for (std::size_t k = 0u; k < 3u; ++k) {
-                            const unsigned d = digits[k];
-                            if (d != 2u) {
-                                const std::size_t col = trit_base + k;
-                                const std::size_t w_idx = col >> 6u;
-                                const unsigned bit_idx = static_cast<unsigned>(
-                                    col & kResonanceMask63);
-                                mask_row[w_idx] |= (1ULL << bit_idx);
-
-                                const uint8_t q_val = canon::trit_to_quad(d);
-                                q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
-                                q_bits += 2u;
-                                detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
-                                k_sum += static_cast<int64_t>(canon::quad_to_weight(q_val));
-                            }
-                        }
-                    }
-                }
-                if (tile_veto) {
-                    break;
-                }
-#endif
-
-                for (; b_idx < needed_bytes_per_row && c < cols; ++b_idx) {
-                    const uint8_t code = b5_row[b_idx];
-                    if (code >= kPentaryVetoCode) {
-                        tile_veto = true;
-                        break;
-                    }
-                    if (code == kResonanceVacuum62) {
-                        c += 3u;
-                        continue;
-                    }
-
-                    const unsigned ucode = static_cast<unsigned>(code);
-                    unsigned q1 = 0u;
-                    unsigned r0 = 0u;
-                    unsigned r2 = 0u;
-                    unsigned r1 = 0u;
-                    canon::div5_u16(ucode, q1, r0);
-                    canon::div5_u16(q1, r2, r1);
-
-                    const unsigned digits[3]{r2, r1, r0};
-
-                    for (std::size_t k = 0u; k < 3u && c < cols; ++k, ++c) {
-                        const unsigned d = digits[k];
-                        if (d != 2u) {
-                            const std::size_t w_idx = c >> 6u;
-                            const unsigned bit_idx = static_cast<unsigned>(
-                                c & kResonanceMask63);
-                            mask_row[w_idx] |= (1ULL << bit_idx);
-
-                            const uint8_t q_val = canon::trit_to_quad(d);
-                            q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
-                            q_bits += 2u;
-                            detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
-                            k_sum += static_cast<int64_t>(canon::quad_to_weight(q_val));
-                        }
-                    }
-                }
-                if (tile_veto) {
-                    break;
-                }
-
-                if (q_bits > 0u) {
-                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
-                }
-                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
-            }
-
-            if (tile_veto) {
-                veto_triggered.store(true, std::memory_order_relaxed);
-                continue;
-            }
-
-            tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
-            out_mat.tiles[t_idx] = std::move(tile);
-        }
-
-        if (veto_triggered.load(std::memory_order_relaxed)) {
-            out_mat.tiles.clear();
-            return false;
-        }
-
-        out_mat.rows = rows;
-        out_mat.cols = cols;
-        detail::finalize_lgz4_stats(out_mat);
-        return true;
-    } catch (...) {
-        out_mat.tiles.clear();
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-        return false;
-    }
-}
-
-// Direct zero-LUT bridge for ZVD_Monolith334 arrays:
-// Each monolith is 334 bytes (167-byte face layer + 167-byte vertex layer),
-// mapped to 1 row x 1000 cols (500 trits per layer). Reverse digit order
-// (r0, r1, r2) is used, and byte 166 of each layer holds only 2 trits (r2 == 0).
-inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes,
-                                     std::size_t num_monoliths,
-                                     ZvdLgz4Matrix& out_mat) noexcept {
-    try {
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.tiles.clear();
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-
-        if (num_monoliths == 0u) {
-            return true;
-        }
-        if (!monolith_bytes) {
-            return false;
-        }
-
-        constexpr std::size_t kMonolithBytes = 334u;
-        constexpr std::size_t kLayerBytes = 167u;
-        constexpr std::size_t kLayerTrits = 500u;
-        constexpr std::size_t kCols = kLayerTrits * 2u; // 1000
-        constexpr std::size_t kWordsPerRow = (kCols + kResonanceMask63) >> 6u;
-
-        const std::size_t num_tiles = (num_monoliths + kTileRows - 1u) / kTileRows;
-        out_mat.tiles.resize(num_tiles);
-
-        std::atomic<bool> veto_triggered{false};
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(num_tiles >= 2u)
-#endif
-        for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_tiles); ++t_i) {
-            if (veto_triggered.load(std::memory_order_relaxed)) {
-                continue;
-            }
-
-            const std::size_t t_idx = static_cast<std::size_t>(t_i);
-            const std::size_t r_begin = t_idx * kTileRows;
-            const std::size_t r_count = std::min<std::size_t>(kTileRows, num_monoliths - r_begin);
-
-            ZvdLgz4Tile tile;
-            tile.row_begin = r_begin;
-            tile.row_count = r_count;
-            tile.nz_masks.assign(r_count * kWordsPerRow, 0ULL);
-            tile.row_quad_offsets.assign(r_count + 1u, 0u);
-            tile.row_kirchhoff_sums.assign(r_count, 0);
-            tile.quad_bytes.reserve((r_count * kWordsPerRow) << 1u);
-
-            bool tile_veto = false;
-
-            for (std::size_t lr = 0u; lr < r_count; ++lr) {
-                tile.row_quad_offsets[lr] = tile.quad_bytes.size();
-                const uint8_t* mono = monolith_bytes + (r_begin + lr) * kMonolithBytes;
-                uint64_t* mask_row = tile.nz_masks.data() + lr * kWordsPerRow;
-
-                uint64_t q_acc = 0ULL;
-                unsigned q_bits = 0u;
-                int64_t k_sum = 0;
-
-                for (std::size_t layer = 0u; layer < 2u; ++layer) {
-                    const uint8_t* layer_ptr = mono + layer * kLayerBytes;
-                    const std::size_t col_base = layer * kLayerTrits;
-                    std::size_t b_idx = 0u;
-
-#if defined(__AVX512BW__)
-                    const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
-                    const __m512i v_zero62 = _mm512_set1_epi8(static_cast<char>(kResonanceVacuum62));
-
-                    for (; b_idx + kQuantum64 <= 128u; b_idx += kQuantum64) {
-                        const __m512i v64 = _mm512_loadu_si512(
-                            reinterpret_cast<const void*>(layer_ptr + b_idx));
-                        if (_mm512_cmpge_epu8_mask(v64, v_veto) != 0ULL) {
-                            tile_veto = true;
-                            break;
-                        }
-                        uint64_t active_mask = _mm512_cmpneq_epu8_mask(v64, v_zero62);
-                        if (active_mask == 0ULL) {
-                            continue;
-                        }
-
-                        while (active_mask != 0ULL) {
-                            const unsigned byte_pos = static_cast<unsigned>(
-                                std::countr_zero(active_mask));
-                            active_mask &= (active_mask - 1ULL);
-
-                            const std::size_t abs_b = b_idx + static_cast<std::size_t>(byte_pos);
-                            const unsigned ucode = static_cast<unsigned>(layer_ptr[abs_b]);
-                            unsigned q1 = 0u;
-                            unsigned r0 = 0u;
-                            unsigned r2 = 0u;
-                            unsigned r1 = 0u;
-                            canon::div5_u16(ucode, q1, r0);
-                            canon::div5_u16(q1, r2, r1);
-
-                            const unsigned digits[3]{r0, r1, r2};
-                            const std::size_t trit_base = col_base + abs_b * 3u;
-
-                            for (std::size_t k = 0u; k < 3u; ++k) {
-                                const unsigned d = digits[k];
-                                if (d != 2u) {
-                                    const std::size_t col = trit_base + k;
-                                    const std::size_t w_idx = col >> 6u;
-                                    const unsigned bit_idx = static_cast<unsigned>(
-                                        col & kResonanceMask63);
-                                    mask_row[w_idx] |= (1ULL << bit_idx);
-
-                                    const uint8_t q_val = canon::trit_to_quad(d);
-                                    q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
-                                    q_bits += 2u;
-                                    detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
-                                    k_sum += static_cast<int64_t>(canon::quad_to_weight(q_val));
-                                }
-                            }
-                        }
-                    }
-                    if (tile_veto) {
-                        break;
-                    }
-#endif
-
-                    for (; b_idx < kLayerBytes; ++b_idx) {
-                        const uint8_t code = layer_ptr[b_idx];
-                        if (code >= kPentaryVetoCode) {
-                            tile_veto = true;
-                            break;
-                        }
-                        if (code == kResonanceVacuum62) {
-                            continue;
-                        }
-
-                        const unsigned ucode = static_cast<unsigned>(code);
-                        unsigned q1 = 0u;
-                        unsigned r0 = 0u;
-                        unsigned r2 = 0u;
-                        unsigned r1 = 0u;
-                        canon::div5_u16(ucode, q1, r0);
-                        canon::div5_u16(q1, r2, r1);
-
-                        const bool is_last_byte = (b_idx + 1u == kLayerBytes);
-                        if (is_last_byte && r2 != 0u) {
-                            tile_veto = true;
-                            break;
-                        }
-
-                        const std::size_t lane_count = is_last_byte ? 2u : 3u;
-                        const unsigned digits[3]{r0, r1, r2};
-                        const std::size_t trit_base = col_base + b_idx * 3u;
-
-                        for (std::size_t k = 0u; k < lane_count; ++k) {
-                            const unsigned d = digits[k];
-                            if (d != 2u) {
-                                const std::size_t col = trit_base + k;
-                                const std::size_t w_idx = col >> 6u;
-                                const unsigned bit_idx = static_cast<unsigned>(
-                                    col & kResonanceMask63);
-                                mask_row[w_idx] |= (1ULL << bit_idx);
-
-                                const uint8_t q_val = canon::trit_to_quad(d);
-                                q_acc |= (static_cast<uint64_t>(q_val) << q_bits);
-                                q_bits += 2u;
-                                detail::flush_quad_acc_byte(q_acc, q_bits, tile.quad_bytes);
-                                k_sum += static_cast<int64_t>(canon::quad_to_weight(q_val));
-                            }
-                        }
-                    }
-                    if (tile_veto) {
-                        break;
-                    }
-                }
-                if (tile_veto) {
-                    break;
-                }
-
-                if (q_bits > 0u) {
-                    tile.quad_bytes.push_back(static_cast<uint8_t>(q_acc & 0xFFULL));
-                }
-                tile.row_kirchhoff_sums[lr] = static_cast<int32_t>(k_sum);
-            }
-
-            if (tile_veto) {
-                veto_triggered.store(true, std::memory_order_relaxed);
-                continue;
-            }
-
-            tile.row_quad_offsets[r_count] = tile.quad_bytes.size();
-            out_mat.tiles[t_idx] = std::move(tile);
-        }
-
-        if (veto_triggered.load(std::memory_order_relaxed)) {
-            out_mat.tiles.clear();
-            return false;
-        }
-
-        out_mat.rows = num_monoliths;
-        out_mat.cols = kCols;
-        detail::finalize_lgz4_stats(out_mat);
-        return true;
-    } catch (...) {
-        out_mat.tiles.clear();
-        out_mat.rows = 0u;
-        out_mat.cols = 0u;
-        out_mat.total_packed_bytes = 0u;
-        out_mat.ratio_vs_int8 = 1.0;
-        return false;
-    }
-}
-
-} // namespace zvd::accel120
-
-// === END OF SECTION 2.2 ===
-// ============================================================================
-// ============================================================================
-// SECTION 3.1: BRANCHLESS ZERO-BIAS SIMD KERNEL - TRANSPOSE 16X16 / 16X64
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Zero-LUT 16x16 uint8_t transpose with +128 (xor 0x80) bias flip for
-//     AVX-512 VNNI / zero-bias evaluation and Kirchhoff First Law correction.
-//   - Unified verified 128-bit unpack cascade (t8 -> t16 -> t32 -> t64) across
-//     AVX-512 (with 64-byte ZMM prefetch/load) and AVX2, plus scalar tails.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-#if defined(__AVX512F__) || defined(__AVX2__)
-ZVD_ALWAYS_INLINE void transpose_16x16_u8_xor80_xmm(const __m128i r[16],
-                                                    std::size_t col_base,
-                                                    std::size_t blk,
-                                                    uint8_t* x_t,
-                                                    const __m128i v_xor80_128) noexcept {
-    // Cascade 1: 8-bit interleave.
-    __m128i t8[16];
-    for (std::size_t i = 0u; i < 8u; ++i) {
-        t8[2u * i + 0u] = _mm_unpacklo_epi8(r[2u * i], r[2u * i + 1u]);
-        t8[2u * i + 1u] = _mm_unpackhi_epi8(r[2u * i], r[2u * i + 1u]);
-    }
-
-    // Cascade 2: 16-bit interleave.
-    __m128i t16[16];
-    for (std::size_t q = 0u; q < 4u; ++q) {
-        const std::size_t base = q * 4u;
-        t16[base + 0u] = _mm_unpacklo_epi16(t8[base + 0u], t8[base + 2u]);
-        t16[base + 1u] = _mm_unpackhi_epi16(t8[base + 0u], t8[base + 2u]);
-        t16[base + 2u] = _mm_unpacklo_epi16(t8[base + 1u], t8[base + 3u]);
-        t16[base + 3u] = _mm_unpackhi_epi16(t8[base + 1u], t8[base + 3u]);
-    }
-
-    // Cascade 3: 32-bit interleave.
-    __m128i t32[16];
-    for (std::size_t h = 0u; h < 2u; ++h) {
-        const std::size_t base = h * 8u;
-        for (std::size_t i = 0u; i < 4u; ++i) {
-            t32[base + 2u * i + 0u] = _mm_unpacklo_epi32(
-                t16[base + i], t16[base + i + 4u]);
-            t32[base + 2u * i + 1u] = _mm_unpackhi_epi32(
-                t16[base + i], t16[base + i + 4u]);
-        }
-    }
-
-    // Cascade 4: 64-bit interleave -> columns 0..15 with +128 xor.
-    for (std::size_t s = 0u; s < 8u; ++s) {
-        const __m128i col_even = _mm_xor_si128(
-            _mm_unpacklo_epi64(t32[s], t32[s + 8u]), v_xor80_128);
-        const __m128i col_odd = _mm_xor_si128(
-            _mm_unpackhi_epi64(t32[s], t32[s + 8u]), v_xor80_128);
-
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(x_t + (col_base + 2u * s + 0u) * kBatchTile + blk),
-            col_even);
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(x_t + (col_base + 2u * s + 1u) * kBatchTile + blk),
-            col_odd);
-    }
-}
-#endif
-
-// Transposes [lane_count x cols] -> [cols x kBatchTile] in uint8_t with +128 (xor 0x80)
-// for direct VNNI / zero-bias evaluation + Kirchhoff First Law correction.
-inline void transpose_batch_slice_u8_vnni(const int8_t* x_batch,
-                                          std::size_t b_begin,
-                                          std::size_t lane_count,
-                                          std::size_t cols,
-                                          uint8_t* x_t) noexcept {
-    static constexpr uint8_t kZeroBiasU8 = 0x80u;
-
-    if (lane_count == kBatchTile) {
-        std::size_t c = 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-        const __m128i v_xor80_128 = _mm_set1_epi8(static_cast<char>(kZeroBiasU8));
-
-        // 4 quarters x 16 columns (64 columns per pass) using full 64-byte ZMM loads.
-        for (; c + kBatchTile <= cols; c += kBatchTile) {
-            for (std::size_t blk = 0u; blk < kBatchTile; blk += kBatchQuarter) {
-                __m128i q_rows[4][kBatchQuarter];
-                for (std::size_t r = 0u; r < kBatchQuarter; ++r) {
-                    const int8_t* src = x_batch + (b_begin + blk + r) * cols + c;
-                    const __m512i zrow = _mm512_loadu_si512(
-                        reinterpret_cast<const void*>(src));
-                    q_rows[0][r] = _mm512_extracti32x4_epi32(zrow, 0);
-                    q_rows[1][r] = _mm512_extracti32x4_epi32(zrow, 1);
-                    q_rows[2][r] = _mm512_extracti32x4_epi32(zrow, 2);
-                    q_rows[3][r] = _mm512_extracti32x4_epi32(zrow, 3);
-                }
-
-                for (std::size_t q = 0u; q < 4u; ++q) {
-                    transpose_16x16_u8_xor80_xmm(
-                        q_rows[q], c + q * kBatchQuarter, blk, x_t, v_xor80_128);
-                }
-            }
-        }
-
-        // Remainder 16-column quarters.
-        for (; c + kBatchQuarter <= cols; c += kBatchQuarter) {
-            for (std::size_t blk = 0u; blk < kBatchTile; blk += kBatchQuarter) {
-                __m128i rows[kBatchQuarter];
-                for (std::size_t r = 0u; r < kBatchQuarter; ++r) {
-                    const int8_t* src = x_batch + (b_begin + blk + r) * cols + c;
-                    rows[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
-                }
-                transpose_16x16_u8_xor80_xmm(rows, c, blk, x_t, v_xor80_128);
-            }
-        }
-#elif defined(__AVX2__)
-        const __m128i v_xor80_128 = _mm_set1_epi8(static_cast<char>(kZeroBiasU8));
-
-        for (; c + kBatchQuarter <= cols; c += kBatchQuarter) {
-            for (std::size_t blk = 0u; blk < kBatchTile; blk += kBatchQuarter) {
-                __m128i r[kBatchQuarter];
-                for (std::size_t row = 0u; row < kBatchQuarter; ++row) {
-                    const int8_t* src = x_batch + (b_begin + blk + row) * cols + c;
-                    r[row] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
-                }
-                transpose_16x16_u8_xor80_xmm(r, c, blk, x_t, v_xor80_128);
-            }
-        }
-#endif
-        for (; c < cols; ++c) {
-            uint8_t* dst_col = x_t + c * kBatchTile;
-            for (std::size_t k = 0u; k < kBatchTile; ++k) {
-                const uint8_t s = static_cast<uint8_t>(x_batch[(b_begin + k) * cols + c]);
-                dst_col[k] = static_cast<uint8_t>(s ^ kZeroBiasU8);
-            }
-        }
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero1_rows_3x8 (Mode 2: Single Polar Zero 3x8 VNNI)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Barrier-free [r_begin, r_end) 3x8 (24 ZMM) VNNI kernel for
+//              ZvdPolarZero1Matrix keeping acc_zmm[3][8] in registers across q
+//              with a single _mm512_reduce_add_epi32 per row-agent tile.
+// ----------------------------------------------------------------------------
+inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
+                                      uint32_t r_begin,
+                                      uint32_t r_end,
+                                      const uint8_t* x_u8,
+                                      uint32_t agents,
+                                      uint32_t x_ld,
+                                      float w_scale,
+                                      const float* act_scales,
+                                      int32_t* out_y_i32,
+                                      uint32_t y_ld_i32,
+                                      float* dst_matrix_f32,
+                                      uint32_t dst_ld_f32,
+                                      uint64_t* barrier_acc = nullptr) noexcept {
+    const uint32_t end = std::min<uint32_t>(mat.rows, r_end);
+    if (mat.rows == 0u || r_begin >= end || x_u8 == nullptr || agents == 0u || agents > kQuantum64) {
         return;
     }
+    const uint32_t qpr = mat.quanta_per_row;
+    uint64_t local_barrier = 0u;
 
-    for (std::size_t c = 0u; c < cols; ++c) {
-        uint8_t* dst_col = x_t + c * kBatchTile;
-        for (std::size_t k = 0u; k < lane_count; ++k) {
-            const uint8_t s = static_cast<uint8_t>(x_batch[(b_begin + k) * cols + c]);
-            dst_col[k] = static_cast<uint8_t>(s ^ kZeroBiasU8);
-        }
-        for (std::size_t k = lane_count; k < kBatchTile; ++k) {
-            dst_col[k] = kZeroBiasU8;
-        }
-    }
-}
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 3.1 ===
-// ============================================================================
-// SECTION 3.2.A.1: BRANCHLESS ZERO-BIAS SIMD KERNEL - SINGLE-ROW EVALUATORS
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Zero-LUT row evaluators over L1d-transposed uint8_t (+128 xor 0x80)
-//     batch slices with First Kirchhoff Law bias compensation.
-//   - Upfront 64-bit mask column clipping eliminates per-element bounds checks
-//     and branchy group counters inside the inner hot loops.
-//   - Direct delegation to zvd::accel120::canon (unpack_quad4_weights,
-//     unpack_quad_at, quad_to_weight, kirchhoff_bias_corr) without local
-//     duplication or anonymous namespaces.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-ZVD_ALWAYS_INLINE uint32_t make_weight_quad_u32(int16_t w0,
-                                                int16_t w1,
-                                                int16_t w2,
-                                                int16_t w3) noexcept {
-    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w0)));
-    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w1)));
-    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w2)));
-    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(w3)));
-    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
-}
-
-ZVD_ALWAYS_INLINE __m512i dpbusd_or_vnni_fallback_avx512(__m512i acc32,
-                                                         __m512i xu8,
-                                                         __m512i ws8) noexcept {
-#if defined(__AVX512VNNI__)
-    return _mm512_dpbusd_epi32(acc32, xu8, ws8);
+    for (uint32_t r0 = r_begin; r0 < end; r0 += 3u) {
+        const uint32_t r_cnt = std::min<uint32_t>(3u, end - r0);
+        for (uint32_t b0 = 0u; b0 < agents; b0 += 8u) {
+            const uint32_t b_cnt = std::min<uint32_t>(8u, agents - b0);
+            int32_t acc[3][8]{};
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            __m512i acc_zmm[3][8];
+            for (uint32_t r = 0u; r < 3u; ++r) {
+                for (uint32_t b = 0u; b < 8u; ++b) acc_zmm[r][b] = _mm512_setzero_si512();
+            }
+#endif
+            for (uint32_t q = 0u; q < qpr; ++q) {
+                const uint8_t* x_q = x_u8 + static_cast<std::size_t>(q) * kQuantum64;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                __m512i x_vec[8];
+                for (uint32_t b = 0u; b < b_cnt; ++b) {
+                    x_vec[b] = _mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(x_q + static_cast<std::size_t>(b0 + b) * x_ld));
+                }
+                for (uint32_t r = 0u; r < r_cnt; ++r) {
+                    const PolarZeroQuantum64 pz = mat.quanta[static_cast<std::size_t>(r0 + r) * qpr + q];
+                    if (pz.is_vacuum()) continue;
+                    const __m512i w_s8 = _mm512_sub_epi8(
+                        _mm512_movm_epi8(static_cast<__mmask64>(pz.neg)),
+                        _mm512_movm_epi8(static_cast<__mmask64>(pz.pos)));
+                    for (uint32_t b = 0u; b < b_cnt; ++b) {
+                        acc_zmm[r][b] = _mm512_dpbusd_epi32(acc_zmm[r][b], x_vec[b], w_s8);
+                    }
+                }
 #else
-    const __m512i ones16 = _mm512_set1_epi16(1);
-    const __m512i prod16 = _mm512_maddubs_epi16(xu8, ws8);
-    return _mm512_add_epi32(acc32, _mm512_madd_epi16(prod16, ones16));
+                for (uint32_t r = 0u; r < r_cnt; ++r) {
+                    const PolarZeroQuantum64 pz = mat.quanta[static_cast<std::size_t>(r0 + r) * qpr + q];
+                    if (pz.is_vacuum()) continue;
+                    detail::accumulate_polar_scalar(x_q + static_cast<std::size_t>(b0) * x_ld,
+                                                    pz.pos, pz.neg, 1, b_cnt, x_ld, acc[r]);
+                }
 #endif
-}
-
-ZVD_ALWAYS_INLINE void eval_col_quad_avx512(const uint8_t* x_t,
-                                         const std::size_t (&cols_grp)[4],
-                                         uint32_t w_quad_u32,
-                                         __m512i (&vacc32)[4]) noexcept {
-    const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[0] * kBatchTile));
-    const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[1] * kBatchTile));
-    const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[2] * kBatchTile));
-    const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const void*>(x_t + cols_grp[3] * kBatchTile));
-
-    const __m512i t01_lo = _mm512_unpacklo_epi8(x0, x1);
-    const __m512i t01_hi = _mm512_unpackhi_epi8(x0, x1);
-    const __m512i t23_lo = _mm512_unpacklo_epi8(x2, x3);
-    const __m512i t23_hi = _mm512_unpackhi_epi8(x2, x3);
-
-    const __m512i q0 = _mm512_unpacklo_epi16(t01_lo, t23_lo);
-    const __m512i q1 = _mm512_unpackhi_epi16(t01_lo, t23_lo);
-    const __m512i q2 = _mm512_unpacklo_epi16(t01_hi, t23_hi);
-    const __m512i q3 = _mm512_unpackhi_epi16(t01_hi, t23_hi);
-
-    const __m512i vw_quad = _mm512_set1_epi32(static_cast<int32_t>(w_quad_u32));
-
-    vacc32[0] = dpbusd_or_vnni_fallback_avx512(vacc32[0], q0, vw_quad);
-    vacc32[1] = dpbusd_or_vnni_fallback_avx512(vacc32[1], q1, vw_quad);
-    vacc32[2] = dpbusd_or_vnni_fallback_avx512(vacc32[2], q2, vw_quad);
-    vacc32[3] = dpbusd_or_vnni_fallback_avx512(vacc32[3], q3, vw_quad);
-}
-
-ZVD_ALWAYS_INLINE void eval_row_avx512_4x(const ZvdLgz4Matrix& mat,
-                                           const ZvdLgz4Tile& tile,
-                                           std::size_t lr,
-                                           std::size_t words_per_row,
-                                           const uint8_t* x_t,
-                                           int32_t* dst_row64) noexcept {
-    const std::size_t cols = mat.cols;
-    const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-    const std::size_t q_start = tile.row_quad_offsets[lr];
-    const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-    const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-    const std::size_t q_avail = q_end - q_start;
-
-    std::size_t nz_idx = 0u;
-
-    __m512i vacc32[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-
-    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        const std::size_t col_base = w_idx << 6u;
-        if (col_base >= cols) {
-            break;
-        }
-        uint64_t mask = mask_row[w_idx];
-        const std::size_t rem_cols = cols - col_base;
-        if (rem_cols < kQuantum64) {
-            mask &= ((1ULL << rem_cols) - 1ULL);
-        }
-
-        while (mask != 0ULL) {
-            const int pop = std::popcount(mask);
-            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
-                const uint8_t qb = q_ptr[nz_idx >> 2u];
-                nz_idx += 4u;
-                int16_t w_grp[4]{0, 0, 0, 0};
-                canon::unpack_quad4_weights(qb, w_grp);
-
-                std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
-                for (std::size_t m = 0u; m < 4u; ++m) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                    mask &= (mask - 1ULL);
-                    cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
-                }
-
-                eval_col_quad_avx512(
-                    x_t, cols_grp,
-                    make_weight_quad_u32(w_grp[0], w_grp[1], w_grp[2], w_grp[3]),
-                    vacc32);
-            } else {
-                const int n_valid = std::min(pop, 4);
-                std::size_t cols_tail[4]{0u, 0u, 0u, 0u};
-                int16_t w_tail[4]{0, 0, 0, 0};
-
-                for (int m = 0; m < n_valid; ++m) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                    mask &= (mask - 1ULL);
-                    cols_tail[m] = col_base + static_cast<std::size_t>(bit_pos);
-                    w_tail[m] = canon::quad_to_weight(
-                        canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
-                }
-                for (int m = n_valid; m < 4; ++m) {
-                    cols_tail[m] = cols_tail[0];
-                    w_tail[m] = 0;
-                }
-
-                eval_col_quad_avx512(
-                    x_t, cols_tail,
-                    make_weight_quad_u32(w_tail[0], w_tail[1], w_tail[2], w_tail[3]),
-                    vacc32);
             }
-        }
-    }
-
-    const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
-        ? tile.row_kirchhoff_sums[lr]
-        : 0;
-    const __m512i v_corr = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum));
-    for (std::size_t m = 0u; m < 4u; ++m) {
-        vacc32[m] = _mm512_sub_epi32(vacc32[m], v_corr);
-    }
-
-    // vacc32[m] stores 128-bit groups at offsets [4m..4m+3] within each 16-batch lane.
-    for (int lane = 0; lane < 4; ++lane) {
-        const __m128i g0 = _mm512_extracti32x4_epi32(vacc32[0], lane);
-        const __m128i g1 = _mm512_extracti32x4_epi32(vacc32[1], lane);
-        const __m128i g2 = _mm512_extracti32x4_epi32(vacc32[2], lane);
-        const __m128i g3 = _mm512_extracti32x4_epi32(vacc32[3], lane);
-
-        int32_t* dst = dst_row64 + static_cast<std::size_t>(lane) * 16u;
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u), g0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 4u), g1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8u), g2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 12u), g3);
-    }
-}
-#elif defined(__AVX2__)
-ZVD_ALWAYS_INLINE uint16_t make_weight_pair_u16(int16_t w0, int16_t w1) noexcept {
-    const uint16_t b0 = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(w0)));
-    const uint16_t b1 = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(w1)));
-    return static_cast<uint16_t>(b0 | (b1 << 8u));
-}
-
-ZVD_ALWAYS_INLINE void flush_i16_to_i32_avx2(__m256i (&acc16)[4],
-                                            __m256i (&vacc32)[4][2],
-                                            std::size_t& pairs_since_flush) noexcept {
-    // Lane order of _mm256_unpack{lo,hi}_epi8 across two 128-bit lanes:
-    //   acc16[0]: [0..7] (lo128), [16..23] (hi128)
-    //   acc16[1]: [8..15] (lo128), [24..31] (hi128)
-    //   acc16[2]: [32..39] (lo128), [48..55] (hi128)
-    //   acc16[3]: [40..47] (lo128), [56..63] (hi128)
-    const __m128i p0_lo = _mm256_castsi256_si128(acc16[0]);
-    const __m128i p0_hi = _mm256_extracti128_si256(acc16[0], 1);
-    const __m128i p1_lo = _mm256_castsi256_si128(acc16[1]);
-    const __m128i p1_hi = _mm256_extracti128_si256(acc16[1], 1);
-    const __m128i p2_lo = _mm256_castsi256_si128(acc16[2]);
-    const __m128i p2_hi = _mm256_extracti128_si256(acc16[2], 1);
-    const __m128i p3_lo = _mm256_castsi256_si128(acc16[3]);
-    const __m128i p3_hi = _mm256_extracti128_si256(acc16[3], 1);
-
-    vacc32[0][0] = _mm256_add_epi32(vacc32[0][0], _mm256_cvtepi16_epi32(p0_lo));
-    vacc32[0][1] = _mm256_add_epi32(vacc32[0][1], _mm256_cvtepi16_epi32(p1_lo));
-    vacc32[1][0] = _mm256_add_epi32(vacc32[1][0], _mm256_cvtepi16_epi32(p0_hi));
-    vacc32[1][1] = _mm256_add_epi32(vacc32[1][1], _mm256_cvtepi16_epi32(p1_hi));
-    vacc32[2][0] = _mm256_add_epi32(vacc32[2][0], _mm256_cvtepi16_epi32(p2_lo));
-    vacc32[2][1] = _mm256_add_epi32(vacc32[2][1], _mm256_cvtepi16_epi32(p3_lo));
-    vacc32[3][0] = _mm256_add_epi32(vacc32[3][0], _mm256_cvtepi16_epi32(p2_hi));
-    vacc32[3][1] = _mm256_add_epi32(vacc32[3][1], _mm256_cvtepi16_epi32(p3_hi));
-
-    for (std::size_t q = 0u; q < 4u; ++q) {
-        acc16[q] = _mm256_setzero_si256();
-    }
-    pairs_since_flush = 0u;
-}
-
-ZVD_ALWAYS_INLINE void eval_col_pair_avx2(const uint8_t* x_t,
-                                        std::size_t col0,
-                                        std::size_t col1,
-                                        uint16_t w_pair_u16,
-                                        __m256i (&acc16)[4],
-                                        __m256i (&vacc32)[4][2],
-                                        std::size_t& pairs_since_flush) noexcept {
-    static constexpr std::size_t kMaxSafePairsAvx2 = (kMaxInt16SafePairs >> 1u);
-
-    if (pairs_since_flush + 1u > kMaxSafePairsAvx2) {
-        flush_i16_to_i32_avx2(acc16, vacc32, pairs_since_flush);
-    }
-
-    const uint8_t* p0 = x_t + col0 * kBatchTile;
-    const uint8_t* p1 = x_t + col1 * kBatchTile;
-
-    const __m256i x0_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
-    const __m256i x0_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 32u));
-    const __m256i x1_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1));
-    const __m256i x1_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + 32u));
-
-    const __m256i i0 = _mm256_unpacklo_epi8(x0_lo, x1_lo);
-    const __m256i i1 = _mm256_unpackhi_epi8(x0_lo, x1_lo);
-    const __m256i i2 = _mm256_unpacklo_epi8(x0_hi, x1_hi);
-    const __m256i i3 = _mm256_unpackhi_epi8(x0_hi, x1_hi);
-
-    const __m256i vw_pair = _mm256_set1_epi16(static_cast<int16_t>(w_pair_u16));
-
-    acc16[0] = _mm256_add_epi16(acc16[0], _mm256_maddubs_epi16(i0, vw_pair));
-    acc16[1] = _mm256_add_epi16(acc16[1], _mm256_maddubs_epi16(i1, vw_pair));
-    acc16[2] = _mm256_add_epi16(acc16[2], _mm256_maddubs_epi16(i2, vw_pair));
-    acc16[3] = _mm256_add_epi16(acc16[3], _mm256_maddubs_epi16(i3, vw_pair));
-    ++pairs_since_flush;
-}
-
-ZVD_ALWAYS_INLINE void eval_row_avx2_64(const ZvdLgz4Matrix& mat,
-                                        const ZvdLgz4Tile& tile,
-                                        std::size_t lr,
-                                        std::size_t words_per_row,
-                                        const uint8_t* x_t,
-                                        int32_t* dst_row64) noexcept {
-    const std::size_t cols = mat.cols;
-    const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-    const std::size_t q_start = tile.row_quad_offsets[lr];
-    const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-    const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-    const std::size_t q_avail = q_end - q_start;
-
-    std::size_t nz_idx = 0u;
-    std::size_t pairs_since_flush = 0u;
-
-    __m256i vacc32[4][2]{
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-        {_mm256_setzero_si256(), _mm256_setzero_si256()},
-    };
-    __m256i acc16[4]{
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-        _mm256_setzero_si256(), _mm256_setzero_si256(),
-    };
-
-    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        const std::size_t col_base = w_idx << 6u;
-        if (col_base >= cols) {
-            break;
-        }
-        uint64_t mask = mask_row[w_idx];
-        const std::size_t rem_cols = cols - col_base;
-        if (rem_cols < kQuantum64) {
-            mask &= ((1ULL << rem_cols) - 1ULL);
-        }
-
-        while (mask != 0ULL) {
-            const int pop = std::popcount(mask);
-            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
-                const uint8_t qb = q_ptr[nz_idx >> 2u];
-                nz_idx += 4u;
-                int16_t w_grp[4]{0, 0, 0, 0};
-                canon::unpack_quad4_weights(qb, w_grp);
-
-                std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
-                for (std::size_t m = 0u; m < 4u; ++m) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                    mask &= (mask - 1ULL);
-                    cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
-                }
-
-                eval_col_pair_avx2(x_t, cols_grp[0], cols_grp[1],
-                                   make_weight_pair_u16(w_grp[0], w_grp[1]),
-                                   acc16, vacc32, pairs_since_flush);
-                eval_col_pair_avx2(x_t, cols_grp[2], cols_grp[3],
-                                   make_weight_pair_u16(w_grp[2], w_grp[3]),
-                                   acc16, vacc32, pairs_since_flush);
-            } else if (pop >= 2) {
-                const unsigned b0 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const unsigned b1 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-
-                const std::size_t col0 = col_base + static_cast<std::size_t>(b0);
-                const std::size_t col1 = col_base + static_cast<std::size_t>(b1);
-                const int16_t w0 = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
-                const int16_t w1 = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
-
-                eval_col_pair_avx2(x_t, col0, col1,
-                                   make_weight_pair_u16(w0, w1),
-                                   acc16, vacc32, pairs_since_flush);
-            } else {
-                const unsigned b_last = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const std::size_t col_last = col_base + static_cast<std::size_t>(b_last);
-                const int16_t w_last = canon::quad_to_weight(canon::unpack_quad_at(q_ptr, q_avail, nz_idx++));
-
-                eval_col_pair_avx2(x_t, col_last, col_last,
-                                   make_weight_pair_u16(w_last, 0),
-                                   acc16, vacc32, pairs_since_flush);
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                for (uint32_t b = 0u; b < b_cnt; ++b) acc[r][b] = _mm512_reduce_add_epi32(acc_zmm[r][b]);
             }
-        }
-    }
-
-    if (pairs_since_flush > 0u) {
-        flush_i16_to_i32_avx2(acc16, vacc32, pairs_since_flush);
-    }
-
-    const int32_t k_sum = (lr < tile.row_kirchhoff_sums.size())
-        ? tile.row_kirchhoff_sums[lr]
-        : 0;
-    const __m256i v_corr = _mm256_set1_epi32(canon::kirchhoff_bias_corr(k_sum));
-    for (std::size_t q = 0u; q < 4u; ++q) {
-        vacc32[q][0] = _mm256_sub_epi32(vacc32[q][0], v_corr);
-        vacc32[q][1] = _mm256_sub_epi32(vacc32[q][1], v_corr);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row64 + q * 16u + 0u), vacc32[q][0]);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_row64 + q * 16u + 8u), vacc32[q][1]);
-    }
-}
 #endif
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 3.2.A.1 ===
-// ============================================================================
-// SECTION 3.2.A.2: AVX-512 2-ROW EVALUATOR (DENSE VNNI + SPARSE BIT-SCAN)
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-ZVD_ALWAYS_INLINE void eval_2rows_avx512_4x(const ZvdLgz4Matrix& mat,
-                                            const ZvdLgz4Tile& tile,
-                                            std::size_t lr0,
-                                            std::size_t words_per_row,
-                                            const uint8_t* x_t,
-                                            int32_t* dst_row0_64,
-                                            int32_t* dst_row1_64) noexcept {
-    const std::size_t lr1 = lr0 + 1u;
-    const std::size_t cols = mat.cols;
-    const std::size_t q_offsets_sz = tile.row_quad_offsets.size();
-
-    const uint64_t* mask_row0 = tile.nz_masks.data() + lr0 * words_per_row;
-    const uint64_t* mask_row1 = tile.nz_masks.data() + lr1 * words_per_row;
-
-    const std::size_t q_start0 = (lr0 < q_offsets_sz) ? tile.row_quad_offsets[lr0] : 0u;
-    const std::size_t q_end0 = ((lr0 + 1u) < q_offsets_sz) ? tile.row_quad_offsets[lr0 + 1u] : q_start0;
-    const uint8_t* q_ptr0 = tile.quad_bytes.data() +
-        ((q_start0 <= tile.quad_bytes.size()) ? q_start0 : tile.quad_bytes.size());
-    const std::size_t q_avail0 = (q_end0 >= q_start0 && q_start0 <= tile.quad_bytes.size())
-        ? std::min(q_end0 - q_start0, tile.quad_bytes.size() - q_start0)
-        : 0u;
-
-    const std::size_t q_start1 = (lr1 < q_offsets_sz) ? tile.row_quad_offsets[lr1] : 0u;
-    const std::size_t q_end1 = ((lr1 + 1u) < q_offsets_sz) ? tile.row_quad_offsets[lr1 + 1u] : q_start1;
-    const uint8_t* q_ptr1 = tile.quad_bytes.data() +
-        ((q_start1 <= tile.quad_bytes.size()) ? q_start1 : tile.quad_bytes.size());
-    const std::size_t q_avail1 = (q_end1 >= q_start1 && q_start1 <= tile.quad_bytes.size())
-        ? std::min(q_end1 - q_start1, tile.quad_bytes.size() - q_start1)
-        : 0u;
-
-    std::size_t nz_idx0 = 0u;
-    std::size_t nz_idx1 = 0u;
-
-    __m512i vacc32_0[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-    __m512i vacc32_1[4]{
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-        _mm512_setzero_si512(), _mm512_setzero_si512(),
-    };
-
-    const __m512i v_two = _mm512_set1_epi8(2);
-    const __m512i v_one = _mm512_set1_epi8(1);
-    const __m512i v_qmask = _mm512_set1_epi8(0x03);
-    const __m512i v_lo16_mask = _mm512_set1_epi16(0x00FF);
-#if defined(__AVX512VBMI2__)
-    const __m512i perm_idx = _mm512_setr_epi32(
-        0x00000000, 0x01010101, 0x02020202, 0x03030303,
-        0x04040404, 0x05050505, 0x06060606, 0x07070707,
-        0x08080808, 0x09090909, 0x0A0A0A0A, 0x0B0B0B0B,
-        0x0C0C0C0C, 0x0D0D0D0D, 0x0E0E0E0E, 0x0F0F0F0F);
-    const __m512i mul_shifts = _mm512_set1_epi32(0x01041040);
-    const __m512i mul_lo16 = _mm512_and_si512(mul_shifts, v_lo16_mask);
-    const __m512i mul_hi16 = _mm512_srli_epi16(mul_shifts, 8);
-#endif
-
-    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        const std::size_t col_base = w_idx << 6u;
-        if (col_base >= cols) {
-            break;
-        }
-        uint64_t mask0 = mask_row0[w_idx];
-        uint64_t mask1 = mask_row1[w_idx];
-        const std::size_t rem_cols = cols - col_base;
-        if (rem_cols < kQuantum64) {
-            const uint64_t clip = (1ULL << rem_cols) - 1ULL;
-            mask0 &= clip;
-            mask1 &= clip;
-        }
-
-        uint64_t union_mask = mask0 | mask1;
-        if (union_mask == 0ULL) {
-            continue;
-        }
-
-        alignas(64) int8_t w_word0[64]{};
-        alignas(64) int8_t w_word1[64]{};
-
-        const int pop0 = std::popcount(mask0);
-        if (pop0 > 0) {
-#if defined(__AVX512VBMI2__)
-            const std::size_t q_byte_off0 = nz_idx0 >> 2u;
-            if ((nz_idx0 & 3u) == 0u && (q_byte_off0 + 16u) <= q_avail0) {
-                const __m128i raw16 = _mm_loadu_si128(
-                    reinterpret_cast<const __m128i*>(q_ptr0 + q_byte_off0));
-                const __m512i bcast = _mm512_permutexvar_epi8(
-                    perm_idx, _mm512_castsi128_si512(raw16));
-                const __m512i lo16 = _mm512_mullo_epi16(
-                    _mm512_and_si512(bcast, v_lo16_mask), mul_lo16);
-                const __m512i hi16 = _mm512_mullo_epi16(
-                    _mm512_srli_epi16(bcast, 8), mul_hi16);
-                const __m512i shifted = _mm512_or_si512(
-                    _mm512_srli_epi16(lo16, 6),
-                    _mm512_slli_epi16(_mm512_srli_epi16(hi16, 6), 8));
-                const __m512i q_lanes = _mm512_and_si512(shifted, v_qmask);
-                const __m512i vw = _mm512_add_epi8(
-                    _mm512_sub_epi8(q_lanes, v_two),
-                    _mm512_and_si512(_mm512_srli_epi16(q_lanes, 1), v_one));
-                const __m512i expanded = _mm512_maskz_expand_epi8(mask0, vw);
-                _mm512_store_si512(reinterpret_cast<__m512i*>(w_word0), expanded);
-                nz_idx0 += static_cast<std::size_t>(pop0);
-            } else
-#endif
-            {
-                uint64_t m_work0 = mask0;
-                while (m_work0 != 0ULL) {
-                    const int p = std::popcount(m_work0);
-                    if ((nz_idx0 & 3u) == 0u && (nz_idx0 >> 2u) < q_avail0 && p >= 4) {
-                        const uint8_t qb = q_ptr0[nz_idx0 >> 2u];
-                        nz_idx0 += 4u;
-                        int16_t w_grp[4]{0, 0, 0, 0};
-                        canon::unpack_quad4_weights(qb, w_grp);
-                        for (std::size_t k = 0u; k < 4u; ++k) {
-                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
-                            m_work0 &= (m_work0 - 1ULL);
-                            w_word0[bit_pos] = static_cast<int8_t>(w_grp[k]);
-                        }
-                    } else {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work0));
-                        m_work0 &= (m_work0 - 1ULL);
-                        w_word0[bit_pos] = static_cast<int8_t>(canon::quad_to_weight(
-                            canon::unpack_quad_at(q_ptr0, q_avail0, nz_idx0++)));
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                const uint32_t row = r0 + r;
+                const int64_t corr = canon::kirchhoff_bias_corr64(
+                    static_cast<int64_t>(mat.row_kirchhoff_sums[row]));
+                for (uint32_t b = 0u; b < b_cnt; ++b) {
+                    const uint32_t agent = b0 + b;
+                    const int64_t val = static_cast<int64_t>(acc[r][b]) - corr;
+                    if (out_y_i32 != nullptr) {
+                        out_y_i32[static_cast<std::size_t>(agent) * y_ld_i32 + row] =
+                            static_cast<int32_t>(val);
                     }
-                }
-            }
-        }
-
-        const int pop1 = std::popcount(mask1);
-        if (pop1 > 0) {
-#if defined(__AVX512VBMI2__)
-            const std::size_t q_byte_off1 = nz_idx1 >> 2u;
-            if ((nz_idx1 & 3u) == 0u && (q_byte_off1 + 16u) <= q_avail1) {
-                const __m128i raw16 = _mm_loadu_si128(
-                    reinterpret_cast<const __m128i*>(q_ptr1 + q_byte_off1));
-                const __m512i bcast = _mm512_permutexvar_epi8(
-                    perm_idx, _mm512_castsi128_si512(raw16));
-                const __m512i lo16 = _mm512_mullo_epi16(
-                    _mm512_and_si512(bcast, v_lo16_mask), mul_lo16);
-                const __m512i hi16 = _mm512_mullo_epi16(
-                    _mm512_srli_epi16(bcast, 8), mul_hi16);
-                const __m512i shifted = _mm512_or_si512(
-                    _mm512_srli_epi16(lo16, 6),
-                    _mm512_slli_epi16(_mm512_srli_epi16(hi16, 6), 8));
-                const __m512i q_lanes = _mm512_and_si512(shifted, v_qmask);
-                const __m512i vw = _mm512_add_epi8(
-                    _mm512_sub_epi8(q_lanes, v_two),
-                    _mm512_and_si512(_mm512_srli_epi16(q_lanes, 1), v_one));
-                const __m512i expanded = _mm512_maskz_expand_epi8(mask1, vw);
-                _mm512_store_si512(reinterpret_cast<__m512i*>(w_word1), expanded);
-                nz_idx1 += static_cast<std::size_t>(pop1);
-            } else
-#endif
-            {
-                uint64_t m_work1 = mask1;
-                while (m_work1 != 0ULL) {
-                    const int p = std::popcount(m_work1);
-                    if ((nz_idx1 & 3u) == 0u && (nz_idx1 >> 2u) < q_avail1 && p >= 4) {
-                        const uint8_t qb = q_ptr1[nz_idx1 >> 2u];
-                        nz_idx1 += 4u;
-                        int16_t w_grp[4]{0, 0, 0, 0};
-                        canon::unpack_quad4_weights(qb, w_grp);
-                        for (std::size_t k = 0u; k < 4u; ++k) {
-                            const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
-                            m_work1 &= (m_work1 - 1ULL);
-                            w_word1[bit_pos] = static_cast<int8_t>(w_grp[k]);
-                        }
-                    } else {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work1));
-                        m_work1 &= (m_work1 - 1ULL);
-                        w_word1[bit_pos] = static_cast<int8_t>(canon::quad_to_weight(
-                            canon::unpack_quad_at(q_ptr1, q_avail1, nz_idx1++)));
+                    if (dst_matrix_f32 != nullptr) {
+                        const float a_scale = (act_scales != nullptr) ? act_scales[agent] : 1.0f;
+                        dst_matrix_f32[static_cast<std::size_t>(agent) * dst_ld_f32 + row] =
+                            static_cast<float>(val) * w_scale * a_scale;
                     }
+                    local_barrier ^= static_cast<uint64_t>(val) + 0x9E3779B97F4A7C15ULL * (row + 1u);
                 }
             }
         }
-
-        const int union_pop = std::popcount(union_mask);
-        if (rem_cols >= kQuantum64 && union_pop >= 48) {
-            // Dense Z_64 fast path (full quanta only): linear 4-column VNNI pass
-            for (std::size_t c = 0u; c < kQuantum64; c += 4u) {
-                uint32_t w0_u32 = 0u;
-                uint32_t w1_u32 = 0u;
-                std::memcpy(&w0_u32, w_word0 + c, sizeof(uint32_t));
-                std::memcpy(&w1_u32, w_word1 + c, sizeof(uint32_t));
-                if ((w0_u32 | w1_u32) == 0u) {
-                    continue;
-                }
-
-                const uint8_t* x_base = x_t + (col_base + c) * kBatchTile;
-                const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + 0u * kBatchTile));
-                const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + 1u * kBatchTile));
-                const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + 2u * kBatchTile));
-                const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_base + 3u * kBatchTile));
-
-                const __m512i t01_lo = _mm512_unpacklo_epi8(x0, x1);
-                const __m512i t01_hi = _mm512_unpackhi_epi8(x0, x1);
-                const __m512i t23_lo = _mm512_unpacklo_epi8(x2, x3);
-                const __m512i t23_hi = _mm512_unpackhi_epi8(x2, x3);
-
-                const __m512i q0 = _mm512_unpacklo_epi16(t01_lo, t23_lo);
-                const __m512i q1 = _mm512_unpackhi_epi16(t01_lo, t23_lo);
-                const __m512i q2 = _mm512_unpacklo_epi16(t01_hi, t23_hi);
-                const __m512i q3 = _mm512_unpackhi_epi16(t01_hi, t23_hi);
-
-                if (w0_u32 != 0u) {
-                    const __m512i vw0 = _mm512_set1_epi32(static_cast<int32_t>(w0_u32));
-                    vacc32_0[0] = dpbusd_or_vnni_fallback_avx512(vacc32_0[0], q0, vw0);
-                    vacc32_0[1] = dpbusd_or_vnni_fallback_avx512(vacc32_0[1], q1, vw0);
-                    vacc32_0[2] = dpbusd_or_vnni_fallback_avx512(vacc32_0[2], q2, vw0);
-                    vacc32_0[3] = dpbusd_or_vnni_fallback_avx512(vacc32_0[3], q3, vw0);
-                }
-                if (w1_u32 != 0u) {
-                    const __m512i vw1 = _mm512_set1_epi32(static_cast<int32_t>(w1_u32));
-                    vacc32_1[0] = dpbusd_or_vnni_fallback_avx512(vacc32_1[0], q0, vw1);
-                    vacc32_1[1] = dpbusd_or_vnni_fallback_avx512(vacc32_1[1], q1, vw1);
-                    vacc32_1[2] = dpbusd_or_vnni_fallback_avx512(vacc32_1[2], q2, vw1);
-                    vacc32_1[3] = dpbusd_or_vnni_fallback_avx512(vacc32_1[3], q3, vw1);
-                }
-            }
-        } else {
-            // Sparse tail or partial quantum path: bit-scan active columns with std::countr_zero
-            while (union_mask != 0ULL) {
-                const int n_valid = std::min(std::popcount(union_mask), 4);
-                std::size_t cols_grp[4]{0u, 0u, 0u, 0u};
-                int16_t w0_grp[4]{0, 0, 0, 0};
-                int16_t w1_grp[4]{0, 0, 0, 0};
-
-                for (int m = 0; m < n_valid; ++m) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(union_mask));
-                    union_mask &= (union_mask - 1ULL);
-                    cols_grp[m] = col_base + static_cast<std::size_t>(bit_pos);
-                    w0_grp[m] = static_cast<int16_t>(w_word0[bit_pos]);
-                    w1_grp[m] = static_cast<int16_t>(w_word1[bit_pos]);
-                }
-                for (int m = n_valid; m < 4; ++m) {
-                    cols_grp[m] = cols_grp[0];
-                    w0_grp[m] = 0;
-                    w1_grp[m] = 0;
-                }
-
-                eval_col_quad_avx512(
-                    x_t, cols_grp,
-                    make_weight_quad_u32(w0_grp[0], w0_grp[1], w0_grp[2], w0_grp[3]),
-                    vacc32_0);
-                eval_col_quad_avx512(
-                    x_t, cols_grp,
-                    make_weight_quad_u32(w1_grp[0], w1_grp[1], w1_grp[2], w1_grp[3]),
-                    vacc32_1);
-            }
-        }
     }
-
-    const int32_t k_sum0 = (lr0 < tile.row_kirchhoff_sums.size())
-        ? tile.row_kirchhoff_sums[lr0]
-        : 0;
-    const int32_t k_sum1 = (lr1 < tile.row_kirchhoff_sums.size())
-        ? tile.row_kirchhoff_sums[lr1]
-        : 0;
-    const __m512i v_corr0 = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum0));
-    const __m512i v_corr1 = _mm512_set1_epi32(canon::kirchhoff_bias_corr(k_sum1));
-
-    for (std::size_t m = 0u; m < 4u; ++m) {
-        vacc32_0[m] = _mm512_sub_epi32(vacc32_0[m], v_corr0);
-        vacc32_1[m] = _mm512_sub_epi32(vacc32_1[m], v_corr1);
-    }
-
-    for (int lane = 0; lane < 4; ++lane) {
-        const __m128i g0_0 = _mm512_extracti32x4_epi32(vacc32_0[0], lane);
-        const __m128i g0_1 = _mm512_extracti32x4_epi32(vacc32_0[1], lane);
-        const __m128i g0_2 = _mm512_extracti32x4_epi32(vacc32_0[2], lane);
-        const __m128i g0_3 = _mm512_extracti32x4_epi32(vacc32_0[3], lane);
-
-        int32_t* dst0 = dst_row0_64 + static_cast<std::size_t>(lane) * 16u;
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 0u), g0_0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 4u), g0_1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 8u), g0_2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + 12u), g0_3);
-
-        const __m128i g1_0 = _mm512_extracti32x4_epi32(vacc32_1[0], lane);
-        const __m128i g1_1 = _mm512_extracti32x4_epi32(vacc32_1[1], lane);
-        const __m128i g1_2 = _mm512_extracti32x4_epi32(vacc32_1[2], lane);
-        const __m128i g1_3 = _mm512_extracti32x4_epi32(vacc32_1[3], lane);
-
-        int32_t* dst1 = dst_row1_64 + static_cast<std::size_t>(lane) * 16u;
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 0u), g1_0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 4u), g1_1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 8u), g1_2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + 12u), g1_3);
+    if (barrier_acc != nullptr) {
+        __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
     }
 }
-#elif defined(__AVX2__)
-ZVD_ALWAYS_INLINE void eval_2rows_avx2_64(const ZvdLgz4Matrix&,
-                                          const ZvdLgz4Tile&,
-                                          std::size_t,
-                                          std::size_t,
-                                          const uint8_t*,
-                                          int32_t*,
-                                          int32_t*) noexcept {}
-#endif
 
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 3.2.A.2 ===
-// ============================================================================
-// ============================================================================
-// SECTION 3.2b: BRANCHLESS ZERO-BIAS SIMD KERNEL - TILE DISPATCH & 16X16 L1D FLUSH
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - L1d-resident tile dispatch (kBatchTile = 64) delegating full 64-lane
-//     rows to AVX-512 / AVX2 row evaluators and partial slices to scalar paths.
-//   - 16x16 register-blocked transpose flush into y_batch with full 64-byte
-//     cache-line writes and zero-LUT canon:: delegation.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-inline void eval_tile_transposed_slice(const ZvdLgz4Matrix& mat,
-                                       const ZvdLgz4Tile& tile,
-                                       const uint8_t* x_t,
-                                       std::size_t b_begin,
-                                       std::size_t lane_count,
-                                       int32_t* y_batch) noexcept {
-    static_assert(kBatchTile == kQuantum64, "kBatchTile must equal kQuantum64");
-
-    const std::size_t cols = mat.cols;
-    const std::size_t rows = mat.rows;
-    const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
-
-    if (tile.row_count > kBatchTile) {
-        for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
-            const std::size_t global_r = tile.row_begin + lr;
-            const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-            const std::size_t q_start = tile.row_quad_offsets[lr];
-            const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-            if (q_start == q_end) continue;
-            const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-            const std::size_t q_avail = q_end - q_start;
-
-            std::size_t nz_idx = 0u;
-            for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-                uint64_t mask = mask_row[w_idx];
-                const std::size_t col_base = w_idx << 6u;
-                while (mask != 0ULL) {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                    mask &= (mask - 1ULL);
-                    const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                    if (col >= cols) continue;
-                    const int32_t w32 = static_cast<int32_t>(canon::quad_to_weight(q_code));
-                    const uint8_t* x_col = x_t + col * kBatchTile;
-                    for (std::size_t k = 0u; k < lane_count; ++k) {
-                        y_batch[(b_begin + k) * rows + global_r] +=
-                            w32 * (static_cast<int32_t>(x_col[k]) - 128);
-                    }
-                }
-            }
-        }
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero2_rows_3x8 (Mode 3: Double Polar Zero 3x8 VNNI)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Barrier-free [r_begin, r_end) 3x8 (24 ZMM) VNNI kernel for
+//              ZvdPolarZero2Matrix with shift-left-1 (add_epi8) pentary fold,
+//              register-resident ZMM accumulation, and hoisted block_scales.
+// ----------------------------------------------------------------------------
+inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
+                                      uint32_t r_begin,
+                                      uint32_t r_end,
+                                      const uint8_t* x_u8,
+                                      uint32_t agents,
+                                      uint32_t x_ld,
+                                      float w_scale,
+                                      const float* act_scales,
+                                      int32_t* out_y_i32,
+                                      uint32_t y_ld_i32,
+                                      float* dst_matrix_f32,
+                                      uint32_t dst_ld_f32,
+                                      uint64_t* barrier_acc = nullptr) noexcept {
+    const uint32_t end = std::min<uint32_t>(mat.rows, r_end);
+    if (mat.rows == 0u || r_begin >= end || x_u8 == nullptr || agents == 0u || agents > kQuantum64) {
         return;
     }
+    const uint32_t qpr = mat.quanta_per_row;
+    const bool has_block_scales = (mat.block_scales.size() == mat.quanta.size()) &&
+                                  !mat.block_scales.empty();
+    uint64_t local_barrier = 0u;
 
-    alignas(64) int32_t y_tile[kBatchTile][kBatchTile]{};
+    for (uint32_t r0 = r_begin; r0 < end; r0 += 3u) {
+        const uint32_t r_cnt = std::min<uint32_t>(3u, end - r0);
+        for (uint32_t b0 = 0u; b0 < agents; b0 += 8u) {
+            const uint32_t b_cnt = std::min<uint32_t>(8u, agents - b0);
+            int32_t acc_row[3][8]{};
+            double acc_scaled[3][8]{};
 
-    std::size_t lr = 0u;
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-        if (lane_count > 0u && tile.row_quad_offsets.size() > tile.row_count) {
-        for (; lr + 1u < tile.row_count; lr += 2u) {
-            const bool z0 = (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]);
-            const bool z1 = (tile.row_quad_offsets[lr + 1u] == tile.row_quad_offsets[lr + 2u]);
-            if (z0 && z1) continue;
-            if (z0) eval_row_avx512_4x(mat, tile, lr + 1u, words_per_row, x_t, y_tile[lr + 1u]);
-            else if (z1) eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-            else eval_2rows_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr], y_tile[lr + 1u]);
+            if (!has_block_scales) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                __m512i acc_zmm[3][8];
+                for (uint32_t r = 0u; r < 3u; ++r) {
+                    for (uint32_t b = 0u; b < 8u; ++b) acc_zmm[r][b] = _mm512_setzero_si512();
+                }
+#endif
+                for (uint32_t q = 0u; q < qpr; ++q) {
+                    const uint8_t* x_q = x_u8 + static_cast<std::size_t>(q) * kQuantum64;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                    __m512i x_vec[8];
+                    for (uint32_t b = 0u; b < b_cnt; ++b) {
+                        x_vec[b] = _mm512_loadu_si512(
+                            reinterpret_cast<const __m512i*>(x_q + static_cast<std::size_t>(b0 + b) * x_ld));
+                    }
+                    for (uint32_t r = 0u; r < r_cnt; ++r) {
+                        const PolarZero2Quantum64 pz2 =
+                            mat.quanta[static_cast<std::size_t>(r0 + r) * qpr + q];
+                        if (pz2.is_vacuum()) continue;
+                        const __m512i w1 = _mm512_sub_epi8(
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.neg1)),
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.pos1)));
+                        const __m512i w2_unit = _mm512_sub_epi8(
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.neg2)),
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.pos2)));
+                        const __m512i w_total = _mm512_add_epi8(w1, _mm512_add_epi8(w2_unit, w2_unit));
+                        for (uint32_t b = 0u; b < b_cnt; ++b) {
+                            acc_zmm[r][b] = _mm512_dpbusd_epi32(acc_zmm[r][b], x_vec[b], w_total);
+                        }
+                    }
+#else
+                    for (uint32_t r = 0u; r < r_cnt; ++r) {
+                        const PolarZero2Quantum64 pz2 =
+                            mat.quanta[static_cast<std::size_t>(r0 + r) * qpr + q];
+                        if (pz2.is_vacuum()) continue;
+                        detail::accumulate_polar_scalar(x_q + static_cast<std::size_t>(b0) * x_ld,
+                                                        pz2.pos1, pz2.neg1, 1, b_cnt, x_ld, acc_row[r]);
+                        detail::accumulate_polar_scalar(x_q + static_cast<std::size_t>(b0) * x_ld,
+                                                        pz2.pos2, pz2.neg2, 2, b_cnt, x_ld, acc_row[r]);
+                    }
+#endif
+                }
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                for (uint32_t r = 0u; r < r_cnt; ++r) {
+                    for (uint32_t b = 0u; b < b_cnt; ++b) acc_row[r][b] = _mm512_reduce_add_epi32(acc_zmm[r][b]);
+                }
+#endif
+            } else {
+                for (uint32_t q = 0u; q < qpr; ++q) {
+                    const uint8_t* x_q = x_u8 + static_cast<std::size_t>(q) * kQuantum64;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                    __m512i x_vec[8];
+                    for (uint32_t b = 0u; b < b_cnt; ++b) {
+                        x_vec[b] = _mm512_loadu_si512(
+                            reinterpret_cast<const __m512i*>(x_q + static_cast<std::size_t>(b0 + b) * x_ld));
+                    }
+#endif
+                    for (uint32_t r = 0u; r < r_cnt; ++r) {
+                        const std::size_t qi = static_cast<std::size_t>(r0 + r) * qpr + q;
+                        const PolarZero2Quantum64 pz2 = mat.quanta[qi];
+                        if (pz2.is_vacuum()) continue;
+                        int32_t q_acc[8]{};
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                        const __m512i w1 = _mm512_sub_epi8(
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.neg1)),
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.pos1)));
+                        const __m512i w2_unit = _mm512_sub_epi8(
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.neg2)),
+                            _mm512_movm_epi8(static_cast<__mmask64>(pz2.pos2)));
+                        const __m512i w_total = _mm512_add_epi8(w1, _mm512_add_epi8(w2_unit, w2_unit));
+                        for (uint32_t b = 0u; b < b_cnt; ++b) {
+                            q_acc[b] = _mm512_reduce_add_epi32(
+                                _mm512_dpbusd_epi32(_mm512_setzero_si512(), x_vec[b], w_total));
+                        }
+#else
+                        detail::accumulate_polar_scalar(x_q + static_cast<std::size_t>(b0) * x_ld,
+                                                        pz2.pos1, pz2.neg1, 1, b_cnt, x_ld, q_acc);
+                        detail::accumulate_polar_scalar(x_q + static_cast<std::size_t>(b0) * x_ld,
+                                                        pz2.pos2, pz2.neg2, 2, b_cnt, x_ld, q_acc);
+#endif
+                        const int64_t q_corr = canon::kirchhoff_bias_corr64(
+                            static_cast<int64_t>(pz2.kirchhoff_balance()));
+                        const double scale_q = static_cast<double>(mat.block_scales[qi]);
+                        for (uint32_t b = 0u; b < b_cnt; ++b) {
+                            acc_scaled[r][b] += static_cast<double>(static_cast<int64_t>(q_acc[b]) - q_corr) * scale_q;
+                        }
+                    }
+                }
+            }
+
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                const uint32_t row = r0 + r;
+                const int64_t corr = canon::kirchhoff_bias_corr64(
+                    static_cast<int64_t>(mat.row_kirchhoff_sums[row]));
+                for (uint32_t b = 0u; b < b_cnt; ++b) {
+                    const uint32_t agent = b0 + b;
+                    const double scaled_val = has_block_scales
+                        ? acc_scaled[r][b]
+                        : static_cast<double>(static_cast<int64_t>(acc_row[r][b]) - corr);
+                    const int64_t val_i64 = static_cast<int64_t>(std::llround(scaled_val));
+                    if (out_y_i32 != nullptr) {
+                        out_y_i32[static_cast<std::size_t>(agent) * y_ld_i32 + row] =
+                            static_cast<int32_t>(val_i64);
+                    }
+                    if (dst_matrix_f32 != nullptr) {
+                        const float a_scale = (act_scales != nullptr) ? act_scales[agent] : 1.0f;
+                        dst_matrix_f32[static_cast<std::size_t>(agent) * dst_ld_f32 + row] =
+                            static_cast<float>(scaled_val) * w_scale * a_scale;
+                    }
+                    local_barrier ^= static_cast<uint64_t>(val_i64) + 0xBF58476D1CE4E5B9ULL * (row + 1u);
+                }
+            }
         }
-        if (lr < tile.row_count && tile.row_quad_offsets[lr] != tile.row_quad_offsets[lr + 1u]) {
-            eval_row_avx512_4x(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-        }
-        lr = tile.row_count;
     }
+    if (barrier_acc != nullptr) {
+        __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
+    }
+}
+
+} // namespace kernels
+} // namespace zvd::accel120
+// === END OF SECTION 3.3 ===
+// ============================================================================
+// SECTION 3.4: CANONICAL ACTIVATION QUANTIZERS (CUBE-27 & 3:4:5 CASCADE)
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+namespace quant {
+
+namespace detail {
+
+ZVD_ALWAYS_INLINE float compute_rms_f32(const float* x, std::size_t n) noexcept {
+    if (x == nullptr || n == 0u) {
+        return 0.0f;
+    }
+    double sum_sq = 0.0;
+    std::size_t i = 0u;
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    for (; i + 16u <= n; i += 16u) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    sum_sq += static_cast<double>(_mm512_reduce_add_ps(acc));
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, acc);
+    for (int k = 0; k < 8; ++k) sum_sq += static_cast<double>(tmp[k]);
+#endif
+    for (; i < n; ++i) {
+        const double v = static_cast<double>(x[i]);
+        sum_sq += v * v;
+    }
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n)));
+}
+
+ZVD_ALWAYS_INLINE float compute_max_abs_f32(const float* x, std::size_t n) noexcept {
+    if (x == nullptr || n == 0u) {
+        return 0.0f;
+    }
+    float max_abs = 0.0f;
+    std::size_t i = 0u;
+#if defined(__AVX512F__)
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    __m512 vmax = _mm512_setzero_ps();
+    for (; i + 16u <= n; i += 16u) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, v));
+    }
+    max_abs = _mm512_reduce_max_ps(vmax);
 #elif defined(__AVX2__)
-        if (lane_count > 0u && tile.row_quad_offsets.size() > tile.row_count) {
-        for (; lr < tile.row_count; ++lr) {
-            if (tile.row_quad_offsets[lr] == tile.row_quad_offsets[lr + 1u]) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, v));
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, vmax);
+    for (int k = 0; k < 8; ++k) {
+        if (tmp[k] > max_abs) max_abs = tmp[k];
+    }
+#endif
+    for (; i < n; ++i) {
+        const float a = std::fabs(x[i]);
+        if (a > max_abs) max_abs = a;
+    }
+    return max_abs;
+}
+
+} // namespace detail
+
+// ----------------------------------------------------------------------------
+// Formula    : quantize_activations_cube27_polar
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Per-agent dynamic FP32 -> int8 quantization in [-63, +63]
+//              (kResonanceMask63) scaled by max(max_abs / q_max, 1e-8f) with
+//              cubic vacuum filter 3^3 = 27 (tau = 0.05 * rms).
+// ----------------------------------------------------------------------------
+inline void quantize_activations_cube27_polar(const float* x_f32,
+                                              uint32_t agents,
+                                              uint32_t cols,
+                                              int8_t* out_s8,
+                                              float* out_scales) noexcept {
+    if (x_f32 == nullptr || out_s8 == nullptr || agents == 0u || cols == 0u) {
+        return;
+    }
+    constexpr float kCube27TauRatio = 0.05f;
+    const float q_max = static_cast<float>(kResonanceMask63);
+    const std::size_t kCube27 = static_cast<std::size_t>(kPowerLawCube27);
+
+    for (uint32_t b = 0u; b < agents; ++b) {
+        const float* row_x = x_f32 + static_cast<std::size_t>(b) * cols;
+        int8_t* row_q = out_s8 + static_cast<std::size_t>(b) * cols;
+        const float rms = detail::compute_rms_f32(row_x, cols);
+        const float max_abs = detail::compute_max_abs_f32(row_x, cols);
+        const float tau = kCube27TauRatio * rms;
+        const float scale = std::max(max_abs / q_max, 1e-8f);
+        const float inv_scale = 1.0f / scale;
+
+        if (out_scales != nullptr) {
+            out_scales[b] = scale;
+        }
+
+        std::size_t c = 0u;
+        for (; c + kCube27 <= cols; c += kCube27) {
+            float block_max = 0.0f;
+            for (std::size_t k = 0u; k < kCube27; ++k) {
+                const float a = std::fabs(row_x[c + k]);
+                if (a > block_max) block_max = a;
+            }
+            if (block_max <= tau) {
+                std::memset(row_q + c, 0, kCube27);
                 continue;
             }
-            eval_row_avx2_64(mat, tile, lr, words_per_row, x_t, y_tile[lr]);
-        }
-    }
-#endif
-
-    for (; lr < tile.row_count; ++lr) {
-        const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-        const std::size_t q_start = tile.row_quad_offsets[lr];
-        const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-        if (q_start == q_end) continue;
-
-        const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-        const std::size_t q_avail = q_end - q_start;
-        std::size_t nz_idx = 0u;
-
-        alignas(64) int32_t row_acc32[kBatchTile]{};
-        for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-            uint64_t mask = mask_row[w_idx];
-            const std::size_t col_base = w_idx << 6u;
-            while (mask != 0ULL) {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                if (col >= cols) continue;
-
-                const int32_t w32 = static_cast<int32_t>(canon::quad_to_weight(q_code));
-                const uint8_t* x_col = x_t + col * kBatchTile;
-                for (std::size_t k = 0u; k < lane_count; ++k) {
-                    row_acc32[k] += w32 * (static_cast<int32_t>(x_col[k]) - 128);
-                }
+            for (std::size_t k = 0u; k < kCube27; ++k) {
+                const float v = row_x[c + k];
+                row_q[c + k] = (std::fabs(v) <= tau)
+                    ? 0
+                    : static_cast<int8_t>(std::clamp(std::nearbyintf(v * inv_scale), -q_max, q_max));
             }
         }
-        for (std::size_t k = 0u; k < lane_count; ++k) {
-            y_tile[lr][k] = row_acc32[k];
+        for (; c < cols; ++c) {
+            const float v = row_x[c];
+            row_q[c] = (std::fabs(v) <= tau)
+                ? 0
+                : static_cast<int8_t>(std::clamp(std::nearbyintf(v * inv_scale), -q_max, q_max));
         }
     }
+}
 
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-    if (lane_count == kBatchTile && tile.row_count == kBatchTile) {
-        const __m512i idx_01 = _mm512_setr_epi32(
-            0,  1,  2,  3,  16, 17, 18, 19,  4,  5,  6,  7,  20, 21, 22, 23);
-        const __m512i idx_23 = _mm512_setr_epi32(
-            8,  9, 10, 11,  24, 25, 26, 27, 12, 13, 14, 15,  28, 29, 30, 31);
-        const __m512i idx_lo8 = _mm512_setr_epi32(
-            0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22, 23);
-        const __m512i idx_hi8 = _mm512_setr_epi32(
-            8,  9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
-
-        for (std::size_t rb = 0u; rb < kBatchTile; rb += kBatchQuarter) {
-            for (std::size_t cb = 0u; cb < kBatchTile; cb += kBatchQuarter) {
-                __m512i u[16];
-                for (std::size_t p = 0u; p < 8u; ++p) {
-                    const __m512i r0 = _mm512_load_si512(
-                        reinterpret_cast<const void*>(y_tile[rb + 2u * p + 0u] + cb));
-                    const __m512i r1 = _mm512_load_si512(
-                        reinterpret_cast<const void*>(y_tile[rb + 2u * p + 1u] + cb));
-                    u[2u * p + 0u] = _mm512_unpacklo_epi32(r0, r1);
-                    u[2u * p + 1u] = _mm512_unpackhi_epi32(r0, r1);
-                }
-
-                __m512i u64[16];
-                for (std::size_t q = 0u; q < 4u; ++q) {
-                    const __m512i a0 = u[4u * q + 0u];
-                    const __m512i a1 = u[4u * q + 1u];
-                    const __m512i a2 = u[4u * q + 2u];
-                    const __m512i a3 = u[4u * q + 3u];
-
-                    u64[4u * q + 0u] = _mm512_unpacklo_epi64(a0, a2);
-                    u64[4u * q + 1u] = _mm512_unpackhi_epi64(a0, a2);
-                    u64[4u * q + 2u] = _mm512_unpacklo_epi64(a1, a3);
-                    u64[4u * q + 3u] = _mm512_unpackhi_epi64(a1, a3);
-                }
-
-                for (std::size_t g = 0u; g < 4u; ++g) {
-                    const __m512i p_01 = _mm512_permutex2var_epi32(u64[g], idx_01, u64[g + 4u]);
-                    const __m512i q_01 = _mm512_permutex2var_epi32(u64[g + 8u], idx_01, u64[g + 12u]);
-                    const __m512i p_23 = _mm512_permutex2var_epi32(u64[g], idx_23, u64[g + 4u]);
-                    const __m512i q_23 = _mm512_permutex2var_epi32(u64[g + 8u], idx_23, u64[g + 12u]);
-
-                    const __m512i cols_out[4]{
-                        _mm512_permutex2var_epi32(p_01, idx_lo8, q_01),
-                        _mm512_permutex2var_epi32(p_01, idx_hi8, q_01),
-                        _mm512_permutex2var_epi32(p_23, idx_lo8, q_23),
-                        _mm512_permutex2var_epi32(p_23, idx_hi8, q_23),
-                    };
-
-                    const std::size_t col_bases[4]{g, g + 4u, g + 8u, g + 12u};
-                    for (std::size_t c_i = 0u; c_i < 4u; ++c_i) {
-                        int32_t* dst = y_batch + (b_begin + cb + col_bases[c_i]) * rows + tile.row_begin + rb;
-                        const __m512i cur = _mm512_loadu_si512(reinterpret_cast<const void*>(dst));
-                        _mm512_storeu_si512(reinterpret_cast<void*>(dst), _mm512_add_epi32(cur, cols_out[c_i]));
-                    }
-                }
-            }
-        }
+// ----------------------------------------------------------------------------
+// Formula    : prepare_polar_u8_xor80
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Applies +128 bias shift (x_s8 ^ 0x80) to signed int8
+//              activations for unsigned-signed VNNI Polar Zero kernels.
+// ----------------------------------------------------------------------------
+inline void prepare_polar_u8_xor80(const int8_t* x_s8,
+                                   std::size_t count,
+                                   uint8_t* out_u8) noexcept {
+    if (x_s8 == nullptr || out_u8 == nullptr || count == 0u) {
         return;
     }
+    std::size_t i = 0u;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i bias = _mm512_set1_epi8(static_cast<char>(0x80));
+    for (; i + 64u <= count; i += 64u) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_s8 + i));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(out_u8 + i), _mm512_xor_si512(v, bias));
+    }
+#elif defined(__AVX2__)
+    const __m256i bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    for (; i + 32u <= count; i += 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_s8 + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_u8 + i), _mm256_xor_si256(v, bias));
+    }
 #endif
-
-    for (std::size_t r = 0u; r < tile.row_count; ++r) {
-        const std::size_t global_r = tile.row_begin + r;
-        for (std::size_t k = 0u; k < lane_count; ++k) {
-            y_batch[(b_begin + k) * rows + global_r] += y_tile[r][k];
-        }
+    for (; i < count; ++i) {
+        out_u8[i] = static_cast<uint8_t>(static_cast<uint8_t>(x_s8[i]) ^ 0x80u);
     }
 }
 
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 3.2b ===
-// =====================================================================
-// ============================================================================
-// SECTION 4.1a.1x: B=1 GEMV KERNEL - LGZ-4 ZERO-MUL BUCKET EVALUATOR
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-#if defined(__AVX2__)
-ZVD_ALWAYS_INLINE int32_t hsum_epi32_b1_avx2(__m256i v) noexcept {
-    const __m128i lo = _mm256_castsi256_si128(v);
-    const __m128i hi = _mm256_extracti128_si256(v, 1);
-    const __m128i sum128 = _mm_add_epi32(lo, hi);
-    const __m128i shuf1 = _mm_shuffle_epi32(sum128, _MM_SHUFFLE(1, 0, 3, 2));
-    const __m128i sum64 = _mm_add_epi32(sum128, shuf1);
-    const __m128i shuf2 = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
-    const __m128i sum32 = _mm_add_epi32(sum64, shuf2);
-    return _mm_cvtsi128_si32(sum32);
-}
-#endif
-
-ZVD_ALWAYS_INLINE int32_t eval_row_b1_lgz4_buckets_zero_mul(const ZvdLgz4Matrix& mat,
-                                                            const ZvdLgz4Tile& tile,
-                                                            std::size_t lr,
-                                                            std::size_t words_per_row,
-                                                            const int8_t* x_batch) noexcept {
-    const std::size_t q_start = tile.row_quad_offsets[lr];
-    const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-    if (q_start == q_end) {
-        return 0;
+// ----------------------------------------------------------------------------
+// Formula    : quantize_activations_345_cascade
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Quantizes FP32 rows to int8 [-127, +127] scaled by
+//              max(max_abs / 127, 1e-8f) using Egyptian 3:4:5 RMS estimation
+//              for vacuum threshold tau = 0.06 * rms and a 27 -> 9 -> 3 -> 1
+//              suppression cascade.
+// ----------------------------------------------------------------------------
+inline void quantize_activations_345_cascade(const float* x_f32,
+                                             uint32_t rows,
+                                             uint32_t cols,
+                                             int8_t* out_s8,
+                                             float* out_scales) noexcept {
+    if (x_f32 == nullptr || out_s8 == nullptr || rows == 0u || cols == 0u) {
+        return;
     }
+    constexpr float kCascadeTauRatio = 0.06f;
+    constexpr float kMaxInt8 = 127.0f;
 
-    const std::size_t cols = mat.cols;
-    const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-    const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-    const std::size_t q_avail = q_end - q_start;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* row_x = x_f32 + static_cast<std::size_t>(r) * cols;
+        int8_t* row_q = out_s8 + static_cast<std::size_t>(r) * cols;
 
-    std::size_t nz_idx = 0u;
-    int32_t s_a[4]{0, 0, 0, 0};
-    int32_t s_b[4]{0, 0, 0, 0};
-    int32_t vec_acc32 = 0;
-
-#if defined(__AVX2__)
-    const __m256i bias128 = _mm256_set1_epi8(static_cast<char>(0x80u));
-    const __m256i ones16 = _mm256_set1_epi16(1);
-#endif
-
-    for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-        const std::size_t col_base = w_idx << 6u;
-        if (col_base >= cols) {
-            break;
+        double e345 = 0.0;
+        float max_abs = 0.0f;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const float fv = row_x[c];
+            const float av = std::fabs(fv);
+            if (av > max_abs) max_abs = av;
+            const double v = static_cast<double>(fv);
+            const double v2 = v * v;
+            e345 += 0.36 * v2 + 0.64 * v2;
         }
-        uint64_t mask = mask_row[w_idx];
-        const std::size_t rem_cols = cols - col_base;
-        const bool is_full_quantum = (rem_cols >= kQuantum64);
-        if (!is_full_quantum) {
-            mask &= ((1ULL << rem_cols) - 1ULL);
+        const float rms = static_cast<float>(std::sqrt(e345 / static_cast<double>(cols)));
+        const float tau = kCascadeTauRatio * rms;
+        const float scale = std::max(max_abs / kMaxInt8, 1e-8f);
+        const float inv_scale = 1.0f / scale;
+
+        if (out_scales != nullptr) {
+            out_scales[r] = scale;
         }
 
-        if (mask == 0ULL) {
-            continue;
-        }
-
-#if defined(__AVX2__)
-        if (is_full_quantum && std::popcount(mask) >= 16) {
-            alignas(32) int8_t w64[64]{};
-            int32_t sum_w_quantum = 0;
-            uint64_t m_work = mask;
-
-            while (m_work != 0ULL) {
-                const int pop = std::popcount(m_work);
-                if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail && pop >= 4) {
-                    const uint8_t qb = q_ptr[nz_idx >> 2u];
-                    nz_idx += 4u;
-                    int16_t w_grp[4]{0, 0, 0, 0};
-                    canon::unpack_quad4_weights(qb, w_grp);
-
-                    for (std::size_t k = 0u; k < 4u; ++k) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work));
-                        m_work &= (m_work - 1ULL);
-                        w64[bit_pos] = static_cast<int8_t>(w_grp[k]);
-                        sum_w_quantum += static_cast<int32_t>(w_grp[k]);
-                    }
-                } else {
-                    const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(m_work));
-                    m_work &= (m_work - 1ULL);
-                    const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                    const int16_t w_val = canon::quad_to_weight(q_code);
-                    w64[bit_pos] = static_cast<int8_t>(w_val);
-                    sum_w_quantum += static_cast<int32_t>(w_val);
-                }
+        auto quant_span = [&](uint32_t start, uint32_t len, auto& self) -> void {
+            const uint32_t end = std::min<uint32_t>(cols, start + len);
+            if (start >= end) return;
+            float span_max = 0.0f;
+            for (uint32_t i = start; i < end; ++i) {
+                const float a = std::fabs(row_x[i]);
+                if (a > span_max) span_max = a;
             }
-
-            const __m256i x_lo = _mm256_xor_si256(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_batch + col_base)),
-                bias128);
-            const __m256i x_hi = _mm256_xor_si256(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_batch + col_base + 32u)),
-                bias128);
-            const __m256i w_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w64));
-            const __m256i w_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w64 + 32u));
-
-            const __m256i prod_lo = _mm256_maddubs_epi16(x_lo, w_lo);
-            const __m256i prod_hi = _mm256_maddubs_epi16(x_hi, w_hi);
-            const __m256i acc_lo = _mm256_madd_epi16(prod_lo, ones16);
-            const __m256i acc_hi = _mm256_madd_epi16(prod_hi, ones16);
-
-            const int32_t q_sum = hsum_epi32_b1_avx2(_mm256_add_epi32(acc_lo, acc_hi));
-            vec_acc32 += q_sum - (128 * sum_w_quantum);
-            continue;
-        }
-#endif
-
-        while (mask != 0ULL) {
-            if ((nz_idx & 3u) == 0u && (nz_idx >> 2u) < q_avail &&
-                std::popcount(mask) >= 4) {
-                const uint8_t qb = q_ptr[nz_idx >> 2u];
-                nz_idx += 4u;
-
-                const unsigned b0 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const unsigned b1 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const unsigned b2 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const unsigned b3 = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-
-                s_a[static_cast<std::size_t>((qb >> 0u) & 0x03u)] +=
-                    static_cast<int32_t>(x_batch[col_base + b0]);
-                s_a[static_cast<std::size_t>((qb >> 2u) & 0x03u)] +=
-                    static_cast<int32_t>(x_batch[col_base + b1]);
-                s_b[static_cast<std::size_t>((qb >> 4u) & 0x03u)] +=
-                    static_cast<int32_t>(x_batch[col_base + b2]);
-                s_b[static_cast<std::size_t>((qb >> 6u) & 0x03u)] +=
-                    static_cast<int32_t>(x_batch[col_base + b3]);
-            } else {
-                const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                mask &= (mask - 1ULL);
-                const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                s_a[static_cast<std::size_t>(q_code & 0x03u)] +=
-                    static_cast<int32_t>(x_batch[col_base + bit_pos]);
+            if (span_max <= tau) {
+                std::memset(row_q + start, 0, end - start);
+                return;
             }
-        }
-    }
-
-    const int32_t s0 = s_a[0] + s_b[0];
-    const int32_t s1 = s_a[1] + s_b[1];
-    const int32_t s2 = s_a[2] + s_b[2];
-    const int32_t s3 = s_a[3] + s_b[3];
-    const int32_t bucket_sum = (s2 - s1) + ((s3 - s0) * 2);
-    return vec_acc32 + bucket_sum;
-}
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 4.1a.1x ===
-// ============================================================================
-// SECTION 4.1a.1y: B=1 GEMV KERNEL - 4-ROW PARALLEL LGZ-4 EVALUATOR
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-ZVD_ALWAYS_INLINE void eval_4rows_b1_lgz4(const ZvdLgz4Matrix& mat,
-                                          const ZvdLgz4Tile& tile,
-                                          std::size_t lr,
-                                          std::size_t words_per_row,
-                                          const int8_t* x_batch,
-                                          int32_t* y_batch) noexcept {
-    const std::size_t cols = mat.cols;
-
-    // Warm L1d cache for x_batch across the row span before evaluating 4 rows.
-    for (std::size_t col = 0u; col < cols; col += 64u) {
-#if defined(__GNUC__) || defined(__clang__)
-        __builtin_prefetch(x_batch + col, 0, 3);
-#endif
-    }
-
-    for (std::size_t k = 0u; k < 4u; ++k) {
-        const std::size_t r = lr + k;
-        const std::size_t global_r = tile.row_begin + r;
-        y_batch[global_r] = eval_row_b1_lgz4_buckets_zero_mul(
-            mat, tile, r, words_per_row, x_batch);
-    }
-}
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 4.1a.1y ===
-// ============================================================================
-// SECTION 4.1a.1z: B=1 GEMV DRIVER - OPENMP TILE DISPATCH
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-inline bool eval_lgz4_batch_one_gemv(const ZvdLgz4Matrix& mat,
-                                     const int8_t* x_batch,
-                                     int32_t* y_batch) noexcept {
-    const std::size_t cols = mat.cols;
-    const std::size_t rows = mat.rows;
-    const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
-    const std::size_t num_row_tiles = mat.tiles.size();
-    const bool use_omp = (num_row_tiles >= 2u) && ((rows * cols) >= 262144u);
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(use_omp)
-#endif
-    for (std::ptrdiff_t t_i = 0; t_i < static_cast<std::ptrdiff_t>(num_row_tiles); ++t_i) {
-        const ZvdLgz4Tile& tile = mat.tiles[static_cast<std::size_t>(t_i)];
-        std::size_t lr = 0u;
-        for (; lr + 4u <= tile.row_count; lr += 4u) {
-            eval_4rows_b1_lgz4(mat, tile, lr, words_per_row, x_batch, y_batch);
-        }
-        for (; lr < tile.row_count; ++lr) {
-            y_batch[tile.row_begin + lr] = eval_row_b1_lgz4_buckets_zero_mul(
-                mat, tile, lr, words_per_row, x_batch);
-        }
-    }
-
-    return true;
-}
-
-} // namespace zvd::accel120::detail
-
-// === END OF SECTION 4.1a.1z ===
-// ============================================================================
-// SECTION 4.1a.2: BATCH DRIVER - GUARD CHECKS, DISPATCH & SMALL BATCH GEMV
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-// ============================================================================
-
-namespace zvd::accel120::detail {
-
-inline bool eval_lgz4_batch_small_or_gemv(const ZvdLgz4Matrix& mat,
-                                          const int8_t* x_batch,
-                                          std::size_t batch_size,
-                                          int32_t* y_batch,
-                                          bool& handled) noexcept {
-    handled = false;
-
-    const std::size_t cols = mat.cols;
-    const std::size_t rows = mat.rows;
-    const std::size_t words_per_row = (cols + kResonanceMask63) >> 6u;
-    const std::size_t num_row_tiles = mat.tiles.size();
-
-    if (batch_size == 1u) {
-        eval_lgz4_batch_one_gemv(mat, x_batch, y_batch);
-        handled = true;
-        return true;
-    }
-
-    // Small-batch GEMV without transpose or OpenMP barrier overhead (2 <= batch_size < 16).
-    if (batch_size < kBatchQuarter) {
-        std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
-        for (std::size_t t_idx = 0u; t_idx < num_row_tiles; ++t_idx) {
-            const ZvdLgz4Tile& tile = mat.tiles[t_idx];
-            for (std::size_t lr = 0u; lr < tile.row_count; ++lr) {
-                const std::size_t global_r = tile.row_begin + lr;
-                const uint64_t* mask_row = tile.nz_masks.data() + lr * words_per_row;
-                const std::size_t q_start = tile.row_quad_offsets[lr];
-                const std::size_t q_end = tile.row_quad_offsets[lr + 1u];
-                if (q_start == q_end) continue;
-
-                const uint8_t* q_ptr = tile.quad_bytes.data() + q_start;
-                const std::size_t q_avail = q_end - q_start;
-
-                int32_t acc[kBatchQuarter]{};
-                std::size_t nz_idx = 0u;
-
-                for (std::size_t w_idx = 0u; w_idx < words_per_row; ++w_idx) {
-                    const std::size_t col_base = w_idx << 6u;
-                    if (col_base >= cols) {
-                        break;
-                    }
-                    uint64_t mask = mask_row[w_idx];
-                    const std::size_t rem_cols = cols - col_base;
-                    if (rem_cols < kQuantum64) {
-                        mask &= ((1ULL << rem_cols) - 1ULL);
-                    }
-
-                    while (mask != 0ULL) {
-                        const unsigned bit_pos = static_cast<unsigned>(std::countr_zero(mask));
-                        mask &= (mask - 1ULL);
-                        const std::size_t col = col_base + static_cast<std::size_t>(bit_pos);
-                        const uint8_t q_code = canon::unpack_quad_at(q_ptr, q_avail, nz_idx++);
-                        const int32_t w32 = static_cast<int32_t>(canon::quad_to_weight(q_code));
-
-                        for (std::size_t b = 0u; b < batch_size; ++b) {
-                            acc[b] += w32 * static_cast<int32_t>(x_batch[b * cols + col]);
-                        }
-                    }
+            if (len == 27u || len == 9u) {
+                const uint32_t step = (len == 27u) ? 9u : 3u;
+                for (uint32_t sub = 0u; sub < 3u && start + sub * step < end; ++sub) {
+                    self(start + sub * step, step, self);
                 }
-
-                for (std::size_t b = 0u; b < batch_size; ++b) {
-                    y_batch[b * rows + global_r] = acc[b];
-                }
+                return;
             }
-        }
-        handled = true;
-        return true;
-    }
+            for (uint32_t i = start; i < end; ++i) {
+                const float v = row_x[i];
+                row_q[i] = (std::fabs(v) <= tau)
+                    ? 0
+                    : static_cast<int8_t>(std::clamp(std::nearbyintf(v * inv_scale), -kMaxInt8, kMaxInt8));
+            }
+        };
 
-    return true;
+        uint32_t c = 0u;
+        for (; c + 27u <= cols; c += 27u) {
+            quant_span(c, 27u, quant_span);
+        }
+        if (c < cols) {
+            quant_span(c, cols - c, quant_span);
+        }
+    }
 }
 
-} // namespace zvd::accel120::detail
+} // namespace quant
 
-// === END OF SECTION 4.1a.2 ===
+using quant::prepare_polar_u8_xor80;
+using quant::quantize_activations_345_cascade;
+using quant::quantize_activations_cube27_polar;
+
+} // namespace zvd::accel120
+// === END OF SECTION 3.4 ===
 // ============================================================================
-// SECTION 4.1b: BATCH DRIVER - PRETRANSPOSED VNNI BATCH, 1.5 MiB STACK FAST-PATH & DUAL-BATCH TILE REUSE
+// SECTION 4.1: TRI-MODE DISPATCHER & BARRIER-FREE BATCH DRIVERS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Reusable 64-byte aligned pretransposed VNNI batch buffer (ZvdTransposedBatchVNNI).
-//   - 1.5 MiB stack fast-path + zero-malloc TLS fallback in eval_lgz4_batch.
-//   - Weight-tile-outer / batch-tile-inner OpenMP scheduling so mat.tiles[t_i]
-//     stays hot in L1d/L2 across all batch tiles.
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd::accel120 {
 
-struct ZvdTransposedBatchVNNI {
-    std::size_t batch_size{0u};
-    std::size_t cols{0u};
-    std::size_t num_batch_tiles{0u};
-    std::vector<uint8_t> data; // 64-byte aligned offset via ptr
-    const uint8_t* ptr{nullptr};
+// ----------------------------------------------------------------------------
+// Structure  : ZvdTriModeMatrixRef
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Tagged non-owning matrix descriptor binding ZvdAccelMode to
+//              the corresponding packed representation (LGZ-4, PolarZero1,
+//              or PolarZero2) for strict tri-mode dispatch.
+// ----------------------------------------------------------------------------
+struct ZvdTriModeMatrixRef {
+    ZvdAccelMode mode{ZvdAccelMode::BinaryLgz4};
+    const ZvdLgz4Matrix* lgz4{nullptr};
+    const ZvdPolarZero1Matrix* polar1{nullptr};
+    const ZvdPolarZero2Matrix* polar2{nullptr};
 };
 
-inline bool prepare_transposed_batch_vnni(const int8_t* x_batch,
-                                          std::size_t batch_size,
-                                          std::size_t cols,
-                                          ZvdTransposedBatchVNNI& out_xt) noexcept {
-    try {
-        out_xt.batch_size = batch_size;
-        out_xt.cols = cols;
-        out_xt.num_batch_tiles = 0u;
-        out_xt.ptr = nullptr;
-
-        if (batch_size < kBatchQuarter || cols == 0u) {
-            return (batch_size == 0u || cols == 0u || x_batch != nullptr);
-        }
-        if (!x_batch) {
-            return false;
-        }
-
-        const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
-        const std::size_t tile_stride = cols * kBatchTile;
-        const std::size_t total_bytes = num_batch_tiles * tile_stride;
-        const std::size_t tail_pad = 4u * kBatchTile;
-        const std::size_t needed = total_bytes + 64u + tail_pad;
-
-        if (out_xt.data.size() < needed) {
-            out_xt.data.resize(needed);
-        }
-        std::memset(out_xt.data.data(), 0, needed);
-
-        const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(out_xt.data.data());
-        const std::uintptr_t aligned_addr =
-            (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
-        uint8_t* xt_base = reinterpret_cast<uint8_t*>(aligned_addr);
-
-        const bool use_omp =
-            (num_batch_tiles >= 2u) && ((cols * batch_size) >= 65536u);
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(use_omp)
-#endif
-        for (std::ptrdiff_t b_tile_idx = 0;
-             b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
-             ++b_tile_idx) {
-            const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
-            const std::size_t b_begin = bt * kBatchTile;
-            const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
-            const std::size_t lane_count = b_end - b_begin;
-            uint8_t* x_t_slice = xt_base + bt * tile_stride;
-
-            detail::transpose_batch_slice_u8_vnni(
-                x_batch, b_begin, lane_count, cols, x_t_slice);
-        }
-
-        out_xt.num_batch_tiles = num_batch_tiles;
-        out_xt.ptr = xt_base;
-        return true;
-    } catch (...) {
-        out_xt.num_batch_tiles = 0u;
-        out_xt.ptr = nullptr;
-        return false;
-    }
-}
-
-inline bool eval_lgz4_batch_pretransposed(const ZvdLgz4Matrix& mat,
-                                          const ZvdTransposedBatchVNNI& xt,
-                                          int32_t* y_batch) noexcept {
-    try {
-        if (xt.ptr == nullptr || xt.cols != mat.cols ||
-            xt.batch_size < kBatchQuarter || y_batch == nullptr) {
-            return false;
-        }
-        if (mat.rows == 0u || mat.cols == 0u || mat.tiles.empty()) {
-            return false;
-        }
-
-        const std::size_t batch_size = xt.batch_size;
-        const std::size_t cols = mat.cols;
-        const std::size_t rows = mat.rows;
-        const std::size_t num_row_tiles = mat.tiles.size();
-        const std::size_t num_batch_tiles =
-            (xt.num_batch_tiles > 0u)
-                ? xt.num_batch_tiles
-                : ((batch_size + kBatchTile - 1u) / kBatchTile);
-        const std::size_t tile_stride = cols * kBatchTile;
-
-        std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
-
-        const bool use_omp = (rows * cols * batch_size) >= 131072u;
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(use_omp)
-#endif
-        for (std::ptrdiff_t t_i = 0;
-             t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
-             ++t_i) {
-            const std::size_t t_idx = static_cast<std::size_t>(t_i);
-            const auto& row_tile = mat.tiles[t_idx];
-
-            for (std::size_t bt = 0u; bt < num_batch_tiles; ++bt) {
-                const std::size_t b_begin = bt * kBatchTile;
-                const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
-                const std::size_t lane_count = b_end - b_begin;
-                const uint8_t* x_t_slice = xt.ptr + bt * tile_stride;
-
-                detail::eval_tile_transposed_slice(
-                    mat,
-                    row_tile,
-                    x_t_slice,
-                    b_begin,
-                    lane_count,
-                    y_batch);
-            }
-        }
-
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
+// ----------------------------------------------------------------------------
+// Formula    : eval_lgz4_batch (Mode 1 Driver: BinaryLgz4)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-heap batch driver evaluating [batch_size x mat.cols]
+//              signed int8 activations against ZvdLgz4Matrix via XOR-0x80
+//              64x64 VNNI tiles and OpenMP tile parallelism without barriers.
+// ----------------------------------------------------------------------------
 inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
                             const int8_t* x_batch,
                             std::size_t batch_size,
-                            int32_t* y_batch) noexcept {
-    try {
-        if (batch_size == 0u || mat.rows == 0u || mat.cols == 0u) {
-            return true;
-        }
-        if (!x_batch || !y_batch || mat.tiles.empty()) {
-            return false;
-        }
-
-        bool handled = false;
-        if (!detail::eval_lgz4_batch_small_or_gemv(
-                mat, x_batch, batch_size, y_batch, handled)) {
-            return false;
-        }
-        if (handled) {
-            return true;
-        }
-
-        const std::size_t cols = mat.cols;
-        const std::size_t rows = mat.rows;
-        const std::size_t num_row_tiles = mat.tiles.size();
-
-        // Kept for safety with `+=` accumulation inside eval_tile_transposed_slice.
-        std::memset(y_batch, 0, batch_size * rows * sizeof(int32_t));
-
-        const std::size_t num_batch_tiles = (batch_size + kBatchTile - 1u) / kBatchTile;
-        const std::size_t tile_stride = cols * kBatchTile;
-        const std::size_t total_xt_bytes = num_batch_tiles * tile_stride;
-        const std::size_t tail_pad = 4u * kBatchTile;
-
-        constexpr std::size_t kStackCapBytes = 1572864u; // 1.5 MiB stack fast-path
-        alignas(64) uint8_t x_t_stack[kStackCapBytes + 256u];
-        static thread_local std::vector<uint8_t> x_t_tls_raw;
-        uint8_t* x_t_all = x_t_stack;
-        if ((total_xt_bytes + tail_pad) > kStackCapBytes) {
-            const std::size_t needed = total_xt_bytes + 64u + tail_pad;
-            if (x_t_tls_raw.size() < needed) {
-                x_t_tls_raw.resize(needed);
-            }
-            const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(x_t_tls_raw.data());
-            const std::uintptr_t aligned_addr =
-                (raw_addr + 63u) & ~static_cast<std::uintptr_t>(63u);
-            x_t_all = reinterpret_cast<uint8_t*>(aligned_addr);
-        }
-
-        const bool use_omp = (rows * cols * batch_size) >= 131072u;
-
-        if (num_batch_tiles == 1u) {
-            const std::size_t lane_count = std::min<std::size_t>(batch_size, kBatchTile);
-            detail::transpose_batch_slice_u8_vnni(x_batch, 0u, lane_count, cols, x_t_all);
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(use_omp)
-#endif
-            for (std::ptrdiff_t t_i = 0;
-                 t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
-                 ++t_i) {
-                const std::size_t t_idx = static_cast<std::size_t>(t_i);
-                detail::eval_tile_transposed_slice(
-                    mat,
-                    mat.tiles[t_idx],
-                    x_t_all,
-                    0u,
-                    lane_count,
-                    y_batch);
-            }
-            return true;
-        }
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(num_batch_tiles >= 2u && (cols * batch_size) >= 65536u)
-#endif
-        for (std::ptrdiff_t b_tile_idx = 0;
-             b_tile_idx < static_cast<std::ptrdiff_t>(num_batch_tiles);
-             ++b_tile_idx) {
-            const std::size_t bt = static_cast<std::size_t>(b_tile_idx);
-            const std::size_t b_begin = bt * kBatchTile;
-            const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
-            const std::size_t lane_count = b_end - b_begin;
-            uint8_t* x_t_slice = x_t_all + bt * tile_stride;
-
-            detail::transpose_batch_slice_u8_vnni(
-                x_batch, b_begin, lane_count, cols, x_t_slice);
-        }
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(use_omp)
-#endif
-        for (std::ptrdiff_t t_i = 0;
-             t_i < static_cast<std::ptrdiff_t>(num_row_tiles);
-             ++t_i) {
-            const std::size_t t_idx = static_cast<std::size_t>(t_i);
-            const auto& row_tile = mat.tiles[t_idx];
-
-            for (std::size_t bt = 0u; bt < num_batch_tiles; ++bt) {
-                const std::size_t b_begin = bt * kBatchTile;
-                const std::size_t b_end = std::min<std::size_t>(batch_size, b_begin + kBatchTile);
-                const std::size_t lane_count = b_end - b_begin;
-                const uint8_t* x_t_slice = x_t_all + bt * tile_stride;
-
-                detail::eval_tile_transposed_slice(
-                    mat,
-                    row_tile,
-                    x_t_slice,
-                    b_begin,
-                    lane_count,
-                    y_batch);
-            }
-        }
-
-        return true;
-    } catch (...) {
+                            int32_t* y_batch) {
+    if (mat.rows == 0u || mat.cols == 0u || x_batch == nullptr ||
+        y_batch == nullptr || batch_size == 0u || !verify_lgz4_kirchhoff(mat)) {
         return false;
     }
+
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
+    const uint32_t num_b_slices = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                   static_cast<uint32_t>(kQuantum64);
+    constexpr std::size_t kSliceBytes = kQuantum64 * kQuantum64;
+
+    const std::size_t x_elems = batch_size * static_cast<std::size_t>(mat.cols);
+    const std::size_t y_elems = batch_size * static_cast<std::size_t>(mat.rows);
+    const std::size_t t64_bytes =
+        static_cast<std::size_t>(num_b_slices) * qpr * kSliceBytes;
+
+    std::memset(y_batch, 0, y_elems * sizeof(int32_t));
+
+    static thread_local std::vector<uint8_t> tl_x_u8;
+    static thread_local std::vector<uint8_t> tl_batch_t64;
+    static thread_local std::vector<int64_t> tl_acc_i64;
+
+    if (tl_x_u8.size() < x_elems) tl_x_u8.resize(x_elems);
+    if (tl_batch_t64.size() < t64_bytes) tl_batch_t64.resize(t64_bytes);
+    if (tl_acc_i64.size() < y_elems) tl_acc_i64.resize(y_elems);
+
+    std::memset(tl_x_u8.data(), 0, x_elems);
+    std::memset(tl_batch_t64.data(), 0, t64_bytes);
+    std::memset(tl_acc_i64.data(), 0, y_elems * sizeof(int64_t));
+
+    quant::prepare_polar_u8_xor80(x_batch, x_elems, tl_x_u8.data());
+
+    for (uint32_t bs = 0u; bs < num_b_slices; ++bs) {
+        const uint32_t b0 = bs * static_cast<uint32_t>(kQuantum64);
+        const uint32_t lanes = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+        kernels::transpose_batch_slice_u8_vnni(
+            tl_x_u8.data() + static_cast<std::size_t>(b0) * mat.cols,
+            lanes, mat.cols, mat.cols,
+            tl_batch_t64.data() + static_cast<std::size_t>(bs) * qpr * kSliceBytes,
+            kSliceBytes);
+    }
+
+    const uint32_t num_tiles = static_cast<uint32_t>(mat.tiles.size());
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) if(num_tiles * num_b_slices > 1u)
+#endif
+    for (int64_t task = 0; task < static_cast<int64_t>(num_tiles) * num_b_slices; ++task) {
+        const uint32_t bs = static_cast<uint32_t>(task) / num_tiles;
+        const uint32_t ti = static_cast<uint32_t>(task) % num_tiles;
+        const uint32_t b0 = bs * static_cast<uint32_t>(kQuantum64);
+        const uint32_t lanes = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+        kernels::eval_lgz4_tile_batch64(
+            mat, mat.tiles[ti], tl_batch_t64.data(), kSliceBytes,
+            bs, lanes, tl_acc_i64.data(), mat.rows);
+    }
+
+    for (std::size_t i = 0u; i < y_elems; ++i) {
+        y_batch[i] = static_cast<int32_t>(tl_acc_i64[i]);
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero1_batch (Mode 2 Driver: TernaryPolarZero1)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Barrier-free OpenMP row-range driver for ZvdPolarZero1Matrix
+//              over 64-agent slices using kernels::eval_polar_zero1_rows_3x8.
+// ----------------------------------------------------------------------------
+inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
+                                   const uint8_t* x_u8,
+                                   std::size_t batch_size,
+                                   uint32_t x_ld,
+                                   float w_scale,
+                                   const float* act_scales,
+                                   int32_t* out_y_i32,
+                                   uint32_t y_ld_i32,
+                                   float* dst_matrix_f32 = nullptr,
+                                   uint32_t dst_ld_f32 = 0u,
+                                   uint64_t* barrier_acc = nullptr) {
+    if (mat.rows == 0u || mat.cols == 0u || x_u8 == nullptr || batch_size == 0u ||
+        !verify_polar_zero1_kirchhoff(mat)) {
+        return false;
+    }
+
+    const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
+    const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                  static_cast<uint32_t>(kQuantum64);
+
+#if defined(_OPENMP)
+#pragma omp parallel if(mat.rows >= 64u)
+#endif
+    {
+        uint32_t r_begin = 0u, r_end = mat.rows;
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+        const int nth = omp_get_num_threads();
+        const uint32_t chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
+                               static_cast<uint32_t>(nth);
+        r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
+        r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
+#endif
+        for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
+            const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
+            const uint32_t agents = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+            const float* a_ptr = (act_scales != nullptr) ? (act_scales + b0) : nullptr;
+            int32_t* y_ptr = (out_y_i32 != nullptr)
+                ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
+            float* f_ptr = (dst_matrix_f32 != nullptr)
+                ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
+            kernels::eval_polar_zero1_rows_3x8(
+                mat, r_begin, r_end,
+                x_u8 + static_cast<std::size_t>(b0) * x_ld,
+                agents, x_ld, w_scale, a_ptr,
+                y_ptr, y_ld_i32, f_ptr, dst_ld_f32, barrier_acc);
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero2_batch (Mode 3 Driver: PentaryPolarZero2)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Barrier-free OpenMP row-range driver for ZvdPolarZero2Matrix
+//              over 64-agent slices using kernels::eval_polar_zero2_rows_3x8.
+// ----------------------------------------------------------------------------
+inline bool eval_polar_zero2_batch(const ZvdPolarZero2Matrix& mat,
+                                   const uint8_t* x_u8,
+                                   std::size_t batch_size,
+                                   uint32_t x_ld,
+                                   float w_scale,
+                                   const float* act_scales,
+                                   int32_t* out_y_i32,
+                                   uint32_t y_ld_i32,
+                                   float* dst_matrix_f32 = nullptr,
+                                   uint32_t dst_ld_f32 = 0u,
+                                   uint64_t* barrier_acc = nullptr) {
+    if (mat.rows == 0u || mat.cols == 0u || x_u8 == nullptr || batch_size == 0u ||
+        !verify_polar_zero2_kirchhoff(mat)) {
+        return false;
+    }
+
+    const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
+    const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                  static_cast<uint32_t>(kQuantum64);
+
+#if defined(_OPENMP)
+#pragma omp parallel if(mat.rows >= 64u)
+#endif
+    {
+        uint32_t r_begin = 0u, r_end = mat.rows;
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+        const int nth = omp_get_num_threads();
+        const uint32_t chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
+                               static_cast<uint32_t>(nth);
+        r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
+        r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
+#endif
+        for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
+            const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
+            const uint32_t agents = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+            const float* a_ptr = (act_scales != nullptr) ? (act_scales + b0) : nullptr;
+            int32_t* y_ptr = (out_y_i32 != nullptr)
+                ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
+            float* f_ptr = (dst_matrix_f32 != nullptr)
+                ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
+            kernels::eval_polar_zero2_rows_3x8(
+                mat, r_begin, r_end,
+                x_u8 + static_cast<std::size_t>(b0) * x_ld,
+                agents, x_ld, w_scale, a_ptr,
+                y_ptr, y_ld_i32, f_ptr, dst_ld_f32, barrier_acc);
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : dispatch_zvd_120d_tri_mode
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Strict if / else if tri-mode dispatcher routing batch
+//              evaluation to BinaryLgz4, TernaryPolarZero1, or
+//              PentaryPolarZero2 without fallback mode mutation.
+// ----------------------------------------------------------------------------
+inline bool dispatch_zvd_120d_tri_mode(const ZvdTriModeMatrixRef& ref,
+                                       const int8_t* x_s8,
+                                       const uint8_t* x_u8,
+                                       std::size_t batch_size,
+                                       uint32_t x_ld,
+                                       float w_scale,
+                                       const float* act_scales,
+                                       int32_t* out_y_i32,
+                                       uint32_t y_ld_i32,
+                                       float* dst_matrix_f32 = nullptr,
+                                       uint32_t dst_ld_f32 = 0u,
+                                       uint64_t* barrier_acc = nullptr) {
+    if (ref.mode == ZvdAccelMode::BinaryLgz4) {
+        if (ref.lgz4 == nullptr || x_s8 == nullptr || out_y_i32 == nullptr) {
+            return false;
+        }
+        return eval_lgz4_batch(*ref.lgz4, x_s8, batch_size, out_y_i32);
+    } else if (ref.mode == ZvdAccelMode::TernaryPolarZero1) {
+        if (ref.polar1 == nullptr) {
+            return false;
+        }
+        return eval_polar_zero1_batch(
+            *ref.polar1, x_u8, batch_size, x_ld, w_scale, act_scales,
+            out_y_i32, y_ld_i32, dst_matrix_f32, dst_ld_f32, barrier_acc);
+    } else if (ref.mode == ZvdAccelMode::PentaryPolarZero2) {
+        if (ref.polar2 == nullptr) {
+            return false;
+        }
+        return eval_polar_zero2_batch(
+            *ref.polar2, x_u8, batch_size, x_ld, w_scale, act_scales,
+            out_y_i32, y_ld_i32, dst_matrix_f32, dst_ld_f32, barrier_acc);
+    }
+    return false;
 }
 
 } // namespace zvd::accel120
-
-// === END OF SECTION 4.1b ===
+// === END OF SECTION 4.1 ===
 // ============================================================================
-// SECTION 4.2: BENCHMARK ENTRYPOINT, GOLDEN REFERENCE VERIFIER & NAMESPACE ALIASES
+// SECTION 4.2: GOLDEN EXACT VERIFIERS, BENCH CACHE & COMPATIBILITY SHIMS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodyuk. All rights reserved.
-//
-// Methodology (Vladimir Zavodiuk):
-//   - Thread-safe cached LGZ-4 matrix snapshot (std::shared_ptr<const ZvdLgz4Matrix>)
-//     preventing use-after-rebuild races during concurrent benchmark calls.
-//   - Independent int64_t scalar golden reference verifier for bit-exact
-//     audit of AVX-512 / AVX2 / scalar batch outputs.
-//   - Compatibility aliases in zvd::short_bench and global namespace.
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd::accel120 {
 
-// Independent golden reference verifier (Vladimir Zavodiuk):
-// Checks Y[b, r] == sum_c(W[r, c] * X[b, c]) in int64_t for every element.
+// ----------------------------------------------------------------------------
+// Formula    : verify_lgz4_batch_exact
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Independent scalar int64_t golden reference verifier for
+//              signed pentary weights [-2..+2] and batch_size x cols inputs.
+// ----------------------------------------------------------------------------
 inline bool verify_lgz4_batch_exact(const int8_t* weights,
                                     const int8_t* x_batch,
                                     const int32_t* y_batch,
                                     std::size_t batch_size,
-                                    std::size_t cols,
-                                    std::size_t rows) noexcept {
-    if (batch_size == 0u || rows == 0u || cols == 0u) {
-        return true;
-    }
-    if (!weights || !x_batch || !y_batch) {
+                                    uint32_t cols,
+                                    uint32_t rows,
+                                    uint32_t max_mismatches = 0u) noexcept {
+    if (weights == nullptr || x_batch == nullptr || y_batch == nullptr ||
+        batch_size == 0u || cols == 0u || rows == 0u) {
         return false;
     }
-
+    uint32_t mismatches = 0u;
     for (std::size_t b = 0u; b < batch_size; ++b) {
         const int8_t* x_row = x_batch + b * cols;
         const int32_t* y_row = y_batch + b * rows;
-        for (std::size_t r = 0u; r < rows; ++r) {
-            const int8_t* w_row = weights + r * cols;
-            int64_t ref_acc = 0;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                ref_acc += static_cast<int64_t>(w_row[c]) *
-                           static_cast<int64_t>(x_row[c]);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const int8_t* w_row = weights + static_cast<std::size_t>(r) * cols;
+            int64_t ref_sum = 0;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                ref_sum += static_cast<int64_t>(w_row[c]) * static_cast<int64_t>(x_row[c]);
             }
-            if (static_cast<int64_t>(y_row[r]) != ref_acc) {
-                return false;
+            if (static_cast<int64_t>(y_row[r]) != ref_sum) {
+                if (++mismatches > max_mismatches) {
+                    return false;
+                }
             }
         }
     }
     return true;
 }
 
-namespace detail {
+// ----------------------------------------------------------------------------
+// Formula    : verify_polar_zero_batch_exact
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Independent scalar int64_t golden reference verifier for
+//              PolarZero1 (Mode 2) and PolarZero2 (Mode 3) signed int8 weights
+//              and activations with configurable output leading dimension y_ld.
+// ----------------------------------------------------------------------------
+inline bool verify_polar_zero_batch_exact(const int8_t* weights,
+                                          const int8_t* x_s8,
+                                          const int32_t* y_i32,
+                                          std::size_t batch_size,
+                                          uint32_t cols,
+                                          uint32_t rows,
+                                          uint32_t y_ld,
+                                          uint32_t max_mismatches = 0u) noexcept {
+    if (weights == nullptr || x_s8 == nullptr || y_i32 == nullptr ||
+        batch_size == 0u || cols == 0u || rows == 0u || y_ld < rows) {
+        return false;
+    }
+    uint32_t mismatches = 0u;
+    for (std::size_t b = 0u; b < batch_size; ++b) {
+        const int8_t* x_row = x_s8 + b * cols;
+        const int32_t* y_row = y_i32 + b * y_ld;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const int8_t* w_row = weights + static_cast<std::size_t>(r) * cols;
+            int64_t ref_sum = 0;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                const int w = static_cast<int>(w_row[c]);
+                if (w < -2 || w > 2) return false;
+                ref_sum += static_cast<int64_t>(w) * static_cast<int64_t>(x_row[c]);
+            }
+            if (static_cast<int64_t>(y_row[r]) != ref_sum) {
+                if (++mismatches > max_mismatches) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 
-struct Lgz4CacheEntry {
-    std::shared_ptr<const ZvdLgz4Matrix> mat;
+// Thread-safe benchmark caches & compatibility entrypoints
+namespace detail {
+struct BenchShapeCacheEntry {
+    uint32_t rows{0u};
+    uint32_t cols{0u};
     std::vector<int8_t> weights;
+    std::shared_ptr<const ZvdLgz4Matrix> packed;
 };
 
-inline std::mutex& accel_cache_mutex() noexcept {
+inline std::mutex& bench_cache_mutex() {
     static std::mutex mtx;
     return mtx;
 }
 
-inline Lgz4CacheEntry& accel_cache_entry() noexcept {
-    static Lgz4CacheEntry entry;
-    return entry;
+inline std::vector<std::pair<const void*, std::shared_ptr<const ZvdLgz4Matrix>>>& bench_ptr_cache() {
+    static std::vector<std::pair<const void*, std::shared_ptr<const ZvdLgz4Matrix>>> cache;
+    return cache;
 }
 
-inline bool ensure_cached_lgz4(std::size_t rows,
-                               std::size_t cols,
-                               Lgz4CacheEntry& out_snapshot) noexcept {
-    try {
-        std::lock_guard<std::mutex> lock(accel_cache_mutex());
-        Lgz4CacheEntry& entry = accel_cache_entry();
+inline std::vector<BenchShapeCacheEntry>& bench_shape_cache() {
+    static std::vector<BenchShapeCacheEntry> cache;
+    return cache;
+}
 
-        if (!entry.mat || entry.mat->rows != rows || entry.mat->cols != cols) {
-            if (cols != 0u && rows > (static_cast<std::size_t>(-1) / cols)) {
-                return false;
-            }
-
-            std::vector<int8_t> weights(rows * cols, int8_t{0});
-            static constexpr int8_t kNonZero[4]{
-                static_cast<int8_t>(-2),
-                static_cast<int8_t>(-1),
-                static_cast<int8_t>(1),
-                static_cast<int8_t>(2)};
-            uint64_t rng = 0x4F6D656761313230ULL;
-            for (std::size_t i = 0u; i < weights.size(); ++i) {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                const unsigned bucket = static_cast<unsigned>(rng % 10u);
-                weights[i] = (bucket < 6u)
-                    ? int8_t{0}
-                    : kNonZero[static_cast<std::size_t>((rng >> 8) & 3u)];
-            }
-
-            auto built = std::make_shared<ZvdLgz4Matrix>();
-            if (!pack_matrix_lgz4(weights.data(), rows, cols, *built)) {
-                return false;
-            }
-
-            entry.mat = std::move(built);
-            entry.weights = std::move(weights);
+inline std::shared_ptr<const BenchShapeCacheEntry> get_or_build_shape_bench(uint32_t rows,
+                                                                            uint32_t cols) {
+    std::lock_guard<std::mutex> lock(bench_cache_mutex());
+    auto& cache = bench_shape_cache();
+    for (const auto& entry : cache) {
+        if (entry.rows == rows && entry.cols == cols && entry.packed) {
+            return std::make_shared<const BenchShapeCacheEntry>(entry);
         }
-
-        out_snapshot = entry;
-        return true;
-    } catch (...) {
-        return false;
     }
+    BenchShapeCacheEntry entry;
+    entry.rows = rows;
+    entry.cols = cols;
+    entry.weights.resize(static_cast<std::size_t>(rows) * cols);
+    uint64_t state = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(rows) << 32) ^ cols;
+    for (std::size_t i = 0u; i < entry.weights.size(); ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int v = static_cast<int>((state >> 61) % 5u) - 2; // {-2,-1,0,+1,+2}
+        entry.weights[i] = static_cast<int8_t>(v);
+    }
+    auto packed = std::make_shared<ZvdLgz4Matrix>();
+    if (!pack_matrix_lgz4(entry.weights.data(), rows, cols, *packed)) {
+        return nullptr;
+    }
+    entry.packed = packed;
+    cache.push_back(entry);
+    return std::make_shared<const BenchShapeCacheEntry>(cache.back());
 }
-
 } // namespace detail
 
-inline bool zvd_accel_120d_eval_batch(
-    const int8_t* x_batch,
-    std::size_t batch_size,
-    std::size_t cols,
-    std::size_t rows,
-    int32_t* y_batch,
-    double* out_ratio_vs_int8 = nullptr) noexcept {
-    try {
-        if (!x_batch || !y_batch || batch_size == 0u || cols == 0u || rows == 0u) {
-            return false;
-        }
-
-        detail::Lgz4CacheEntry snap;
-        if (!detail::ensure_cached_lgz4(rows, cols, snap) || !snap.mat) {
-            return false;
-        }
-
-        if (out_ratio_vs_int8 != nullptr) {
-            *out_ratio_vs_int8 = snap.mat->ratio_vs_int8;
-        }
-
-        return eval_lgz4_batch(*snap.mat, x_batch, batch_size, y_batch);
-    } catch (...) {
+// Legacy bench overload keyed by (rows, cols) with deterministic pentary weights
+inline bool zvd_accel_120d_eval_batch(const int8_t* x_batch,
+                                      std::size_t batch_size,
+                                      std::size_t cols,
+                                      std::size_t rows,
+                                      int32_t* y_batch,
+                                      double* out_ratio_vs_int8 = nullptr) {
+    if (x_batch == nullptr || y_batch == nullptr || batch_size == 0u || cols == 0u || rows == 0u) {
         return false;
     }
+    const auto entry = detail::get_or_build_shape_bench(
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(cols));
+    if (!entry || !entry->packed) {
+        return false;
+    }
+    if (!eval_lgz4_batch(*entry->packed, x_batch, batch_size, y_batch)) {
+        return false;
+    }
+    if (out_ratio_vs_int8 != nullptr) {
+        *out_ratio_vs_int8 = entry->packed->ratio_vs_int8;
+    }
+    return true;
 }
 
-inline bool zvd_accel_120d_verify_batch_exact(
-    const int8_t* x_batch,
-    const int32_t* y_batch,
-    std::size_t batch_size,
-    std::size_t cols,
-    std::size_t rows) noexcept {
-    try {
-        if (!x_batch || !y_batch || batch_size == 0u || cols == 0u || rows == 0u) {
-            return false;
-        }
-
-        detail::Lgz4CacheEntry snap;
-        if (!detail::ensure_cached_lgz4(rows, cols, snap)) {
-            return false;
-        }
-
-        return verify_lgz4_batch_exact(
-            snap.weights.data(), x_batch, y_batch, batch_size, cols, rows);
-    } catch (...) {
+// Explicit weights overload for direct matrix evaluation
+inline bool zvd_accel_120d_eval_batch(const int8_t* weights,
+                                      uint32_t rows,
+                                      uint32_t cols,
+                                      const int8_t* x_batch,
+                                      std::size_t batch_size,
+                                      int32_t* y_batch) {
+    if (weights == nullptr || x_batch == nullptr || y_batch == nullptr) {
         return false;
     }
+    std::shared_ptr<const ZvdLgz4Matrix> mat_ptr;
+    {
+        std::lock_guard<std::mutex> lock(detail::bench_cache_mutex());
+        auto& cache = detail::bench_ptr_cache();
+        for (const auto& entry : cache) {
+            if (entry.first == static_cast<const void*>(weights) &&
+                entry.second && entry.second->rows == rows && entry.second->cols == cols) {
+                mat_ptr = entry.second;
+                break;
+            }
+        }
+        if (!mat_ptr) {
+            auto built = std::make_shared<ZvdLgz4Matrix>();
+            if (!pack_matrix_lgz4(weights, rows, cols, *built)) {
+                return false;
+            }
+            mat_ptr = built;
+            cache.emplace_back(static_cast<const void*>(weights), mat_ptr);
+        }
+    }
+    return eval_lgz4_batch(*mat_ptr, x_batch, batch_size, y_batch);
+}
+
+// Legacy bench verifier overload matching (x_batch, y_batch, batch_size, cols, rows)
+inline bool zvd_accel_120d_verify_batch_exact(const int8_t* x_batch,
+                                              const int32_t* y_batch,
+                                              std::size_t batch_size,
+                                              std::size_t cols,
+                                              std::size_t rows,
+                                              uint32_t max_mismatches = 0u) {
+    const auto entry = detail::get_or_build_shape_bench(
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(cols));
+    if (!entry) {
+        return false;
+    }
+    return verify_lgz4_batch_exact(
+        entry->weights.data(), x_batch, y_batch, batch_size,
+        static_cast<uint32_t>(cols), static_cast<uint32_t>(rows), max_mismatches);
+}
+
+// Explicit weights verifier overload
+inline bool zvd_accel_120d_verify_batch_exact(const int8_t* weights,
+                                              uint32_t rows,
+                                              uint32_t cols,
+                                              const int8_t* x_batch,
+                                              std::size_t batch_size,
+                                              const int32_t* y_batch,
+                                              uint32_t max_mismatches = 0u) noexcept {
+    return verify_lgz4_batch_exact(weights, x_batch, y_batch, batch_size, cols, rows, max_mismatches);
 }
 
 } // namespace zvd::accel120
 
 namespace zvd::short_bench {
+using zvd::accel120::ZvdAccelMode;
+using zvd::accel120::ZvdLgz4Matrix;
+using zvd::accel120::ZvdLgz4Tile;
+using zvd::accel120::ZvdPolarZero1Matrix;
+using zvd::accel120::ZvdPolarZero2Matrix;
+using zvd::accel120::ZvdTriModeMatrixRef;
+using zvd::accel120::dispatch_zvd_120d_tri_mode;
+using zvd::accel120::eval_lgz4_batch;
+using zvd::accel120::eval_polar_zero1_batch;
+using zvd::accel120::eval_polar_zero2_batch;
+using zvd::accel120::pack_binary_stream_to_lgz4;
+using zvd::accel120::pack_matrix_base5_to_lgz4;
+using zvd::accel120::pack_matrix_lgz4;
+using zvd::accel120::pack_matrix_polar_zero1;
+using zvd::accel120::pack_matrix_polar_zero2;
+using zvd::accel120::pack_monolith334_to_lgz4;
+using zvd::accel120::verify_lgz4_batch_exact;
+using zvd::accel120::verify_lgz4_kirchhoff;
+using zvd::accel120::verify_polar_zero1_kirchhoff;
+using zvd::accel120::verify_polar_zero2_kirchhoff;
+using zvd::accel120::verify_polar_zero_batch_exact;
 using zvd::accel120::zvd_accel_120d_eval_batch;
 using zvd::accel120::zvd_accel_120d_verify_batch_exact;
 } // namespace zvd::short_bench
 
-
-
 // === END OF SECTION 4.2 ===
+#endif // ZVD_120_ACCELERATOR_HPP_INCLUDED
+
