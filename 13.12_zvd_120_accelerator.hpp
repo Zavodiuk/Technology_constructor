@@ -1381,8 +1381,8 @@ ZVD_ALWAYS_INLINE __m512i build_polar_zero1_ortho_zmm(const PolarZeroQuantum64& 
 //                    ALL RIGHTS RESERVED.
 // Description: Single-pass 3x8 = 24 ZMM register-resident VNNI pipeline over
 //              192-byte contiguous 3x256 Brusentsov tiles (27 blocks per
-//              6912-col row = 3^3 * 4^4) with L1d prefetch in both barrier and
-//              inference paths and single Kirchhoff 128 * k_sum subtraction.
+//              6912-col row = 3^3 * 4^4) with L1d prefetch in barrier_only,
+//              hardware L2 streamer in else, and single Kirchhoff subtraction.
 // ----------------------------------------------------------------------------
 inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r_begin, uint32_t r_end,
                                       const uint8_t* x_u8, uint32_t batch_size, uint32_t cols,
@@ -1470,11 +1470,6 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 } else {
                     for (uint32_t cb = 0u; cb < num_col_blocks; ++cb) {
                         const uint8_t* t_ptr = tile_row_base + static_cast<std::size_t>(cb) * kBrusentsovTileBytes;
-                        if (cb + 2u < num_col_blocks) {
-                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes + 64u), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes + 128u), _MM_HINT_T0);
-                        }
                         __m512i w_rows[3][4];
                         unpack_brusentsov_256_zero_lut_zmm(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr +   0u)), m_03, m_02, w_rows[0]);
                         unpack_brusentsov_256_zero_lut_zmm(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr +  64u)), m_03, m_02, w_rows[1]);
