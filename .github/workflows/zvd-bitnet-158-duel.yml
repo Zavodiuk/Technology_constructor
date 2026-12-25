@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf third_party/BitNet
-          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
+          git clone --recursive --depth 1 https://github.com third_party/BitNet
 
           cmake -S third_party/BitNet -B third_party/BitNet/build \
             -DGGML_NATIVE=ON \
@@ -201,16 +201,28 @@ jobs:
           BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
 
-          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra -DGGML_BITNET_X86_TL2 \
-            -I. \
-            -Ithird_party/BitNet/include \
-            ${GGML_INC:+-I"$GGML_INC"} \
-            ${GGML_SRC:+-I"$GGML_SRC"} \
-            ${GGML_IMPL:+-I"$GGML_IMPL"} \
-            ${GGML_BASE_SRC:+-I"$GGML_BASE_SRC"} \
-            ${BITNET_INC:+-I"$BITNET_INC"} \
+          SYS_INCS=(
+            -isystem third_party/BitNet/include
+            ${GGML_INC:+-isystem "$GGML_INC"}
+            ${GGML_SRC:+-isystem "$GGML_SRC"}
+            ${GGML_IMPL:+-isystem "$GGML_IMPL"}
+            ${GGML_BASE_SRC:+-isystem "$GGML_BASE_SRC"}
+            ${BITNET_INC:+-isystem "$BITNET_INC"}
+          )
+
+          mkdir -p build_duel_objs
+          BITNET_OBJS=()
+          for src in ${BITNET_SRCS}; do
+            obj="build_duel_objs/$(basename "${src%.cpp}").o"
+            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+              "${SYS_INCS[@]}" -c "$src" -o "$obj"
+            BITNET_OBJS+=("$obj")
+          done
+
+          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra -Werror -DGGML_BITNET_X86_TL2 \
+            -I. "${SYS_INCS[@]}" \
             13.12_zvd_bitnet_158_duel.cpp \
-            ${BITNET_SRCS} \
+            "${BITNET_OBJS[@]}" \
             -Wl,--allow-multiple-definition \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./zvd_bitnet_158_duel
