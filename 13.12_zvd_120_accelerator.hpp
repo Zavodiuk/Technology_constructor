@@ -2077,8 +2077,10 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
 #if defined(_OPENMP)
         const int tid = omp_get_thread_num();
         const int nth = omp_get_num_threads();
-        const uint32_t chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
-                               static_cast<uint32_t>(nth);
+        const uint32_t raw_chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
+                       static_cast<uint32_t>(nth);
+        const uint32_t chunk = ((raw_chunk + 2u) / 3u) * 3u;
+        
         r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
         r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
 #endif
