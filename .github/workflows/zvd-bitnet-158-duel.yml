@@ -160,14 +160,11 @@ jobs:
 
                       if raw.dtype == np.uint8:
                           packed = raw
-                          if packed.shape == (TARGET_ROWS // 4, TARGET_COLS) or (
-                              packed.ndim == 2 and packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS
+                          if packed.ndim == 2 and (
+                              (packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS)
+                              or (packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS)
                           ):
-                              mat = np.empty((packed.shape[0] * 4, TARGET_COLS), dtype=np.int8)
-                              for b in range(4):
-                                  mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
-                          elif packed.ndim == 2 and packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS:
-                              mat = np.empty((packed.shape[0] * 4, TARGET_COLS), dtype=np.int8)
+                              mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
                               for b in range(4):
                                   mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
                           elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
