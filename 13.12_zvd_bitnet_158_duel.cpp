@@ -318,9 +318,9 @@ inline constexpr uint32_t kQuintPower3125 = 3125u;   // 5^5
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Applies a Z_64 resonance lattice ((r * 7 + c * 9) & 63) to
-//              zero ~60% of positions (keeping ~25/64 active) and returns
-//              the L2-norm energy compensation factor for row/matrix scales.
+// Description: Applies a Z_64 resonance lattice ((r * 7 + c * 9) & 63) with
+//              kKeepThreshold = 44u and local Kirchhoff carry transfer inside
+//              each Z_64 quantum, returning L2-norm energy compensation.
 // ----------------------------------------------------------------------------
 inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
                                                   uint32_t rows,
@@ -329,8 +329,7 @@ inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
         return 1.0;
     }
 
-    // Keep 25 of 64 phase slots (~39.06% active -> ~60.94% vacuum)
-    static constexpr uint32_t kKeepThreshold = 64u;
+    static constexpr uint32_t kKeepThreshold = 44u;
 
     double norm_before_sq = 0.0;
     double norm_after_sq = 0.0;
@@ -338,18 +337,35 @@ inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
     for (uint32_t r = 0u; r < rows; ++r) {
         const std::size_t row_off = static_cast<std::size_t>(r) * cols;
         const uint32_t r_term = (r * 7u) & kRingMask63;
+        int8_t carry = 0;
 
         for (uint32_t c = 0u; c < cols; ++c) {
+            if ((c & kRingMask63) == 0u) {
+                carry = 0;
+            }
+
             const int8_t w = mat[row_off + c];
             const double wd = static_cast<double>(w);
             norm_before_sq += wd * wd;
 
             const uint32_t phase = (r_term + c * 9u) & kRingMask63;
+            int8_t out_w = w;
+
             if (phase >= kKeepThreshold) {
-                mat[row_off + c] = 0;
+                if (w != 0) {
+                    carry = w;
+                    out_w = 0;
+                }
             } else {
-                norm_after_sq += wd * wd;
+                if (w == 0 && carry != 0) {
+                    out_w = carry;
+                    carry = 0;
+                }
             }
+
+            mat[row_off + c] = out_w;
+            const double owd = static_cast<double>(out_w);
+            norm_after_sq += owd * owd;
         }
     }
 
@@ -593,7 +609,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 
 } // namespace zvd_bitnet158_duel
 // ============================================================================
-// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & 4-Row VNNI Kernel
+// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & 4x4 VNNI Kernel
 // Author     : Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright  : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //              ALL RIGHTS RESERVED.
@@ -728,10 +744,10 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: 4-row AVX-512 VNNI Polar Zero swarm kernel. Unpacks up to 4
-//              rows per Z_64 quantum once via _mm512_movm_epi8, reuses each
-//              agent's x_vec across all 4 rows in _mm512_dpbusd_epi32, and
-//              applies exact Kirchhoff bias correction (-128 * balance).
+// Description: 4x4 AVX-512 VNNI Polar Zero swarm kernel. Tiles 4 rows by
+//              4 agents using 16 ZMM accumulators (acc_i32[4][4]) to avoid
+//              register spilling, unpacks pos/neg masks via _mm512_movm_epi8,
+//              and applies exact Kirchhoff bias correction (-128 * balance).
 // ----------------------------------------------------------------------------
 inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                                              const uint8_t* x_u8,
@@ -762,57 +778,70 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                 row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r0 + ri) * qpr;
             }
 
-            __m512i acc_i32[4][64];
-            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                for (uint32_t b = 0u; b < agents; ++b) {
-                    acc_i32[ri][b] = _mm512_setzero_si512();
-                }
-            }
             int64_t kirchhoff_bias_sum[4] = {0, 0, 0, 0};
 
-            for (uint32_t q = 0u; q < qpr; ++q) {
-                uint64_t any_mask = 0u;
-                __m512i w_s8[4];
+            for (uint32_t b_base = 0u; b_base < agents; b_base += 4u) {
+                const uint32_t agents_this = std::min<uint32_t>(4u, agents - b_base);
+
+                __m512i acc_i32[4][4];
+                for (uint32_t ri = 0u; ri < 4u; ++ri) {
+                    for (uint32_t bi = 0u; bi < 4u; ++bi) {
+                        acc_i32[ri][bi] = _mm512_setzero_si512();
+                    }
+                }
+
+                for (uint32_t q = 0u; q < qpr; ++q) {
+                    uint64_t any_mask = 0u;
+                    __m512i w_s8[4] = {
+                        _mm512_setzero_si512(),
+                        _mm512_setzero_si512(),
+                        _mm512_setzero_si512(),
+                        _mm512_setzero_si512()
+                    };
+
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        const PolarZeroQuantum64 pq = row_q[ri][q];
+                        const uint64_t union_mask = pq.pos | pq.neg;
+                        any_mask |= union_mask;
+                        if (union_mask != 0u) {
+                            const __m512i v_pos = _mm512_movm_epi8(pq.pos);
+                            const __m512i v_neg = _mm512_movm_epi8(pq.neg);
+                            w_s8[ri] = _mm512_sub_epi8(v_neg, v_pos);
+                            if (b_base == 0u) {
+                                kirchhoff_bias_sum[ri] +=
+                                    static_cast<int64_t>(std::popcount(pq.pos)) -
+                                    static_cast<int64_t>(std::popcount(pq.neg));
+                            }
+                        }
+                    }
+
+                    if (any_mask == 0u) {
+                        continue;
+                    }
+
+                    const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                        const uint32_t b = b_base + bi;
+                        const __m512i x_vec = _mm512_loadu_si512(
+                            reinterpret_cast<const __m512i*>(
+                                x_u8 + (static_cast<std::size_t>(b) * cols) + col_off));
+                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                            acc_i32[ri][bi] =
+                                _mm512_dpbusd_epi32(acc_i32[ri][bi], x_vec, w_s8[ri]);
+                        }
+                    }
+                }
 
                 for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                    const PolarZeroQuantum64 pq = row_q[ri][q];
-                    const uint64_t union_mask = pq.pos | pq.neg;
-                    any_mask |= union_mask;
-                    if (union_mask != 0u) {
-                        const __m512i v_pos = _mm512_movm_epi8(pq.pos);
-                        const __m512i v_neg = _mm512_movm_epi8(pq.neg);
-                        w_s8[ri] = _mm512_sub_epi8(v_neg, v_pos);
-                        kirchhoff_bias_sum[ri] +=
-                            static_cast<int64_t>(std::popcount(pq.pos)) -
-                            static_cast<int64_t>(std::popcount(pq.neg));
-                    } else {
-                        w_s8[ri] = _mm512_setzero_si512();
+                    const uint32_t r = r0 + ri;
+                    const int64_t bias_corr = 128LL * kirchhoff_bias_sum[ri];
+                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                        const uint32_t b = b_base + bi;
+                        const int64_t dot_u8 =
+                            static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[ri][bi]));
+                        out_y_i32[static_cast<std::size_t>(b) * rows + r] =
+                            static_cast<int32_t>(dot_u8 - bias_corr);
                     }
-                }
-
-                if (any_mask == 0u) {
-                    continue;
-                }
-
-                const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
-                for (uint32_t b = 0u; b < agents; ++b) {
-                    const __m512i x_vec = _mm512_loadu_si512(
-                        reinterpret_cast<const __m512i*>(
-                            x_u8 + (static_cast<std::size_t>(b) * cols) + col_off));
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        acc_i32[ri][b] = _mm512_dpbusd_epi32(acc_i32[ri][b], x_vec, w_s8[ri]);
-                    }
-                }
-            }
-
-            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                const uint32_t r = r0 + ri;
-                const int64_t bias_corr = 128LL * kirchhoff_bias_sum[ri];
-                for (uint32_t b = 0u; b < agents; ++b) {
-                    const int64_t dot_u8 =
-                        static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[ri][b]));
-                    out_y_i32[static_cast<std::size_t>(b) * rows + r] =
-                        static_cast<int32_t>(dot_u8 - bias_corr);
                 }
             }
         }
