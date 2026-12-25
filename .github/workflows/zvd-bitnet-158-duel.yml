@@ -23,6 +23,10 @@ on:
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_bitnet_158_duel.cpp"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   OMP_NUM_THREADS: "2"
   OMP_PROC_BIND: "close"
@@ -34,6 +38,7 @@ env:
 jobs:
   duel:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -77,7 +82,15 @@ jobs:
           echo "Selected physical cores: $CORES"
           echo "cores=$CORES" >> "$GITHUB_OUTPUT"
 
+      - name: Cache official Microsoft BitNet build
+        id: bitnet_cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/BitNet
+          key: ms-bitnet-static-x64-v2-${{ runner.os }}
+
       - name: Build official Microsoft BitNet static libraries
+        if: steps.bitnet_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           rm -rf third_party/BitNet
@@ -102,6 +115,8 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
+          set -euo pipefail
+          echo "[TIMER] Extract start: $(date -u +"%H:%M:%S")"
           python - <<'PY'
           import os
           import struct
@@ -148,11 +163,11 @@ jobs:
                           if packed.shape == (TARGET_ROWS // 4, TARGET_COLS) or (
                               packed.ndim == 2 and packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS
                           ):
-                              mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
+                              mat = np.empty((packed.shape[0] * 4, TARGET_COLS), dtype=np.int8)
                               for b in range(4):
                                   mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
                           elif packed.ndim == 2 and packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS:
-                              mat = np.empty((packed.shape[0] * 4, packed.shape[1]), dtype=np.int8)
+                              mat = np.empty((packed.shape[0] * 4, TARGET_COLS), dtype=np.int8)
                               for b in range(4):
                                   mat[b::4, :] = LUT[(packed >> (2 * b)) & 0x3]
                           elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
@@ -200,20 +215,23 @@ jobs:
               out.write(scales_arr.tobytes(order="C"))
               out.write(weights_arr.tobytes(order="C"))
           PY
+          echo "[TIMER] Extract end: $(date -u +"%H:%M:%S")"
 
       - name: Install profiling tools (best effort)
         run: |
           set -euo pipefail
-          if ! command -v perf >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq time linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
           fi
           echo "perf: $(command -v perf || echo 'unavailable')"
+          echo "gdb: $(command -v gdb || echo 'unavailable')"
           echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
 
       - name: Compile and run duel on 2 physical cores
         run: |
           set -euo pipefail
           T_START=$(date +%s)
+          echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
 
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
           GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
@@ -244,7 +262,9 @@ jobs:
             OBJ_COUNT=$((OBJ_COUNT + 1))
           done
 
-          g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra -Werror -DGGML_BITNET_X86_TL2 \
+          g++ -O3 -march=native -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
+            -fopt-info-vec-missed=vec_missed.log \
             -I. "${SYS_INCS[@]}" \
             13.12_zvd_bitnet_158_duel.cpp \
             "${BITNET_OBJS[@]}" \
@@ -253,14 +273,16 @@ jobs:
             -lm -ldl -pthread -o ./zvd_bitnet_158_duel
 
           T_END=$(date +%s)
+          echo "[TIMER] Build end: $(date -u +"%H:%M:%S")"
           echo "[BUILD] BitNet objs=${OBJ_COUNT}, duel binary compiled in $((T_END - T_START))s (0 warnings)."
+          echo "--- Stack/Vec diagnostics summary ---"
+          wc -l vec_missed.log 2>/dev/null || true
+          head -n 25 vec_missed.log 2>/dev/null || true
 
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          TIME_PREFIX=()
-          if [ -x /usr/bin/time ]; then
-            TIME_PREFIX=(/usr/bin/time -v -o time_v.log)
-          fi
-
+          WATCHDOG_SEC=240
+          TIME_LOG="time_v.log"
+          PERF_LOG="perf_stat.log"
           PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
           PERF_OK=0
           if command -v perf >/dev/null 2>&1; then
@@ -269,27 +291,66 @@ jobs:
             fi
           fi
 
-          if [ "$PERF_OK" -eq 1 ]; then
+          rm -f duel_stdout.log watchdog_bt.log
+          touch duel_stdout.log
+          echo "[TIMER] Duel run start: $(date -u +"%H:%M:%S") (watchdog=${WATCHDOG_SEC}s)"
+
+          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_bitnet_158_duel)
+          if [ -x /usr/bin/time ] && [ "$PERF_OK" -eq 1 ]; then
             echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
-            "${TIME_PREFIX[@]}" perf stat -e "$PERF_EVENTS" -o perf_stat.log -- \
-              taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1 || true
-          else
-            echo "[PROFILE] perf counters unavailable in container; running with /usr/bin/time -v on cores $CORES"
-            "${TIME_PREFIX[@]}" taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1 || true
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          elif [ -x /usr/bin/time ]; then
+            echo "[PROFILE] perf unavailable; running with /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
+          elif [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] time unavailable; running with perf stat on cores $CORES"
+            RUNNER_CMD=(perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
           fi
+
+          "${RUNNER_CMD[@]}" > >(tee -a duel_stdout.log) 2>&1 &
+          WRAPPER_PID=$!
+
+          WATCHDOG_FIRED=0
+          ELAPSED=0
+          while kill -0 "$WRAPPER_PID" 2>/dev/null; do
+            if [ "$ELAPSED" -ge "$WATCHDOG_SEC" ]; then
+              WATCHDOG_FIRED=1
+              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s; capturing backtraces..." | tee -a watchdog_bt.log
+              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_bitnet_158_duel" | head -n 1 || true)
+              [ -z "$TARGET_PID" ] && TARGET_PID=$(pgrep -f "zvd_bitnet_158_duel" | head -n 1 || true)
+              if command -v gdb >/dev/null 2>&1 && [ -n "$TARGET_PID" ]; then
+                gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> watchdog_bt.log 2>&1 || true
+              else
+                echo "[WATCHDOG] gdb or target PID unavailable (target=${TARGET_PID:-none})" >> watchdog_bt.log
+              fi
+              pkill -9 -P "$WRAPPER_PID" 2>/dev/null || true
+              kill -9 "$WRAPPER_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+          wait "$WRAPPER_PID" 2>/dev/null || true
+
+          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED})"
 
           {
             echo "=== DUEL STDOUT ==="
             cat duel_stdout.log
-            if [ -f perf_stat.log ]; then
+            if [ -f watchdog_bt.log ]; then
+              echo ""
+              echo "=== WATCHDOG BACKTRACE ==="
+              cat watchdog_bt.log
+            fi
+            if [ -f "$PERF_LOG" ]; then
               echo ""
               echo "=== PERF STAT ==="
-              cat perf_stat.log
+              cat "$PERF_LOG"
             fi
-            if [ -f time_v.log ]; then
+            if [ -f "$TIME_LOG" ]; then
               echo ""
               echo "=== TIME -V ==="
-              cat time_v.log
+              cat "$TIME_LOG"
             fi
           } | tee duel_output.log
 
