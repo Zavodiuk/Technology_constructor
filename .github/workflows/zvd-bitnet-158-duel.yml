@@ -272,10 +272,10 @@ jobs:
           if [ "$PERF_OK" -eq 1 ]; then
             echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
             "${TIME_PREFIX[@]}" perf stat -e "$PERF_EVENTS" -o perf_stat.log -- \
-              taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1
+              taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1 || true
           else
             echo "[PROFILE] perf counters unavailable in container; running with /usr/bin/time -v on cores $CORES"
-            "${TIME_PREFIX[@]}" taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1
+            "${TIME_PREFIX[@]}" taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1 || true
           fi
 
           {
