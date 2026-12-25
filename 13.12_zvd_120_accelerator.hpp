@@ -1208,7 +1208,7 @@ inline void eval_lgz4_tile_batch64(const ZvdLgz4Matrix& mat,
 } // namespace zvd::accel120
 // === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 3.3: SUPERBLOCK Q_TILE=27 POLAR ZERO1 & ZERO2 KERNELS (4x6 VNNI)
+// SECTION 3.3: ROW-OUTER POLAR ZERO1 & ZERO2 KERNELS (4x6 = 24 ZMM VNNI)
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1218,7 +1218,7 @@ inline void eval_lgz4_tile_batch64(const ZvdLgz4Matrix& mat,
 namespace zvd::accel120::kernels {
 
 inline constexpr uint32_t kSuperBlockQuanta = 27u; // 3^3 quanta per L1d/L2 tile
-inline constexpr uint32_t kRowTile4         = 4u;  // 4 weight rows
+inline constexpr uint32_t kRowTile4         = 4u;  // 4 weight rows (4*16B = 64B)
 inline constexpr uint32_t kAgentTile6       = 6u;  // 6 agents => 4*6 = 24 ZMM
 
 // ----------------------------------------------------------------------------
@@ -1226,9 +1226,9 @@ inline constexpr uint32_t kAgentTile6       = 6u;  // 6 agents => 4*6 = 24 ZMM
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Superblock Q_tile=27 Polar Zero1 evaluator with 4x6 = 24 ZMM
-//              VNNI tiling, precomputed row Kirchhoff compensation, and atomic
-//              barrier accumulation without dead float conversions.
+// Description: Row-outer Polar Zero1 evaluator reading each weight row once
+//              per step, reusing x_u8 across all agents in 4x6 = 24 ZMM VNNI
+//              tiles with precomputed Kirchhoff bias compensation.
 // ----------------------------------------------------------------------------
 inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
                                       uint32_t r_begin,
@@ -1254,22 +1254,22 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     if ((cols % kQuantum64) == 0u) {
-        for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentTile6) {
-            const uint32_t agents_this = std::min<uint32_t>(kAgentTile6, batch_size - b0);
-            const uint8_t* x_tile = x_u8 + static_cast<std::size_t>(b0) * cols;
+        for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile4) {
+            const uint32_t rows_this = std::min<uint32_t>(kRowTile4, end - r0);
+            const PolarZeroQuantum64* row_q[4] = {nullptr, nullptr, nullptr, nullptr};
+            int64_t k_corr[4] = {0, 0, 0, 0};
 
-            for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile4) {
-                const uint32_t rows_this = std::min<uint32_t>(kRowTile4, end - r0);
-                const PolarZeroQuantum64* row_q[4] = {nullptr, nullptr, nullptr, nullptr};
-                int64_t k_corr[4] = {0, 0, 0, 0};
-
-                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                    const uint32_t r = r0 + ri;
-                    row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
-                    if (r < mat.row_kirchhoff_sums.size()) {
-                        k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
-                    }
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                const uint32_t r = r0 + ri;
+                row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
+                if (r < mat.row_kirchhoff_sums.size()) {
+                    k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
                 }
+            }
+
+            for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentTile6) {
+                const uint32_t agents_this = std::min<uint32_t>(kAgentTile6, batch_size - b0);
+                const uint8_t* x_tile = x_u8 + static_cast<std::size_t>(b0) * cols;
 
                 int64_t acc_i64[4][6] = {};
                 for (uint32_t q_start = 0u; q_start < qpr; q_start += kSuperBlockQuanta) {
@@ -1290,8 +1290,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
                         };
                         for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                             const PolarZeroQuantum64 pq = row_q[ri][q];
-                            if (q + 1u < q_end) {
-                                _mm_prefetch(reinterpret_cast<const char*>(row_q[ri] + q + 1u),
+                            if (q + 2u < q_end) {
+                                _mm_prefetch(reinterpret_cast<const char*>(row_q[ri] + q + 2u),
                                              _MM_HINT_T0);
                             }
                             const uint64_t u = pq.pos | pq.neg;
@@ -1346,12 +1346,13 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
     }
 #endif
 
-    for (uint32_t b = 0u; b < batch_size; ++b) {
-        const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
-        const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
-        for (uint32_t r = r_begin; r < end; ++r) {
-            const PolarZeroQuantum64* row_q =
-                mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
+    for (uint32_t r = r_begin; r < end; ++r) {
+        const PolarZeroQuantum64* row_q = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
+        const int64_t k_corr =
+            (r < mat.row_kirchhoff_sums.size()) ? (128LL * mat.row_kirchhoff_sums[r]) : 0;
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
+            const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
             int64_t acc = 0;
             for (uint32_t q = 0u; q < qpr; ++q) {
                 const PolarZeroQuantum64 pq = row_q[q];
@@ -1369,7 +1370,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
                     acc -= static_cast<int64_t>(static_cast<int8_t>(x_row[col_off + bit] ^ 0x80u));
                 }
             }
-            const int32_t yi = static_cast<int32_t>(acc);
+            const int32_t yi = static_cast<int32_t>(acc - k_corr);
             if (dst_i32 != nullptr) {
                 dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
             }
@@ -1391,8 +1392,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat,
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Superblock Q_tile=27 Polar Zero2 (--0/-0/0/+0/++0) evaluator
-//              with 4x6 = 24 ZMM VNNI tiling, _mm512_add_epi8 shift-by-1,
+// Description: Row-outer Polar Zero2 (--0/-0/0/+0/++0) evaluator with
+//              4x6 = 24 ZMM VNNI tiling, _mm512_add_epi8 shift-by-1, and
 //              per-quantum 128*balance bias removal before block_scales.
 // ----------------------------------------------------------------------------
 inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
@@ -1421,12 +1422,11 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     if ((cols % kQuantum64) == 0u) {
-        for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentTile6) {
-            const uint32_t agents_this = std::min<uint32_t>(kAgentTile6, batch_size - b0);
-            const uint8_t* x_tile = x_u8 + static_cast<std::size_t>(b0) * cols;
-
-            for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile4) {
-                const uint32_t rows_this = std::min<uint32_t>(kRowTile4, end - r0);
+        for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile4) {
+            const uint32_t rows_this = std::min<uint32_t>(kRowTile4, end - r0);
+            for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentTile6) {
+                const uint32_t agents_this = std::min<uint32_t>(kAgentTile6, batch_size - b0);
+                const uint8_t* x_tile = x_u8 + static_cast<std::size_t>(b0) * cols;
                 double acc_f64[4][6] = {};
 
                 for (uint32_t q_start = 0u; q_start < qpr; q_start += kSuperBlockQuanta) {
@@ -1442,13 +1442,11 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
                             const uint32_t r = r0 + ri;
                             const std::size_t idx = static_cast<std::size_t>(r) * qpr + q;
                             const auto& pq2 = mat.quanta[idx];
-                            if (q + 1u < q_end) {
-                                _mm_prefetch(reinterpret_cast<const char*>(&mat.quanta[idx + 1u]),
+                            if (q + 2u < q_end) {
+                                _mm_prefetch(reinterpret_cast<const char*>(&mat.quanta[idx + 2u]),
                                              _MM_HINT_T0);
                             }
-                            if (has_block_scales) {
-                                q_scale[ri] = mat.block_scales[idx];
-                            }
+                            if (has_block_scales) q_scale[ri] = mat.block_scales[idx];
                             const uint64_t u = pq2.pos1 | pq2.neg1 | pq2.pos2 | pq2.neg2;
                             any_mask |= u;
                             __m512i w_s8 = _mm512_setzero_si512();
@@ -1457,8 +1455,7 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
                                     _mm512_movm_epi8(pq2.neg1), _mm512_movm_epi8(pq2.pos1));
                                 const __m512i w2_unit = _mm512_sub_epi8(
                                     _mm512_movm_epi8(pq2.neg2), _mm512_movm_epi8(pq2.pos2));
-                                const __m512i w2 = _mm512_add_epi8(w2_unit, w2_unit);
-                                w_s8 = _mm512_add_epi8(w1, w2);
+                                w_s8 = _mm512_add_epi8(w1, _mm512_add_epi8(w2_unit, w2_unit));
                                 q_bias[ri] = 128LL * pq2.kirchhoff_balance();
                             }
                             for (uint32_t bi = 0u; bi < agents_this; ++bi) {
@@ -1508,10 +1505,10 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat,
     }
 #endif
 
-    for (uint32_t b = 0u; b < batch_size; ++b) {
-        const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
-        const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
-        for (uint32_t r = r_begin; r < end; ++r) {
+    for (uint32_t r = r_begin; r < end; ++r) {
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
+            const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
             double acc = 0.0;
             for (uint32_t q = 0u; q < qpr; ++q) {
                 const std::size_t idx = static_cast<std::size_t>(r) * qpr + q;
