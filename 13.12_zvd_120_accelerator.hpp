@@ -1282,7 +1282,7 @@ namespace zvd::accel120::kernels {
 
 inline constexpr uint32_t kRowTile3        = 3u;   // 3 weight rows per VNNI tile
 inline constexpr uint32_t kAgentChunk8     = 8u;   // 8 agents => 3*8 = 24 ZMM
-inline constexpr uint32_t kRowTileBlock    = 48u;  // 48 rows = 16 * 3-row tiles
+inline constexpr uint32_t kRowTileBlock    = 24u;  // 48 rows = 16 * 3-row tiles
 inline constexpr uint32_t kL1dSectorQuanta = 36u;  // 36 quanta = 2304B/agent (108 = 3*36)
 inline constexpr uint32_t kPrefetchAhead   = 4u;   // L1d prefetch lead in quanta
 
