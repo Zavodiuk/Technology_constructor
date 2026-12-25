@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf third_party/BitNet
-          git clone --recursive --depth 1 https://github.com third_party/BitNet
+          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
 
           cmake -S third_party/BitNet -B third_party/BitNet/build \
             -DGGML_NATIVE=ON \
