@@ -397,19 +397,19 @@ inline constexpr uint8_t pack_quadrant_byte(const uint8_t q[4],
 
 namespace zvd::accel120 {
 
-inline constexpr std::size_t kMonolith334Bytes    = 334u;  // 334 bytes -> 1000 trits + 2 pad
-inline constexpr std::size_t kMonolith1002Trits   = 1002u;
-inline constexpr std::size_t kMonolithActiveTrits = 1000u;
-
+// ----------------------------------------------------------------------------
+// Structure  : ZvdLgz4Tile & ZvdLgz4Matrix
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: L1d-resident 64-row LGZ-4 tile descriptor and full matrix
+//              container supporting arbitrary column widths cols > 0.
+// ----------------------------------------------------------------------------
 struct ZvdLgz4Tile {
-    uint32_t row_start{0u};
-    uint32_t row_count{0u};
-    uint32_t quanta_per_row{0u};
-    std::vector<uint64_t> nz_masks;
-    std::vector<uint16_t> nz_counts;
-    std::vector<uint32_t> row_offsets;
-    std::vector<uint8_t>  quad_bytes;
-    std::vector<int32_t>  kirchhoff_sums;
+    uint32_t row_begin{0u};
+    uint32_t row_end{0u};
+    uint32_t nz_begin{0u};
+    uint32_t nz_end{0u};
 };
 
 struct ZvdLgz4Matrix {
@@ -417,187 +417,212 @@ struct ZvdLgz4Matrix {
     uint32_t cols{0u};
     uint32_t quanta_per_row{0u};
     std::vector<ZvdLgz4Tile> tiles;
+    std::vector<uint32_t> row_offsets;
+    std::vector<uint32_t> nz_counts;
+    std::vector<uint64_t> nz_masks;
+    std::vector<uint8_t> quad_bytes;
     std::vector<int32_t> row_kirchhoff_sums;
-    uint64_t total_nz{0u};
     uint64_t total_packed_bytes{0u};
-    double sparsity{0.0};
     double ratio_vs_int8{1.0};
 };
 
-// ----------------------------------------------------------------------------
-// Formula    : pack_matrix_lgz4 (Mode 1: Pentary [-2..+2] -> Tiled LGZ-4)
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Packs signed pentary weights [-2..+2] into 64-row Z_64 tiles
-//              with 64-bit non-zero bitmasks, 4-in-1 quadrant bytes, and
-//              exact row Kirchhoff balance sums.
-// ----------------------------------------------------------------------------
-inline bool pack_matrix_lgz4(const int8_t* weights,
-                             uint32_t rows,
-                             uint32_t cols,
-                             ZvdLgz4Matrix& out_mat) {
-    if (weights == nullptr || rows == 0u || cols == 0u) {
-        return false;
-    }
-    const uint32_t qpr = static_cast<uint32_t>(
-        (static_cast<std::size_t>(cols) + kQuantum64 - 1u) / kQuantum64);
-    const uint32_t num_tiles = static_cast<uint32_t>(
-        (static_cast<std::size_t>(rows) + kTileRows - 1u) / kTileRows);
-
-    out_mat.rows = rows;
-    out_mat.cols = cols;
-    out_mat.quanta_per_row = qpr;
-    out_mat.tiles.clear();
-    out_mat.tiles.resize(num_tiles);
-    out_mat.row_kirchhoff_sums.assign(rows, 0);
-    out_mat.total_nz = 0u;
-    out_mat.total_packed_bytes = 0u;
-
-    for (uint32_t t = 0u; t < num_tiles; ++t) {
-        const uint32_t r0 = t * static_cast<uint32_t>(kTileRows);
-        const uint32_t r_cnt = std::min<uint32_t>(static_cast<uint32_t>(kTileRows), rows - r0);
-        ZvdLgz4Tile& tile = out_mat.tiles[t];
-        tile.row_start = r0;
-        tile.row_count = r_cnt;
-        tile.quanta_per_row = qpr;
-        tile.nz_masks.assign(static_cast<std::size_t>(r_cnt) * qpr, 0u);
-        tile.nz_counts.assign(static_cast<std::size_t>(r_cnt) * qpr, 0u);
-        tile.row_offsets.assign(r_cnt, 0u);
-        tile.kirchhoff_sums.assign(r_cnt, 0);
-        tile.quad_bytes.clear();
-
-        std::vector<uint8_t> tile_quads;
-        for (uint32_t lr = 0u; lr < r_cnt; ++lr) {
-            const uint32_t r = r0 + lr;
-            const int8_t* w_row = weights + static_cast<std::size_t>(r) * cols;
-            tile.row_offsets[lr] = static_cast<uint32_t>(tile_quads.size());
-            int64_t row_k = 0;
-
-            for (uint32_t q = 0u; q < qpr; ++q) {
-                const uint32_t base = q * static_cast<uint32_t>(kQuantum64);
-                const uint32_t lim = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), cols - base);
-                uint64_t mask = 0u;
-                uint16_t cnt = 0u;
-                for (uint32_t bit = 0u; bit < lim; ++bit) {
-                    uint8_t q2 = 0u;
-                    bool is_nz = false;
-                    if (!canon::encode_pentary_weight(w_row[base + bit], q2, is_nz)) {
-                        return false;
-                    }
-                    if (is_nz) {
-                        mask |= (1ULL << bit);
-                        tile_quads.push_back(q2);
-                        row_k += static_cast<int64_t>(canon::quad_to_weight(q2));
-                        ++cnt;
-                    }
-                }
-                tile.nz_masks[static_cast<std::size_t>(lr) * qpr + q] = mask;
-                tile.nz_counts[static_cast<std::size_t>(lr) * qpr + q] = cnt;
-                out_mat.total_nz += cnt;
-            }
-            const int32_t k32 = static_cast<int32_t>(row_k);
-            tile.kirchhoff_sums[lr] = k32;
-            out_mat.row_kirchhoff_sums[r] = k32;
-        }
-
-        const std::size_t packed_q_bytes = (tile_quads.size() + 3u) >> 2u;
-        tile.quad_bytes.assign(packed_q_bytes, 0u);
-        for (std::size_t idx = 0u; idx < tile_quads.size(); ++idx) {
-            tile.quad_bytes[idx >> 2u] |=
-                static_cast<uint8_t>((tile_quads[idx] & 0x03u) << ((idx & 3u) << 1u));
-        }
-
-        out_mat.total_packed_bytes +=
-            tile.nz_masks.size() * sizeof(uint64_t) +
-            tile.nz_counts.size() * sizeof(uint16_t) +
-            tile.row_offsets.size() * sizeof(uint32_t) +
-            tile.kirchhoff_sums.size() * sizeof(int32_t) +
-            tile.quad_bytes.size();
-    }
-
-    const uint64_t total_elems = static_cast<uint64_t>(rows) * cols;
-    out_mat.sparsity = (total_elems > 0u)
-        ? (1.0 - static_cast<double>(out_mat.total_nz) / static_cast<double>(total_elems))
-        : 0.0;
-    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
-        ? (static_cast<double>(total_elems) / static_cast<double>(out_mat.total_packed_bytes))
-        : 1.0;
-    return true;
-}
+#pragma pack(push, 1)
+struct ZvdMonolith334Record {
+    uint8_t half_a[167];
+    uint8_t half_b[167];
+};
+#pragma pack(pop)
+static_assert(sizeof(ZvdMonolith334Record) == 334u, "Monolith334 record must be 334 bytes");
 
 // ----------------------------------------------------------------------------
 // Formula    : verify_lgz4_kirchhoff
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Verifies First Kirchhoff Law balance and mask popcounts across
-//              all tiles in a ZvdLgz4Matrix.
+// Description: Verifies tile bounds, Z_64 mask popcounts, and exact per-row
+//              Kirchhoff balance sums for arbitrary column widths.
 // ----------------------------------------------------------------------------
 inline bool verify_lgz4_kirchhoff(const ZvdLgz4Matrix& mat) noexcept {
-    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u) {
+        return false;
+    }
+    const std::size_t total_quanta = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
+    if (mat.row_offsets.size() != static_cast<std::size_t>(mat.rows) + 1u ||
+        mat.nz_counts.size() != total_quanta || mat.nz_masks.size() != total_quanta ||
         mat.row_kirchhoff_sums.size() != mat.rows) {
         return false;
     }
-    for (const auto& tile : mat.tiles) {
-        if (tile.quanta_per_row != mat.quanta_per_row ||
-            tile.kirchhoff_sums.size() != tile.row_count ||
-            tile.row_offsets.size() != tile.row_count ||
-            tile.nz_masks.size() != static_cast<std::size_t>(tile.row_count) * tile.quanta_per_row ||
-            tile.nz_counts.size() != static_cast<std::size_t>(tile.row_count) * tile.quanta_per_row) {
+    const uint32_t total_nz = mat.row_offsets[mat.rows];
+    if (mat.quad_bytes.size() < ((static_cast<std::size_t>(total_nz) + 3u) >> 2u)) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < mat.rows; ++r) {
+        const std::size_t q_base = static_cast<std::size_t>(r) * mat.quanta_per_row;
+        uint32_t row_nz = 0u;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < mat.quanta_per_row; ++q) {
+            const uint64_t mask = mat.nz_masks[q_base + q];
+            const uint32_t cnt = static_cast<uint32_t>(std::popcount(mask));
+            if (cnt != mat.nz_counts[q_base + q]) {
+                return false;
+            }
+            const std::size_t nz_base = static_cast<std::size_t>(mat.row_offsets[r]) + row_nz;
+            uint64_t m = mask;
+            for (uint32_t k = 0u; m != 0u; m &= (m - 1u), ++k) {
+                row_k += canon::quad_to_weight(
+                    canon::unpack_quad_at(mat.quad_bytes.data(), mat.quad_bytes.size(), nz_base + k));
+            }
+            row_nz += cnt;
+        }
+        if ((mat.row_offsets[r] + row_nz) != mat.row_offsets[r + 1u] ||
+            row_k != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
             return false;
         }
-        for (uint32_t lr = 0u; lr < tile.row_count; ++lr) {
-            const uint32_t r = tile.row_start + lr;
-            if (r >= mat.rows || tile.kirchhoff_sums[lr] != mat.row_kirchhoff_sums[r]) {
-                return false;
-            }
-            uint32_t cursor = tile.row_offsets[lr];
-            int64_t k_sum = 0;
-            for (uint32_t q = 0u; q < tile.quanta_per_row; ++q) {
-                const std::size_t qi = static_cast<std::size_t>(lr) * tile.quanta_per_row + q;
-                const uint64_t m = tile.nz_masks[qi];
-                const uint16_t c = tile.nz_counts[qi];
-                if (static_cast<uint16_t>(std::popcount(m)) != c) {
-                    return false;
-                }
-                for (uint16_t i = 0u; i < c; ++i) {
-                    const uint8_t q2 = canon::unpack_quad_at(
-                        tile.quad_bytes.data(), tile.quad_bytes.size(), cursor + i);
-                    k_sum += static_cast<int64_t>(canon::quad_to_weight(q2));
-                }
-                cursor += c;
-            }
-            if (k_sum != static_cast<int64_t>(tile.kirchhoff_sums[lr])) {
-                return false;
-            }
+    }
+    for (const auto& t : mat.tiles) {
+        if (t.row_begin >= t.row_end || t.row_end > mat.rows ||
+            t.nz_begin > t.nz_end || t.nz_end > total_nz) {
+            return false;
         }
     }
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : pack_matrix_base5_to_lgz4 (3-in-1 Base-5 -> LGZ-4)
+// Formula    : pack_matrix_lgz4
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Unpacks Base-5 triplet bytes [0..124] (vacuum 62 = 0x3E) with
-//              ASIL-D veto >= 125 into ZvdLgz4Matrix.
+// Description: Packs signed pentary weights {-2..+2} into tiled ZvdLgz4Matrix
+//              for any cols > 0 with ASIL-D bounds checking.
 // ----------------------------------------------------------------------------
-inline bool pack_matrix_base5_to_lgz4(const uint8_t* base5_bytes,
-                                      uint32_t rows,
-                                      uint32_t cols,
-                                      ZvdLgz4Matrix& out_mat) {
-    if (base5_bytes == nullptr || rows == 0u || cols == 0u) {
+inline bool pack_matrix_lgz4(const int8_t* weights, uint32_t rows, uint32_t cols,
+                             ZvdLgz4Matrix& out_mat) {
+    if (weights == nullptr || rows == 0u || cols == 0u) {
+        return false;
+    }
+    const uint32_t qpr = (cols + static_cast<uint32_t>(kQuantum64) - 1u) /
+                         static_cast<uint32_t>(kQuantum64);
+    const std::size_t total_quanta = static_cast<std::size_t>(rows) * qpr;
+    out_mat = ZvdLgz4Matrix{};
+    out_mat.rows = rows;
+    out_mat.cols = cols;
+    out_mat.quanta_per_row = qpr;
+    out_mat.row_offsets.assign(static_cast<std::size_t>(rows) + 1u, 0u);
+    out_mat.nz_counts.assign(total_quanta, 0u);
+    out_mat.nz_masks.assign(total_quanta, 0u);
+    out_mat.row_kirchhoff_sums.assign(rows, 0);
+
+    std::vector<uint8_t> quads;
+    quads.reserve(static_cast<std::size_t>(rows) * cols / 2u);
+    uint32_t running_nz = 0u;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        out_mat.row_offsets[r] = running_nz;
+        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+        int64_t row_k = 0;
+        for (uint32_t q = 0u; q < qpr; ++q) {
+            const uint32_t c_begin = q * static_cast<uint32_t>(kQuantum64);
+            const uint32_t c_end = std::min<uint32_t>(cols, c_begin + static_cast<uint32_t>(kQuantum64));
+            uint64_t mask = 0u;
+            uint32_t cnt = 0u;
+            for (uint32_t c = c_begin; c < c_end; ++c) {
+                uint8_t q2 = 0u;
+                bool is_nz = false;
+                if (!canon::encode_pentary_weight(row_w[c], q2, is_nz)) {
+                    return false;
+                }
+                if (is_nz) {
+                    mask |= (1ULL << (c - c_begin));
+                    ++cnt;
+                    quads.push_back(q2);
+                    row_k += canon::quad_to_weight(q2);
+                }
+            }
+            const std::size_t qi = static_cast<std::size_t>(r) * qpr + q;
+            out_mat.nz_masks[qi] = mask;
+            out_mat.nz_counts[qi] = cnt;
+            running_nz += cnt;
+        }
+        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
+    }
+    out_mat.row_offsets[rows] = running_nz;
+
+    out_mat.quad_bytes.assign((quads.size() + 3u) >> 2u, 0u);
+    for (std::size_t i = 0u; i < quads.size(); i += 4u) {
+        const uint8_t q0 = quads[i];
+        const uint8_t q1 = (i + 1u < quads.size()) ? quads[i + 1u] : 0u;
+        const uint8_t q2 = (i + 2u < quads.size()) ? quads[i + 2u] : 0u;
+        const uint8_t q3 = (i + 3u < quads.size()) ? quads[i + 3u] : 0u;
+        out_mat.quad_bytes[i >> 2u] = canon::pack_quad4(q0, q1, q2, q3);
+    }
+
+    const uint32_t tile_h = static_cast<uint32_t>(kTileRows);
+    for (uint32_t r0 = 0u; r0 < rows; r0 += tile_h) {
+        const uint32_t r1 = std::min<uint32_t>(rows, r0 + tile_h);
+        out_mat.tiles.push_back(ZvdLgz4Tile{r0, r1, out_mat.row_offsets[r0], out_mat.row_offsets[r1]});
+    }
+
+    out_mat.total_packed_bytes = static_cast<uint64_t>(
+        out_mat.nz_masks.size() * sizeof(uint64_t) +
+        out_mat.nz_counts.size() * sizeof(uint32_t) +
+        out_mat.quad_bytes.size() * sizeof(uint8_t) +
+        out_mat.tiles.size() * sizeof(ZvdLgz4Tile));
+    const double raw_bytes = static_cast<double>(static_cast<uint64_t>(rows) * cols);
+    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
+        ? (raw_bytes / static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_base5_to_lgz4
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks 3-in-1 Base-5 stream (0..124, vacuum 62, ASIL-D veto
+//              125) into LGZ-4 with AVX-512 vacuum-62 filter when available.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_base5_to_lgz4(const uint8_t* packed_b5, uint32_t rows, uint32_t cols,
+                                      std::size_t stride_b5, ZvdLgz4Matrix& out_mat) {
+    if (packed_b5 == nullptr || rows == 0u || cols == 0u) {
         return false;
     }
     const std::size_t triplets_per_row = (static_cast<std::size_t>(cols) + 2u) / 3u;
+    if (stride_b5 < triplets_per_row) {
+        return false;
+    }
     std::vector<int8_t> signed_w(static_cast<std::size_t>(rows) * cols, 0);
 
     for (uint32_t r = 0u; r < rows; ++r) {
-        const uint8_t* src = base5_bytes + static_cast<std::size_t>(r) * triplets_per_row;
+        const uint8_t* src = packed_b5 + static_cast<std::size_t>(r) * stride_b5;
         int8_t* dst = signed_w.data() + static_cast<std::size_t>(r) * cols;
-        for (std::size_t t = 0u; t < triplets_per_row; ++t) {
+        std::size_t t = 0u;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        const __m512i v_veto = _mm512_set1_epi8(static_cast<char>(kPentaryVetoCode));
+        const __m512i v_vac  = _mm512_set1_epi8(static_cast<char>(kResonanceVacuum62));
+        for (; t + 64u <= triplets_per_row; t += 64u) {
+            const __m512i blk = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + t));
+            if (_mm512_cmpge_epu8_mask(blk, v_veto) != 0u) {
+                return false;
+            }
+            const __mmask64 nz_mask = _mm512_cmpneq_epi8_mask(blk, v_vac);
+            alignas(64) uint8_t tmp[64];
+            _mm512_store_si512(reinterpret_cast<__m512i*>(tmp), blk);
+            uint64_t m = nz_mask;
+            while (m != 0u) {
+                const uint32_t i = static_cast<uint32_t>(std::countr_zero(m));
+                m &= (m - 1u);
+                unsigned q = 0u, rem = 0u, d0 = 0u, d1 = 0u;
+                canon::div5_u16(tmp[i], q, rem);
+                canon::div5_u16(q, d1, d0);
+                const std::size_t col = (t + i) * 3u;
+                if (col + 0u < cols) dst[col + 0u] = static_cast<int8_t>(static_cast<int>(d0) - 2);
+                if (col + 1u < cols) dst[col + 1u] = static_cast<int8_t>(static_cast<int>(d1) - 2);
+                if (col + 2u < cols) dst[col + 2u] = static_cast<int8_t>(static_cast<int>(rem) - 2);
+            }
+        }
+#endif
+        for (; t < triplets_per_row; ++t) {
             const uint8_t code = src[t];
             if (code >= kPentaryVetoCode) {
                 return false;
@@ -605,69 +630,67 @@ inline bool pack_matrix_base5_to_lgz4(const uint8_t* base5_bytes,
             if (code == kResonanceVacuum62) {
                 continue;
             }
-            unsigned q0 = 0u, r0 = 0u, q1 = 0u, r1 = 0u;
-            canon::div5_u16(code, q0, r0);
-            canon::div5_u16(q0, q1, r1);
-            const int8_t w[3] = {
-                static_cast<int8_t>(static_cast<int>(q1) - 2),
-                static_cast<int8_t>(static_cast<int>(r1) - 2),
-                static_cast<int8_t>(static_cast<int>(r0) - 2)
-            };
-            const std::size_t base = t * 3u;
-            for (std::size_t k = 0u; k < 3u && (base + k) < cols; ++k) {
-                dst[base + k] = w[k];
-            }
+            unsigned q = 0u, rem = 0u, d0 = 0u, d1 = 0u;
+            canon::div5_u16(code, q, rem);
+            canon::div5_u16(q, d1, d0);
+            const std::size_t col = t * 3u;
+            if (col + 0u < cols) dst[col + 0u] = static_cast<int8_t>(static_cast<int>(d0) - 2);
+            if (col + 1u < cols) dst[col + 1u] = static_cast<int8_t>(static_cast<int>(d1) - 2);
+            if (col + 2u < cols) dst[col + 2u] = static_cast<int8_t>(static_cast<int>(rem) - 2);
         }
     }
     return pack_matrix_lgz4(signed_w.data(), rows, cols, out_mat);
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : pack_monolith334_to_lgz4 (334-byte Monolith -> LGZ-4)
+// Formula    : pack_monolith334_to_lgz4
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Unpacks 334-byte Base-5 monolith blocks (1000 active trits +
-//              2 trailing vacuum trits) into ZvdLgz4Matrix.
+// Description: Unpacks num_monoliths x 334-byte records (167 + 167 -> 1000
+//              signed pentary weights via Base-5 div5_u16, 166*3 + 2 = 500
+//              trits per half with r2 == 0 check on byte 166) into LGZ-4.
 // ----------------------------------------------------------------------------
-inline bool pack_monolith334_to_lgz4(const uint8_t* mono334,
-                                     std::size_t mono_bytes,
-                                     uint32_t rows,
-                                     uint32_t cols,
+inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes, uint32_t num_monoliths,
                                      ZvdLgz4Matrix& out_mat) {
-    if (mono334 == nullptr || rows == 0u || cols == 0u ||
-        (mono_bytes % kMonolith334Bytes) != 0u) {
+    if (monolith_bytes == nullptr || num_monoliths == 0u) {
         return false;
     }
-    const std::size_t num_blocks = mono_bytes / kMonolith334Bytes;
-    const std::size_t needed = static_cast<std::size_t>(rows) * cols;
-    if (num_blocks * kMonolithActiveTrits < needed) {
-        return false;
-    }
-    std::vector<int8_t> signed_w;
-    signed_w.reserve(num_blocks * kMonolithActiveTrits);
-    for (std::size_t b = 0u; b < num_blocks; ++b) {
-        const uint8_t* blk = mono334 + b * kMonolith334Bytes;
-        for (std::size_t t = 0u; t < kMonolith334Bytes; ++t) {
-            const uint8_t code = blk[t];
+    constexpr uint32_t kColsPerMonolith = 1000u;
+    std::vector<int8_t> weights(static_cast<std::size_t>(num_monoliths) * kColsPerMonolith, 0);
+    const auto decode_half = [](const uint8_t half[167], int8_t* dst) noexcept -> bool {
+        uint32_t out_idx = 0u;
+        for (uint32_t b = 0u; b < 167u; ++b) {
+            const uint8_t code = half[b];
             if (code >= kPentaryVetoCode) {
                 return false;
             }
-            unsigned q0 = 0u, r0 = 0u, q1 = 0u, r1 = 0u;
-            canon::div5_u16(code, q0, r0);
-            canon::div5_u16(q0, q1, r1);
-            const int8_t w[3] = {
-                static_cast<int8_t>(static_cast<int>(q1) - 2),
-                static_cast<int8_t>(static_cast<int>(r1) - 2),
-                static_cast<int8_t>(static_cast<int>(r0) - 2)
-            };
-            const std::size_t base = t * 3u;
-            for (std::size_t k = 0u; k < 3u && (base + k) < kMonolithActiveTrits; ++k) {
-                signed_w.push_back(w[k]);
+            unsigned q = 0u, r0 = 0u, r1 = 0u, r2 = 0u;
+            canon::div5_u16(code, q, r0);
+            canon::div5_u16(q, r2, r1);
+            if (b < 166u) {
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r0) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r1) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r2) - 2);
+            } else {
+                if (r2 != 0u) {
+                    return false;
+                }
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r0) - 2);
+                dst[out_idx++] = static_cast<int8_t>(static_cast<int>(r1) - 2);
             }
         }
+        return out_idx == 500u;
+    };
+    for (uint32_t m = 0u; m < num_monoliths; ++m) {
+        const auto* rec = reinterpret_cast<const ZvdMonolith334Record*>(
+            monolith_bytes + static_cast<std::size_t>(m) * sizeof(ZvdMonolith334Record));
+        int8_t* dst = weights.data() + static_cast<std::size_t>(m) * kColsPerMonolith;
+        if (!decode_half(rec->half_a, dst) || !decode_half(rec->half_b, dst + 500u)) {
+            return false;
+        }
     }
-    return pack_matrix_lgz4(signed_w.data(), rows, cols, out_mat);
+    return pack_matrix_lgz4(weights.data(), num_monoliths, kColsPerMonolith, out_mat);
 }
 
 } // namespace zvd::accel120
