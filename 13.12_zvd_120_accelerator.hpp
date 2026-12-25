@@ -33,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -348,7 +349,6 @@ inline constexpr uint8_t pack_quadrant_byte(const uint8_t q[4],
 } // namespace zvd::accel120
 
 // === END OF SECTION 1 ===
-#endif // ZVD_120_ACCELERATOR_HPP_INCLUDED
 // ============================================================================
 // SECTION 2.1: LGZ-4 TILES, BASE-5 (3-IN-1) & MONOLITH334 PACKERS (MODE 1)
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
