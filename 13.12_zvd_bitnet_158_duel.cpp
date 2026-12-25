@@ -593,7 +593,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 
 } // namespace zvd_bitnet158_duel
 // ============================================================================
-// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & VNNI Mask Kernel
+// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & 4-Row VNNI Kernel
 // Author     : Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright  : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //              ALL RIGHTS RESERVED.
@@ -728,10 +728,10 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Multiplier-free Polar Zero matrix-swarm kernel. Unpacks each
-//              Z_64 quantum once via _mm512_movm_epi8 into {-1, 0, +1}, skips
-//              empty quanta in O(1), accumulates across all 64 agents with
-//              _mm512_dpbusd_epi32, and applies exact Kirchhoff bias correction.
+// Description: 4-row AVX-512 VNNI Polar Zero swarm kernel. Unpacks up to 4
+//              rows per Z_64 quantum once via _mm512_movm_epi8, reuses each
+//              agent's x_vec across all 4 rows in _mm512_dpbusd_epi32, and
+//              applies exact Kirchhoff bias correction (-128 * balance).
 // ----------------------------------------------------------------------------
 inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                                              const uint8_t* x_u8,
@@ -750,52 +750,81 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
     const uint32_t qpr = mat.quanta_per_row;
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
 
-    #pragma omp parallel for schedule(static) num_threads(num_threads)
-    for (int64_t r_idx = 0; r_idx < static_cast<int64_t>(rows); ++r_idx) {
-        const uint32_t r = static_cast<uint32_t>(r_idx);
-        const PolarZeroQuantum64* row_q =
-            mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
-
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-        if (x_u8 != nullptr && (cols % kQuantum64) == 0u) {
-            __m512i acc_i32[64];
-            for (uint32_t b = 0u; b < agents; ++b) {
-                acc_i32[b] = _mm512_setzero_si512();
+    if (x_u8 != nullptr && (cols % kQuantum64) == 0u) {
+        #pragma omp parallel for schedule(static) num_threads(num_threads)
+        for (int64_t r_base = 0; r_base < static_cast<int64_t>(rows); r_base += 4) {
+            const uint32_t r0 = static_cast<uint32_t>(r_base);
+            const uint32_t rows_this = std::min<uint32_t>(4u, rows - r0);
+
+            const PolarZeroQuantum64* row_q[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r0 + ri) * qpr;
             }
-            int64_t kirchhoff_bias_sum = 0;
+
+            __m512i acc_i32[4][64];
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                for (uint32_t b = 0u; b < agents; ++b) {
+                    acc_i32[ri][b] = _mm512_setzero_si512();
+                }
+            }
+            int64_t kirchhoff_bias_sum[4] = {0, 0, 0, 0};
 
             for (uint32_t q = 0u; q < qpr; ++q) {
-                const PolarZeroQuantum64 pq = row_q[q];
-                if ((pq.pos | pq.neg) == 0u) {
-                    continue;
+                uint64_t any_mask = 0u;
+                __m512i w_s8[4];
+
+                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                    const PolarZeroQuantum64 pq = row_q[ri][q];
+                    const uint64_t union_mask = pq.pos | pq.neg;
+                    any_mask |= union_mask;
+                    if (union_mask != 0u) {
+                        const __m512i v_pos = _mm512_movm_epi8(pq.pos);
+                        const __m512i v_neg = _mm512_movm_epi8(pq.neg);
+                        w_s8[ri] = _mm512_sub_epi8(v_neg, v_pos);
+                        kirchhoff_bias_sum[ri] +=
+                            static_cast<int64_t>(std::popcount(pq.pos)) -
+                            static_cast<int64_t>(std::popcount(pq.neg));
+                    } else {
+                        w_s8[ri] = _mm512_setzero_si512();
+                    }
                 }
 
-                const __m512i v_pos = _mm512_movm_epi8(pq.pos);
-                const __m512i v_neg = _mm512_movm_epi8(pq.neg);
-                const __m512i w_s8 = _mm512_sub_epi8(v_neg, v_pos);
-
-                kirchhoff_bias_sum +=
-                    static_cast<int64_t>(std::popcount(pq.pos)) -
-                    static_cast<int64_t>(std::popcount(pq.neg));
+                if (any_mask == 0u) {
+                    continue;
+                }
 
                 const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
                 for (uint32_t b = 0u; b < agents; ++b) {
                     const __m512i x_vec = _mm512_loadu_si512(
                         reinterpret_cast<const __m512i*>(
                             x_u8 + (static_cast<std::size_t>(b) * cols) + col_off));
-                    acc_i32[b] = _mm512_dpbusd_epi32(acc_i32[b], x_vec, w_s8);
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        acc_i32[ri][b] = _mm512_dpbusd_epi32(acc_i32[ri][b], x_vec, w_s8[ri]);
+                    }
                 }
             }
 
-            const int64_t bias_corr = 128LL * kirchhoff_bias_sum;
-            for (uint32_t b = 0u; b < agents; ++b) {
-                const int64_t dot_u8 = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[b]));
-                out_y_i32[static_cast<std::size_t>(b) * rows + r] =
-                    static_cast<int32_t>(dot_u8 - bias_corr);
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                const uint32_t r = r0 + ri;
+                const int64_t bias_corr = 128LL * kirchhoff_bias_sum[ri];
+                for (uint32_t b = 0u; b < agents; ++b) {
+                    const int64_t dot_u8 =
+                        static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[ri][b]));
+                    out_y_i32[static_cast<std::size_t>(b) * rows + r] =
+                        static_cast<int32_t>(dot_u8 - bias_corr);
+                }
             }
-            continue;
         }
+        return true;
+    }
 #endif
+
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int64_t r_idx = 0; r_idx < static_cast<int64_t>(rows); ++r_idx) {
+        const uint32_t r = static_cast<uint32_t>(r_idx);
+        const PolarZeroQuantum64* row_q =
+            mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
 
         int32_t acc32[64] = {0};
         for (uint32_t q_base = 0u; q_base < qpr; q_base += 8u) {
