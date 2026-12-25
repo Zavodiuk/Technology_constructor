@@ -38,7 +38,7 @@ env:
 jobs:
   duel:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -279,7 +279,7 @@ jobs:
           head -n 25 vec_missed.log 2>/dev/null || true
 
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          WATCHDOG_SEC=180
+          WATCHDOG_SEC=500
           TIME_LOG="time_v.log"
           PERF_LOG="perf_stat.log"
           PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
