@@ -1284,7 +1284,7 @@ inline constexpr uint32_t kPrefetchAhead = 4u; // L1d prefetch lead in quanta
 //              with +64B contiguous agent loads and +4 quantum L1d prefetch.
 // ----------------------------------------------------------------------------
 inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uint32_t r_begin, uint32_t r_end,
-                                             const uint8_t* x_q_u8, uint32_t batch_size, uint32_t cols,
+                                             const uint8_t* x_q_u8, uint32_t batch_size, [[maybe_unused]] uint32_t cols,
                                              float w_scale, const float* act_scales, int32_t* dst_i32,
                                              uint32_t dst_stride_i32, float* dst_f32, uint32_t dst_stride_f32,
                                              uint64_t* barrier_acc) noexcept {
