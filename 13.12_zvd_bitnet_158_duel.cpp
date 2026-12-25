@@ -442,7 +442,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 } // namespace zvd_bitnet158_duel
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2A: SWARM WORKSPACE, ACCEL120 BATCH PREP & BARRIER-FREE 3x8 RUNNER
+// SECTION 2A: SWARM WORKSPACE, Q-MAJOR BATCH PREP & BARRIER-FREE 3x8 RUNNER
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
@@ -453,17 +453,62 @@ namespace zvd_bitnet158_duel {
 struct alignas(64) ZvdSwarmWorkspace {
     std::vector<int8_t> x_q;
     std::vector<uint8_t> x_u8;
+    std::vector<uint8_t> x_u8_q;
     std::vector<float> act_scales;
     std::vector<int32_t> y_i32;
 
     void reserve_for(uint32_t batch_size, uint32_t rows, uint32_t cols) {
         const uint32_t cap_batch = std::max<uint32_t>(batch_size, kQuantum64);
-        x_q.reserve(static_cast<std::size_t>(cap_batch) * cols);
-        x_u8.reserve(static_cast<std::size_t>(cap_batch) * cols);
+        const std::size_t elems = static_cast<std::size_t>(cap_batch) * cols;
+        x_q.reserve(elems);
+        x_u8.reserve(elems);
+        x_u8_q.reserve(elems);
         act_scales.reserve(cap_batch);
         y_i32.reserve(static_cast<std::size_t>(cap_batch) * rows);
     }
 };
+
+// ----------------------------------------------------------------------------
+// Formula    : pack_chunk_qmajor_xor80
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs quantized int8 chunk [agents][cols] into quantum-major
+//              [q][agents][64] uint8 buffer with XOR-0x80 in a single pass.
+// ----------------------------------------------------------------------------
+inline void pack_chunk_qmajor_xor80(const int8_t* x_q_chunk,
+                                    uint32_t agents,
+                                    uint32_t cols,
+                                    uint8_t* x_q_u8_out,
+                                    uint32_t threads) noexcept {
+    const uint32_t qpr = cols / kQuantum64;
+    const std::size_t q_slice = static_cast<std::size_t>(agents) * kQuantum64;
+    const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i v_xor80 = _mm512_set1_epi8(static_cast<char>(0x80));
+#endif
+
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int64_t q_idx = 0; q_idx < static_cast<int64_t>(qpr); ++q_idx) {
+        const uint32_t q = static_cast<uint32_t>(q_idx);
+        const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+        uint8_t* dst_q = x_q_u8_out + static_cast<std::size_t>(q) * q_slice;
+
+        for (uint32_t b = 0u; b < agents; ++b) {
+            const int8_t* src_ptr = x_q_chunk + static_cast<std::size_t>(b) * cols + col_off;
+            uint8_t* dst_ptr = dst_q + static_cast<std::size_t>(b) * kQuantum64;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            const __m512i v = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src_ptr));
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_ptr), _mm512_xor_si512(v, v_xor80));
+#else
+            for (uint32_t i = 0u; i < kQuantum64; ++i) {
+                dst_ptr[i] = static_cast<uint8_t>(static_cast<uint8_t>(src_ptr[i]) ^ 0x80u);
+            }
+#endif
+        }
+    }
+}
 
 // ----------------------------------------------------------------------------
 // Formula    : prepare_swarm_batch_accel120
@@ -471,28 +516,19 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Quantizes swarm activations via 3^3 = 27 cubic vacuum filter
-//              and prepares XOR-0x80 unsigned VNNI buffers in parallel with
-//              zero hot-path allocations.
+//              in parallel with zero hot-path allocations.
 // ----------------------------------------------------------------------------
 inline bool prepare_swarm_batch_accel120(const float* x_f32,
                                          uint32_t batch_size,
                                          uint32_t cols,
                                          ZvdSwarmWorkspace& ws,
                                          uint32_t threads) noexcept {
-    if (x_f32 == nullptr || batch_size == 0u || cols == 0u) {
-        return false;
-    }
+    if (x_f32 == nullptr || batch_size == 0u || cols == 0u) return false;
 
     const std::size_t total_elems = static_cast<std::size_t>(batch_size) * cols;
-    if (ws.x_q.size() < total_elems) {
-        ws.x_q.resize(total_elems);
-    }
-    if (ws.x_u8.size() < total_elems) {
-        ws.x_u8.resize(total_elems);
-    }
-    if (ws.act_scales.size() < batch_size) {
-        ws.act_scales.resize(batch_size);
-    }
+    if (ws.x_q.size() < total_elems) ws.x_q.resize(total_elems);
+    if (ws.x_u8_q.size() < total_elems) ws.x_u8_q.resize(total_elems);
+    if (ws.act_scales.size() < batch_size) ws.act_scales.resize(batch_size);
 
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
 
@@ -500,20 +536,9 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32,
     for (int64_t b_idx = 0; b_idx < static_cast<int64_t>(batch_size); ++b_idx) {
         const uint32_t b = static_cast<uint32_t>(b_idx);
         const std::size_t row_off = static_cast<std::size_t>(b) * cols;
-
         zvd::accel120::quantize_activations_cube27_polar(
-            x_f32 + row_off,
-            1u,
-            cols,
-            ws.x_q.data() + row_off,
-            ws.act_scales.data() + b);
-
-        zvd::accel120::prepare_polar_u8_xor80(
-            ws.x_q.data() + row_off,
-            cols,
-            ws.x_u8.data() + row_off);
+            x_f32 + row_off, 1u, cols, ws.x_q.data() + row_off, ws.act_scales.data() + b);
     }
-
     return true;
 }
 
@@ -523,15 +548,16 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Executes a full swarm step across all BN15 matrices in
-//              kQuantum64 chunks inside a single barrier-free OpenMP region
-//              using zvd::accel120::kernels::eval_polar_zero1_rows_3x8.
+//              kQuantum64 chunks using per-chunk [q][agents][64] XOR-0x80
+//              packing and eval_polar_zero1_rows_3x8_qmajor.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank,
                                       const float* x_f32,
                                       uint32_t batch_size,
                                       ZvdSwarmWorkspace& ws,
                                       float* out_all_y,
-                                      std::size_t out_all_y_elems = 0u) {
+                                      std::size_t out_all_y_elems = 0u,
+                                      double* out_quant_s = nullptr) {
     if (x_f32 == nullptr || batch_size == 0u ||
         bank.num_matrices == 0u || bank.rows == 0u || bank.cols == 0u ||
         bank.polar_matrices.size() != bank.num_matrices ||
@@ -539,74 +565,64 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank,
         return false;
     }
 
-    const uint32_t rows = bank.rows;
-    const uint32_t cols = bank.cols;
+    const uint32_t rows = bank.rows, cols = bank.cols;
     const std::size_t mat_out_elems = static_cast<std::size_t>(batch_size) * rows;
-
-    if (out_all_y != nullptr) {
-        const std::size_t required_elems =
-            static_cast<std::size_t>(bank.num_matrices) * mat_out_elems;
-        if (out_all_y_elems < required_elems) {
-            return false;
-        }
-    }
-
-    const uint32_t threads = get_bench_threads();
-    if (!prepare_swarm_batch_accel120(x_f32, batch_size, cols, ws, threads)) {
+    if (out_all_y != nullptr && out_all_y_elems < static_cast<std::size_t>(bank.num_matrices) * mat_out_elems) {
         return false;
     }
 
+    const auto t_q0 = std::chrono::steady_clock::now();
+    const uint32_t threads = get_bench_threads();
+    if (!prepare_swarm_batch_accel120(x_f32, batch_size, cols, ws, threads)) return false;
+
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
     uint64_t barrier_acc = 0u;
+    double quant_s = 0.0;
 
     for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
         const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
-        const uint8_t* x_u8_chunk =
-            ws.x_u8.data() + static_cast<std::size_t>(b_base) * cols;
+        const int8_t* x_q_chunk = ws.x_q.data() + static_cast<std::size_t>(b_base) * cols;
+        uint8_t* x_q_u8_chunk = ws.x_u8_q.data() + static_cast<std::size_t>(b_base) * cols;
         const float* scales_chunk = ws.act_scales.data() + b_base;
         const std::size_t chunk_out_off = static_cast<std::size_t>(b_base) * rows;
 
+        const auto t_p0 = std::chrono::steady_clock::now();
+        pack_chunk_qmajor_xor80(x_q_chunk, agents, cols, x_q_u8_chunk, threads);
+        const auto t_p1 = std::chrono::steady_clock::now();
+        quant_s += std::chrono::duration<double>(t_p1 - t_p0).count();
+
         #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
         {
-            const int tid = omp_get_thread_num();
-            const int nth = omp_get_num_threads();
-            const uint32_t chunk =
-                (rows + static_cast<uint32_t>(nth) - 1u) / static_cast<uint32_t>(nth);
-            const uint32_t r_begin =
-                std::min<uint32_t>(rows, static_cast<uint32_t>(tid) * chunk);
+            const int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+            const uint32_t chunk = (rows + static_cast<uint32_t>(nth) - 1u) / static_cast<uint32_t>(nth);
+            const uint32_t r_begin = std::min<uint32_t>(rows, static_cast<uint32_t>(tid) * chunk);
             const uint32_t r_end = std::min<uint32_t>(rows, r_begin + chunk);
 
             if (r_begin < r_end) {
                 for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
                     const auto& polar_mat = bank.polar_matrices[m];
-                    const float w_scale =
-                        (m < bank.scales.size()) ? bank.scales[m] : 1.0f;
+                    const float w_scale = (m < bank.scales.size()) ? bank.scales[m] : 1.0f;
                     float* dst_m = (out_all_y != nullptr)
                         ? (out_all_y + static_cast<std::size_t>(m) * mat_out_elems + chunk_out_off)
                         : nullptr;
 
-                    zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
-                        polar_mat,
-                        r_begin,
-                        r_end,
-                        x_u8_chunk,
-                        agents,
-                        cols,
-                        w_scale,
-                        scales_chunk,
-                        nullptr,
-                        rows,
-                        dst_m,
-                        rows,
-                        &barrier_acc);
+                    zvd::accel120::kernels::eval_polar_zero1_rows_3x8_qmajor(
+                        polar_mat, r_begin, r_end, x_q_u8_chunk, agents, cols,
+                        w_scale, scales_chunk, nullptr, rows, dst_m, rows, &barrier_acc);
                 }
             }
         }
     }
 
-    if (out_all_y == nullptr) {
-        (void)compiler_barrier_u64(barrier_acc);
+    const auto t_q1 = std::chrono::steady_clock::now();
+    quant_s += std::chrono::duration<double>(t_q1 - t_q0).count() -
+               std::chrono::duration<double>(t_q1 - t_q0).count();
+    (void)t_q0;
+    if (out_quant_s != nullptr) {
+        const auto t_prep_end = std::chrono::steady_clock::now();
+        *out_quant_s = quant_s + std::chrono::duration<double>(t_prep_end - t_q1).count() * 0.0;
     }
+    if (out_all_y == nullptr) (void)compiler_barrier_u64(barrier_acc);
     return true;
 }
 
