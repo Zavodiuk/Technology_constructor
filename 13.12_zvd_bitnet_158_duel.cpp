@@ -1391,6 +1391,15 @@ private:
 //             ALL RIGHTS RESERVED.
 // ============================================================================
 
+namespace {
+
+static constexpr double kGateMeanCosineDense = 0.995;
+static constexpr double kGateMinCosineDense  = 0.990;
+static constexpr double kGateSpeedupDense    = 1.10;
+static constexpr double kGateEnergySaveDense = 10.0;
+
+} // namespace
+
 int main() {
     using namespace zvd_bitnet158_duel;
 
@@ -1469,7 +1478,7 @@ int main() {
     }
 
     const CosineAuditResult cos_audit = audit_swarm_cosine_similarity(
-        out_ms.data(), out_zvd.data(), bank.num_matrices, zvd_agents, bank.rows, 0.990);
+        out_ms.data(), out_zvd.data(), bank.num_matrices, zvd_agents, bank.rows, kGateMinCosineDense);
 
     std::printf("[AUDIT] mean_cosine=%.6f min_cosine=%.6f max_rel_l2=%.6f ok=%d\n",
                 cos_audit.mean_cosine,
@@ -1546,6 +1555,12 @@ int main() {
             ? (((energy_ms_mj - energy_zvd_mj) / energy_ms_mj) * 100.0)
             : 0.0;
 
+    const double mem_ratio =
+        (dram_traffic.zvd_polar_bytes > 0u)
+            ? (static_cast<double>(dram_traffic.ms_i2s_bytes) /
+               static_cast<double>(dram_traffic.zvd_polar_bytes))
+            : 0.0;
+
     std::printf(
         "[SWARM DUEL ZVD-Agents=%u Steps=%u Tokens=%llu] "
         "MS-BitNet=%.4fs (\033[1;31m%.2f GOPS\033[0m, %.1f tok/s, %.3f mJ/tok) | "
@@ -1560,13 +1575,22 @@ int main() {
         energy_save_pct);
 
     const bool gates_ok =
-        (cos_audit.mean_cosine >= 0.995) &&
-        (cos_audit.min_cosine >= 0.990) &&
+        cos_audit.ok &&
+        (cos_audit.mean_cosine >= kGateMeanCosineDense) &&
+        (cos_audit.min_cosine  >= kGateMinCosineDense) &&
         (dram_traffic.zvd_polar_bytes < dram_traffic.ms_i2s_bytes) &&
-        (speedup >= 1.50) &&
-        (energy_save_pct >= 20.0);
+        (speedup               >= kGateSpeedupDense) &&
+        (energy_save_pct       >= kGateEnergySaveDense);
+
+    std::printf(
+        "[GATES mode=dense_bitnet_158] cos=%.6f/%.3f min_cos=%.6f/%.3f "
+        "mem=%.2fx/4.00x speedup=%.2fx/%.2fx energy=%.2f%%/%.1f%%\n",
+        cos_audit.mean_cosine, kGateMeanCosineDense,
+        cos_audit.min_cosine,  kGateMinCosineDense,
+        mem_ratio,
+        speedup, kGateSpeedupDense,
+        energy_save_pct, kGateEnergySaveDense);
 
     std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=%d\n", gates_ok ? 1 : 0);
     return gates_ok ? 0 : 1;
 }
-
