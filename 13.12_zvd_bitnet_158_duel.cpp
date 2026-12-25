@@ -803,15 +803,7 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
 inline int32_t hsum_epi32_zmm(__m512i v) noexcept {
-    const __m256i lo = _mm512_castsi512_si256(v);
-    const __m256i hi = _mm512_extracti64x4_epi64(v, 1);
-    const __m256i s256 = _mm256_add_epi32(lo, hi);
-    const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(s256),
-                                       _mm256_extracti128_si256(s256, 1));
-    const __m128i s64 = _mm_add_epi32(s128, _mm_movehl_ps(_mm_undefined_ps(),
-                                                          _mm_castsi128_ps(s128)));
-    const __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 0x01));
-    return _mm_cvtsi128_si32(s32);
+        return _mm512_reduce_add_epi32(v);
 }
 
 // ----------------------------------------------------------------------------
