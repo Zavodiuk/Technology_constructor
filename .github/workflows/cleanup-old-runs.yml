@@ -1,6 +1,9 @@
 name: Cleanup Old Workflow Runs (> 14 days)
 
 on:
+  push:
+    paths:
+      - "cleanup_trigger.txt"
   workflow_dispatch:
     inputs:
       days:
