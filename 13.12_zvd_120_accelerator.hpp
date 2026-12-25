@@ -222,6 +222,7 @@ struct ZvdPolarZero1Matrix {
     std::vector<PolarZeroQuantum64> quanta;
     std::vector<PolarZeroTrit27Quantum> trit27_codes; // populated only when explicitly enabled
     std::vector<int32_t> row_kirchhoff_sums;
+    std::vector<uint8_t> brusentsov_3x256_tiles;
     uint64_t total_packed_bytes{0u};
     double ratio_vs_int8{1.0};
 };
