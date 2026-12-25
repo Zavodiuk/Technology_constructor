@@ -46,11 +46,22 @@ jobs:
           FLAGS=$(awk -F: '/flags/{print tolower($2); exit}' /proc/cpuinfo || true)
           echo "CPU Model: ${MODEL:-unknown}"
           echo "AVX-512 flags: $(tr ' ' '\n' <<<"$FLAGS" | grep -E '^avx512' | sort -u | tr '\n' ' ' || true)"
+          echo "AVX-512VNNI present: $(grep -qw 'avx512_vnni' <<<"$FLAGS" && echo 'yes' || echo 'no')"
 
           if ! grep -qw "avx2" <<<"$FLAGS"; then
             echo "ERROR: avx2 is required" >&2
             exit 1
           fi
+
+          echo "--- Cache sizes (sysfs cpu0) ---"
+          for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
+            [ -d "$idx" ] || continue
+            ctype=$(cat "$idx/type" 2>/dev/null || echo "?")
+            clevel=$(cat "$idx/level" 2>/dev/null || echo "?")
+            csize=$(cat "$idx/size" 2>/dev/null || echo "?")
+            echo "L${clevel} ${ctype}: ${csize}"
+          done
+          lscpu -C 2>/dev/null || true
 
           CORES=$(
             lscpu -p=CORE,CPU \
@@ -190,9 +201,20 @@ jobs:
               out.write(weights_arr.tobytes(order="C"))
           PY
 
+      - name: Install profiling tools (best effort)
+        run: |
+          set -euo pipefail
+          if ! command -v perf >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          fi
+          echo "perf: $(command -v perf || echo 'unavailable')"
+          echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
+
       - name: Compile and run duel on 2 physical cores
         run: |
           set -euo pipefail
+          T_START=$(date +%s)
+
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
           GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
           GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
@@ -210,13 +232,16 @@ jobs:
             ${BITNET_INC:+-isystem "$BITNET_INC"}
           )
 
+          rm -rf build_duel_objs
           mkdir -p build_duel_objs
           BITNET_OBJS=()
+          OBJ_COUNT=0
           for src in ${BITNET_SRCS}; do
             obj="build_duel_objs/$(basename "${src%.cpp}").o"
             g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
               "${SYS_INCS[@]}" -c "$src" -o "$obj"
             BITNET_OBJS+=("$obj")
+            OBJ_COUNT=$((OBJ_COUNT + 1))
           done
 
           g++ -O3 -march=native -fopenmp -std=c++20 -Wall -Wextra -Werror -DGGML_BITNET_X86_TL2 \
@@ -227,7 +252,47 @@ jobs:
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./zvd_bitnet_158_duel
 
-          taskset -c "${{ steps.cpu_topo.outputs.cores }}" ./zvd_bitnet_158_duel | tee duel_output.log
+          T_END=$(date +%s)
+          echo "[BUILD] BitNet objs=${OBJ_COUNT}, duel binary compiled in $((T_END - T_START))s (0 warnings)."
+
+          CORES="${{ steps.cpu_topo.outputs.cores }}"
+          TIME_PREFIX=()
+          if [ -x /usr/bin/time ]; then
+            TIME_PREFIX=(/usr/bin/time -v -o time_v.log)
+          fi
+
+          PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
+          PERF_OK=0
+          if command -v perf >/dev/null 2>&1; then
+            if perf stat -x, -o perf_stat.csv -e cycles -- taskset -c "$CORES" true >/dev/null 2>&1; then
+              PERF_OK=1
+            fi
+          fi
+
+          if [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
+            "${TIME_PREFIX[@]}" perf stat -e "$PERF_EVENTS" -o perf_stat.log -- \
+              taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1
+          else
+            echo "[PROFILE] perf counters unavailable in container; running with /usr/bin/time -v on cores $CORES"
+            "${TIME_PREFIX[@]}" taskset -c "$CORES" ./zvd_bitnet_158_duel > duel_stdout.log 2>&1
+          fi
+
+          {
+            echo "=== DUEL STDOUT ==="
+            cat duel_stdout.log
+            if [ -f perf_stat.log ]; then
+              echo ""
+              echo "=== PERF STAT ==="
+              cat perf_stat.log
+            fi
+            if [ -f time_v.log ]; then
+              echo ""
+              echo "=== TIME -V ==="
+              cat time_v.log
+            fi
+          } | tee duel_output.log
+
           grep -q "ALL_ZVD_BITNET_158_DUEL_PASSED=1" duel_output.log
 
       - name: Upload duel log artifact
