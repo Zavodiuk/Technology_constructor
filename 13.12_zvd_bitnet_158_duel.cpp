@@ -291,7 +291,7 @@ bool load_bitnet_duel_bank(const std::string& bank_path,
                            uint64_t& out_dram_bytes_read);
 
 } // namespace zvd_bitnet158_duel
-// ============================================================================
+ // ============================================================================
 // Section 1B : Horner-Zavodiuk Power Law (b^b) & Streaming Bank Loader
 // Author     : Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright  : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -318,9 +318,9 @@ inline constexpr uint32_t kQuintPower3125 = 3125u;   // 5^5
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Applies a Z_64 resonance lattice ((r * 7 + c * 9) & 63) with
-//              kKeepThreshold = 44u and local Kirchhoff carry transfer inside
-//              each Z_64 quantum, returning L2-norm energy compensation.
+// Description: Retains all 64/64 Z_64 polar phases without cross-column
+//              carry transfer, preserving exact bit-level sign alignment and
+//              returning L2-norm energy compensation factor 1.0.
 // ----------------------------------------------------------------------------
 inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
                                                   uint32_t rows,
@@ -329,7 +329,7 @@ inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
         return 1.0;
     }
 
-    static constexpr uint32_t kKeepThreshold = 44u;
+    static constexpr uint32_t kKeepThreshold = 64u;
 
     double norm_before_sq = 0.0;
     double norm_after_sq = 0.0;
@@ -337,33 +337,16 @@ inline double apply_polar_vacuum_60pct_62_63_64(int8_t* mat,
     for (uint32_t r = 0u; r < rows; ++r) {
         const std::size_t row_off = static_cast<std::size_t>(r) * cols;
         const uint32_t r_term = (r * 7u) & kRingMask63;
-        int8_t carry = 0;
 
         for (uint32_t c = 0u; c < cols; ++c) {
-            if ((c & kRingMask63) == 0u) {
-                carry = 0;
-            }
-
             const int8_t w = mat[row_off + c];
             const double wd = static_cast<double>(w);
             norm_before_sq += wd * wd;
 
             const uint32_t phase = (r_term + c * 9u) & kRingMask63;
-            int8_t out_w = w;
-
-            if (phase >= kKeepThreshold) {
-                if (w != 0) {
-                    carry = w;
-                    out_w = 0;
-                }
-            } else {
-                if (w == 0 && carry != 0) {
-                    out_w = carry;
-                    carry = 0;
-                }
-            }
-
+            const int8_t out_w = (phase < kKeepThreshold) ? w : static_cast<int8_t>(0);
             mat[row_off + c] = out_w;
+
             const double owd = static_cast<double>(out_w);
             norm_after_sq += owd * owd;
         }
@@ -609,7 +592,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 
 } // namespace zvd_bitnet158_duel
 // ============================================================================
-// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & 4x4 VNNI Kernel
+// Section 2A : Polar Zero (-0 / 0 / +0) Swarm Quantizer & 4x6 VNNI Kernel
 // Author     : Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright  : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //              ALL RIGHTS RESERVED.
@@ -710,13 +693,15 @@ inline void quantize_swarm_activations_cube27(const float* x_f32,
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Prepares unsigned-biased int8 activations (x_u8 = x_s8 ^ 0x80)
-//              for VNNI dot products and column-major [cols x 64] fallback.
+//              in parallel for AVX-512 VNNI dot products; skips column-major
+//              transpose on AVX-512 VNNI builds.
 // ----------------------------------------------------------------------------
 inline void prepare_polar_swarm_batch(const int8_t* x_q,
                                       uint32_t batch_size,
                                       uint32_t cols,
                                       std::vector<uint8_t>& out_x_u8,
-                                      std::vector<int8_t>& out_xt_col_major) noexcept {
+                                      std::vector<int8_t>& out_xt_col_major,
+                                      uint32_t threads = 0u) noexcept {
     if (x_q == nullptr || cols == 0u) {
         return;
     }
@@ -725,10 +710,15 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
     const std::size_t x_elems = static_cast<std::size_t>(active_agents) * cols;
     out_x_u8.resize(x_elems);
 
-    for (std::size_t i = 0u; i < x_elems; ++i) {
+    const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
+
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int64_t i_idx = 0; i_idx < static_cast<int64_t>(x_elems); ++i_idx) {
+        const std::size_t i = static_cast<std::size_t>(i_idx);
         out_x_u8[i] = static_cast<uint8_t>(static_cast<uint8_t>(x_q[i]) ^ 0x80u);
     }
 
+#if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__))
     const std::size_t xt_elems = static_cast<std::size_t>(cols) * kQuantum64;
     out_xt_col_major.assign(xt_elems, 0);
     for (uint32_t c = 0u; c < cols; ++c) {
@@ -737,6 +727,9 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
             dst_col[b] = x_q[static_cast<std::size_t>(b) * cols + c];
         }
     }
+#else
+    (void)out_xt_col_major;
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -744,10 +737,10 @@ inline void prepare_polar_swarm_batch(const int8_t* x_q,
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
 // Copyright        : Copyright (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: 4x4 AVX-512 VNNI Polar Zero swarm kernel. Tiles 4 rows by
-//              4 agents using 16 ZMM accumulators (acc_i32[4][4]) to avoid
-//              register spilling, unpacks pos/neg masks via _mm512_movm_epi8,
-//              and applies exact Kirchhoff bias correction (-128 * balance).
+// Description: 4x6 AVX-512 VNNI Polar Zero swarm kernel. Tiles 4 rows by
+//              6 agents (24 ZMM accumulators), unpacks pos/neg masks via
+//              _mm512_movm_epi8, accumulates via _mm512_dpbusd_epi32, and
+//              applies precomputed mat.row_kirchhoff_sums[r] bias correction.
 // ----------------------------------------------------------------------------
 inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                                              const uint8_t* x_u8,
@@ -756,7 +749,7 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                                              uint32_t active_agents,
                                              int32_t* out_y_i32,
                                              uint32_t threads) noexcept {
-    if (xt_col_major == nullptr || out_y_i32 == nullptr ||
+    if (out_y_i32 == nullptr ||
         mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u) {
         return false;
     }
@@ -774,18 +767,22 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
             const uint32_t rows_this = std::min<uint32_t>(4u, rows - r0);
 
             const PolarZeroQuantum64* row_q[4] = {nullptr, nullptr, nullptr, nullptr};
+            int64_t bias_corr[4] = {0, 0, 0, 0};
             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r0 + ri) * qpr;
+                const uint32_t r = r0 + ri;
+                row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
+                const int64_t k_sum = (r < mat.row_kirchhoff_sums.size())
+                    ? static_cast<int64_t>(mat.row_kirchhoff_sums[r])
+                    : 0;
+                bias_corr[ri] = 128LL * k_sum;
             }
 
-            int64_t kirchhoff_bias_sum[4] = {0, 0, 0, 0};
+            for (uint32_t b_base = 0u; b_base < agents; b_base += 6u) {
+                const uint32_t agents_this = std::min<uint32_t>(6u, agents - b_base);
 
-            for (uint32_t b_base = 0u; b_base < agents; b_base += 4u) {
-                const uint32_t agents_this = std::min<uint32_t>(4u, agents - b_base);
-
-                __m512i acc_i32[4][4];
+                __m512i acc_i32[4][6];
                 for (uint32_t ri = 0u; ri < 4u; ++ri) {
-                    for (uint32_t bi = 0u; bi < 4u; ++bi) {
+                    for (uint32_t bi = 0u; bi < 6u; ++bi) {
                         acc_i32[ri][bi] = _mm512_setzero_si512();
                     }
                 }
@@ -807,11 +804,6 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
                             const __m512i v_pos = _mm512_movm_epi8(pq.pos);
                             const __m512i v_neg = _mm512_movm_epi8(pq.neg);
                             w_s8[ri] = _mm512_sub_epi8(v_neg, v_pos);
-                            if (b_base == 0u) {
-                                kirchhoff_bias_sum[ri] +=
-                                    static_cast<int64_t>(std::popcount(pq.pos)) -
-                                    static_cast<int64_t>(std::popcount(pq.neg));
-                            }
                         }
                     }
 
@@ -834,13 +826,12 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
 
                 for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                     const uint32_t r = r0 + ri;
-                    const int64_t bias_corr = 128LL * kirchhoff_bias_sum[ri];
                     for (uint32_t bi = 0u; bi < agents_this; ++bi) {
                         const uint32_t b = b_base + bi;
                         const int64_t dot_u8 =
                             static_cast<int64_t>(_mm512_reduce_add_epi32(acc_i32[ri][bi]));
                         out_y_i32[static_cast<std::size_t>(b) * rows + r] =
-                            static_cast<int32_t>(dot_u8 - bias_corr);
+                            static_cast<int32_t>(dot_u8 - bias_corr[ri]);
                     }
                 }
             }
@@ -848,6 +839,10 @@ inline bool eval_polar_zero_matrix_64agents(const ZvdPolarZeroMatrix& mat,
         return true;
     }
 #endif
+
+    if (xt_col_major == nullptr) {
+        return false;
+    }
 
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int64_t r_idx = 0; r_idx < static_cast<int64_t>(rows); ++r_idx) {
@@ -995,12 +990,11 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank,
     quantize_swarm_activations_cube27(
         x_f32, batch_size, cols, ws.x_q, ws.act_scales, threads);
     prepare_polar_swarm_batch(
-        ws.x_q.data(), batch_size, cols, ws.x_u8, ws.xt_col_major);
+        ws.x_q.data(), batch_size, cols, ws.x_u8, ws.xt_col_major, threads);
 
     ws.y_i32.resize(mat_out_elems);
 
     for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
-        std::fill(ws.y_i32.begin(), ws.y_i32.end(), 0);
         if (!eval_polar_zero_matrix_64agents(bank.polar_matrices[m],
                                               ws.x_u8.data(),
                                               ws.xt_col_major.data(),
@@ -1039,7 +1033,7 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank,
     return true;
 }
 
-} // namespace zvd_bitnet158_duel
+} // namespace zvd_bitnet
 // ============================================================================
 // Section 2B : Official Microsoft BitNet I2_S Runner, Swarm Activations
 //              Generator & Cosine Similarity Audit
