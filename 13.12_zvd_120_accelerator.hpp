@@ -1636,7 +1636,7 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
             out_scales[b] = scale_x;
         }
 
-        c = 0u;
+        uint32_t col_idx = 0u;
         if ((cols % kCube27) == 0u) {
             const uint32_t num_cubes = cols / kCube27;
 #if defined(__AVX512F__)
@@ -1693,16 +1693,16 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
                 }
 #endif
             }
-            c = cols;
+            col_idx = cols;
         }
 
-        for (; c < cols; ++c) {
-            const float v = row_in[c];
+        for (; col_idx < cols; ++col_idx) {
+            const float v = row_in[col_idx];
             if (std::fabs(v) <= tau) {
-                row_out[c] = 0;
+                row_out[col_idx] = 0;
             } else {
                 const float qv = std::nearbyint(v * inv_scale);
-                row_out[c] = static_cast<int8_t>(
+                row_out[col_idx] = static_cast<int8_t>(
                     std::clamp(qv, -kPolarInt8Max, kPolarInt8Max));
             }
         }
