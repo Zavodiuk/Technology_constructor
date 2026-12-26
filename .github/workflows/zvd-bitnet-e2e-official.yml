@@ -297,22 +297,12 @@ jobs:
           }
           EOF
 
-          rm -rf bitnet_objs
-          mkdir -p bitnet_objs
-          BITNET_OBJS=()
-          for src in $(find third_party/BitNet/src -name "*.cpp" | sort -u); do
-            obj="bitnet_objs/$(basename "${src%.cpp}").o"
-            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
-              "${SYS_INCS[@]}" -c "$src" -o "$obj"
-            BITNET_OBJS+=("$obj")
-          done
-
           g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
             "${SYS_INCS[@]}" -c zvd_e2e_llama_runner.cpp -o zvd_e2e_llama_runner.o
 
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
           g++ -O3 -march=native -fopenmp -std=c++20 \
-            zvd_e2e_llama_runner.o "${BITNET_OBJS[@]}" zvd_e2e_hook.o \
+            zvd_e2e_llama_runner.o zvd_e2e_hook.o \
             -Wl,--wrap=ggml_vec_dot_i2_i8_s \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./llama-bench-zvd
