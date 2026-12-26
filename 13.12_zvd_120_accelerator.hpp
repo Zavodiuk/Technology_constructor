@@ -2414,8 +2414,8 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
     const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
     const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
                                   static_cast<uint32_t>(kQuantum64);
-    const uint32_t num_ktiles = kernels::polar_ktile_count(mat.cols);
-    const uint32_t total_strips4 = (mat.rows + kernels::kRowTile4 - 1u) / kernels::kRowTile4;
+    const uint32_t num_ktiles = polar_ktile_count(mat.cols);
+    const uint32_t total_strips4 = (mat.rows + kRowTile4 - 1u) / kRowTile4;
 
 #if defined(_OPENMP)
 #pragma omp parallel if(mat.rows >= 64u)
@@ -2427,8 +2427,8 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
         const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
         const uint32_t strip_begin = (tid * total_strips4) / nth;
         const uint32_t strip_end   = ((tid + 1u) * total_strips4) / nth;
-        r_begin = std::min<uint32_t>(mat.rows, strip_begin * kernels::kRowTile4);
-        r_end   = std::min<uint32_t>(mat.rows, strip_end * kernels::kRowTile4);
+        r_begin = std::min<uint32_t>(mat.rows, strip_begin * kRowTile4);
+        r_end   = std::min<uint32_t>(mat.rows, strip_end * kRowTile4);
 #endif
         static thread_local std::vector<int32_t> tl_acc_i32;
 
