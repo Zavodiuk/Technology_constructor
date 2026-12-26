@@ -957,8 +957,8 @@ inline constexpr double kGateEnergySaveDense = 10.0;
 
 // Physical work model: A = N_cores * P_core * t + E_DRAM * B_read
 // Standard reference Intel Xeon core TDP: P_core = 15.0 W/core, E_DRAM = 64 pJ/B.
-inline constexpr double kXeonCorePowerWatts    = 15.0;
-inline constexpr double kDramJoulesPerByte     = 64.0e-12;
+inline constexpr double kXeonCorePowerWatts = 15.0;
+inline constexpr double kDramJoulesPerByte  = 64.0e-12;
 
 inline double compute_physical_work_joules(uint32_t cores,
                                              double elapsed_sec,
@@ -967,6 +967,74 @@ inline double compute_physical_work_joules(uint32_t cores,
     const double t = (elapsed_sec > 0.0) ? elapsed_sec : 0.0;
     return c * kXeonCorePowerWatts * t +
            kDramJoulesPerByte * static_cast<double>(dram_bytes_read);
+}
+
+inline std::string detect_cpu_model_short() {
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (!cpuinfo.is_open()) {
+        return "unknown CPU";
+    }
+
+    std::string line;
+    std::string raw;
+    while (std::getline(cpuinfo, line)) {
+        if (line.rfind("model name", 0) == 0) {
+            const std::size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                raw = line.substr(colon + 1);
+                break;
+            }
+        }
+    }
+
+    if (raw.empty()) {
+        return "unknown CPU";
+    }
+
+    // Strip common vendor prefixes and clock suffixes; collapse whitespace.
+    auto strip_token = [](std::string& s, const char* tok) {
+        const std::string t(tok);
+        std::size_t pos = 0;
+        while ((pos = s.find(t, pos)) != std::string::npos) {
+            s.erase(pos, t.size());
+        }
+    };
+    strip_token(raw, "(R)");
+    strip_token(raw, "(TM)");
+    strip_token(raw, "Processor");
+    strip_token(raw, "CPU");
+
+    const std::size_t at_pos = raw.find(" @ ");
+    if (at_pos != std::string::npos) {
+        raw.erase(at_pos);
+    }
+
+    std::string compact;
+    compact.reserve(raw.size());
+    bool prev_space = true;
+    for (unsigned char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prev_space) {
+                compact.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            compact.push_back(static_cast<char>(ch));
+            prev_space = false;
+        }
+    }
+    while (!compact.empty() && compact.back() == ' ') {
+        compact.pop_back();
+    }
+
+    static constexpr std::size_t kMaxCpuChars = 36u;
+    if (compact.size() > kMaxCpuChars) {
+        compact.resize(kMaxCpuChars);
+        while (!compact.empty() && compact.back() == ' ') {
+            compact.pop_back();
+        }
+    }
+    return compact.empty() ? std::string("unknown CPU") : compact;
 }
 
 } // namespace
@@ -1047,10 +1115,6 @@ int main() {
         out_ms.data(), out_zvd.data(), bank.num_matrices, zvd_agents, bank.rows,
         kGateMinCosineDense);
 
-    std::printf("[AUDIT] cos=%.6f min=%.6f l2=%.6f ok=%d\n",
-                cos_audit.mean_cosine, cos_audit.min_cosine, cos_audit.max_rel_l2,
-                cos_audit.ok ? 1 : 0);
-
     std::vector<float>().swap(out_ms);
     std::vector<float>().swap(out_zvd);
 
@@ -1100,6 +1164,10 @@ int main() {
     const double gops_ms_e2e = (dt_ms > 0.0) ? (total_ops / dt_ms / 1e9) : 0.0;
     const double gops_zvd_e2e = (dt_zvd > 0.0) ? (total_ops / dt_zvd / 1e9) : 0.0;
 
+    const double cores_d = (physical_cores > 0u) ? static_cast<double>(physical_cores) : 1.0;
+    const double gops_ms_core = gops_ms_e2e / cores_d;
+    const double gops_zvd_core = gops_zvd_e2e / cores_d;
+
     const double gops_ms_gemm =
         (ms_sum.gemm_sec > 0.0) ? (total_ops / ms_sum.gemm_sec / 1e9) : 0.0;
     const double gops_zvd_gemm =
@@ -1108,9 +1176,6 @@ int main() {
     const double tps_ms = (dt_ms > 0.0) ? (static_cast<double>(total_tokens) / dt_ms) : 0.0;
     const double tps_zvd = (dt_zvd > 0.0) ? (static_cast<double>(total_tokens) / dt_zvd) : 0.0;
     const double speedup = (dt_zvd > 0.0) ? (dt_ms / dt_zvd) : 0.0;
-
-    const double ms_prep_ms = ms_sum.prep_sec * 1e3;
-    const double zvd_prep_ms = zvd_sum.prep_sec * 1e3;
 
     const uint64_t x_bytes_per_step =
         static_cast<uint64_t>(zvd_agents) * bank.cols * sizeof(float);
@@ -1129,22 +1194,15 @@ int main() {
     const double mj_per_tok_zvd =
         (total_tokens > 0u) ? ((work_zvd_j * 1e3) / static_cast<double>(total_tokens)) : 0.0;
 
+    const double saved_j = work_ms_j - work_zvd_j;
+    const double saved_mj_tok = mj_per_tok_ms - mj_per_tok_zvd;
     const double energy_save_pct =
-        (work_ms_j > 0.0) ? (((work_ms_j - work_zvd_j) / work_ms_j) * 100.0) : 0.0;
+        (work_ms_j > 0.0) ? ((saved_j / work_ms_j) * 100.0) : 0.0;
     const double mem_ratio =
         (dram_traffic.zvd_polar_bytes > 0u)
             ? (static_cast<double>(dram_traffic.ms_i2s_bytes) /
                static_cast<double>(dram_traffic.zvd_polar_bytes))
             : 0.0;
-
-    std::printf("[DUEL Cores=%u Thr=%u Ag=%u St=%u]\n",
-                physical_cores, n_threads, zvd_agents, gen_tokens);
-    std::printf("E2E  \033[1;31m%.1fG %.0ft/s\033[0m | %.1fG %.0ft/s\n",
-                gops_zvd_e2e, tps_zvd, gops_ms_e2e, tps_ms);
-    std::printf("GEMM \033[1;31m%.1fG p%.0fms\033[0m | %.1fG p%.0fms\n",
-                gops_zvd_gemm, zvd_prep_ms, gops_ms_gemm, ms_prep_ms);
-    std::printf("WORK \033[1;31m%.1fJ %.2fmJ\033[0m | %.1fJ %.2fmJ\n",
-                work_zvd_j, mj_per_tok_zvd, work_ms_j, mj_per_tok_ms);
 
     const bool gates_ok =
         cos_audit.ok &&
@@ -1154,9 +1212,34 @@ int main() {
         (speedup               >= kGateSpeedupDense) &&
         (energy_save_pct       >= kGateEnergySaveDense);
 
-    std::printf("SUM  Spd=%.2fx Sav=%.1f%% cos=%.4f mem=%.2fx\n",
-                speedup, energy_save_pct, cos_audit.mean_cosine, mem_ratio);
+    const char* status_str = gates_ok ? "PASS" : "FAIL";
+    const std::string cpu_short = detect_cpu_model_short();
+
+    std::printf("=== ZVD-120D vs MS-BITNET (%uC/%uT) ===\n",
+                physical_cores, n_threads);
+    std::printf("CPU  : %s\n", cpu_short.c_str());
+    std::printf("Task : %u agents x %u steps (%u mat)\n",
+                zvd_agents, gen_tokens, bank.num_matrices);
+    std::printf("Qual : cos=%.4f | mem=%.2fx | %s\n",
+                cos_audit.mean_cosine, mem_ratio, status_str);
+    std::printf("Speed  : \033[1;31m%6.1f GOPS\033[0m | %5.1f GOPS\n",
+                gops_zvd_e2e, gops_ms_e2e);
+    std::printf("1-Core : \033[1;31m%6.1f GOPS\033[0m | %5.1f GOPS\n",
+                gops_zvd_core, gops_ms_core);
+    std::printf("Tokens : \033[1;31m%4.0f tok/s\033[0m  | %4.0f tok/s\n",
+                tps_zvd, tps_ms);
+    std::printf("GEMM   : \033[1;31m%6.1f GOPS\033[0m | %5.1f GOPS\n",
+                gops_zvd_gemm, gops_ms_gemm);
+    std::printf("Work   : \033[1;31m%6.1f J\033[0m    | %6.1f J\n",
+                work_zvd_j, work_ms_j);
+    std::printf("Cost   : \033[1;31m%5.1f mJ/t\033[0m  | %5.1f mJ/t\n",
+                mj_per_tok_zvd, mj_per_tok_ms);
+    std::printf("GAIN   : \033[1;31m%.2fx faster | %+.1f%% energy\033[0m\n",
+                speedup, -energy_save_pct);
+    std::printf("SAVED  : \033[1;31m%.1f J  ( %.1f mJ/tok )\033[0m\n",
+                saved_j, saved_mj_tok);
     std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=%d\n", gates_ok ? 1 : 0);
     return gates_ok ? 0 : 1;
 }
 // === END OF SECTION 3 ===
+
