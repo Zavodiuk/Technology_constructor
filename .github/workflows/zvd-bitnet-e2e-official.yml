@@ -304,7 +304,8 @@ jobs:
           g++ -O3 -march=native -fopenmp -std=c++20 \
             zvd_e2e_llama_runner.o zvd_e2e_hook.o \
             -Wl,--wrap=ggml_vec_dot_i2_i8_s \
-            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+            -Wl,--whole-archive ${STATIC_LIBS} -Wl,--no-whole-archive \
+            -Wl,--allow-multiple-definition \
             -lm -ldl -pthread -o ./llama-bench-zvd
 
           echo "=== [1/2] OFFICIAL MS BASELINE (ZVD_E2E_ENABLE=0) ==="
@@ -325,10 +326,10 @@ jobs:
               text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else ""
               pp = tg = None
               for line in text.splitlines():
-                  m_pp = re.search(r"\|\s*pp512\s*\|.*?\|\s*([0-9.]+)\s*(?:±|\s*\|)", line)
+                  m_pp = re.search(r"\|\s*pp512\s*\|\s*([0-9.]+)", line)
                   if m_pp:
                       pp = float(m_pp.group(1))
-                  m_tg = re.search(r"\|\s*tg128\s*\|.*?\|\s*([0-9.]+)\s*(?:±|\s*\|)", line)
+                  m_tg = re.search(r"\|\s*tg128\s*\|\s*([0-9.]+)", line)
                   if m_tg:
                       tg = float(m_tg.group(1))
               audit = re.findall(r"\[ZVD-E2E AUDIT\][^\n]*", text)
@@ -361,6 +362,12 @@ jobs:
               z_s = f"{z_v:.2f}" if z_v is not None else "n/a"
               print(f"{test:<5} | {m_s:>15} | {z_s:>14} | {sp:>7} | {cs:>11}")
           print(f"Audit: {zvd_audit}")
+
+          print("\n=== RAW ZVD RUN LINES (pp512 / tg128 / AUDIT) ===")
+          zvd_text = Path("e2e_zvd_run.log").read_text(encoding="utf-8", errors="replace") if Path("e2e_zvd_run.log").exists() else ""
+          for line in zvd_text.splitlines():
+              if any(k in line for k in ("pp512", "tg128", "[ZVD-E2E AUDIT]")):
+                  print(line)
           PY
 
       - name: Upload E2E logs
