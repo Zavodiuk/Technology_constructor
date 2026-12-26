@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/BitNet
-          key: ms-bitnet-static-x64-v5-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          key: ms-bitnet-static-x64-v6-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -104,7 +104,7 @@ jobs:
             -DGGML_NATIVE=ON \
             -DGGML_OPENMP=ON \
             -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_BITNET_X86_TL2=OFF
+            -DGGML_BITNET_X86_TL2=ON
 
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
@@ -259,14 +259,14 @@ jobs:
           OBJ_COUNT=0
           for src in ${BITNET_SRCS}; do
             obj="build_duel_objs/$(basename "${src%.cpp}").o"
-            g++ -O3 -march=native -fopenmp -std=c++20 -w \
+            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
               "${SYS_INCS[@]}" -c "$src" -o "$obj"
             BITNET_OBJS+=("$obj")
             OBJ_COUNT=$((OBJ_COUNT + 1))
           done
 
           g++ -O3 -march=native -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
-            -Wall -Wextra -Werror -Wstack-usage=4096 \
+            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
             -fopt-info-vec-missed=vec_missed.log \
             -I. "${SYS_INCS[@]}" \
             13.12_zvd_bitnet_158_duel.cpp \
