@@ -103,30 +103,45 @@ jobs:
             -c 13.12_zvd_bitnet_e2e_hook.cpp -o zvd_e2e_hook.o
           echo "[BUILD] zvd_e2e_hook.o OK (0 warnings)"
 
-      - name: Link llama-bench-zvd, run official MS baseline & inspect hook body
+      - name: Compile BitNet sources & llama-bench, link with --wrap, run baseline
         run: |
           set -euo pipefail
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          BENCH_OBJ=$(find third_party/BitNet/build -name "llama-bench.cpp.o" | head -n 1 || true)
+          BENCH_SRC=$(find third_party/BitNet -path "*/llama-bench/llama-bench.cpp" | head -n 1)
+          [ -n "$BENCH_SRC" ] || { echo "ERROR: llama-bench.cpp not found" >&2; exit 1; }
+
+          LLAMA_INC=$(find third_party/BitNet -name "llama.h" -printf "%h\n" | head -n 1 || true)
+          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          COMMON_INC=$(find third_party/BitNet -path "*/common/common.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
+          SYS_INCS=(
+            -isystem third_party/BitNet/include
+            ${LLAMA_INC:+-isystem "$LLAMA_INC"}
+            ${GGML_INC:+-isystem "$GGML_INC"}
+            ${COMMON_INC:+-isystem "$COMMON_INC"}
+            ${BITNET_INC:+-isystem "$BITNET_INC"}
+          )
+
+          rm -rf bitnet_objs
+          mkdir -p bitnet_objs
+          BITNET_OBJS=()
+          for src in $(find third_party/BitNet/src -name "*.cpp" | sort -u); do
+            obj="bitnet_objs/$(basename "${src%.cpp}").o"
+            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+              "${SYS_INCS[@]}" -c "$src" -o "$obj"
+            BITNET_OBJS+=("$obj")
+          done
+
+          g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+            "${SYS_INCS[@]}" -c "$BENCH_SRC" -o llama_bench.o
+
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
-
-          if [ -z "$BENCH_OBJ" ]; then
-            echo "[WARN] llama-bench.cpp.o not found; falling back to static archive link" >&2
-            g++ -O3 -march=native -fopenmp -std=c++20 \
-              -Wl,--whole-archive zvd_e2e_hook.o -Wl,--no-whole-archive \
-              -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
-              -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
-              -lm -ldl -pthread -o ./llama-bench-zvd
-          else
-            g++ -O3 -march=native -fopenmp -std=c++20 \
-              "$BENCH_OBJ" zvd_e2e_hook.o \
-              -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
-              -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
-              -lm -ldl -pthread -o ./llama-bench-zvd
-          fi
-
-          echo "[LINK] ./llama-bench-zvd built OK with --wrap=ggml_bitnet_mul_mat_task_compute"
-          nm -u ./llama-bench-zvd | grep -E "ggml_bitnet_mul_mat_task_compute|__wrap_" || true
+          g++ -O3 -march=native -fopenmp -std=c++20 \
+            llama_bench.o "${BITNET_OBJS[@]}" zvd_e2e_hook.o \
+            -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
+            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+            -lm -ldl -pthread -o ./llama-bench-zvd
+          echo "[LINK] ./llama-bench-zvd OK (bitnet_objs=${#BITNET_OBJS[@]})"
 
           echo "=== OFFICIAL MICROSOFT BITNET LLAMA-BENCH BASELINE (pp512 / tg128) ==="
           ZVD_E2E_ENABLE=0 taskset -c "$CORES" ./llama-bench-zvd \
