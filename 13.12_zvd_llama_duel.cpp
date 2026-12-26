@@ -686,17 +686,18 @@ inline std::string detect_cpu_model_short() {
     return compact.empty() ? std::string("unknown CPU") : compact;
 }
 
-inline void fill_parallel_batch(llama_batch& batch,
+inline void fill_parallel_batch(llama_batch_ext* batch,
                                 uint32_t agents,
                                 llama_pos pos,
                                 llama_token tok) noexcept {
-    batch.n_tokens = static_cast<int32_t>(agents);
+    llama_batch_ext_clear(batch);
     for (uint32_t a = 0u; a < agents; ++a) {
-        batch.token[a] = tok;
-        batch.pos[a] = pos;
-        batch.n_seq_id[a] = 1;
-        batch.seq_id[a][0] = static_cast<llama_seq_id>(a);
-        batch.logits[a] = (a == 0u) ? 1 : 0;
+        const int32_t idx = llama_batch_ext_add_token(
+            batch, static_cast<llama_seq_id>(a), tok);
+        if (idx >= 0) {
+            llama_batch_ext_set_pos(batch, idx, &pos);
+            llama_batch_ext_set_output_logits(batch, idx, a == 0u);
+        }
     }
 }
 
@@ -750,8 +751,6 @@ int main(int argc, char** argv) {
     cparams.n_threads = static_cast<int32_t>(n_threads);
     cparams.n_threads_batch = static_cast<int32_t>(n_threads);
 
-    llama_batch batch = llama_batch_ext_init(static_cast<int32_t>(zvd_agents), 0, 1);
-
     std::vector<float> logits_stock(n_vocab, 0.0f);
     std::vector<float> logits_zvd(n_vocab, 0.0f);
 
@@ -760,18 +759,27 @@ int main(int argc, char** argv) {
     llama_context* ctx_stock = llama_init_from_model(model, cparams);
     if (ctx_stock == nullptr) {
         std::fprintf(stderr, "[ERR] Failed to create stock llama_context.\n");
-        llama_batch_ext_free(batch);
         llama_model_free(model);
         llama_backend_free();
         std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
         return 1;
     }
 
-    fill_parallel_batch(batch, zvd_agents, 0, safe_tok);
-    if (llama_decode(ctx_stock, batch) != 0) {
-        std::fprintf(stderr, "[ERR] Stock warmup llama_decode failed.\n");
+    llama_batch_ext* batch_stock = llama_batch_ext_init(ctx_stock);
+    if (batch_stock == nullptr) {
+        std::fprintf(stderr, "[ERR] Failed to create stock llama_batch_ext.\n");
         llama_free(ctx_stock);
-        llama_batch_ext_free(batch);
+        llama_model_free(model);
+        llama_backend_free();
+        std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
+        return 1;
+    }
+
+    fill_parallel_batch(batch_stock, zvd_agents, 0, safe_tok);
+    if (llama_process(ctx_stock, LLAMA_PROCESS_TYPE_DECODE, batch_stock) != 0) {
+        std::fprintf(stderr, "[ERR] Stock warmup llama_process failed.\n");
+        llama_batch_ext_free(batch_stock);
+        llama_free(ctx_stock);
         llama_model_free(model);
         llama_backend_free();
         std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
@@ -783,11 +791,11 @@ int main(int argc, char** argv) {
 
     const auto t0_stock = std::chrono::steady_clock::now();
     for (uint32_t step = 0u; step < gen_tokens; ++step) {
-        fill_parallel_batch(batch, zvd_agents, static_cast<llama_pos>(step + 1u), safe_tok);
-        if (llama_decode(ctx_stock, batch) != 0) {
+        fill_parallel_batch(batch_stock, zvd_agents, static_cast<llama_pos>(step + 1u), safe_tok);
+        if (llama_process(ctx_stock, LLAMA_PROCESS_TYPE_DECODE, batch_stock) != 0) {
             std::fprintf(stderr, "[ERR] Stock step %u failed.\n", step);
+            llama_batch_ext_free(batch_stock);
             llama_free(ctx_stock);
-            llama_batch_ext_free(batch);
             llama_model_free(model);
             llama_backend_free();
             std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
@@ -798,6 +806,7 @@ int main(int argc, char** argv) {
     const uint64_t stock_sink = static_cast<uint64_t>(
         std::bit_cast<uint32_t>(logits_stock.empty() ? 0.0f : logits_stock[0]));
     (void)compiler_barrier_u64(stock_sink);
+    llama_batch_ext_free(batch_stock);
     llama_free(ctx_stock);
 
     // [B] ZVD-120D + llama.cpp run
@@ -805,19 +814,29 @@ int main(int argc, char** argv) {
     llama_context* ctx_zvd = llama_init_from_model(model, cparams);
     if (ctx_zvd == nullptr) {
         std::fprintf(stderr, "[ERR] Failed to create ZVD llama_context.\n");
-        llama_batch_ext_free(batch);
         llama_model_free(model);
         llama_backend_free();
         std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
         return 1;
     }
 
-    fill_parallel_batch(batch, zvd_agents, 0, safe_tok);
-    if (llama_decode(ctx_zvd, batch) != 0) {
-        std::fprintf(stderr, "[ERR] ZVD warmup llama_decode failed.\n");
+    llama_batch_ext* batch_zvd = llama_batch_ext_init(ctx_zvd);
+    if (batch_zvd == nullptr) {
+        std::fprintf(stderr, "[ERR] Failed to create ZVD llama_batch_ext.\n");
         bank_state.hook_active.store(false, std::memory_order_release);
         llama_free(ctx_zvd);
-        llama_batch_ext_free(batch);
+        llama_model_free(model);
+        llama_backend_free();
+        std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
+        return 1;
+    }
+
+    fill_parallel_batch(batch_zvd, zvd_agents, 0, safe_tok);
+    if (llama_process(ctx_zvd, LLAMA_PROCESS_TYPE_DECODE, batch_zvd) != 0) {
+        std::fprintf(stderr, "[ERR] ZVD warmup llama_process failed.\n");
+        bank_state.hook_active.store(false, std::memory_order_release);
+        llama_batch_ext_free(batch_zvd);
+        llama_free(ctx_zvd);
         llama_model_free(model);
         llama_backend_free();
         std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
@@ -832,12 +851,12 @@ int main(int argc, char** argv) {
 
     const auto t0_zvd = std::chrono::steady_clock::now();
     for (uint32_t step = 0u; step < gen_tokens; ++step) {
-        fill_parallel_batch(batch, zvd_agents, static_cast<llama_pos>(step + 1u), safe_tok);
-        if (llama_decode(ctx_zvd, batch) != 0) {
+        fill_parallel_batch(batch_zvd, zvd_agents, static_cast<llama_pos>(step + 1u), safe_tok);
+        if (llama_process(ctx_zvd, LLAMA_PROCESS_TYPE_DECODE, batch_zvd) != 0) {
             std::fprintf(stderr, "[ERR] ZVD step %u failed.\n", step);
             bank_state.hook_active.store(false, std::memory_order_release);
+            llama_batch_ext_free(batch_zvd);
             llama_free(ctx_zvd);
-            llama_batch_ext_free(batch);
             llama_model_free(model);
             llama_backend_free();
             std::printf("ALL_ZVD_LLAMA_DUEL_PASSED=0\n");
@@ -850,8 +869,8 @@ int main(int argc, char** argv) {
     const uint64_t zvd_sink = static_cast<uint64_t>(
         std::bit_cast<uint32_t>(logits_zvd.empty() ? 0.0f : logits_zvd[0]));
     (void)compiler_barrier_u64(zvd_sink);
+    llama_batch_ext_free(batch_zvd);
     llama_free(ctx_zvd);
-    llama_batch_ext_free(batch);
     llama_model_free(model);
     llama_backend_free();
 
