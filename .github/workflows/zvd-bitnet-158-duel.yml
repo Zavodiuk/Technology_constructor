@@ -58,6 +58,10 @@ jobs:
             exit 1
           fi
 
+          ISA=$(grep -qw 'avx512f' <<<"$FLAGS" && echo 'avx512' || echo 'avx2')
+          echo "Detected ISA bucket: $ISA"
+          echo "isa=$ISA" >> "$GITHUB_OUTPUT"
+
           echo "--- Cache sizes (sysfs cpu0) ---"
           for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
             [ -d "$idx" ] || continue
@@ -87,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/BitNet
-          key: ms-bitnet-static-x64-v3-${{ runner.os }}
+          key: ms-bitnet-static-x64-v4-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
