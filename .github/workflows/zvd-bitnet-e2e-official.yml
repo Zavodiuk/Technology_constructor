@@ -308,11 +308,24 @@ jobs:
             -Dggml_vec_dot_i2_i8_s=__real_ggml_vec_dot_i2_i8_s \
             "${SYS_INCS[@]}" -isystem "$QUANTS_INC" -c "$QUANTS_SRC" -o quants_wrapped.o
 
-          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+          rm -rf patched_libs
+          mkdir -p patched_libs
+          while IFS= read -r arc; do
+            base=$(basename "$arc")
+            cp -f "$arc" "patched_libs/$base"
+          done < <(find third_party/BitNet/build -name "*.a" | sort -u)
+
+          if [ -f patched_libs/libggml-cpu.a ]; then
+            if ar t patched_libs/libggml-cpu.a | grep -q '^quants\.c\.o$'; then
+              ar d patched_libs/libggml-cpu.a quants.c.o
+              echo "[PATCH] Removed quants.c.o from patched_libs/libggml-cpu.a"
+            fi
+          fi
+
+          PATCHED_LIBS=(patched_libs/*.a)
           g++ -O3 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mfma -fopenmp -std=c++20 \
             zvd_e2e_llama_runner.o zvd_e2e_hook.o quants_wrapped.o \
-            -Wl,--whole-archive ${STATIC_LIBS} -Wl,--no-whole-archive \
-            -Wl,--allow-multiple-definition \
+            -Wl,--whole-archive "${PATCHED_LIBS[@]}" -Wl,--no-whole-archive \
             -lm -ldl -pthread -o ./llama-bench-zvd
 
           echo "=== [1/2] OFFICIAL MS BASELINE (ZVD_E2E_ENABLE=0) ==="
