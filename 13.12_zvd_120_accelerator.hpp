@@ -802,110 +802,291 @@ inline bool pack_monolith334_to_lgz4(const uint8_t* monolith_bytes, uint32_t num
 } // namespace zvd::accel120
 // === END OF SECTION 2.1 ===
 // ============================================================================
-// SECTION 2.2: BINARY-TO-LGZ4 & POLAR ZERO 1/2 PACKERS & VERIFIERS
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//            ALL RIGHTS RESERVED.
+// SECTION 2.2A: POLAR ZERO 1 VECTOR 4x256 PACKER & KIRCHHOFF VERIFIER
+// File             : 13.12_zvd_120_accelerator.hpp
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd::accel120 {
 
-namespace detail {
-template <typename PolarMatrixT>
-inline bool verify_polar_zero_common(const PolarMatrixT& mat,
-                                     std::size_t quantum_bytes) noexcept {
-    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
-        mat.row_kirchhoff_sums.size() != mat.rows || quantum_bytes == 0u) {
+// ----------------------------------------------------------------------------
+// Formula    : polar_zero1_weight_to_code2
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Maps orthogonal Polar Zero ternary weights {-1, 0, +1} to
+//              2-bit phase-pole codes: 00 = vacuum (0), 01 = +0 (+1),
+//              11 = -0 (-1). Rejects non-ternary inputs with 0x02 (forbidden).
+// ----------------------------------------------------------------------------
+inline constexpr uint8_t polar_zero1_weight_to_code2(int8_t w) noexcept {
+    if (w == 1) return 0x01u;
+    if (w == -1) return 0x03u;
+    if (w == 0) return 0x00u;
+    return 0x02u;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : polar_zero1_code2_to_weight
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Decodes 2-bit Polar Zero pole code via
+//              w = u - ((u & 0x02) << 1). Returns false on forbidden 0x02.
+// ----------------------------------------------------------------------------
+inline bool polar_zero1_code2_to_weight(uint8_t code2, int32_t& out_w) noexcept {
+    const uint8_t u = code2 & 0x03u;
+    if (u == 0x02u) {
+        out_w = 0;
         return false;
     }
-    const std::size_t expected = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
-    if (mat.quanta.size() != expected) {
-        return false;
-    }
-    for (uint32_t r = 0u; r < mat.rows; ++r) {
-        const std::size_t off = static_cast<std::size_t>(r) * mat.quanta_per_row;
-        int64_t row_sum = 0;
-        for (uint32_t q = 0u; q < mat.quanta_per_row; ++q) {
-            const auto& pz = mat.quanta[off + q];
-            if (!pz.is_orthogonal()) {
-                return false;
-            }
-            row_sum += static_cast<int64_t>(pz.kirchhoff_balance());
-        }
-        if (row_sum != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
-            return false;
-        }
-    }
+    out_w = static_cast<int32_t>(u) - static_cast<int32_t>((u & 0x02u) << 1);
     return true;
 }
 
-inline uint64_t load_u64_le_polar(const uint8_t* p) noexcept {
-    uint64_t v = 0u;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
+// ----------------------------------------------------------------------------
+// Formula    : pack_matrix_polar_zero1
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Packs ternary weights into K-superblocks (K-Tile = 1024) of
+//              4x256 Polar Zero 1 tiles (256 bytes/tile = 4 rows * 64 bytes;
+//              each byte packs 4 phase-strided columns c_start + 64*g + j
+//              as 2-bit codes 00/01/11) and stores row_kirchhoff_sums.
+// ----------------------------------------------------------------------------
+inline bool pack_matrix_polar_zero1(const int8_t* weights,
+                                    uint32_t rows,
+                                    uint32_t cols,
+                                    ZvdPolarZero1Matrix& out_mat,
+                                    bool keep_quanta = false) {
+    if (weights == nullptr || rows == 0u || cols == 0u) {
+        return false;
+    }
 
-inline void store_u64_le_polar(uint8_t* p, uint64_t v) noexcept {
-    std::memcpy(p, &v, sizeof(v));
-}
+    const uint32_t num_ktiles = polar_ktile_count(cols);
+    const uint32_t row_strips4 = (rows + kRowTile4 - 1u) / kRowTile4;
 
-inline void write_polar_row_256_slice(uint8_t* dst_32b,
-                                      const int8_t* row_w,
-                                      uint32_t cols,
-                                      uint32_t c_start,
-                                      bool want_pos) noexcept {
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        uint64_t mask = 0u;
-        const uint32_t g_base = c_start + g * 64u;
-        for (uint32_t bit = 0u; bit < 64u; ++bit) {
-            const uint32_t c = g_base + bit;
-            if (c < cols) {
-                const int8_t w = row_w[c];
-                const bool match = want_pos ? (w > 0) : (w < 0);
-                if (match) {
-                    mask |= (1ULL << bit);
+    out_mat.rows = rows;
+    out_mat.cols = cols;
+    out_mat.quanta_per_row = (cols + static_cast<uint32_t>(kQuantum64) - 1u) /
+                             static_cast<uint32_t>(kQuantum64);
+    out_mat.row_kirchhoff_sums.assign(rows, 0);
+    out_mat.ktile_byte_offsets.assign(static_cast<std::size_t>(num_ktiles) + 1u, 0u);
+    out_mat.polar_4x256_ktiles.clear();
+    out_mat.trit27_codes.clear();
+    out_mat.quanta.clear();
+
+    std::size_t running_offset = 0u;
+    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
+        out_mat.ktile_byte_offsets[kt] = running_offset;
+        const uint32_t k_begin = kt * kSuperTileCols;
+        const uint32_t k_end = std::min<uint32_t>(cols, k_begin + kSuperTileCols);
+        const uint32_t cols_in_ktile = k_end - k_begin;
+        const uint32_t blocks_in_ktile =
+            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
+        running_offset += static_cast<std::size_t>(row_strips4) *
+                          static_cast<std::size_t>(blocks_in_ktile) * kPolarTileBytes;
+    }
+    out_mat.ktile_byte_offsets[num_ktiles] = running_offset;
+    out_mat.polar_4x256_ktiles.assign(running_offset, 0u);
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+        int64_t row_k = 0;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const int w = static_cast<int>(row_w[c]);
+            if (w < -1 || w > 1) {
+                return false;
+            }
+            row_k += static_cast<int64_t>(w);
+        }
+        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
+    }
+
+    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
+        const std::size_t kt_base = out_mat.ktile_byte_offsets[kt];
+        const uint32_t k_begin = kt * kSuperTileCols;
+        const uint32_t k_end = std::min<uint32_t>(cols, k_begin + kSuperTileCols);
+        const uint32_t cols_in_ktile = k_end - k_begin;
+        const uint32_t blocks_in_ktile =
+            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
+
+        for (uint32_t rt4 = 0u; rt4 < row_strips4; ++rt4) {
+            const uint32_t r0 = rt4 * kRowTile4;
+            uint8_t* strip_ptr = out_mat.polar_4x256_ktiles.data() +
+                polar_tile4_strip_offset(kt_base, rt4, blocks_in_ktile);
+
+            for (uint32_t b256 = 0u; b256 < blocks_in_ktile; ++b256) {
+                uint8_t* tile_ptr = strip_ptr + static_cast<std::size_t>(b256) * kPolarTileBytes;
+                const uint32_t c_start = k_begin + b256 * kPolarBlockCols;
+
+                for (uint32_t ri = 0u; ri < kRowTile4; ++ri) {
+                    const uint32_t r = r0 + ri;
+                    uint8_t* row_dst = tile_ptr + static_cast<std::size_t>(ri) * 64u;
+                    if (r >= rows) {
+                        std::memset(row_dst, 0, 64u);
+                        continue;
+                    }
+                    const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+                    for (uint32_t j = 0u; j < 64u; ++j) {
+                        uint8_t packed = 0u;
+                        for (uint32_t g = 0u; g < 4u; ++g) {
+                            const uint32_t c = c_start + g * 64u + j;
+                            const uint8_t code2 = (c < cols)
+                                ? polar_zero1_weight_to_code2(row_w[c])
+                                : 0x00u;
+                            packed |= static_cast<uint8_t>(code2 << (2u * g));
+                        }
+                        row_dst[j] = packed;
+                    }
                 }
             }
         }
-        store_u64_le_polar(dst_32b + static_cast<std::size_t>(g) * 8u, mask);
     }
-}
 
-inline int64_t popcount_diff_256_slice(const uint8_t* pos_32b,
-                                       const uint8_t* neg_32b,
-                                       bool& orthogonal_ok) noexcept {
-    int64_t diff = 0;
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        const std::size_t off = static_cast<std::size_t>(g) * 8u;
-        const uint64_t p = load_u64_le_polar(pos_32b + off);
-        const uint64_t n = load_u64_le_polar(neg_32b + off);
-        if ((p & n) != 0u) {
-            orthogonal_ok = false;
+    if (keep_quanta && (cols % static_cast<uint32_t>(kQuantum64)) == 0u) {
+        const std::size_t total_q = static_cast<std::size_t>(rows) * out_mat.quanta_per_row;
+        out_mat.quanta.assign(total_q, PolarZeroQuantum64{});
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
+            const std::size_t row_q = static_cast<std::size_t>(r) * out_mat.quanta_per_row;
+            for (uint32_t q = 0u; q < out_mat.quanta_per_row; ++q) {
+                uint64_t pos = 0u, neg = 0u;
+                const uint32_t base = q * static_cast<uint32_t>(kQuantum64);
+                for (uint32_t bit = 0u; bit < kQuantum64; ++bit) {
+                    const uint64_t m = (1ULL << bit);
+                    const int8_t w = row_w[base + bit];
+                    if (w > 0) pos |= m;
+                    else if (w < 0) neg |= m;
+                }
+                out_mat.quanta[row_q + q] = PolarZeroQuantum64{pos, neg};
+            }
         }
-        diff += static_cast<int64_t>(std::popcount(p)) -
-                static_cast<int64_t>(std::popcount(n));
     }
-    return diff;
+
+    out_mat.total_packed_bytes = static_cast<uint64_t>(out_mat.polar_4x256_ktiles.size());
+    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
+        ? (static_cast<double>(static_cast<uint64_t>(rows) * cols) /
+           static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
+    return true;
 }
 
-inline bool is_zero_256_slice(const uint8_t* slice_32b) noexcept {
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        if (load_u64_le_polar(slice_32b + static_cast<std::size_t>(g) * 8u) != 0u) {
+// ----------------------------------------------------------------------------
+// Formula    : verify_polar_zero1_kirchhoff
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Verifies K-tile offsets, rejects forbidden 0b10 codes across
+//              polar_4x256_ktiles, checks zero padding on tail rows/columns,
+//              and confirms exact Kirchhoff row balance sums.
+// ----------------------------------------------------------------------------
+inline bool verify_polar_zero1_kirchhoff(const ZvdPolarZero1Matrix& mat) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u ||
+        mat.row_kirchhoff_sums.size() != mat.rows) {
+        return false;
+    }
+
+    const uint32_t num_ktiles = polar_ktile_count(mat.cols);
+    const uint32_t row_strips4 = (mat.rows + kRowTile4 - 1u) / kRowTile4;
+    if (mat.polar_4x256_ktiles.empty() ||
+        mat.ktile_byte_offsets.size() != static_cast<std::size_t>(num_ktiles) + 1u) {
+        return false;
+    }
+
+    std::size_t expected_bytes = 0u;
+    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
+        if (mat.ktile_byte_offsets[kt] != expected_bytes) {
+            return false;
+        }
+        const uint32_t k_begin = kt * kSuperTileCols;
+        const uint32_t k_end = std::min<uint32_t>(mat.cols, k_begin + kSuperTileCols);
+        const uint32_t cols_in_ktile = k_end - k_begin;
+        const uint32_t blocks_in_ktile =
+            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
+        expected_bytes += static_cast<std::size_t>(row_strips4) *
+                          static_cast<std::size_t>(blocks_in_ktile) * kPolarTileBytes;
+    }
+    if (mat.ktile_byte_offsets[num_ktiles] != expected_bytes ||
+        mat.polar_4x256_ktiles.size() != expected_bytes) {
+        return false;
+    }
+
+    std::vector<int64_t> computed_sums(mat.rows, 0);
+
+    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
+        const std::size_t kt_base = mat.ktile_byte_offsets[kt];
+        const uint32_t k_begin = kt * kSuperTileCols;
+        const uint32_t k_end = std::min<uint32_t>(mat.cols, k_begin + kSuperTileCols);
+        const uint32_t cols_in_ktile = k_end - k_begin;
+        const uint32_t blocks_in_ktile =
+            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
+
+        for (uint32_t rt4 = 0u; rt4 < row_strips4; ++rt4) {
+            const uint32_t r0 = rt4 * kRowTile4;
+            const uint8_t* strip_ptr = mat.polar_4x256_ktiles.data() +
+                polar_tile4_strip_offset(kt_base, rt4, blocks_in_ktile);
+
+            for (uint32_t b256 = 0u; b256 < blocks_in_ktile; ++b256) {
+                const uint8_t* tile_ptr = strip_ptr + static_cast<std::size_t>(b256) * kPolarTileBytes;
+                const uint32_t c_start = k_begin + b256 * kPolarBlockCols;
+
+                for (uint32_t ri = 0u; ri < kRowTile4; ++ri) {
+                    const uint32_t r = r0 + ri;
+                    const uint8_t* row_src = tile_ptr + static_cast<std::size_t>(ri) * 64u;
+                    for (uint32_t j = 0u; j < 64u; ++j) {
+                        const uint8_t packed = row_src[j];
+                        for (uint32_t g = 0u; g < 4u; ++g) {
+                            const uint8_t u = static_cast<uint8_t>((packed >> (2u * g)) & 0x03u);
+                            if (u == 0x02u) {
+                                return false;
+                            }
+                            const uint32_t c = c_start + g * 64u + j;
+                            if (r >= mat.rows || c >= mat.cols) {
+                                if (u != 0x00u) {
+                                    return false;
+                                }
+                            } else {
+                                int32_t w = 0;
+                                if (!polar_zero1_code2_to_weight(u, w)) {
+                                    return false;
+                                }
+                                computed_sums[r] += static_cast<int64_t>(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t r = 0u; r < mat.rows; ++r) {
+        if (computed_sums[r] != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
             return false;
         }
     }
     return true;
 }
-} // namespace detail
+
+} // namespace zvd::accel120
+// === END OF SECTION 2.2A ===
+// ============================================================================
+// SECTION 2.2B: LGZ-4 STREAM PACKER & POLAR ZERO 2 PACKER / VERIFIER
+// File             : 13.12_zvd_120_accelerator.hpp
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
 
 // ----------------------------------------------------------------------------
 // Formula    : pack_binary_stream_to_lgz4 (Mode 1: LSB-first Binary -> LGZ-4)
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Unpacks LSB-first packed bits (cols/8 bytes/row for bipolar_1bit
-//              V3: {-1,+1}; cols/4 bytes/row for V1 2-bit: {-2,-1,+1,+2}) into
-//              tiled ZvdLgz4Matrix with zero Kirchhoff bias drift.
+// Description: Unpacks LSB-first packed bits (1-bit bipolar or 2-bit quad)
+//              into a tiled ZvdLgz4Matrix with exact Kirchhoff row sums.
 // ----------------------------------------------------------------------------
 inline bool pack_binary_stream_to_lgz4(const uint8_t* packed_bits, uint32_t rows, uint32_t cols,
                                        std::size_t stride_bytes, bool bipolar_1bit,
@@ -939,241 +1120,13 @@ inline bool pack_binary_stream_to_lgz4(const uint8_t* packed_bits, uint32_t rows
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : pack_matrix_polar_zero1 (Symbiosis G: Ternary -> PolarZero1 4x256 K-Tiles)
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Validates ternary weights in {-1, 0, +1}, computes exact per-row
-//              Kirchhoff sums, and packs Polar Zero 1 into 64B-aligned 4x256
-//              blocks (256B/tile = 4 ZMM lanes: pos(r0,r1), pos(r2,r3),
-//              neg(r0,r1), neg(r2,r3)) ordered by K-superblock (K-Tile = 1024),
-//              4-row strip, and 256-col block. Optional quanta sidecar.
-// ----------------------------------------------------------------------------
-inline bool pack_matrix_polar_zero1(const int8_t* weights, uint32_t rows, uint32_t cols,
-                                    ZvdPolarZero1Matrix& out_mat,
-                                    bool keep_quanta = false) {
-    if (weights == nullptr || rows == 0u || cols == 0u) {
-        return false;
-    }
-
-    // Strict domain check across all weights before layout packing.
-    for (uint32_t r = 0u; r < rows; ++r) {
-        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
-        for (uint32_t c = 0u; c < cols; ++c) {
-            const int w = static_cast<int>(row_w[c]);
-            if (w < -1 || w > 1) {
-                return false;
-            }
-        }
-    }
-
-    const uint32_t num_ktiles = polar_ktile_count(cols);
-    const uint32_t row_strips4 = (rows + kRowTile4 - 1u) / kRowTile4;
-    const uint32_t total_blocks256 = (cols + kPolarBlockCols - 1u) / kPolarBlockCols;
-
-    out_mat.rows = rows;
-    out_mat.cols = cols;
-    out_mat.quanta_per_row = (cols + static_cast<uint32_t>(kQuantum64) - 1u) /
-                             static_cast<uint32_t>(kQuantum64);
-    out_mat.row_kirchhoff_sums.assign(rows, 0);
-    out_mat.ktile_byte_offsets.assign(static_cast<std::size_t>(num_ktiles) + 1u, 0u);
-    out_mat.trit27_codes.clear();
-
-    std::size_t running_offset = 0u;
-    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
-        out_mat.ktile_byte_offsets[kt] = running_offset;
-        const uint32_t k_begin = kt * kSuperTileCols;
-        const uint32_t k_end = std::min<uint32_t>(cols, k_begin + kSuperTileCols);
-        const uint32_t cols_in_ktile = k_end - k_begin;
-        const uint32_t blocks_in_ktile =
-            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
-        running_offset += static_cast<std::size_t>(row_strips4) *
-                          static_cast<std::size_t>(blocks_in_ktile) * kPolarTileBytes;
-    }
-    out_mat.ktile_byte_offsets[num_ktiles] = running_offset;
-    out_mat.polar_4x256_ktiles.assign(running_offset, 0u);
-
-    for (uint32_t r = 0u; r < rows; ++r) {
-        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
-        int64_t row_k = 0;
-        for (uint32_t c = 0u; c < cols; ++c) {
-            row_k += static_cast<int64_t>(row_w[c]);
-        }
-        out_mat.row_kirchhoff_sums[r] = static_cast<int32_t>(row_k);
-    }
-
-    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
-        const uint32_t k_begin = kt * kSuperTileCols;
-        const uint32_t k_end = std::min<uint32_t>(cols, k_begin + kSuperTileCols);
-        const uint32_t cols_in_ktile = k_end - k_begin;
-        const uint32_t blocks_in_ktile =
-            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
-        const std::size_t kt_base = out_mat.ktile_byte_offsets[kt];
-
-        for (uint32_t rt4 = 0u; rt4 < row_strips4; ++rt4) {
-            const uint32_t r0 = rt4 * kRowTile4;
-            uint8_t* strip_ptr = out_mat.polar_4x256_ktiles.data() +
-                polar_tile4_strip_offset(kt_base, rt4, blocks_in_ktile);
-
-            for (uint32_t b256 = 0u; b256 < blocks_in_ktile; ++b256) {
-                uint8_t* tile_ptr = strip_ptr + static_cast<std::size_t>(b256) * kPolarTileBytes;
-                const uint32_t c_start = k_begin + b256 * kPolarBlockCols;
-
-                uint8_t* pos_r01 = tile_ptr + 0u;
-                uint8_t* pos_r23 = tile_ptr + 64u;
-                uint8_t* neg_r01 = tile_ptr + 128u;
-                uint8_t* neg_r23 = tile_ptr + 192u;
-
-                for (uint32_t ri = 0u; ri < kRowTile4; ++ri) {
-                    const uint32_t r = r0 + ri;
-                    uint8_t* pos_dst = (ri < 2u) ? (pos_r01 + static_cast<std::size_t>(ri) * 32u)
-                                                 : (pos_r23 + static_cast<std::size_t>(ri - 2u) * 32u);
-                    uint8_t* neg_dst = (ri < 2u) ? (neg_r01 + static_cast<std::size_t>(ri) * 32u)
-                                                 : (neg_r23 + static_cast<std::size_t>(ri - 2u) * 32u);
-                    if (r < rows) {
-                        const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
-                        detail::write_polar_row_256_slice(pos_dst, row_w, cols, c_start, true);
-                        detail::write_polar_row_256_slice(neg_dst, row_w, cols, c_start, false);
-                    }
-                }
-            }
-        }
-    }
-
-    if (keep_quanta && (cols % static_cast<uint32_t>(kQuantum64)) == 0u) {
-        const std::size_t total_q = static_cast<std::size_t>(rows) * out_mat.quanta_per_row;
-        out_mat.quanta.assign(total_q, PolarZeroQuantum64{});
-        for (uint32_t r = 0u; r < rows; ++r) {
-            const int8_t* row_w = weights + static_cast<std::size_t>(r) * cols;
-            const std::size_t row_q = static_cast<std::size_t>(r) * out_mat.quanta_per_row;
-            for (uint32_t q = 0u; q < out_mat.quanta_per_row; ++q) {
-                uint64_t pos = 0u, neg = 0u;
-                const uint32_t base = q * static_cast<uint32_t>(kQuantum64);
-                for (uint32_t bit = 0u; bit < kQuantum64; ++bit) {
-                    const uint64_t m = (1ULL << bit);
-                    const int8_t w = row_w[base + bit];
-                    if (w > 0) pos |= m;
-                    else if (w < 0) neg |= m;
-                }
-                out_mat.quanta[row_q + q] = PolarZeroQuantum64{pos, neg};
-            }
-        }
-    } else {
-        out_mat.quanta.clear();
-    }
-
-    (void)total_blocks256;
-    out_mat.total_packed_bytes = static_cast<uint64_t>(out_mat.polar_4x256_ktiles.size());
-    out_mat.ratio_vs_int8 = (out_mat.total_packed_bytes > 0u)
-        ? (static_cast<double>(static_cast<uint64_t>(rows) * cols) /
-           static_cast<double>(out_mat.total_packed_bytes)) : 1.0;
-    return true;
-}
-
-// ----------------------------------------------------------------------------
-// Formula    : verify_polar_zero1_kirchhoff
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Verifies orthogonality ((pos & neg) == 0), zero padding on
-//              padded rows (r >= rows), and exact row Kirchhoff sums directly
-//              against PolarZero1 polar_4x256_ktiles and ktile_byte_offsets.
-// ----------------------------------------------------------------------------
-inline bool verify_polar_zero1_kirchhoff(const ZvdPolarZero1Matrix& mat) noexcept {
-    if (mat.rows == 0u || mat.cols == 0u ||
-        mat.row_kirchhoff_sums.size() != mat.rows) {
-        return false;
-    }
-
-    const uint32_t num_ktiles = polar_ktile_count(mat.cols);
-    const uint32_t row_strips4 = (mat.rows + kRowTile4 - 1u) / kRowTile4;
-    if (mat.ktile_byte_offsets.size() != static_cast<std::size_t>(num_ktiles) + 1u) {
-        return false;
-    }
-
-    std::size_t expected_bytes = 0u;
-    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
-        if (mat.ktile_byte_offsets[kt] != expected_bytes) {
-            return false;
-        }
-        const uint32_t k_begin = kt * kSuperTileCols;
-        const uint32_t k_end = std::min<uint32_t>(mat.cols, k_begin + kSuperTileCols);
-        const uint32_t cols_in_ktile = k_end - k_begin;
-        const uint32_t blocks_in_ktile =
-            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
-        expected_bytes += static_cast<std::size_t>(row_strips4) *
-                          static_cast<std::size_t>(blocks_in_ktile) * kPolarTileBytes;
-    }
-    if (mat.ktile_byte_offsets[num_ktiles] != expected_bytes ||
-        mat.polar_4x256_ktiles.size() != expected_bytes) {
-        return false;
-    }
-
-    std::vector<int64_t> acc_row_k(mat.rows, 0);
-    bool orthogonal_ok = true;
-
-    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
-        const uint32_t k_begin = kt * kSuperTileCols;
-        const uint32_t k_end = std::min<uint32_t>(mat.cols, k_begin + kSuperTileCols);
-        const uint32_t cols_in_ktile = k_end - k_begin;
-        const uint32_t blocks_in_ktile =
-            (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
-        const std::size_t kt_base = mat.ktile_byte_offsets[kt];
-
-        for (uint32_t rt4 = 0u; rt4 < row_strips4; ++rt4) {
-            const uint32_t r0 = rt4 * kRowTile4;
-            const uint8_t* strip_ptr = mat.polar_4x256_ktiles.data() +
-                polar_tile4_strip_offset(kt_base, rt4, blocks_in_ktile);
-
-            for (uint32_t b256 = 0u; b256 < blocks_in_ktile; ++b256) {
-                const uint8_t* tile_ptr = strip_ptr + static_cast<std::size_t>(b256) * kPolarTileBytes;
-                const uint8_t* pos_r01 = tile_ptr + 0u;
-                const uint8_t* pos_r23 = tile_ptr + 64u;
-                const uint8_t* neg_r01 = tile_ptr + 128u;
-                const uint8_t* neg_r23 = tile_ptr + 192u;
-
-                for (uint32_t ri = 0u; ri < kRowTile4; ++ri) {
-                    const uint32_t r = r0 + ri;
-                    const uint8_t* pos_slice = (ri < 2u)
-                        ? (pos_r01 + static_cast<std::size_t>(ri) * 32u)
-                        : (pos_r23 + static_cast<std::size_t>(ri - 2u) * 32u);
-                    const uint8_t* neg_slice = (ri < 2u)
-                        ? (neg_r01 + static_cast<std::size_t>(ri) * 32u)
-                        : (neg_r23 + static_cast<std::size_t>(ri - 2u) * 32u);
-
-                    if (r >= mat.rows) {
-                        if (!detail::is_zero_256_slice(pos_slice) ||
-                            !detail::is_zero_256_slice(neg_slice)) {
-                            return false;
-                        }
-                    } else {
-                        acc_row_k[r] += detail::popcount_diff_256_slice(
-                            pos_slice, neg_slice, orthogonal_ok);
-                    }
-                }
-            }
-        }
-    }
-
-    if (!orthogonal_ok) {
-        return false;
-    }
-    for (uint32_t r = 0u; r < mat.rows; ++r) {
-        if (acc_row_k[r] != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// ----------------------------------------------------------------------------
 // Formula    : pack_matrix_polar_zero2 (Mode 3: Pentary -> PolarZero2)
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Packs symmetric pentary weights {-2,-1,0,+1,+2} into 32-byte
-//              PolarZero2Quantum64 {pos1,neg1,pos2,neg2} with optional
-//              per-quantum block_scales sidecar and weighted Kirchhoff sums.
+// Description: Packs symmetric pentary weights {-2,-1,0,+1,+2} into
+//              PolarZero2Quantum64 blocks with optional block_scales and
+//              weighted Kirchhoff row sums.
 // ----------------------------------------------------------------------------
 inline bool pack_matrix_polar_zero2(const int8_t* weights, uint32_t rows, uint32_t cols,
                                     ZvdPolarZero2Matrix& out_mat,
@@ -1227,18 +1180,39 @@ inline bool pack_matrix_polar_zero2(const int8_t* weights, uint32_t rows, uint32
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Verifies 4-mask orthogonality, block_scales size, and weighted
-//              Kirchhoff balance (b1 + 2*b2) for ZvdPolarZero2Matrix.
+// Description: Verifies 4-mask orthogonality, optional block_scales size,
+//              and weighted Kirchhoff balance per row for ZvdPolarZero2Matrix.
 // ----------------------------------------------------------------------------
 inline bool verify_polar_zero2_kirchhoff(const ZvdPolarZero2Matrix& mat) noexcept {
-    const std::size_t expected = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
-    if (!mat.block_scales.empty() && mat.block_scales.size() != expected) {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u) {
         return false;
     }
-    return detail::verify_polar_zero_common(mat, sizeof(PolarZero2Quantum64));
+    const std::size_t total_q = static_cast<std::size_t>(mat.rows) * mat.quanta_per_row;
+    if (mat.quanta.size() != total_q || mat.row_kirchhoff_sums.size() != mat.rows) {
+        return false;
+    }
+    if (!mat.block_scales.empty() && mat.block_scales.size() != total_q) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < mat.rows; ++r) {
+        int64_t sum = 0;
+        const std::size_t row_off = static_cast<std::size_t>(r) * mat.quanta_per_row;
+        for (uint32_t q = 0u; q < mat.quanta_per_row; ++q) {
+            const auto& pz2 = mat.quanta[row_off + q];
+            if (!pz2.is_orthogonal()) {
+                return false;
+            }
+            sum += static_cast<int64_t>(pz2.kirchhoff_balance());
+        }
+        if (sum != static_cast<int64_t>(mat.row_kirchhoff_sums[r])) {
+            return false;
+        }
+    }
+    return true;
 }
+
 } // namespace zvd::accel120
-// === END OF SECTION 2.2 ===
+// === END OF SECTION 2.2B ===
 // ============================================================================
 // SECTION 3.1: 16x16 XOR-0x80 TRANSPOSE & VNNI BATCH SLICE PACKERS (MODE 1)
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -1595,9 +1569,9 @@ inline void eval_lgz4_tile_batch64(const ZvdLgz4Matrix& mat,
 
 namespace zvd::accel120::kernels {
 
-inline constexpr uint32_t kAgentChunk6    = 6u;
-inline constexpr uint8_t  kVacuumU8Bias   = 0x80u;
-inline constexpr uint32_t kPrefetchAhead  = 4u;
+inline constexpr uint32_t kAgentChunk6   = 6u;
+inline constexpr uint8_t  kVacuumU8Bias  = 0x80u;
+inline constexpr uint32_t kPrefetchAhead = 4u;
 
 alignas(64) inline constexpr std::array<uint8_t, kSuperTileCols> make_vacuum_slice_1024() noexcept {
     std::array<uint8_t, kSuperTileCols> arr{};
@@ -1618,21 +1592,27 @@ ZVD_ALWAYS_INLINE uint64_t load_u64_le_kernel(const uint8_t* p) noexcept {
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 // ----------------------------------------------------------------------------
-// Formula    : polar_phase_weights_64_zmm
+// Formula    : unpack_polar_phase_slice_zmm
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Multiplier-free phase pole selection in symmetric Polar Zero
-//              (-0 / 0 / +0): _mm512_movm_epi8 sets lanes to -1 (0xFF), so
-//              unit = sub(neg_vec, pos_vec) yields +1 for pos and -1 for neg.
-//              For IsPentary == true (--0 / ++0), applies << 1 via unit + unit.
+// Description: Multiplier-free 512-bit ALU unpacker for one 64-byte row
+//              slice of a 4x256 Polar Zero tile. Extracts 2-bit codes
+//              (00 -> 0, 01 -> +1, 11 -> -1) via _mm512_srli_epi16(raw_row,
+//              shift_bits) & mask_03, maps to {-1, 0, +1} without
+//              _mm512_movm_epi8, and optionally applies << 1 for IsPentary.
 // ----------------------------------------------------------------------------
-template <bool IsPentary>
-ZVD_ALWAYS_INLINE __m512i polar_phase_weights_64_zmm(uint64_t pos_mask,
-                                                     uint64_t neg_mask) noexcept {
-    const __m512i p_vec = _mm512_movm_epi8(static_cast<__mmask64>(pos_mask));
-    const __m512i n_vec = _mm512_movm_epi8(static_cast<__mmask64>(neg_mask));
-    const __m512i unit  = _mm512_sub_epi8(n_vec, p_vec);
+template <bool IsPentary, int ShiftBits>
+ZVD_ALWAYS_INLINE __m512i unpack_polar_phase_slice_zmm(const __m512i raw_row,
+                                                       const __m512i mask_03,
+                                                       const __m512i mask_02) noexcept {
+    static_assert(ShiftBits == 0 || ShiftBits == 2 || ShiftBits == 4 || ShiftBits == 6,
+                  "ShiftBits must be one of {0, 2, 4, 6} for 4x256 Polar Zero packing");
+    const __m512i shifted  = (ShiftBits == 0) ? raw_row : _mm512_srli_epi16(raw_row, ShiftBits);
+    const __m512i u        = _mm512_and_si512(shifted, mask_03);
+    const __m512i neg_bit  = _mm512_and_si512(u, mask_02);
+    const __m512i neg_x2   = _mm512_add_epi8(neg_bit, neg_bit);
+    const __m512i unit     = _mm512_sub_epi8(u, neg_x2);
     if constexpr (IsPentary) {
         return _mm512_add_epi8(unit, unit);
     } else {
@@ -1680,11 +1660,13 @@ ZVD_ALWAYS_INLINE __m128i fold_4rows_zmm_to_xmm4(__m512i z0,
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Tail-free 4x6 = 24 ZMM phase-resident VNNI kernel over one
-//              K-superblock (K-Tile <= 1024) of polar_4x256_ktiles. Pads
-//              partial agent chunks with kVacuumSlice1024 (0x80), folds 24
-//              accumulators vectorially, accumulates into acc_i32 across kt,
-//              and applies Kirchhoff correction 128*K_r on is_last_ktile.
+// Description: Tail-free 4x6 = 24 ZMM ALU-resident VNNI kernel over one
+//              K-superblock (K-Tile <= 1024) of polar_4x256_ktiles. Loads
+//              4x64B packed weight slices into ZMM registers, unpacks 2-bit
+//              Polar Zero phases via unpack_polar_phase_slice_zmm (no k-mask
+//              permutations), pads partial agent chunks with kVacuumSlice1024
+//              (0x80), folds 24 accumulators vectorially, accumulates across
+//              kt, and applies Kirchhoff correction 128*K_r on is_last_ktile.
 // ----------------------------------------------------------------------------
 template <bool IsPentary = false>
 inline void eval_polar_zero1_ktile_rows_4x6(
@@ -1737,6 +1719,9 @@ inline void eval_polar_zero1_ktile_rows_4x6(
         (mat.ktile_byte_offsets[kt + 1u] <= mat.polar_4x256_ktiles.size());
 
     if (has_ktiles) {
+        const __m512i mask_03 = _mm512_set1_epi8(0x03);
+        const __m512i mask_02 = _mm512_set1_epi8(0x02);
+
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile4) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile4, end - r0);
             const uint32_t rt4 = r0 / kRowTile4;
@@ -1765,33 +1750,59 @@ inline void eval_polar_zero1_ktile_rows_4x6(
                         _mm_prefetch(reinterpret_cast<const char*>(tile_ptr + kPolarTileBytes + 128u), _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char*>(tile_ptr + kPolarTileBytes + 192u), _MM_HINT_T0);
                     }
-                    const uint8_t* pos_r01 = tile_ptr + 0u;
-                    const uint8_t* pos_r23 = tile_ptr + 64u;
-                    const uint8_t* neg_r01 = tile_ptr + 128u;
-                    const uint8_t* neg_r23 = tile_ptr + 192u;
+
+                    const __m512i raw_r0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(tile_ptr + 0u));
+                    const __m512i raw_r1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(tile_ptr + 64u));
+                    const __m512i raw_r2 = _mm512_load_si512(reinterpret_cast<const __m512i*>(tile_ptr + 128u));
+                    const __m512i raw_r3 = _mm512_load_si512(reinterpret_cast<const __m512i*>(tile_ptr + 192u));
                     const std::size_t blk_col_off = static_cast<std::size_t>(b256) * kPolarBlockCols;
 
-                    for (uint32_t g = 0u; g < 4u; ++g) {
-                        const std::size_t g_off = static_cast<std::size_t>(g) * 8u;
-                        const __m512i w0 = polar_phase_weights_64_zmm<IsPentary>(
-                            load_u64_le_kernel(pos_r01 + g_off), load_u64_le_kernel(neg_r01 + g_off));
-                        const __m512i w1 = polar_phase_weights_64_zmm<IsPentary>(
-                            load_u64_le_kernel(pos_r01 + 32u + g_off), load_u64_le_kernel(neg_r01 + 32u + g_off));
-                        const __m512i w2 = polar_phase_weights_64_zmm<IsPentary>(
-                            load_u64_le_kernel(pos_r23 + g_off), load_u64_le_kernel(neg_r23 + g_off));
-                        const __m512i w3 = polar_phase_weights_64_zmm<IsPentary>(
-                            load_u64_le_kernel(pos_r23 + 32u + g_off), load_u64_le_kernel(neg_r23 + 32u + g_off));
+                    const auto process_slice = [&]<int ShiftBits, uint32_t G>() noexcept {
+                        const std::size_t x_off = blk_col_off + static_cast<std::size_t>(G) * 64u;
+                        const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[0] + x_off));
+                        const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[1] + x_off));
+                        const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[2] + x_off));
+                        const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[3] + x_off));
+                        const __m512i x4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[4] + x_off));
+                        const __m512i x5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[5] + x_off));
 
-                        const std::size_t x_off = blk_col_off + static_cast<std::size_t>(g) * 64u;
-                        for (uint32_t bi = 0u; bi < 6u; ++bi) {
-                            const __m512i x_vec = _mm512_loadu_si512(
-                                reinterpret_cast<const __m512i*>(x_kt[bi] + x_off));
-                            z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x_vec, w0);
-                            z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x_vec, w1);
-                            z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x_vec, w2);
-                            z_acc[3][bi] = _mm512_dpbusd_epi32(z_acc[3][bi], x_vec, w3);
-                        }
-                    }
+                        const __m512i w0 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r0, mask_03, mask_02);
+                        z_acc[0][0] = _mm512_dpbusd_epi32(z_acc[0][0], x0, w0);
+                        z_acc[0][1] = _mm512_dpbusd_epi32(z_acc[0][1], x1, w0);
+                        z_acc[0][2] = _mm512_dpbusd_epi32(z_acc[0][2], x2, w0);
+                        z_acc[0][3] = _mm512_dpbusd_epi32(z_acc[0][3], x3, w0);
+                        z_acc[0][4] = _mm512_dpbusd_epi32(z_acc[0][4], x4, w0);
+                        z_acc[0][5] = _mm512_dpbusd_epi32(z_acc[0][5], x5, w0);
+
+                        const __m512i w1 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r1, mask_03, mask_02);
+                        z_acc[1][0] = _mm512_dpbusd_epi32(z_acc[1][0], x0, w1);
+                        z_acc[1][1] = _mm512_dpbusd_epi32(z_acc[1][1], x1, w1);
+                        z_acc[1][2] = _mm512_dpbusd_epi32(z_acc[1][2], x2, w1);
+                        z_acc[1][3] = _mm512_dpbusd_epi32(z_acc[1][3], x3, w1);
+                        z_acc[1][4] = _mm512_dpbusd_epi32(z_acc[1][4], x4, w1);
+                        z_acc[1][5] = _mm512_dpbusd_epi32(z_acc[1][5], x5, w1);
+
+                        const __m512i w2 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r2, mask_03, mask_02);
+                        z_acc[2][0] = _mm512_dpbusd_epi32(z_acc[2][0], x0, w2);
+                        z_acc[2][1] = _mm512_dpbusd_epi32(z_acc[2][1], x1, w2);
+                        z_acc[2][2] = _mm512_dpbusd_epi32(z_acc[2][2], x2, w2);
+                        z_acc[2][3] = _mm512_dpbusd_epi32(z_acc[2][3], x3, w2);
+                        z_acc[2][4] = _mm512_dpbusd_epi32(z_acc[2][4], x4, w2);
+                        z_acc[2][5] = _mm512_dpbusd_epi32(z_acc[2][5], x5, w2);
+
+                        const __m512i w3 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r3, mask_03, mask_02);
+                        z_acc[3][0] = _mm512_dpbusd_epi32(z_acc[3][0], x0, w3);
+                        z_acc[3][1] = _mm512_dpbusd_epi32(z_acc[3][1], x1, w3);
+                        z_acc[3][2] = _mm512_dpbusd_epi32(z_acc[3][2], x2, w3);
+                        z_acc[3][3] = _mm512_dpbusd_epi32(z_acc[3][3], x3, w3);
+                        z_acc[3][4] = _mm512_dpbusd_epi32(z_acc[3][4], x4, w3);
+                        z_acc[3][5] = _mm512_dpbusd_epi32(z_acc[3][5], x5, w3);
+                    };
+
+                    process_slice.template operator()<0, 0u>();
+                    process_slice.template operator()<2, 1u>();
+                    process_slice.template operator()<4, 2u>();
+                    process_slice.template operator()<6, 3u>();
                 }
 
                 alignas(16) int32_t folded[6][4];
@@ -1845,35 +1856,22 @@ inline void eval_polar_zero1_ktile_rows_4x6(
             int64_t acc = 0;
             for (uint32_t b256 = 0u; b256 < blocks_in_ktile; ++b256) {
                 const uint8_t* tile_ptr = strip_ptr + static_cast<std::size_t>(b256) * kPolarTileBytes;
-                const uint8_t* pos_slice = (ri < 2u)
-                    ? (tile_ptr + static_cast<std::size_t>(ri) * 32u)
-                    : (tile_ptr + 64u + static_cast<std::size_t>(ri - 2u) * 32u);
-                const uint8_t* neg_slice = (ri < 2u)
-                    ? (tile_ptr + 128u + static_cast<std::size_t>(ri) * 32u)
-                    : (tile_ptr + 192u + static_cast<std::size_t>(ri - 2u) * 32u);
+                const uint8_t* row_src = tile_ptr + static_cast<std::size_t>(ri) * 64u;
                 const uint32_t c_start = k_begin + b256 * kPolarBlockCols;
 
-                for (uint32_t g = 0u; g < 4u; ++g) {
-                    const std::size_t g_off = static_cast<std::size_t>(g) * 8u;
-                    uint64_t pm = load_u64_le_kernel(pos_slice + g_off);
-                    uint64_t nm = load_u64_le_kernel(neg_slice + g_off);
-                    const uint32_t base_c = c_start + g * 64u;
-                    while (pm != 0u) {
-                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pm));
-                        pm &= (pm - 1u);
-                        const uint32_t c = base_c + bit;
+                for (uint32_t j = 0u; j < 64u; ++j) {
+                    const uint8_t packed = row_src[j];
+                    for (uint32_t g = 0u; g < 4u; ++g) {
+                        const uint32_t c = c_start + g * 64u + j;
                         if (c < cols) {
-                            const int32_t xv = static_cast<int32_t>(static_cast<int8_t>(x_row[c] ^ kVacuumU8Bias));
-                            acc += IsPentary ? (2 * xv) : xv;
-                        }
-                    }
-                    while (nm != 0u) {
-                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(nm));
-                        nm &= (nm - 1u);
-                        const uint32_t c = base_c + bit;
-                        if (c < cols) {
-                            const int32_t xv = static_cast<int32_t>(static_cast<int8_t>(x_row[c] ^ kVacuumU8Bias));
-                            acc -= IsPentary ? (2 * xv) : xv;
+                            const uint8_t u = static_cast<uint8_t>((packed >> (2u * g)) & 0x03u);
+                            int32_t w = 0;
+                            if (polar_zero1_code2_to_weight(u, w)) {
+                                const int32_t xv = static_cast<int32_t>(
+                                    static_cast<int8_t>(x_row[c] ^ kVacuumU8Bias));
+                                const int32_t w_eff = IsPentary ? (w * 2) : w;
+                                acc += static_cast<int64_t>(w_eff) * static_cast<int64_t>(xv);
+                            }
                         }
                     }
                 }
