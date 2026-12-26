@@ -2,7 +2,7 @@
 // FILE: 13.12_zvd_bitnet_e2e_hook.cpp
 // Purpose: Runtime E2E interception hook for Microsoft BitNet.cpp via
 //          ggml_get_type_traits_cpu(GGML_TYPE_I2_S)->vec_dot replacement,
-//          with Q8_0 block unpacking, probe logging, and cosine audit.
+//          with POSIX mprotect page unlock, I8_S/Q8_0 unpacking, and audit.
 // ============================================================================
 
 #include <atomic>
@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "ggml-cpu.h"
 #include "ggml.h"
 
@@ -26,6 +29,8 @@ namespace {
 using ggml_vec_dot_fn = void (*)(int n, float* s, std::size_t bs,
                                  const void* vx, std::size_t bx,
                                  const void* vy, std::size_t by, int nrc);
+
+constexpr int kGgmlTypeI8S = 37;
 
 struct BlockQ8_0 {
     uint16_t d;
@@ -130,6 +135,19 @@ void unpack_i2_s_row_strided(const uint8_t* src, std::size_t row_stride_bytes,
     }
 }
 
+bool unpack_i8_s_to_u8(const void* vy, std::size_t by, uint32_t cols,
+                       std::vector<uint8_t>& out_u8) {
+    if (by != 0u && by < static_cast<std::size_t>(cols) && by != sizeof(int8_t)) {
+        return false;
+    }
+    out_u8.resize(cols);
+    const auto* vy_bytes = static_cast<const uint8_t*>(vy);
+    for (uint32_t c = 0u; c < cols; ++c) {
+        out_u8[c] = static_cast<uint8_t>(vy_bytes[c] ^ 0x80u);
+    }
+    return true;
+}
+
 bool unpack_q8_0_to_u8(const void* vy, std::size_t by, uint32_t cols,
                        std::vector<uint8_t>& out_u8) {
     constexpr uint32_t kBlockElem = 32u;
@@ -153,6 +171,22 @@ bool unpack_q8_0_to_u8(const void* vy, std::size_t by, uint32_t cols,
         }
     }
     return true;
+}
+
+bool unlock_traits_page(void* ptr) noexcept {
+    const long page_size_raw = ::sysconf(_SC_PAGESIZE);
+    if (page_size_raw <= 0) {
+        return false;
+    }
+    const std::size_t page_size = static_cast<std::size_t>(page_size_raw);
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t page_start = addr & ~(page_size - 1u);
+    const std::uintptr_t page_end = (addr + sizeof(ggml_type_traits_cpu) + page_size - 1u) & ~(page_size - 1u);
+    std::size_t len = static_cast<std::size_t>(page_end - page_start);
+    if (len < page_size * 2u) {
+        len = page_size * 2u;
+    }
+    return ::mprotect(reinterpret_cast<void*>(page_start), len, PROT_READ | PROT_WRITE) == 0;
 }
 
 void zvd_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
@@ -185,17 +219,18 @@ void zvd_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
         return;
     }
 
-    if (vec_dot_type != static_cast<int>(GGML_TYPE_Q8_0)) {
-        call_real_vec_dot(n, s, bs, vx, bx, vy, by, nrc);
-        return;
-    }
-
     thread_local std::vector<int8_t> tl_weights;
     thread_local std::vector<uint8_t> tl_x_u8;
     thread_local std::vector<int32_t> tl_out_i32;
     thread_local std::vector<float> tl_real_ref;
 
-    if (!unpack_q8_0_to_u8(vy, by, cols, tl_x_u8)) {
+    bool unpacked = false;
+    if (vec_dot_type == kGgmlTypeI8S) {
+        unpacked = unpack_i8_s_to_u8(vy, by, cols, tl_x_u8);
+    } else if (vec_dot_type == static_cast<int>(GGML_TYPE_Q8_0)) {
+        unpacked = unpack_q8_0_to_u8(vy, by, cols, tl_x_u8);
+    }
+    if (!unpacked) {
         call_real_vec_dot(n, s, bs, vx, bx, vy, by, nrc);
         return;
     }
@@ -292,6 +327,10 @@ void zvd_install_e2e_hook(void) {
         }
         if (zvd_e2e_enabled()) {
             auto* mutable_traits = const_cast<ggml_type_traits_cpu*>(traits);
+            if (!unlock_traits_page(mutable_traits)) {
+                std::fprintf(stderr, "[ZVD-E2E] mprotect failed for type_traits_cpu\n");
+                return;
+            }
             mutable_traits->vec_dot = reinterpret_cast<ggml_vec_dot_t>(&zvd_vec_dot_i2_i8_s);
             g_hook_installed.store(true, std::memory_order_release);
         }
