@@ -88,22 +88,28 @@ jobs:
           set -euo pipefail
           echo "--- Candidate hook symbols in libggml/bitnet ---"
           find third_party/BitNet/build -name "*.a" -exec nm -g --defined-only {} + \
-            | grep -E "ggml_bitnet_mul_mat_task_compute|ggml_vec_dot_i2_i8_s|ggml_bitnet_transform_tensor" \
+            | grep -E "ggml_vec_dot_i2_i8_s|ggml_bitnet_mul_mat_task_compute|ggml_bitnet_transform_tensor" \
             | head -n 30 || true
 
       - name: Compile ZVD E2E hook object
         run: |
           set -euo pipefail
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
+          GGML_BASE=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
           BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
           g++ -O3 -march=native -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -Wstack-usage=4096 \
             -DGGML_BITNET_X86_TL2 \
-            -I. ${GGML_INC:+-isystem "$GGML_INC"} ${BITNET_INC:+-isystem "$BITNET_INC"} \
+            -I. \
+            ${GGML_INC:+-isystem "$GGML_INC"} \
+            ${GGML_IMPL:+-isystem "$GGML_IMPL"} \
+            ${GGML_BASE:+-isystem "$GGML_BASE"} \
+            ${BITNET_INC:+-isystem "$BITNET_INC"} \
             -c 13.12_zvd_bitnet_e2e_hook.cpp -o zvd_e2e_hook.o
           echo "[BUILD] zvd_e2e_hook.o OK (0 warnings)"
 
-      - name: Compile BitNet sources & llama-bench, link with --wrap, run baseline
+      - name: Run MS baseline (ZVD_E2E_ENABLE=0) vs ZVD-120D (ZVD_E2E_ENABLE=1)
         run: |
           set -euo pipefail
           CORES="${{ steps.cpu_topo.outputs.cores }}"
@@ -112,12 +118,16 @@ jobs:
 
           LLAMA_INC=$(find third_party/BitNet -name "llama.h" -printf "%h\n" | head -n 1 || true)
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
+          GGML_BASE=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
           COMMON_INC=$(find third_party/BitNet -path "*/common/common.h" -printf "%h\n" | head -n 1 || true)
           BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
           SYS_INCS=(
             -isystem third_party/BitNet/include
             ${LLAMA_INC:+-isystem "$LLAMA_INC"}
             ${GGML_INC:+-isystem "$GGML_INC"}
+            ${GGML_IMPL:+-isystem "$GGML_IMPL"}
+            ${GGML_BASE:+-isystem "$GGML_BASE"}
             ${COMMON_INC:+-isystem "$COMMON_INC"}
             ${BITNET_INC:+-isystem "$BITNET_INC"}
           )
@@ -138,20 +148,65 @@ jobs:
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
           g++ -O3 -march=native -fopenmp -std=c++20 \
             llama_bench.o "${BITNET_OBJS[@]}" zvd_e2e_hook.o \
-            -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
+            -Wl,--wrap=ggml_vec_dot_i2_i8_s \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./llama-bench-zvd
-          echo "[LINK] ./llama-bench-zvd OK (bitnet_objs=${#BITNET_OBJS[@]})"
 
-          echo "=== OFFICIAL MICROSOFT BITNET LLAMA-BENCH BASELINE (pp512 / tg128) ==="
+          echo "=== [1/2] OFFICIAL MS BASELINE (ZVD_E2E_ENABLE=0) ==="
           ZVD_E2E_ENABLE=0 taskset -c "$CORES" ./llama-bench-zvd \
             -m models/ggml-model-i2_s.gguf \
-            -p 512 -n 128 -t 2 -r 3 | tee e2e_ms_baseline.log
+            -p 512 -n 128 -t 2 -r 3 2>&1 | tee e2e_ms_baseline.log
 
-          {
-            echo "=== EXACT SIGNATURE & BODY OF ggml_bitnet_mul_mat_task_compute ==="
-            grep -rn -A 45 "ggml_bitnet_mul_mat_task_compute" third_party/BitNet/src/ || true
-          } | tee e2e_hook_signatures.log
+          echo "=== [2/2] ZVD-120D E2E (ZVD_E2E_ENABLE=1) ==="
+          ZVD_E2E_ENABLE=1 taskset -c "$CORES" ./llama-bench-zvd \
+            -m models/ggml-model-i2_s.gguf \
+            -p 512 -n 128 -t 2 -r 3 2>&1 | tee e2e_zvd_run.log
+
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          def parse_bench(path: str):
+              text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else ""
+              pp = tg = None
+              for line in text.splitlines():
+                  m_pp = re.search(r"\|\s*pp512\s*\|.*?\|\s*([0-9.]+)\s*(?:±|\s*\|)", line)
+                  if m_pp:
+                      pp = float(m_pp.group(1))
+                  m_tg = re.search(r"\|\s*tg128\s*\|.*?\|\s*([0-9.]+)\s*(?:±|\s*\|)", line)
+                  if m_tg:
+                      tg = float(m_tg.group(1))
+              audit = re.findall(r"\[ZVD-E2E AUDIT\][^\n]*", text)
+              mean_cos = None
+              if audit:
+                  m_cos = re.search(r"mean_cosine=([0-9.+-eE]+)", audit[-1])
+                  if m_cos:
+                      mean_cos = float(m_cos.group(1))
+              return pp, tg, mean_cos, (audit[-1] if audit else "n/a")
+
+          ms_pp, ms_tg, _, _ = parse_bench("e2e_ms_baseline.log")
+          zvd_pp, zvd_tg, zvd_cos, zvd_audit = parse_bench("e2e_zvd_run.log")
+
+          def fmt_speedup(a, b):
+              if a and b and a > 0:
+                  return f"{b / a:.2f}x"
+              return "n/a"
+
+          cos_str = f"{zvd_cos:.6f}" if zvd_cos is not None else "n/a"
+          rows = [
+              ("pp512", ms_pp, zvd_pp, fmt_speedup(ms_pp, zvd_pp), cos_str),
+              ("tg128", ms_tg, zvd_tg, fmt_speedup(ms_tg, zvd_tg), cos_str),
+          ]
+
+          print("\n=== ZVD-120D E2E SUMMARY ===")
+          print("Test  | MS BitNet (t/s) | ZVD-120D (t/s) | Speedup | Mean Cosine")
+          print("------+-----------------+----------------+---------+------------")
+          for test, m_v, z_v, sp, cs in rows:
+              m_s = f"{m_v:.2f}" if m_v is not None else "n/a"
+              z_s = f"{z_v:.2f}" if z_v is not None else "n/a"
+              print(f"{test:<5} | {m_s:>15} | {z_s:>14} | {sp:>7} | {cs:>11}")
+          print(f"Audit: {zvd_audit}")
+          PY
 
       - name: Upload E2E logs
         if: always()
@@ -160,6 +215,6 @@ jobs:
           name: zvd-bitnet-e2e-logs
           path: |
             e2e_ms_baseline.log
-            e2e_hook_signatures.log
+            e2e_zvd_run.log
           if-no-files-found: ignore
           
