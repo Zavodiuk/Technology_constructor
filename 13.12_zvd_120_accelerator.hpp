@@ -1955,6 +1955,9 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
 
 namespace zvd::accel120::kernels {
 
+inline constexpr uint32_t kRowTile3    = 3u;
+inline constexpr uint32_t kAgentChunk8 = 8u;
+
 // ----------------------------------------------------------------------------
 // Formula    : eval_polar_zero2_rows_3x8
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
