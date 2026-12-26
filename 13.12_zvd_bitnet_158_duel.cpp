@@ -262,9 +262,9 @@ inline CubicAuditStats audit_ternary_cubes_z64(const int8_t* mat,
 //                    ALL RIGHTS RESERVED.
 // Description: Streams BN15 binary bank (header[4] + scales + contiguous int8),
 //              quantizes via official ggml_quantize_chunk(GGML_TYPE_I2_S),
-//              packs ZvdPolarZero1Matrix (Symbiosis G polar_4x256_ktiles) with
-//              Kirchhoff check, releases any optional quanta sidecar, and
-//              reports real byte traffic.
+//              packs ZvdPolarZero1Matrix with Kirchhoff check, releases
+//              quanta when brusentsov_3x256_tiles is active, and reports
+//              real byte traffic.
 // ----------------------------------------------------------------------------
 inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
                                     BitnetDuelBank& out_bank,
@@ -404,12 +404,11 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
         ++kirchhoff_pass;
 
         const uint64_t quanta_bytes =
-            static_cast<uint64_t>(polar_mat.rows) *
-            static_cast<uint64_t>(polar_mat.quanta_per_row) *
+            static_cast<uint64_t>(polar_mat.quanta.size()) *
             sizeof(zvd::accel120::PolarZeroQuantum64);
         const uint64_t tiles_bytes =
-            static_cast<uint64_t>(polar_mat.active_weight_bytes());
-        const bool has_tiles = !polar_mat.polar_4x256_ktiles.empty();
+            static_cast<uint64_t>(polar_mat.brusentsov_3x256_tiles.size());
+        const bool has_tiles = !polar_mat.brusentsov_3x256_tiles.empty();
         const uint64_t polar_bytes = has_tiles ? tiles_bytes : quanta_bytes;
 
         if (has_tiles && !polar_mat.quanta.empty()) {
@@ -457,7 +456,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 } // namespace zvd_bitnet158_duel
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2A: SWARM WORKSPACE, ACCEL120 BATCH PREP & K-STATIONARY 4x6 RUNNER
+// SECTION 2A: SWARM WORKSPACE, ACCEL120 BATCH PREP & BARRIER-FREE 4x6 RUNNER
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
@@ -519,14 +518,13 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : run_zvd_bitnet_swarm_step (Symbiosis G K-Stationary 4x6 Driver)
+// Formula    : run_zvd_bitnet_swarm_step
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Executes a full swarm step across all BN15 matrices in
-//              kQuantum64 chunks with 4-row-aligned OpenMP strips and an
-//              outer K-superblock loop over eval_polar_zero1_ktile_rows_4x6<false>
-//              so 64x1024 activation slices remain L1/L2-resident.
+//              kQuantum64 chunks with 3-row tile partitioning and optional
+//              prep/gemm timing.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x_f32,
                                       uint32_t batch_size, ZvdSwarmWorkspace& ws,
@@ -538,21 +536,15 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
         return false;
     }
 
-    const uint32_t rows = bank.rows;
-    const uint32_t cols = bank.cols;
-    const uint32_t num_ktiles = zvd::accel120::polar_ktile_count(cols);
-    if (num_ktiles == 0u) {
-        return false;
-    }
-
     for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
         const auto& pm = bank.polar_matrices[m];
-        if (pm.polar_4x256_ktiles.empty() ||
-            pm.ktile_byte_offsets.size() < static_cast<std::size_t>(num_ktiles) + 1u) {
+        if (pm.brusentsov_3x256_tiles.empty() && pm.quanta.empty()) {
             return false;
         }
     }
 
+    const uint32_t rows = bank.rows;
+    const uint32_t cols = bank.cols;
     const std::size_t mat_out_elems = static_cast<std::size_t>(batch_size) * rows;
     if (out_all_y != nullptr &&
         out_all_y_elems < static_cast<std::size_t>(bank.num_matrices) * mat_out_elems) {
@@ -574,8 +566,7 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
     }
 
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
-    const uint32_t total_strips4 =
-        (rows + zvd::accel120::kRowTile4 - 1u) / zvd::accel120::kRowTile4;
+    const uint32_t total_tiles3 = (rows + 2u) / 3u;
     uint64_t barrier_acc = 0u;
 
     const auto t_gemm0 = (timing != nullptr) ? std::chrono::steady_clock::now()
@@ -591,23 +582,12 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
         {
             const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
             const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
-            const uint32_t strip_begin = (tid * total_strips4) / nth;
-            const uint32_t strip_end   = ((tid + 1u) * total_strips4) / nth;
-            const uint32_t r_begin = std::min<uint32_t>(
-                rows, zvd::accel120::kRowTile4 * strip_begin);
-            const uint32_t r_end = std::min<uint32_t>(
-                rows, zvd::accel120::kRowTile4 * strip_end);
-
-            static thread_local std::vector<int32_t> tl_acc_i32;
-            uint64_t local_barrier = 0u;
+            const uint32_t t_begin = (tid * total_tiles3) / nth;
+            const uint32_t t_end = ((tid + 1u) * total_tiles3) / nth;
+            const uint32_t r_begin = std::min<uint32_t>(rows, 3u * t_begin);
+            const uint32_t r_end = std::min<uint32_t>(rows, 3u * t_end);
 
             if (r_begin < r_end) {
-                const std::size_t need_acc =
-                    static_cast<std::size_t>(agents) * static_cast<std::size_t>(rows);
-                if (tl_acc_i32.size() < need_acc) {
-                    tl_acc_i32.resize(need_acc);
-                }
-
                 for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
                     const auto& polar_mat = bank.polar_matrices[m];
                     const float w_scale = (m < bank.scales.size()) ? bank.scales[m] : 1.0f;
@@ -615,18 +595,11 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
                         ? (out_all_y + static_cast<std::size_t>(m) * mat_out_elems + chunk_out_off)
                         : nullptr;
 
-                    for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
-                        zvd::accel120::kernels::eval_polar_zero1_ktile_rows_4x6<false>(
-                            polar_mat, kt, r_begin, r_end,
-                            x_u8_chunk, agents, cols,
-                            (kt == 0u), (kt + 1u == num_ktiles),
-                            tl_acc_i32.data(), rows,
-                            w_scale, scales_chunk,
-                            nullptr, rows, dst_m, rows, &local_barrier);
-                    }
+                    zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+                        polar_mat, r_begin, r_end, x_u8_chunk, agents, cols,
+                        w_scale, scales_chunk, nullptr, rows, dst_m, rows, &barrier_acc);
                 }
             }
-            barrier_acc ^= local_barrier;
         }
     }
 
