@@ -134,9 +134,12 @@ jobs:
           #include <cstdint>
           #include <cstdio>
           #include <cstdlib>
+          #include <string>
           #include <vector>
 
           #include "llama.h"
+
+          extern "C" void zvd_install_e2e_hook(void);
 
           namespace {
 
@@ -188,6 +191,7 @@ jobs:
               }
 
               llama_backend_init();
+              zvd_install_e2e_hook();
 
               llama_model_params mparams = llama_model_default_params();
               llama_model* model = llama_model_load_from_file(model_path, mparams);
@@ -303,7 +307,6 @@ jobs:
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
           g++ -O3 -march=native -fopenmp -std=c++20 \
             zvd_e2e_llama_runner.o zvd_e2e_hook.o \
-            -Wl,--wrap=ggml_vec_dot_i2_i8_s \
             -Wl,--whole-archive ${STATIC_LIBS} -Wl,--no-whole-archive \
             -Wl,--allow-multiple-definition \
             -lm -ldl -pthread -o ./llama-bench-zvd
