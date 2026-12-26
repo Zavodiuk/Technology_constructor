@@ -112,6 +112,15 @@ jobs:
       - name: Run MS baseline (ZVD_E2E_ENABLE=0) vs ZVD-120D (ZVD_E2E_ENABLE=1)
         run: |
           set -euo pipefail
+          echo "=== [PROBE] ggml_bitnet_mul_mat_task_compute & compute_params ==="
+          for src in third_party/BitNet/src/ggml-bitnet-lut.cpp third_party/BitNet/src/ggml-bitnet-mad.cpp; do
+            if [ -f "$src" ]; then
+              echo "--- $src ---"
+              grep -n -C 3 "compute_params\|ggml_bitnet_mul_mat_task_compute" "$src" | head -n 35 || true
+              awk '/ggml_bitnet_mul_mat_task_compute/{flag=1; n=0} flag{print NR": "$0; n++; if(n>=70) exit}' "$src" || true
+            fi
+          done
+
           CORES="${{ steps.cpu_topo.outputs.cores }}"
 
           LLAMA_INC=$(find third_party/BitNet -name "llama.h" -printf "%h\n" | head -n 1 || true)
