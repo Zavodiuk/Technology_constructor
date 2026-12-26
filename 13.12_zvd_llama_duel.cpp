@@ -177,7 +177,7 @@ struct ZvdLlamaWeightEntry {
 };
 
 struct ZvdLlamaBankState {
-    std::unordered_map<const void*, ZvdLlamaWeightEntry> tensors;
+    std::unordered_map<std::string, ZvdLlamaWeightEntry> tensors;
     DuelDramTraffic dram_traffic{};
     uint32_t matrices_packed{0u};
     uint32_t kirchhoff_passed{0u};
@@ -240,14 +240,15 @@ inline CubicAuditStats audit_ternary_cubes_z64(const int8_t* mat,
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Iterates llama_model tensors, dequantizes 2D block weights via
-//              ggml type traits, projects to ternary {-1, 0, +1} with AbsMean
-//              scale, audits 3^3 cubes, packs ZvdPolarZero1Matrix with
-//              Kirchhoff verification, and registers entries by tensor data ptr.
+// Description: Reads GGUF tensors directly via gguf_init_from_file,
+//              dequantizes 2D block weights via ggml type traits, projects to
+//              ternary {-1, 0, +1} with AbsMean scale, audits 3^3 cubes, packs
+//              ZvdPolarZero1Matrix with Kirchhoff verification, and indexes
+//              entries by tensor name.
 // ----------------------------------------------------------------------------
-inline bool pack_llama_model_to_polar_zero1(llama_model* model,
+inline bool pack_llama_model_to_polar_zero1(const char* model_path,
                                             ZvdLlamaBankState& out_state) {
-    if (model == nullptr) {
+    if (model_path == nullptr || *model_path == '\0') {
         return false;
     }
 
@@ -258,16 +259,35 @@ inline bool pack_llama_model_to_polar_zero1(llama_model* model,
     out_state.intercepted_calls.store(0u, std::memory_order_relaxed);
     out_state.zvd_ops_done.store(0u, std::memory_order_relaxed);
 
-    const int32_t n_tensors = llama_model_n_tensors(model);
+    struct ggml_context* gguf_data_ctx = nullptr;
+    struct gguf_init_params gparams = { false, &gguf_data_ctx };
+    struct gguf_context* gctx = gguf_init_from_file(model_path, gparams);
+    if (gctx == nullptr || gguf_data_ctx == nullptr) {
+        if (gctx != nullptr) {
+            gguf_free(gctx);
+        }
+        if (gguf_data_ctx != nullptr) {
+            ggml_free(gguf_data_ctx);
+        }
+        return false;
+    }
+
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
     if (n_tensors <= 0) {
+        gguf_free(gctx);
+        ggml_free(gguf_data_ctx);
         return false;
     }
 
     CubicAuditStats total_cube_stats{};
     total_cube_stats.range_ok = true;
 
-    for (int32_t i = 0; i < n_tensors; ++i) {
-        struct ggml_tensor* t = llama_model_get_tensor(model, i);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char* name_cstr = gguf_get_tensor_name(gctx, i);
+        if (name_cstr == nullptr) {
+            continue;
+        }
+        struct ggml_tensor* t = ggml_get_tensor(gguf_data_ctx, name_cstr);
         if (t == nullptr || t->data == nullptr) {
             continue;
         }
@@ -275,8 +295,7 @@ inline bool pack_llama_model_to_polar_zero1(llama_model* model,
             continue;
         }
 
-        const char* name_cstr = ggml_get_name(t);
-        const std::string name = (name_cstr != nullptr) ? std::string(name_cstr) : std::string();
+        const std::string name(name_cstr);
         if (name.find("blk.") == std::string::npos ||
             name.find(".weight") == std::string::npos ||
             name.find("norm") != std::string::npos) {
@@ -340,6 +359,8 @@ inline bool pack_llama_model_to_polar_zero1(llama_model* model,
         if (!pack_matrix_polar_zero1(raw_tern.data(), padded_rows, cols, entry.polar1, false) ||
             !verify_polar_zero1_kirchhoff(entry.polar1)) {
             std::fprintf(stderr, "[ERR] PolarZero1 pack/Kirchhoff failed on tensor %s\n", name.c_str());
+            gguf_free(gctx);
+            ggml_free(gguf_data_ctx);
             return false;
         }
         ++out_state.kirchhoff_passed;
@@ -360,9 +381,12 @@ inline bool pack_llama_model_to_polar_zero1(llama_model* model,
         out_state.dram_traffic.zvd_polar_bytes += polar_bytes;
         out_state.dram_traffic.polar_quanta_bytes_ref += quanta_bytes;
 
-        out_state.tensors[t->data] = std::move(entry);
+        out_state.tensors[name] = std::move(entry);
         ++out_state.matrices_packed;
     }
+
+    gguf_free(gctx);
+    ggml_free(gguf_data_ctx);
 
     if (out_state.matrices_packed == 0u || !total_cube_stats.range_ok ||
         out_state.kirchhoff_passed != out_state.matrices_packed) {
@@ -484,7 +508,11 @@ inline bool try_compute_zvd_mul_mat(const struct ggml_tensor* src0,
         return false;
     }
 
-    const auto it = st.tensors.find(src0->data);
+    const char* wname = ggml_get_name(src0);
+if (wname == nullptr || *wname == '\0') {
+    return false;
+}
+const auto it = st.tensors.find(std::string(wname));
     if (it == st.tensors.end()) {
         return false;
     }
@@ -729,7 +757,7 @@ int main(int argc, char** argv) {
 
     auto& bank_state = global_bank_state();
     bank_state.hook_active.store(false, std::memory_order_release);
-    if (!pack_llama_model_to_polar_zero1(model, bank_state)) {
+        if (!pack_llama_model_to_polar_zero1(model_path, bank_state)) {
         std::fprintf(stderr, "[ERR] Failed to pack GGUF weights into PolarZero1.\n");
         llama_model_free(model);
         llama_backend_free();
