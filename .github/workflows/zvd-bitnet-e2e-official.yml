@@ -1,0 +1,150 @@
+name: ZVD-120D Official BitNet.cpp E2E (llama-bench)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-bitnet-e2e-official.yml"
+      - "13.12_zvd_bitnet_e2e_hook.cpp"
+      - "13.12_zvd_120_accelerator.hpp"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_NUM_THREADS: "2"
+  OMP_PROC_BIND: "close"
+  OMP_PLACES: "cores"
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pick 2 physical cores
+        id: cpu_topo
+        run: |
+          set -euo pipefail
+          CORES=$(
+            lscpu -p=CORE,CPU \
+              | grep -v '^#' \
+              | sort -t, -k1,1n -k2,2n \
+              | awk -F, '!seen[$1]++ {print $2}' \
+              | head -n 2 \
+              | paste -sd, -
+          )
+          [ -z "$CORES" ] && CORES="0,1"
+          echo "Selected physical cores: $CORES"
+          echo "cores=$CORES" >> "$GITHUB_OUTPUT"
+
+      - name: Restore official Microsoft BitNet cache
+        id: bitnet_cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/BitNet
+          key: ms-bitnet-static-x64-v3-${{ runner.os }}
+
+      - name: Build Microsoft BitNet if cache miss
+        if: steps.bitnet_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf third_party/BitNet
+          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
+          cmake -S third_party/BitNet -B third_party/BitNet/build \
+            -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_BITNET_X86_TL2=ON
+          cmake --build third_party/BitNet/build -j"$(nproc)"
+
+      - name: Set up Python & download GGUF model
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download BitNet b1.58 GGUF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip huggingface_hub
+          python - <<'PY'
+          import os
+          from huggingface_hub import hf_hub_download
+          path = hf_hub_download(
+              repo_id="microsoft/BitNet-b1.58-2B-4T-gguf",
+              filename="ggml-model-i2_s.gguf",
+              token=os.environ.get("HF_TOKEN") or None,
+              local_dir="models",
+          )
+          print(f"[GGUF] Ready: {path}")
+          PY
+
+      - name: Inspect exported BitNet symbols (sanity check)
+        run: |
+          set -euo pipefail
+          echo "--- Candidate hook symbols in libggml/bitnet ---"
+          find third_party/BitNet/build -name "*.a" -exec nm -g --defined-only {} + \
+            | grep -E "ggml_bitnet_mul_mat_task_compute|ggml_vec_dot_i2_i8_s|ggml_bitnet_transform_tensor" \
+            | head -n 30 || true
+
+      - name: Compile ZVD E2E hook object
+        run: |
+          set -euo pipefail
+          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
+          g++ -O3 -march=native -fopenmp -std=c++20 \
+            -Wall -Wextra -Werror -Wstack-usage=4096 \
+            -DGGML_BITNET_X86_TL2 \
+            -I. ${GGML_INC:+-isystem "$GGML_INC"} ${BITNET_INC:+-isystem "$BITNET_INC"} \
+            -c 13.12_zvd_bitnet_e2e_hook.cpp -o zvd_e2e_hook.o
+          echo "[BUILD] zvd_e2e_hook.o OK (0 warnings)"
+
+      - name: Link llama-bench-zvd, run official MS baseline & inspect hook body
+        run: |
+          set -euo pipefail
+          CORES="${{ steps.cpu_topo.outputs.cores }}"
+          BENCH_OBJ=$(find third_party/BitNet/build -name "llama-bench.cpp.o" | head -n 1 || true)
+          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+
+          if [ -z "$BENCH_OBJ" ]; then
+            echo "[WARN] llama-bench.cpp.o not found; falling back to static archive link" >&2
+            g++ -O3 -march=native -fopenmp -std=c++20 \
+              -Wl,--whole-archive zvd_e2e_hook.o -Wl,--no-whole-archive \
+              -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
+              -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+              -lm -ldl -pthread -o ./llama-bench-zvd
+          else
+            g++ -O3 -march=native -fopenmp -std=c++20 \
+              "$BENCH_OBJ" zvd_e2e_hook.o \
+              -Wl,--wrap=ggml_bitnet_mul_mat_task_compute \
+              -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+              -lm -ldl -pthread -o ./llama-bench-zvd
+          fi
+
+          echo "[LINK] ./llama-bench-zvd built OK with --wrap=ggml_bitnet_mul_mat_task_compute"
+          nm -u ./llama-bench-zvd | grep -E "ggml_bitnet_mul_mat_task_compute|__wrap_" || true
+
+          echo "=== OFFICIAL MICROSOFT BITNET LLAMA-BENCH BASELINE (pp512 / tg128) ==="
+          ZVD_E2E_ENABLE=0 taskset -c "$CORES" ./llama-bench-zvd \
+            -m models/ggml-model-i2_s.gguf \
+            -p 512 -n 128 -t 2 -r 3 | tee e2e_ms_baseline.log
+
+          {
+            echo "=== EXACT SIGNATURE & BODY OF ggml_bitnet_mul_mat_task_compute ==="
+            grep -rn -A 45 "ggml_bitnet_mul_mat_task_compute" third_party/BitNet/src/ || true
+          } | tee e2e_hook_signatures.log
+
+      - name: Upload E2E logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zvd-bitnet-e2e-logs
+          path: |
+            e2e_ms_baseline.log
+            e2e_hook_signatures.log
+          if-no-files-found: ignore
+          
