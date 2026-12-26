@@ -1,0 +1,339 @@
+name: ZVD-120D + llama.cpp vs Stock llama.cpp Duel
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (ubuntu-latest)"
+        required: true
+        default: "ubuntu-latest"
+        type: choice
+        options:
+          - ubuntu-latest
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-llama-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_llama_duel.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-llama-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_llama_duel.cpp"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_NUM_THREADS: "2"
+  OMP_PROC_BIND: "close"
+  OMP_PLACES: "cores"
+  ZVD_BENCH_THREADS: "2"
+  DUEL_GEN_TOKENS: "128"
+  DUEL_SWARM_AGENTS: "64"
+
+jobs:
+  duel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect CPU and pick 2 physical cores
+        id: cpu_topo
+        run: |
+          set -euo pipefail
+          MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo || true)
+          FLAGS=$(awk -F: '/flags/{print tolower($2); exit}' /proc/cpuinfo || true)
+          echo "CPU Model: ${MODEL:-unknown}"
+          echo "AVX-512 flags: $(tr ' ' '\n' <<<"$FLAGS" | grep -E '^avx512' | sort -u | tr '\n' ' ' || true)"
+          echo "AVX-512VNNI present: $(grep -qw 'avx512_vnni' <<<"$FLAGS" && echo 'yes' || echo 'no')"
+
+          if ! grep -qw "avx2" <<<"$FLAGS"; then
+            echo "ERROR: avx2 is required" >&2
+            exit 1
+          fi
+
+          ISA=$(grep -qw 'avx512f' <<<"$FLAGS" && echo 'avx512' || echo 'avx2')
+          echo "Detected ISA bucket: $ISA"
+          echo "isa=$ISA" >> "$GITHUB_OUTPUT"
+
+          echo "--- Cache sizes (sysfs cpu0) ---"
+          for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
+            [ -d "$idx" ] || continue
+            ctype=$(cat "$idx/type" 2>/dev/null || echo "?")
+            clevel=$(cat "$idx/level" 2>/dev/null || echo "?")
+            csize=$(cat "$idx/size" 2>/dev/null || echo "?")
+            echo "L${clevel} ${ctype}: ${csize}"
+          done
+          lscpu -C 2>/dev/null || true
+
+          CORES=$(
+            lscpu -p=CORE,CPU \
+              | grep -v '^#' \
+              | sort -t, -k1,1n -k2,2n \
+              | awk -F, '!seen[$1]++ {print $2}' \
+              | head -n 2 \
+              | paste -sd, -
+          )
+          if [ -z "$CORES" ]; then
+            CORES="0,1"
+          fi
+          echo "Selected physical cores: $CORES"
+          echo "cores=$CORES" >> "$GITHUB_OUTPUT"
+
+      - name: Cache llama.cpp static build
+        id: llama_cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-cpp-static-x64-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+
+      - name: Clone, patch, and build llama.cpp static libraries
+        if: steps.llama_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf third_party/llama.cpp
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+
+          python - <<'PY'
+          from pathlib import Path
+
+          ggml_root = Path("third_party/llama.cpp/ggml")
+          if not ggml_root.exists():
+              raise FileNotFoundError("ggml directory not found in third_party/llama.cpp")
+
+          marker = "void ggml_compute_forward_mul_mat("
+          hook_c = (
+              "\n"
+              "    extern int zvd_llama_try_mul_mat(const struct ggml_tensor * src0, "
+              "const struct ggml_tensor * src1, struct ggml_tensor * dst, int ith, int nth);\n"
+              "    if (zvd_llama_try_mul_mat(dst->src[0], dst->src[1], dst, params->ith, params->nth)) { return; }\n"
+          )
+          hook_cpp = (
+              "\n"
+              '    extern "C" int zvd_llama_try_mul_mat(const struct ggml_tensor * src0, '
+              "const struct ggml_tensor * src1, struct ggml_tensor * dst, int ith, int nth);\n"
+              "    if (zvd_llama_try_mul_mat(dst->src[0], dst->src[1], dst, params->ith, params->nth)) { return; }\n"
+          )
+
+          patched = False
+          for pattern in ("*.c", "*.cpp"):
+              for path in sorted(ggml_root.rglob(pattern)):
+                  src = path.read_text(encoding="utf-8", errors="ignore")
+                  idx = src.find(marker)
+                  if idx == -1:
+                      continue
+                  brace_idx = src.find("{", idx)
+                  if brace_idx == -1:
+                      continue
+                  hook = hook_cpp if path.suffix == ".cpp" else hook_c
+                  if "zvd_llama_try_mul_mat(" not in src:
+                      src = src[: brace_idx + 1] + hook + src[brace_idx + 1 :]
+                      path.write_text(src, encoding="utf-8")
+                      print(f"Patched {path}")
+                  patched = True
+                  break
+              if patched:
+                  break
+
+          if not patched:
+              raise RuntimeError("ggml_compute_forward_mul_mat definition not found in ggml/*.c|*.cpp")
+          PY
+
+          cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_CURL=OFF
+
+          cmake --build third_party/llama.cpp/build -j"$(nproc)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install huggingface_hub
+        run: python -m pip install --upgrade pip huggingface_hub
+
+      - name: Cache GGUF model
+        id: gguf_cache
+        uses: actions/cache@v4
+        with:
+          path: model.gguf
+          key: zvd-llama-gguf-bitnet-2b-4t-tq-v2
+
+      - name: Download BitNet GGUF model (model.gguf)
+        if: steps.gguf_cache.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "[TIMER] GGUF download start: $(date -u +"%H:%M:%S")"
+          python - <<'PY'
+          import os
+          import shutil
+          from huggingface_hub import HfApi, hf_hub_download
+
+          repo_id = "microsoft/BitNet-b1.58-2B-4T-gguf"
+          token = os.environ.get("HF_TOKEN") or None
+          api = HfApi(token=token)
+          files = [f for f in api.list_repo_files(repo_id=repo_id) if f.lower().endswith(".gguf")]
+          if not files:
+              raise RuntimeError(f"No .gguf files found in {repo_id}")
+
+          def rank(name: str) -> tuple[int, str]:
+              low = name.lower()
+              if "tq2" in low:
+                  return (0, name)
+              if "tq1" in low:
+                  return (1, name)
+              return (2, name)
+
+          chosen = sorted(files, key=rank)[0]
+          downloaded = hf_hub_download(
+              repo_id=repo_id,
+              filename=chosen,
+              token=token,
+          )
+          shutil.copyfile(downloaded, "model.gguf")
+          print(f"Saved model.gguf from {repo_id}/{chosen}")
+          PY
+          echo "[TIMER] GGUF download end: $(date -u +"%H:%M:%S")"
+
+      - name: Install profiling tools (best effort)
+        run: |
+          set -euo pipefail
+          if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          fi
+          echo "perf: $(command -v perf || echo 'unavailable')"
+          echo "gdb: $(command -v gdb || echo 'unavailable')"
+          echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
+
+      - name: Compile and run llama duel on 2 physical cores
+        run: |
+          set -euo pipefail
+          T_START=$(date +%s)
+          echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
+
+          LLAMA_INC_DIRS=$(find third_party/llama.cpp \
+            \( -name "llama.h" -o -name "ggml.h" -o -name "ggml-cpu.h" -o -name "gguf.h" -o -name "ggml-backend.h" \) \
+            | xargs -r -n1 dirname | sort -u)
+          SYS_INCS=()
+          for d in ${LLAMA_INC_DIRS}; do
+            SYS_INCS+=(-isystem "$d")
+          done
+
+          mapfile -t STATIC_LIBS < <(
+            find third_party/llama.cpp/build -name "lib*.a" \
+              | grep -E '/lib(llama|ggml[^/]*|common)[^/]*\.a$' \
+              | sort -u
+          )
+          if [ "${#STATIC_LIBS[@]}" -eq 0 ]; then
+            echo "ERROR: No static libraries found in third_party/llama.cpp/build" >&2
+            exit 1
+          fi
+          printf '[BUILD] Static libs: %s\n' "${STATIC_LIBS[@]}"
+
+          g++ -O3 -march=native -fopenmp -std=c++20 -fno-math-errno -g1 -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -Wstack-usage=4096 \
+            -I. "${SYS_INCS[@]}" \
+            13.12_zvd_llama_duel.cpp \
+            -Wl,--start-group "${STATIC_LIBS[@]}" -Wl,--end-group \
+            -lm -ldl -pthread -o ./zvd_llama_duel
+
+          T_END=$(date +%s)
+          echo "[TIMER] Build end: $(date -u +"%H:%M:%S")"
+          echo "[BUILD] llama duel binary compiled in $((T_END - T_START))s (0 warnings)."
+
+          CORES="${{ steps.cpu_topo.outputs.cores }}"
+          WATCHDOG_SEC=500
+          TIME_LOG="time_v.log"
+          PERF_LOG="perf_stat.log"
+          PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
+          PERF_OK=0
+          if command -v perf >/dev/null 2>&1; then
+            if perf stat -x, -o perf_stat.csv -e cycles -- taskset -c "$CORES" true >/dev/null 2>&1; then
+              PERF_OK=1
+            fi
+          fi
+
+          rm -f duel_stdout.log watchdog_bt.log
+          touch duel_stdout.log
+          echo "[TIMER] Duel run start: $(date -u +"%H:%M:%S") (watchdog=${WATCHDOG_SEC}s)"
+
+          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_llama_duel model.gguf)
+          if [ -x /usr/bin/time ] && [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          elif [ -x /usr/bin/time ]; then
+            echo "[PROFILE] perf unavailable; running with /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
+          elif [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] time unavailable; running with perf stat on cores $CORES"
+            RUNNER_CMD=(perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          fi
+
+          "${RUNNER_CMD[@]}" > >(tee -a duel_stdout.log) 2>&1 &
+          WRAPPER_PID=$!
+
+          WATCHDOG_FIRED=0
+          ELAPSED=0
+          while kill -0 "$WRAPPER_PID" 2>/dev/null; do
+            if [ "$ELAPSED" -ge "$WATCHDOG_SEC" ]; then
+              WATCHDOG_FIRED=1
+              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s; capturing backtraces..." | tee -a watchdog_bt.log
+              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_llama_duel" | head -n 1 || true)
+              [ -z "$TARGET_PID" ] && TARGET_PID=$(pgrep -f "zvd_llama_duel" | head -n 1 || true)
+              if command -v gdb >/dev/null 2>&1 && [ -n "$TARGET_PID" ]; then
+                sudo gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> watchdog_bt.log 2>&1 || true
+              else
+                echo "[WATCHDOG] gdb or target PID unavailable (target=${TARGET_PID:-none})" >> watchdog_bt.log
+              fi
+              pkill -9 -P "$WRAPPER_PID" 2>/dev/null || true
+              kill -9 "$WRAPPER_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+          wait "$WRAPPER_PID" 2>/dev/null || true
+
+          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED})"
+
+          {
+            echo "=== DUEL STDOUT ==="
+            cat duel_stdout.log
+            if [ -f watchdog_bt.log ]; then
+              echo ""
+              echo "=== WATCHDOG BACKTRACE ==="
+              cat watchdog_bt.log
+            fi
+            if [ -f "$PERF_LOG" ]; then
+              echo ""
+              echo "=== PERF STAT ==="
+              cat "$PERF_LOG"
+            fi
+            if [ -f "$TIME_LOG" ]; then
+              echo ""
+              echo "=== TIME -V ==="
+              cat "$TIME_LOG"
+            fi
+          } | tee duel_output.log
+
+          grep -q "ALL_ZVD_LLAMA_DUEL_PASSED=1" duel_output.log
+
+      - name: Upload duel log artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zvd-llama-duel-log
+          path: duel_output.log
+          if-no-files-found: ignore
+          
