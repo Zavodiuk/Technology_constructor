@@ -113,14 +113,11 @@ jobs:
         run: |
           set -euo pipefail
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          BENCH_SRC=$(find third_party/BitNet -path "*/llama-bench/llama-bench.cpp" | head -n 1)
-          [ -n "$BENCH_SRC" ] || { echo "ERROR: llama-bench.cpp not found" >&2; exit 1; }
 
           LLAMA_INC=$(find third_party/BitNet -name "llama.h" -printf "%h\n" | head -n 1 || true)
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
           GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
           GGML_BASE=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
-          COMMON_INC=$(find third_party/BitNet -path "*/common/common.h" -printf "%h\n" | head -n 1 || true)
           BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
           SYS_INCS=(
             -isystem third_party/BitNet/include
@@ -128,9 +125,177 @@ jobs:
             ${GGML_INC:+-isystem "$GGML_INC"}
             ${GGML_IMPL:+-isystem "$GGML_IMPL"}
             ${GGML_BASE:+-isystem "$GGML_BASE"}
-            ${COMMON_INC:+-isystem "$COMMON_INC"}
             ${BITNET_INC:+-isystem "$BITNET_INC"}
           )
+
+          cat <<'EOF' > zvd_e2e_llama_runner.cpp
+          #include <chrono>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <vector>
+
+          #include "llama.h"
+
+          namespace {
+
+          double mean_val(const std::vector<double>& v) {
+              if (v.empty()) return 0.0;
+              double s = 0.0;
+              for (double x : v) s += x;
+              return s / static_cast<double>(v.size());
+          }
+
+          double stddev_val(const std::vector<double>& v, double m) {
+              if (v.size() < 2) return 0.0;
+              double s = 0.0;
+              for (double x : v) {
+                  const double d = x - m;
+                  s += d * d;
+              }
+              return std::sqrt(s / static_cast<double>(v.size() - 1));
+          }
+
+          llama_batch make_batch(const llama_token* toks, int32_t n_tokens, llama_pos pos_start) {
+              llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+              batch.n_tokens = n_tokens;
+              for (int32_t i = 0; i < n_tokens; ++i) {
+                  batch.token[i] = toks[i];
+                  batch.pos[i] = pos_start + i;
+                  batch.n_seq_id[i] = 1;
+                  batch.seq_id[i][0] = 0;
+                  batch.logits[i] = (i == n_tokens - 1) ? 1 : 0;
+              }
+              return batch;
+          }
+
+          } // namespace
+
+          int main(int argc, char** argv) {
+              const char* model_path = "models/ggml-model-i2_s.gguf";
+              int n_prompt = 512;
+              int n_gen = 128;
+              int n_threads = 2;
+              int n_reps = 3;
+
+              for (int i = 1; i < argc; ++i) {
+                  if (std::string(argv[i]) == "-m" && i + 1 < argc) model_path = argv[++i];
+                  else if (std::string(argv[i]) == "-p" && i + 1 < argc) n_prompt = std::atoi(argv[++i]);
+                  else if (std::string(argv[i]) == "-n" && i + 1 < argc) n_gen = std::atoi(argv[++i]);
+                  else if (std::string(argv[i]) == "-t" && i + 1 < argc) n_threads = std::atoi(argv[++i]);
+                  else if (std::string(argv[i]) == "-r" && i + 1 < argc) n_reps = std::atoi(argv[++i]);
+              }
+
+              llama_backend_init();
+
+              llama_model_params mparams = llama_model_default_params();
+              llama_model* model = llama_model_load_from_file(model_path, mparams);
+              if (!model) {
+                  std::fprintf(stderr, "ERROR: failed to load model %s\n", model_path);
+                  llama_backend_free();
+                  return 1;
+              }
+
+              const llama_vocab* vocab = llama_model_get_vocab(model);
+              const llama_token bos = llama_vocab_bos(vocab);
+              const llama_token fallback_tok = (bos != LLAMA_TOKEN_NULL) ? bos : 1;
+
+              std::vector<llama_token> prompt_tokens(n_prompt, fallback_tok);
+              for (int i = 1; i < n_prompt; ++i) {
+                  prompt_tokens[i] = static_cast<llama_token>((i % 1000) + 10);
+              }
+
+              llama_context_params cparams = llama_context_default_params();
+              cparams.n_ctx = static_cast<uint32_t>(n_prompt + n_gen + 64);
+              cparams.n_batch = static_cast<uint32_t>(n_prompt);
+              cparams.n_ubatch = static_cast<uint32_t>(n_prompt);
+              cparams.n_threads = n_threads;
+              cparams.n_threads_batch = n_threads;
+
+              llama_context* ctx = llama_init_from_model(model, cparams);
+              if (!ctx) {
+                  std::fprintf(stderr, "ERROR: failed to init context\n");
+                  llama_model_free(model);
+                  llama_backend_free();
+                  return 1;
+              }
+
+              auto run_once = [&](double& pp_tps, double& tg_tps) -> bool {
+                  llama_memory_clear(llama_get_memory(ctx), true);
+
+                  llama_batch pbatch = make_batch(prompt_tokens.data(), n_prompt, 0);
+                  const auto t0 = std::chrono::steady_clock::now();
+                  if (llama_decode(ctx, pbatch) != 0) {
+                      llama_batch_free(pbatch);
+                      return false;
+                  }
+                  const auto t1 = std::chrono::steady_clock::now();
+                  llama_batch_free(pbatch);
+
+                  const double pp_sec = std::chrono::duration<double>(t1 - t0).count();
+                  pp_tps = (pp_sec > 0.0) ? (static_cast<double>(n_prompt) / pp_sec) : 0.0;
+
+                  llama_token next_tok = fallback_tok;
+                  const auto t2 = std::chrono::steady_clock::now();
+                  for (int g = 0; g < n_gen; ++g) {
+                      llama_batch gbatch = make_batch(&next_tok, 1, static_cast<llama_pos>(n_prompt + g));
+                      if (llama_decode(ctx, gbatch) != 0) {
+                          llama_batch_free(gbatch);
+                          return false;
+                      }
+                      llama_batch_free(gbatch);
+                      next_tok = static_cast<llama_token>(((g * 17 + 13) % 1000) + 10);
+                  }
+                  const auto t3 = std::chrono::steady_clock::now();
+                  const double tg_sec = std::chrono::duration<double>(t3 - t2).count();
+                  tg_tps = (tg_sec > 0.0) ? (static_cast<double>(n_gen) / tg_sec) : 0.0;
+                  return true;
+              };
+
+              double w_pp = 0.0, w_tg = 0.0;
+              if (!run_once(w_pp, w_tg)) {
+                  std::fprintf(stderr, "ERROR: warmup llama_decode failed\n");
+                  llama_free(ctx);
+                  llama_model_free(model);
+                  llama_backend_free();
+                  return 1;
+              }
+              (void)w_pp;
+              (void)w_tg;
+
+              std::vector<double> pp_samples, tg_samples;
+              pp_samples.reserve(n_reps);
+              tg_samples.reserve(n_reps);
+              for (int r = 0; r < n_reps; ++r) {
+                  double pp_tps = 0.0, tg_tps = 0.0;
+                  if (!run_once(pp_tps, tg_tps)) {
+                      std::fprintf(stderr, "ERROR: bench rep %d failed\n", r);
+                      llama_free(ctx);
+                      llama_model_free(model);
+                      llama_backend_free();
+                      return 1;
+                  }
+                  pp_samples.push_back(pp_tps);
+                  tg_samples.push_back(tg_tps);
+              }
+
+              const double pp_mean = mean_val(pp_samples);
+              const double pp_sd = stddev_val(pp_samples, pp_mean);
+              const double tg_mean = mean_val(tg_samples);
+              const double tg_sd = stddev_val(tg_samples, tg_mean);
+
+              std::printf("| model | test | t/s |\n");
+              std::printf("| --- | --- | --- |\n");
+              std::printf("| BitNet-b1.58-2B-4T | pp512 | %.2f ± %.2f |\n", pp_mean, pp_sd);
+              std::printf("| BitNet-b1.58-2B-4T | tg128 | %.2f ± %.2f |\n", tg_mean, tg_sd);
+
+              llama_free(ctx);
+              llama_model_free(model);
+              llama_backend_free();
+              return 0;
+          }
+          EOF
 
           rm -rf bitnet_objs
           mkdir -p bitnet_objs
@@ -143,11 +308,11 @@ jobs:
           done
 
           g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
-            "${SYS_INCS[@]}" -c "$BENCH_SRC" -o llama_bench.o
+            "${SYS_INCS[@]}" -c zvd_e2e_llama_runner.cpp -o zvd_e2e_llama_runner.o
 
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
           g++ -O3 -march=native -fopenmp -std=c++20 \
-            llama_bench.o "${BITNET_OBJS[@]}" zvd_e2e_hook.o \
+            zvd_e2e_llama_runner.o "${BITNET_OBJS[@]}" zvd_e2e_hook.o \
             -Wl,--wrap=ggml_vec_dot_i2_i8_s \
             -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
             -lm -ldl -pthread -o ./llama-bench-zvd
