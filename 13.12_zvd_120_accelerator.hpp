@@ -1653,12 +1653,12 @@ ZVD_ALWAYS_INLINE __m128i fold_4rows_zmm_to_xmm4(__m512i z0,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Tail-free 4x6 = 24 ZMM ALU-resident VNNI kernel over one
-//              K-superblock (K-Tile <= 1024) of polar_4x256_ktiles. Loads
-//              4x64B packed weight slices into ZMM registers, unpacks 2-bit
-//              Polar Zero phases via unpack_polar_phase_slice_zmm (no k-mask
-//              permutations), pads partial agent chunks with kVacuumSlice1024
-//              (0x80), folds 24 accumulators vectorially, accumulates across
-//              kt, and applies Kirchhoff correction 128*K_r on is_last_ktile.
+//              K-superblock (K-Tile) of polar_4x256_ktiles. Loads 4x64B
+//              packed weight slices, unpacks 4 row weight vectors per phase
+//              slice, streams activations in pairs (2 ZMM) to stay within
+//              32 ZMM registers without spilling, skips acc_i32 traffic on
+//              single-pass K-tiles, folds 24 accumulators vectorially, and
+//              applies Kirchhoff correction 128*K_r on is_last_ktile.
 // ----------------------------------------------------------------------------
 template <bool IsPentary = false>
 inline void eval_polar_zero1_ktile_rows_4x6(
@@ -1702,6 +1702,7 @@ inline void eval_polar_zero1_ktile_rows_4x6(
     const uint32_t row_strips4 = (mat.rows + kRowTile4 - 1u) / kRowTile4;
     (void)row_strips4;
     const std::size_t kt_base = mat.ktile_byte_offsets[kt];
+    const bool single_pass_ktile = (is_first_ktile && is_last_ktile);
     uint64_t local_barrier = 0u;
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
@@ -1751,44 +1752,47 @@ inline void eval_polar_zero1_ktile_rows_4x6(
 
                     const auto process_slice = [&]<int ShiftBits, uint32_t G>() noexcept {
                         const std::size_t x_off = blk_col_off + static_cast<std::size_t>(G) * 64u;
-                        const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[0] + x_off));
-                        const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[1] + x_off));
-                        const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[2] + x_off));
-                        const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[3] + x_off));
-                        const __m512i x4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[4] + x_off));
-                        const __m512i x5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[5] + x_off));
-
                         const __m512i w0 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r0, mask_03, mask_02);
-                        z_acc[0][0] = _mm512_dpbusd_epi32(z_acc[0][0], x0, w0);
-                        z_acc[0][1] = _mm512_dpbusd_epi32(z_acc[0][1], x1, w0);
-                        z_acc[0][2] = _mm512_dpbusd_epi32(z_acc[0][2], x2, w0);
-                        z_acc[0][3] = _mm512_dpbusd_epi32(z_acc[0][3], x3, w0);
-                        z_acc[0][4] = _mm512_dpbusd_epi32(z_acc[0][4], x4, w0);
-                        z_acc[0][5] = _mm512_dpbusd_epi32(z_acc[0][5], x5, w0);
-
                         const __m512i w1 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r1, mask_03, mask_02);
-                        z_acc[1][0] = _mm512_dpbusd_epi32(z_acc[1][0], x0, w1);
-                        z_acc[1][1] = _mm512_dpbusd_epi32(z_acc[1][1], x1, w1);
-                        z_acc[1][2] = _mm512_dpbusd_epi32(z_acc[1][2], x2, w1);
-                        z_acc[1][3] = _mm512_dpbusd_epi32(z_acc[1][3], x3, w1);
-                        z_acc[1][4] = _mm512_dpbusd_epi32(z_acc[1][4], x4, w1);
-                        z_acc[1][5] = _mm512_dpbusd_epi32(z_acc[1][5], x5, w1);
-
                         const __m512i w2 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r2, mask_03, mask_02);
-                        z_acc[2][0] = _mm512_dpbusd_epi32(z_acc[2][0], x0, w2);
-                        z_acc[2][1] = _mm512_dpbusd_epi32(z_acc[2][1], x1, w2);
-                        z_acc[2][2] = _mm512_dpbusd_epi32(z_acc[2][2], x2, w2);
-                        z_acc[2][3] = _mm512_dpbusd_epi32(z_acc[2][3], x3, w2);
-                        z_acc[2][4] = _mm512_dpbusd_epi32(z_acc[2][4], x4, w2);
-                        z_acc[2][5] = _mm512_dpbusd_epi32(z_acc[2][5], x5, w2);
-
                         const __m512i w3 = unpack_polar_phase_slice_zmm<IsPentary, ShiftBits>(raw_r3, mask_03, mask_02);
-                        z_acc[3][0] = _mm512_dpbusd_epi32(z_acc[3][0], x0, w3);
-                        z_acc[3][1] = _mm512_dpbusd_epi32(z_acc[3][1], x1, w3);
-                        z_acc[3][2] = _mm512_dpbusd_epi32(z_acc[3][2], x2, w3);
-                        z_acc[3][3] = _mm512_dpbusd_epi32(z_acc[3][3], x3, w3);
-                        z_acc[3][4] = _mm512_dpbusd_epi32(z_acc[3][4], x4, w3);
-                        z_acc[3][5] = _mm512_dpbusd_epi32(z_acc[3][5], x5, w3);
+
+                        {
+                            const __m512i xa = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[0] + x_off));
+                            const __m512i xb = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[1] + x_off));
+                            z_acc[0][0] = _mm512_dpbusd_epi32(z_acc[0][0], xa, w0);
+                            z_acc[1][0] = _mm512_dpbusd_epi32(z_acc[1][0], xa, w1);
+                            z_acc[2][0] = _mm512_dpbusd_epi32(z_acc[2][0], xa, w2);
+                            z_acc[3][0] = _mm512_dpbusd_epi32(z_acc[3][0], xa, w3);
+                            z_acc[0][1] = _mm512_dpbusd_epi32(z_acc[0][1], xb, w0);
+                            z_acc[1][1] = _mm512_dpbusd_epi32(z_acc[1][1], xb, w1);
+                            z_acc[2][1] = _mm512_dpbusd_epi32(z_acc[2][1], xb, w2);
+                            z_acc[3][1] = _mm512_dpbusd_epi32(z_acc[3][1], xb, w3);
+                        }
+                        {
+                            const __m512i xa = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[2] + x_off));
+                            const __m512i xb = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[3] + x_off));
+                            z_acc[0][2] = _mm512_dpbusd_epi32(z_acc[0][2], xa, w0);
+                            z_acc[1][2] = _mm512_dpbusd_epi32(z_acc[1][2], xa, w1);
+                            z_acc[2][2] = _mm512_dpbusd_epi32(z_acc[2][2], xa, w2);
+                            z_acc[3][2] = _mm512_dpbusd_epi32(z_acc[3][2], xa, w3);
+                            z_acc[0][3] = _mm512_dpbusd_epi32(z_acc[0][3], xb, w0);
+                            z_acc[1][3] = _mm512_dpbusd_epi32(z_acc[1][3], xb, w1);
+                            z_acc[2][3] = _mm512_dpbusd_epi32(z_acc[2][3], xb, w2);
+                            z_acc[3][3] = _mm512_dpbusd_epi32(z_acc[3][3], xb, w3);
+                        }
+                        {
+                            const __m512i xa = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[4] + x_off));
+                            const __m512i xb = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_kt[5] + x_off));
+                            z_acc[0][4] = _mm512_dpbusd_epi32(z_acc[0][4], xa, w0);
+                            z_acc[1][4] = _mm512_dpbusd_epi32(z_acc[1][4], xa, w1);
+                            z_acc[2][4] = _mm512_dpbusd_epi32(z_acc[2][4], xa, w2);
+                            z_acc[3][4] = _mm512_dpbusd_epi32(z_acc[3][4], xa, w3);
+                            z_acc[0][5] = _mm512_dpbusd_epi32(z_acc[0][5], xb, w0);
+                            z_acc[1][5] = _mm512_dpbusd_epi32(z_acc[1][5], xb, w1);
+                            z_acc[2][5] = _mm512_dpbusd_epi32(z_acc[2][5], xb, w2);
+                            z_acc[3][5] = _mm512_dpbusd_epi32(z_acc[3][5], xb, w3);
+                        }
                     };
 
                     process_slice.template operator()<0, 0u>();
@@ -1809,7 +1813,7 @@ inline void eval_polar_zero1_ktile_rows_4x6(
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                         const uint32_t r = r0 + ri;
                         int32_t sum_i32 = folded[bi][ri];
-                        if (acc_i32 != nullptr && acc_stride > 0u) {
+                        if (!single_pass_ktile && acc_i32 != nullptr && acc_stride > 0u) {
                             const std::size_t idx = static_cast<std::size_t>(b) * acc_stride + r;
                             sum_i32 = is_first_ktile ? sum_i32 : (acc_i32[idx] + sum_i32);
                             acc_i32[idx] = sum_i32;
@@ -1870,7 +1874,7 @@ inline void eval_polar_zero1_ktile_rows_4x6(
             }
 
             int32_t sum_i32 = static_cast<int32_t>(acc);
-            if (acc_i32 != nullptr && acc_stride > 0u) {
+            if (!single_pass_ktile && acc_i32 != nullptr && acc_stride > 0u) {
                 const std::size_t idx = static_cast<std::size_t>(b) * acc_stride + r;
                 sum_i32 = is_first_ktile ? sum_i32 : (acc_i32[idx] + sum_i32);
                 acc_i32[idx] = sum_i32;
