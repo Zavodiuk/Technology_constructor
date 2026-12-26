@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/llama.cpp
-          key: llama-cpp-static-x64-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          key: llama-cpp-static-x64-v2-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Clone, patch, and build llama.cpp static libraries
         if: steps.llama_cache.outputs.cache-hit != 'true'
@@ -149,9 +149,13 @@ jobs:
             -DGGML_NATIVE=ON \
             -DGGML_OPENMP=ON \
             -DBUILD_SHARED_LIBS=OFF \
-            -DLLAMA_CURL=OFF
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
 
-          cmake --build third_party/llama.cpp/build -j"$(nproc)"
+          cmake --build third_party/llama.cpp/build --target llama -j"$(nproc)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
