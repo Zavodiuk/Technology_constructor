@@ -1610,6 +1610,12 @@ alignas(64) inline constexpr std::array<uint8_t, kSuperTileCols> make_vacuum_sli
 alignas(64) inline constexpr std::array<uint8_t, kSuperTileCols> kVacuumSlice1024 =
     make_vacuum_slice_1024();
 
+ZVD_ALWAYS_INLINE uint64_t load_u64_le_kernel(const uint8_t* p) noexcept {
+    uint64_t v = 0u;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 // ----------------------------------------------------------------------------
 // Formula    : polar_phase_weights_64_zmm
@@ -1632,12 +1638,6 @@ ZVD_ALWAYS_INLINE __m512i polar_phase_weights_64_zmm(uint64_t pos_mask,
     } else {
         return unit;
     }
-}
-
-ZVD_ALWAYS_INLINE uint64_t load_u64_le_kernel(const uint8_t* p) noexcept {
-    uint64_t v = 0u;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
 }
 
 // ----------------------------------------------------------------------------
@@ -1726,6 +1726,7 @@ inline void eval_polar_zero1_ktile_rows_4x6(
     const uint32_t cols_in_ktile = k_end - k_begin;
     const uint32_t blocks_in_ktile = (cols_in_ktile + kPolarBlockCols - 1u) / kPolarBlockCols;
     const uint32_t row_strips4 = (mat.rows + kRowTile4 - 1u) / kRowTile4;
+    (void)row_strips4;
     const std::size_t kt_base = mat.ktile_byte_offsets[kt];
     uint64_t local_barrier = 0u;
 
