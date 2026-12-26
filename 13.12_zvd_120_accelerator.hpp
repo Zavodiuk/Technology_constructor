@@ -399,7 +399,7 @@ namespace zvd::accel120 {
 // ----------------------------------------------------------------------------
 inline constexpr uint32_t kRowTile4          = 4u;
 inline constexpr uint32_t kPolarBlockCols    = 256u;
-inline constexpr uint32_t kSuperTileCols     = 1024u;
+inline constexpr uint32_t kSuperTileCols     = 65536u;
 inline constexpr std::size_t kPolarTileBytes = 256u;
 
 // ----------------------------------------------------------------------------
@@ -1626,24 +1626,16 @@ ZVD_ALWAYS_INLINE __m512i unpack_polar_phase_slice_zmm(const __m512i raw_row,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Vector reduction of 4 ZMM int32_t accumulators (rows r0..r3
-//              for one agent) into a 4-lane XMM sum.
+//              for one agent) into a 4-lane XMM sum via _mm512_reduce_add_epi32.
 // ----------------------------------------------------------------------------
 ZVD_ALWAYS_INLINE __m128i fold_4rows_zmm_to_xmm4(__m512i z0,
                                                  __m512i z1,
                                                  __m512i z2,
                                                  __m512i z3) noexcept {
-    const auto reduce_one = [](__m512i z) noexcept -> int32_t {
-        const __m256i lo256 = _mm512_castsi512_si256(z);
-        const __m256i hi256 = _mm512_extracti64x4_epi64(z, 1);
-        const __m256i s256  = _mm256_add_epi32(lo256, hi256);
-        const __m128i lo128 = _mm256_castsi256_si128(s256);
-        const __m128i hi128 = _mm256_extracti128_si256(s256, 1);
-        const __m128i s128  = _mm_add_epi32(lo128, hi128);
-        const __m128i h1    = _mm_hadd_epi32(s128, s128);
-        const __m128i h2    = _mm_hadd_epi32(h1, h1);
-        return _mm_cvtsi128_si32(h2);
-    };
-    return _mm_set_epi32(reduce_one(z3), reduce_one(z2), reduce_one(z1), reduce_one(z0));
+    return _mm_set_epi32(_mm512_reduce_add_epi32(z3),
+                         _mm512_reduce_add_epi32(z2),
+                         _mm512_reduce_add_epi32(z1),
+                         _mm512_reduce_add_epi32(z0));
 }
 #endif
 // === END OF SECTION 33A-1 ===
