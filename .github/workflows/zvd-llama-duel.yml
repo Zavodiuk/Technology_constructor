@@ -170,7 +170,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: model.gguf
-          key: zvd-llama-gguf-bitnet-2b-4t-tq-v2
+          key: zvd-llama-gguf-llama32-1b-q4km-v3
 
       - name: Download BitNet GGUF model (model.gguf)
         if: steps.gguf_cache.outputs.cache-hit != 'true'
@@ -182,31 +182,18 @@ jobs:
           python - <<'PY'
           import os
           import shutil
-          from huggingface_hub import HfApi, hf_hub_download
+          from huggingface_hub import hf_hub_download
 
-          repo_id = "microsoft/BitNet-b1.58-2B-4T-gguf"
+          repo_id = "bartowski/Llama-3.2-1B-Instruct-GGUF"
+          filename = "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
           token = os.environ.get("HF_TOKEN") or None
-          api = HfApi(token=token)
-          files = [f for f in api.list_repo_files(repo_id=repo_id) if f.lower().endswith(".gguf")]
-          if not files:
-              raise RuntimeError(f"No .gguf files found in {repo_id}")
-
-          def rank(name: str) -> tuple[int, str]:
-              low = name.lower()
-              if "tq2" in low:
-                  return (0, name)
-              if "tq1" in low:
-                  return (1, name)
-              return (2, name)
-
-          chosen = sorted(files, key=rank)[0]
           downloaded = hf_hub_download(
               repo_id=repo_id,
-              filename=chosen,
+              filename=filename,
               token=token,
           )
           shutil.copyfile(downloaded, "model.gguf")
-          print(f"Saved model.gguf from {repo_id}/{chosen}")
+          print(f"Saved model.gguf from {repo_id}/{filename}")
           PY
           echo "[TIMER] GGUF download end: $(date -u +"%H:%M:%S")"
 
