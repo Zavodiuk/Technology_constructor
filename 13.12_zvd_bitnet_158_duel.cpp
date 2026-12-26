@@ -178,6 +178,7 @@ inline constexpr uint32_t kCube27Triplets       = 21u; // 21 * 3 = 63 lanes per 
 struct DuelDramTraffic {
     uint64_t ms_i2s_bytes{0u};
     uint64_t zvd_polar_bytes{0u};
+    uint64_t polar_quanta_bytes_ref{0u};
 };
 
 struct BitnetGgmlI2sMatrix {
@@ -261,8 +262,9 @@ inline CubicAuditStats audit_ternary_cubes_z64(const int8_t* mat,
 //                    ALL RIGHTS RESERVED.
 // Description: Streams BN15 binary bank (header[4] + scales + contiguous int8),
 //              quantizes via official ggml_quantize_chunk(GGML_TYPE_I2_S),
-//              and packs ZvdPolarZero1Matrix via zvd::accel120 with zero full-bank
-//              int8 retention.
+//              packs ZvdPolarZero1Matrix with Kirchhoff check, releases
+//              quanta when brusentsov_3x256_tiles is active, and reports
+//              real byte traffic.
 // ----------------------------------------------------------------------------
 inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
                                     BitnetDuelBank& out_bank,
@@ -271,8 +273,7 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
     out_dram_bytes_read = 0u;
     out_bank.dram_traffic = DuelDramTraffic{};
     if (out_traffic != nullptr) {
-        out_traffic->ms_i2s_bytes = 0u;
-        out_traffic->zvd_polar_bytes = 0u;
+        *out_traffic = DuelDramTraffic{};
     }
 
     std::ifstream in(bank_path, std::ios::binary | std::ios::ate);
@@ -332,7 +333,7 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
         static_cast<std::size_t>(num_matrices) * kAuditRows * cols);
 
     in.read(reinterpret_cast<char*>(out_bank.scales.data()),
-            static_cast<std::streamsize>(num_matrices * sizeof(float)));
+            static_cast<std::streamsize>(static_cast<std::size_t>(num_matrices) * sizeof(float)));
     if (!in.good()) {
         std::fprintf(stderr, "[ERR] Failed to read scales array.\n");
         return false;
@@ -345,8 +346,8 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
         return false;
     }
 
-    std::vector<int8_t> raw_mat(matrix_elems);
-    std::vector<float> fp32_mat(matrix_elems);
+    std::vector<int8_t> raw_mat(static_cast<std::size_t>(matrix_elems));
+    std::vector<float> fp32_mat(static_cast<std::size_t>(matrix_elems));
 
     uint32_t kirchhoff_pass = 0u;
     CubicAuditStats total_cube_stats{};
@@ -355,7 +356,7 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
 
     for (uint32_t m = 0u; m < num_matrices; ++m) {
         in.read(reinterpret_cast<char*>(raw_mat.data()),
-                static_cast<std::streamsize>(matrix_elems * sizeof(int8_t)));
+                static_cast<std::streamsize>(static_cast<std::size_t>(matrix_elems) * sizeof(int8_t)));
         if (!in.good()) {
             std::fprintf(stderr, "[ERR] Failed reading matrix %u.\n", m);
             return false;
@@ -402,21 +403,34 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
         }
         ++kirchhoff_pass;
 
-        const uint64_t i2s_bytes = static_cast<uint64_t>(i2s_mat.packed_bytes.size());
-        const uint64_t polar_bytes =
+        const uint64_t quanta_bytes =
             static_cast<uint64_t>(polar_mat.quanta.size()) *
             sizeof(zvd::accel120::PolarZeroQuantum64);
+        const uint64_t tiles_bytes =
+            static_cast<uint64_t>(polar_mat.brusentsov_3x256_tiles.size());
+        const bool has_tiles = !polar_mat.brusentsov_3x256_tiles.empty();
+        const uint64_t polar_bytes = has_tiles ? tiles_bytes : quanta_bytes;
+
+        if (has_tiles && !polar_mat.quanta.empty()) {
+            std::vector<zvd::accel120::PolarZeroQuantum64>().swap(polar_mat.quanta);
+        }
+
+        const uint64_t i2s_bytes = static_cast<uint64_t>(i2s_mat.packed_bytes.size());
         out_bank.dram_traffic.ms_i2s_bytes += i2s_bytes;
         out_bank.dram_traffic.zvd_polar_bytes += polar_bytes;
+        out_bank.dram_traffic.polar_quanta_bytes_ref += quanta_bytes;
         if (out_traffic != nullptr) {
             out_traffic->ms_i2s_bytes += i2s_bytes;
             out_traffic->zvd_polar_bytes += polar_bytes;
+            out_traffic->polar_quanta_bytes_ref += quanta_bytes;
         }
         out_dram_bytes_read += matrix_elems * sizeof(int8_t);
     }
 
-    const double i2s_mib = static_cast<double>(out_bank.dram_traffic.ms_i2s_bytes) / (1024.0 * 1024.0);
-    const double polar_mib = static_cast<double>(out_bank.dram_traffic.zvd_polar_bytes) / (1024.0 * 1024.0);
+    const double i2s_mib =
+        static_cast<double>(out_bank.dram_traffic.ms_i2s_bytes) / (1024.0 * 1024.0);
+    const double polar_mib =
+        static_cast<double>(out_bank.dram_traffic.zvd_polar_bytes) / (1024.0 * 1024.0);
     const double ratio = (polar_mib > 0.0) ? (i2s_mib / polar_mib) : 0.0;
     const double vac_pct = (total_cube_stats.checked_triplets > 0u)
         ? (100.0 * static_cast<double>(total_cube_stats.vacuum_cubes) /
@@ -450,6 +464,11 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 
 namespace zvd_bitnet158_duel {
 
+struct DuelStepTiming {
+    double prep_sec{0.0};
+    double gemm_sec{0.0};
+};
+
 struct alignas(64) ZvdSwarmWorkspace {
     std::vector<int8_t> x_q;
     std::vector<uint8_t> x_u8;
@@ -457,6 +476,7 @@ struct alignas(64) ZvdSwarmWorkspace {
     std::vector<int32_t> y_i32;
 
     void reserve_for(uint32_t batch_size, uint32_t rows, uint32_t cols) {
+        if (cols == 0u || rows == 0u) return;
         const uint32_t cap_batch = std::max<uint32_t>(batch_size, kQuantum64);
         const std::size_t elems = static_cast<std::size_t>(cap_batch) * cols;
         x_q.reserve(elems);
@@ -475,7 +495,7 @@ struct alignas(64) ZvdSwarmWorkspace {
 //              and prepares row-major XOR-0x80 uint8 VNNI buffers in one pass.
 // ----------------------------------------------------------------------------
 inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size, uint32_t cols,
-                                         ZvdSwarmWorkspace& ws, uint32_t threads) noexcept {
+                                         ZvdSwarmWorkspace& ws, uint32_t threads) {
     if (x_f32 == nullptr || batch_size == 0u || cols == 0u) return false;
 
     const std::size_t total_elems = static_cast<std::size_t>(batch_size) * cols;
@@ -503,28 +523,54 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Executes a full swarm step across all BN15 matrices in
-//              kQuantum64 chunks inside a single barrier-free OpenMP region.
+//              kQuantum64 chunks with 3-row tile partitioning and optional
+//              prep/gemm timing.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x_f32,
                                       uint32_t batch_size, ZvdSwarmWorkspace& ws,
-                                      float* out_all_y, std::size_t out_all_y_elems = 0u) {
+                                      float* out_all_y, std::size_t out_all_y_elems = 0u,
+                                      DuelStepTiming* timing = nullptr) {
     if (x_f32 == nullptr || batch_size == 0u || bank.num_matrices == 0u ||
         bank.rows == 0u || bank.cols == 0u || bank.polar_matrices.size() != bank.num_matrices ||
         (bank.cols % kQuantum64) != 0u) {
         return false;
     }
 
-    const uint32_t rows = bank.rows, cols = bank.cols;
+    for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
+        const auto& pm = bank.polar_matrices[m];
+        if (pm.brusentsov_3x256_tiles.empty() && pm.quanta.empty()) {
+            return false;
+        }
+    }
+
+    const uint32_t rows = bank.rows;
+    const uint32_t cols = bank.cols;
     const std::size_t mat_out_elems = static_cast<std::size_t>(batch_size) * rows;
-    if (out_all_y != nullptr && out_all_y_elems < static_cast<std::size_t>(bank.num_matrices) * mat_out_elems) {
+    if (out_all_y != nullptr &&
+        out_all_y_elems < static_cast<std::size_t>(bank.num_matrices) * mat_out_elems) {
         return false;
     }
 
     const uint32_t threads = get_bench_threads();
+    if (timing != nullptr) {
+        timing->prep_sec = 0.0;
+        timing->gemm_sec = 0.0;
+    }
+
+    const auto t_prep0 = (timing != nullptr) ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
     if (!prepare_swarm_batch_accel120(x_f32, batch_size, cols, ws, threads)) return false;
+    if (timing != nullptr) {
+        const auto t_prep1 = std::chrono::steady_clock::now();
+        timing->prep_sec = std::chrono::duration<double>(t_prep1 - t_prep0).count();
+    }
 
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
+    const uint32_t total_tiles3 = (rows + 2u) / 3u;
     uint64_t barrier_acc = 0u;
+
+    const auto t_gemm0 = (timing != nullptr) ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
 
     for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
         const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
@@ -534,10 +580,12 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
 
         #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
         {
-            const int tid = omp_get_thread_num(), nth = omp_get_num_threads();
-            const uint32_t chunk = (rows + static_cast<uint32_t>(nth) - 1u) / static_cast<uint32_t>(nth);
-            const uint32_t r_begin = std::min<uint32_t>(rows, static_cast<uint32_t>(tid) * chunk);
-            const uint32_t r_end = std::min<uint32_t>(rows, r_begin + chunk);
+            const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
+            const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
+            const uint32_t t_begin = (tid * total_tiles3) / nth;
+            const uint32_t t_end = ((tid + 1u) * total_tiles3) / nth;
+            const uint32_t r_begin = std::min<uint32_t>(rows, 3u * t_begin);
+            const uint32_t r_end = std::min<uint32_t>(rows, 3u * t_end);
 
             if (r_begin < r_end) {
                 for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
@@ -553,6 +601,11 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
                 }
             }
         }
+    }
+
+    if (timing != nullptr) {
+        const auto t_gemm1 = std::chrono::steady_clock::now();
+        timing->gemm_sec = std::chrono::duration<double>(t_gemm1 - t_gemm0).count();
     }
 
     if (out_all_y == nullptr) (void)compiler_barrier_u64(barrier_acc);
@@ -575,9 +628,9 @@ namespace zvd_bitnet158_duel {
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Generates deterministic multi-agent activation tensors on the
-//              62-63-64 resonance ring with 3.2x outlier spikes at vacuum
-//              center kResonanceVacuum62.
+// Description: Generates deterministic quasi-Gaussian activation tensors with
+//              aperiodic 3.2x outlier spikes (probability 1/64 ~ 1.56%) derived
+//              from independent upper hash bits, decoupled from c & 63.
 // ----------------------------------------------------------------------------
 inline void fill_swarm_activations_62_63_64(float* x_f32,
                                             uint32_t batch_size,
@@ -598,14 +651,21 @@ inline void fill_swarm_activations_62_63_64(float* x_f32,
             h ^= (h >> 16);
             h *= 0x7feb352du;
             h ^= (h >> 15);
+            h *= 0x846ca68bu;
+            h ^= (h >> 16);
 
-            const float base_u = (static_cast<float>(h & 0xFFFFu) / 32768.0f) - 1.0f;
+            const float u0 = (static_cast<float>(h & 0xFFFFu) / 32768.0f) - 1.0f;
+            const float u1 = (static_cast<float>((h >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+            const float u2 = (static_cast<float>((h >> 16) & 0xFFFFu) / 32768.0f) - 1.0f;
+            const float quasi_gauss = (u0 + u1 + u2) * (1.0f / 3.0f);
+
             const float wave =
                 std::sin(0.03125f * static_cast<float>(c) + agent_phase * 6.2831853f);
-            const float outlier_boost =
-                ((c & kResonanceMask63) == kResonanceVacuum62) ? 3.2f : 1.0f;
 
-            x_f32[row_off + c] = (0.7f * base_u + 0.3f * wave) * outlier_boost;
+            const bool is_outlier = (((h >> 22) & 0x3Fu) == 0u);
+            const float outlier_boost = is_outlier ? 3.2f : 1.0f;
+
+            x_f32[row_off + c] = (0.75f * quasi_gauss + 0.25f * wave) * outlier_boost;
         }
     }
 }
@@ -683,7 +743,7 @@ inline CosineAuditResult audit_swarm_cosine_similarity(const float* out_ms,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Official Microsoft BitNet GGML_TYPE_I2_S graph runner with
-//              deterministic context sizing and RAII cleanup.
+//              separated input upload and compute phases, plus RAII cleanup.
 // ----------------------------------------------------------------------------
 class MsBitnetI2sRunner {
 public:
@@ -779,21 +839,27 @@ public:
         return true;
     }
 
-    bool run_step(const float* x_f32,
-                  uint32_t batch_size,
-                  int n_threads,
-                  float* out_all_y,
-                  std::size_t out_all_y_elems = 0u) noexcept {
-        if (ctx_ == nullptr || graph_ == nullptr || x_tensor_ == nullptr ||
-            x_f32 == nullptr || batch_size == 0u || batch_size > max_batch_size_) {
+    bool load_input(const float* x_f32, uint32_t batch_size) noexcept {
+        if (ctx_ == nullptr || x_tensor_ == nullptr || x_f32 == nullptr ||
+            batch_size == 0u || batch_size > max_batch_size_) {
             return false;
         }
-
         const std::size_t x_bytes = static_cast<std::size_t>(cols_) * batch_size * sizeof(float);
         if (ggml_nbytes(x_tensor_) < x_bytes) {
             return false;
         }
         std::memcpy(x_tensor_->data, x_f32, x_bytes);
+        return true;
+    }
+
+    bool compute_loaded(uint32_t batch_size,
+                        int n_threads,
+                        float* out_all_y,
+                        std::size_t out_all_y_elems = 0u) noexcept {
+        if (ctx_ == nullptr || graph_ == nullptr || x_tensor_ == nullptr ||
+            batch_size == 0u || batch_size > max_batch_size_) {
+            return false;
+        }
 
         const int threads = (n_threads > 0) ? n_threads : 1;
         if (ggml_graph_compute_with_ctx(ctx_, graph_, threads) != GGML_STATUS_SUCCESS) {
@@ -819,11 +885,44 @@ public:
             uint64_t acc_bits = 0u;
             for (uint32_t m = 0u; m < num_matrices_; ++m) {
                 const auto* yp = static_cast<const float*>(y_tensors_[m]->data);
-                acc_bits ^= static_cast<uint64_t>(std::bit_cast<uint32_t>(yp[0]));
+                uint32_t bits = 0u;
+                std::memcpy(&bits, yp, sizeof(bits));
+                acc_bits ^= static_cast<uint64_t>(bits);
             }
             (void)compiler_barrier_u64(acc_bits);
         }
         return true;
+    }
+
+    bool run_step(const float* x_f32,
+                  uint32_t batch_size,
+                  int n_threads,
+                  float* out_all_y,
+                  std::size_t out_all_y_elems = 0u,
+                  DuelStepTiming* timing = nullptr) noexcept {
+        if (timing != nullptr) {
+            timing->prep_sec = 0.0;
+            timing->gemm_sec = 0.0;
+        }
+
+        const auto t_prep0 = (timing != nullptr) ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+        if (!load_input(x_f32, batch_size)) {
+            return false;
+        }
+        if (timing != nullptr) {
+            const auto t_prep1 = std::chrono::steady_clock::now();
+            timing->prep_sec = std::chrono::duration<double>(t_prep1 - t_prep0).count();
+        }
+
+        const auto t_gemm0 = (timing != nullptr) ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+        const bool ok = compute_loaded(batch_size, n_threads, out_all_y, out_all_y_elems);
+        if (timing != nullptr) {
+            const auto t_gemm1 = std::chrono::steady_clock::now();
+            timing->gemm_sec = std::chrono::duration<double>(t_gemm1 - t_gemm0).count();
+        }
+        return ok;
     }
 
 private:
@@ -856,6 +955,20 @@ inline constexpr double kGateMinCosineDense  = 0.990;
 inline constexpr double kGateSpeedupDense    = 1.10;
 inline constexpr double kGateEnergySaveDense = 10.0;
 
+// Physical work model: A = N_cores * P_core * t + E_DRAM * B_read
+// Standard reference Intel Xeon core TDP: P_core = 15.0 W/core, E_DRAM = 64 pJ/B.
+inline constexpr double kXeonCorePowerWatts    = 15.0;
+inline constexpr double kDramJoulesPerByte     = 64.0e-12;
+
+inline double compute_physical_work_joules(uint32_t cores,
+                                             double elapsed_sec,
+                                             uint64_t dram_bytes_read) noexcept {
+    const double c = (cores > 0u) ? static_cast<double>(cores) : 1.0;
+    const double t = (elapsed_sec > 0.0) ? elapsed_sec : 0.0;
+    return c * kXeonCorePowerWatts * t +
+           kDramJoulesPerByte * static_cast<double>(dram_bytes_read);
+}
+
 } // namespace
 
 int main() {
@@ -864,6 +977,7 @@ int main() {
     ggml_cpu_init();
 
     const uint32_t n_threads = static_cast<uint32_t>(std::max(1, get_bench_threads()));
+    const uint32_t physical_cores = n_threads;
     const uint32_t zvd_agents =
         read_env_u32("DUEL_SWARM_AGENTS", kDefaultSwarmAgents, 1u, 256u);
     const uint32_t gen_tokens =
@@ -903,9 +1017,11 @@ int main() {
     // Warmup (2 steps outside timers)
     for (uint32_t w = 0u; w < 2u; ++w) {
         if (!runner_ms.run_step(
-                x_ring[w & 3u].data(), zvd_agents, static_cast<int>(n_threads), nullptr, 0u) ||
+                x_ring[w & 3u].data(), zvd_agents, static_cast<int>(n_threads),
+                nullptr, 0u, nullptr) ||
             !run_zvd_bitnet_swarm_step(
-                bank, x_ring[w & 3u].data(), zvd_agents, ws_zvd, nullptr, 0u)) {
+                bank, x_ring[w & 3u].data(), zvd_agents, ws_zvd,
+                nullptr, 0u, nullptr)) {
             std::fprintf(stderr, "[ERR] Warmup step %u failed.\n", w);
             std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=0\n");
             return 1;
@@ -919,9 +1035,9 @@ int main() {
     std::vector<float> out_zvd(all_y_elems);
 
     if (!runner_ms.run_step(x_ring[0].data(), zvd_agents, static_cast<int>(n_threads),
-                            out_ms.data(), out_ms.size()) ||
+                            out_ms.data(), out_ms.size(), nullptr) ||
         !run_zvd_bitnet_swarm_step(bank, x_ring[0].data(), zvd_agents, ws_zvd,
-                                   out_zvd.data(), out_zvd.size())) {
+                                   out_zvd.data(), out_zvd.size(), nullptr)) {
         std::fprintf(stderr, "[ERR] Cosine audit step failed.\n");
         std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=0\n");
         return 1;
@@ -931,34 +1047,43 @@ int main() {
         out_ms.data(), out_zvd.data(), bank.num_matrices, zvd_agents, bank.rows,
         kGateMinCosineDense);
 
-    std::printf("[AUDIT] mean_cosine=%.6f min_cosine=%.6f max_rel_l2=%.6f ok=%d\n",
+    std::printf("[AUDIT] cos=%.6f min=%.6f l2=%.6f ok=%d\n",
                 cos_audit.mean_cosine, cos_audit.min_cosine, cos_audit.max_rel_l2,
                 cos_audit.ok ? 1 : 0);
 
     std::vector<float>().swap(out_ms);
     std::vector<float>().swap(out_zvd);
 
+    DuelStepTiming ms_sum{};
+    DuelStepTiming zvd_sum{};
+
     // [A] MS-BitNet timed duel
     const auto t0_ms = std::chrono::steady_clock::now();
     for (uint32_t step = 0u; step < gen_tokens; ++step) {
+        DuelStepTiming step_t{};
         if (!runner_ms.run_step(x_ring[step & 3u].data(), zvd_agents,
-                                static_cast<int>(n_threads), nullptr, 0u)) {
+                                static_cast<int>(n_threads), nullptr, 0u, &step_t)) {
             std::fprintf(stderr, "[ERR] MS-BitNet step %u failed.\n", step);
             std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=0\n");
             return 1;
         }
+        ms_sum.prep_sec += step_t.prep_sec;
+        ms_sum.gemm_sec += step_t.gemm_sec;
     }
     const auto t1_ms = std::chrono::steady_clock::now();
 
     // [B] ZVD-BitNet timed duel
     const auto t0_zvd = std::chrono::steady_clock::now();
     for (uint32_t step = 0u; step < gen_tokens; ++step) {
+        DuelStepTiming step_t{};
         if (!run_zvd_bitnet_swarm_step(bank, x_ring[step & 3u].data(), zvd_agents,
-                                       ws_zvd, nullptr, 0u)) {
+                                       ws_zvd, nullptr, 0u, &step_t)) {
             std::fprintf(stderr, "[ERR] ZVD-BitNet step %u failed.\n", step);
             std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=0\n");
             return 1;
         }
+        zvd_sum.prep_sec += step_t.prep_sec;
+        zvd_sum.gemm_sec += step_t.gemm_sec;
     }
     const auto t1_zvd = std::chrono::steady_clock::now();
 
@@ -972,11 +1097,20 @@ int main() {
                              static_cast<double>(bank.rows) *
                              static_cast<double>(bank.cols);
 
-    const double gops_ms = (dt_ms > 0.0) ? (total_ops / dt_ms / 1e9) : 0.0;
-    const double gops_zvd = (dt_zvd > 0.0) ? (total_ops / dt_zvd / 1e9) : 0.0;
+    const double gops_ms_e2e = (dt_ms > 0.0) ? (total_ops / dt_ms / 1e9) : 0.0;
+    const double gops_zvd_e2e = (dt_zvd > 0.0) ? (total_ops / dt_zvd / 1e9) : 0.0;
+
+    const double gops_ms_gemm =
+        (ms_sum.gemm_sec > 0.0) ? (total_ops / ms_sum.gemm_sec / 1e9) : 0.0;
+    const double gops_zvd_gemm =
+        (zvd_sum.gemm_sec > 0.0) ? (total_ops / zvd_sum.gemm_sec / 1e9) : 0.0;
+
     const double tps_ms = (dt_ms > 0.0) ? (static_cast<double>(total_tokens) / dt_ms) : 0.0;
     const double tps_zvd = (dt_zvd > 0.0) ? (static_cast<double>(total_tokens) / dt_zvd) : 0.0;
     const double speedup = (dt_zvd > 0.0) ? (dt_ms / dt_zvd) : 0.0;
+
+    const double ms_prep_ms = ms_sum.prep_sec * 1e3;
+    const double zvd_prep_ms = zvd_sum.prep_sec * 1e3;
 
     const uint64_t x_bytes_per_step =
         static_cast<uint64_t>(zvd_agents) * bank.cols * sizeof(float);
@@ -985,27 +1119,32 @@ int main() {
     const uint64_t dram_bytes_zvd =
         static_cast<uint64_t>(gen_tokens) * (dram_traffic.zvd_polar_bytes + x_bytes_per_step);
 
-    const double energy_ms_mj =
-        compute_energy_mj_per_token(n_threads, dt_ms, dram_bytes_ms, total_tokens);
-    const double energy_zvd_mj =
-        compute_energy_mj_per_token(n_threads, dt_zvd, dram_bytes_zvd, total_tokens);
+    const double work_ms_j =
+        compute_physical_work_joules(physical_cores, dt_ms, dram_bytes_ms);
+    const double work_zvd_j =
+        compute_physical_work_joules(physical_cores, dt_zvd, dram_bytes_zvd);
+
+    const double mj_per_tok_ms =
+        (total_tokens > 0u) ? ((work_ms_j * 1e3) / static_cast<double>(total_tokens)) : 0.0;
+    const double mj_per_tok_zvd =
+        (total_tokens > 0u) ? ((work_zvd_j * 1e3) / static_cast<double>(total_tokens)) : 0.0;
+
     const double energy_save_pct =
-        (energy_ms_mj > 0.0) ? (((energy_ms_mj - energy_zvd_mj) / energy_ms_mj) * 100.0) : 0.0;
+        (work_ms_j > 0.0) ? (((work_ms_j - work_zvd_j) / work_ms_j) * 100.0) : 0.0;
     const double mem_ratio =
         (dram_traffic.zvd_polar_bytes > 0u)
             ? (static_cast<double>(dram_traffic.ms_i2s_bytes) /
                static_cast<double>(dram_traffic.zvd_polar_bytes))
             : 0.0;
 
-    std::printf(
-        "[SWARM DUEL ZVD-Agents=%u Steps=%u Tokens=%llu] "
-        "MS-BitNet=%.4fs (\033[1;31m%.2f GOPS\033[0m, %.1f tok/s, %.3f mJ/tok) | "
-        "\033[1;31mZVD-BitNet\033[0m=%.4fs (\033[1;31m%.2f GOPS\033[0m, %.1f tok/s, %.3f mJ/tok) | "
-        "Speedup=\033[1;31m%.2fx\033[0m | EnergySave=\033[1;31m%.2f%%\033[0m\n",
-        zvd_agents, gen_tokens, static_cast<unsigned long long>(total_tokens),
-        dt_ms, gops_ms, tps_ms, energy_ms_mj,
-        dt_zvd, gops_zvd, tps_zvd, energy_zvd_mj,
-        speedup, energy_save_pct);
+    std::printf("[DUEL Cores=%u Thr=%u Ag=%u St=%u]\n",
+                physical_cores, n_threads, zvd_agents, gen_tokens);
+    std::printf("E2E  \033[1;31m%.1fG %.0ft/s\033[0m | %.1fG %.0ft/s\n",
+                gops_zvd_e2e, tps_zvd, gops_ms_e2e, tps_ms);
+    std::printf("GEMM \033[1;31m%.1fG p%.0fms\033[0m | %.1fG p%.0fms\n",
+                gops_zvd_gemm, zvd_prep_ms, gops_ms_gemm, ms_prep_ms);
+    std::printf("WORK \033[1;31m%.1fJ %.2fmJ\033[0m | %.1fJ %.2fmJ\n",
+                work_zvd_j, mj_per_tok_zvd, work_ms_j, mj_per_tok_ms);
 
     const bool gates_ok =
         cos_audit.ok &&
@@ -1015,14 +1154,8 @@ int main() {
         (speedup               >= kGateSpeedupDense) &&
         (energy_save_pct       >= kGateEnergySaveDense);
 
-    std::printf(
-        "[GATES mode=dense_bitnet_158] cos=%.6f/%.3f min_cos=%.6f/%.3f "
-        "mem=%.2fx/4.00x speedup=%.2fx/%.2fx energy=%.2f%%/%.1f%%\n",
-        cos_audit.mean_cosine, kGateMeanCosineDense,
-        cos_audit.min_cosine,  kGateMinCosineDense,
-        mem_ratio, speedup, kGateSpeedupDense,
-        energy_save_pct, kGateEnergySaveDense);
-
+    std::printf("SUM  Spd=%.2fx Sav=%.1f%% cos=%.4f mem=%.2fx\n",
+                speedup, energy_save_pct, cos_audit.mean_cosine, mem_ratio);
     std::printf("ALL_ZVD_BITNET_158_DUEL_PASSED=%d\n", gates_ok ? 1 : 0);
     return gates_ok ? 0 : 1;
 }
