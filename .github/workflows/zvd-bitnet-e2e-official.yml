@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/BitNet
-          key: ms-bitnet-static-x64-v3-${{ runner.os }}
+          key: ms-bitnet-static-x64-v4-${{ runner.os }}
 
       - name: Build Microsoft BitNet if cache miss
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -56,8 +56,8 @@ jobs:
           rm -rf third_party/BitNet
           git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
           cmake -S third_party/BitNet -B third_party/BitNet/build \
-            -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
-            -DBUILD_SHARED_LIBS=OFF -DGGML_BITNET_X86_TL2=ON
+            -DGGML_NATIVE=OFF -DGGML_AVX512=ON -DGGML_AVX512_VNNI=ON \
+            -DGGML_OPENMP=ON -DBUILD_SHARED_LIBS=OFF -DGGML_BITNET_X86_TL2=ON
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
       - name: Set up Python & download GGUF model
@@ -98,7 +98,7 @@ jobs:
           GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
           GGML_BASE=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
           BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
-          g++ -O3 -march=native -fopenmp -std=c++20 \
+          g++ -O3 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mfma -fopenmp -std=c++20 \
             -Wall -Wextra -Werror -Wstack-usage=4096 \
             -DGGML_BITNET_X86_TL2 \
             -I. \
@@ -301,11 +301,11 @@ jobs:
           }
           EOF
 
-          g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+          g++ -O3 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mfma -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
             "${SYS_INCS[@]}" -c zvd_e2e_llama_runner.cpp -o zvd_e2e_llama_runner.o
 
           STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
-          g++ -O3 -march=native -fopenmp -std=c++20 \
+          g++ -O3 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mfma -fopenmp -std=c++20 \
             zvd_e2e_llama_runner.o zvd_e2e_hook.o \
             -Wl,--whole-archive ${STATIC_LIBS} -Wl,--no-whole-archive \
             -Wl,--allow-multiple-definition \
