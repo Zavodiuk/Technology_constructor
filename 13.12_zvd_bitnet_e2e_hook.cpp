@@ -1,12 +1,13 @@
 // ============================================================================
 // FILE: 13.12_zvd_bitnet_e2e_hook.cpp
-// Purpose: E2E interception hook for Microsoft BitNet.cpp (llama-bench)
-//          routing eligible i2_s/i8_s calls into ZVD-120D PolarZero1 kernel
+// Purpose: Runtime E2E interception hook for Microsoft BitNet.cpp via
+//          ggml_get_type_traits_cpu(GGML_TYPE_I2_S)->vec_dot replacement,
 //          with auto-calibrated scale, thread_local buffers, and cosine audit.
 // ============================================================================
 
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,9 +16,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ggml-cpu.h"
+#include "ggml.h"
+
 #include "13.12_zvd_120_accelerator.hpp"
 
 namespace {
+
+using ggml_vec_dot_fn = void (*)(int n, float* s, std::size_t bs,
+                                 const void* vx, std::size_t bx,
+                                 const void* vy, std::size_t by, int nrc);
 
 struct CacheKey {
     const void* vx;
@@ -46,11 +54,13 @@ struct CachedMatrix {
 std::mutex g_cache_mutex;
 std::unordered_map<CacheKey, CachedMatrix, CacheKeyHash> g_mat_cache;
 
+std::atomic<ggml_vec_dot_fn> g_real_vec_dot{nullptr};
 std::atomic<uint64_t> g_hook_calls{0};
 std::atomic<uint64_t> g_zvd_dispatched{0};
 std::atomic<uint64_t> g_audit_count{0};
 std::atomic<double> g_cosine_sum{0.0};
 std::atomic<bool> g_atexit_registered{false};
+std::atomic<bool> g_hook_installed{false};
 
 bool zvd_e2e_enabled() noexcept {
     static const bool enabled = []() noexcept {
@@ -66,7 +76,10 @@ void zvd_print_audit() {
         ? (g_cosine_sum.load(std::memory_order_relaxed) / static_cast<double>(aud))
         : 0.0;
     std::fprintf(stderr,
-                 "[ZVD-E2E AUDIT] mean_cosine=%.6f audit_samples=%llu hook_calls=%llu zvd_dispatched=%llu\n",
+                 "[ZVD-E2E AUDIT] installed=%d enabled=%d mean_cosine=%.6f "
+                 "audit_samples=%llu hook_calls=%llu zvd_dispatched=%llu\n",
+                 g_hook_installed.load(std::memory_order_relaxed) ? 1 : 0,
+                 zvd_e2e_enabled() ? 1 : 0,
                  mean_cos,
                  static_cast<unsigned long long>(aud),
                  static_cast<unsigned long long>(g_hook_calls.load(std::memory_order_relaxed)),
@@ -77,6 +90,15 @@ void ensure_atexit() noexcept {
     bool expected = false;
     if (g_atexit_registered.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         std::atexit(zvd_print_audit);
+    }
+}
+
+void call_real_vec_dot(int n, float* s, std::size_t bs,
+                       const void* vx, std::size_t bx,
+                       const void* vy, std::size_t by, int nrc) noexcept {
+    ggml_vec_dot_fn real_fn = g_real_vec_dot.load(std::memory_order_acquire);
+    if (real_fn != nullptr) {
+        real_fn(n, s, bs, vx, bx, vy, by, nrc);
     }
 }
 
@@ -98,23 +120,15 @@ void unpack_i2_s_row_strided(const uint8_t* src, std::size_t row_stride_bytes,
     }
 }
 
-} // namespace
-
-extern "C" {
-
-void __real_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
-                                 const void* vx, std::size_t bx,
-                                 const void* vy, std::size_t by, int nrc);
-
-void __wrap_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
-                                 const void* vx, std::size_t bx,
-                                 const void* vy, std::size_t by, int nrc) {
+void zvd_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
+                         const void* vx, std::size_t bx,
+                         const void* vy, std::size_t by, int nrc) {
     ensure_atexit();
     g_hook_calls.fetch_add(1u, std::memory_order_relaxed);
 
     if (!zvd_e2e_enabled() || s == nullptr || vx == nullptr || vy == nullptr ||
         n <= 0 || nrc < 3 || (static_cast<uint32_t>(n) % 256u) != 0u || (nrc % 3) != 0) {
-        __real_ggml_vec_dot_i2_i8_s(n, s, bs, vx, bx, vy, by, nrc);
+        call_real_vec_dot(n, s, bs, vx, bx, vy, by, nrc);
         return;
     }
 
@@ -145,7 +159,7 @@ void __wrap_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
             }
             CachedMatrix cm;
             if (!zvd::accel120::pack_matrix_polar_zero1(tl_weights.data(), rows, cols, cm.mat, false)) {
-                __real_ggml_vec_dot_i2_i8_s(n, s, bs, vx, bx, vy, by, nrc);
+                call_real_vec_dot(n, s, bs, vx, bx, vy, by, nrc);
                 return;
             }
             auto [ins, ok] = g_mat_cache.emplace(key, std::move(cm));
@@ -167,7 +181,7 @@ void __wrap_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
 
     if (!entry->calibrated) {
         tl_real_ref.assign(rows, 0.0f);
-        __real_ggml_vec_dot_i2_i8_s(n, tl_real_ref.data(), sizeof(float), vx, bx, vy, by, nrc);
+        call_real_vec_dot(n, tl_real_ref.data(), sizeof(float), vx, bx, vy, by, nrc);
         double num = 0.0, den = 0.0;
         for (uint32_t r = 0u; r < rows; ++r) {
             const double zr = static_cast<double>(tl_out_i32[r]);
@@ -189,7 +203,7 @@ void __wrap_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
 
     if (g_audit_count.load(std::memory_order_relaxed) < 16u) {
         tl_real_ref.assign(rows, 0.0f);
-        __real_ggml_vec_dot_i2_i8_s(n, tl_real_ref.data(), sizeof(float), vx, bx, vy, by, nrc);
+        call_real_vec_dot(n, tl_real_ref.data(), sizeof(float), vx, bx, vy, by, nrc);
         double dot = 0.0, n_z = 0.0, n_r = 0.0;
         for (uint32_t r = 0u; r < rows; ++r) {
             const double z = static_cast<double>(tl_out_i32[r]) * static_cast<double>(entry->eff_scale);
@@ -207,6 +221,28 @@ void __wrap_ggml_vec_dot_i2_i8_s(int n, float* s, std::size_t bs,
 
     (void)by;
     g_zvd_dispatched.fetch_add(1u, std::memory_order_relaxed);
+}
+
+} // namespace
+
+extern "C" {
+
+void zvd_install_e2e_hook(void) {
+    ensure_atexit();
+
+    const ggml_type_traits_cpu* traits = ggml_get_type_traits_cpu(GGML_TYPE_I2_S);
+    if (traits != nullptr && traits->vec_dot != nullptr) {
+        ggml_vec_dot_fn cur_real = g_real_vec_dot.load(std::memory_order_acquire);
+        if (cur_real == nullptr && traits->vec_dot != &zvd_vec_dot_i2_i8_s) {
+            g_real_vec_dot.store(reinterpret_cast<ggml_vec_dot_fn>(traits->vec_dot),
+                                   std::memory_order_release);
+        }
+        if (zvd_e2e_enabled()) {
+            auto* mutable_traits = const_cast<ggml_type_traits_cpu*>(traits);
+            mutable_traits->vec_dot = reinterpret_cast<ggml_vec_dot_t>(&zvd_vec_dot_i2_i8_s);
+            g_hook_installed.store(true, std::memory_order_release);
+        }
+    }
 }
 
 } // extern "C"
