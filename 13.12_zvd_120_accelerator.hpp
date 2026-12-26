@@ -31,6 +31,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -215,18 +217,6 @@ static_assert(sizeof(PolarZero2Quantum64) == 32u, "PolarZero2Quantum64 must be 3
 static_assert(alignof(PolarZero2Quantum64) == 32u, "PolarZero2Quantum64 must be 32-byte aligned");
 
 // Matrix containers for Mode 2 (Single Polar Zero) & Mode 3 (Double Polar Zero)
-struct ZvdPolarZero1Matrix {
-    uint32_t rows{0u};
-    uint32_t cols{0u};
-    uint32_t quanta_per_row{0u};
-    std::vector<PolarZeroQuantum64> quanta;
-    std::vector<PolarZeroTrit27Quantum> trit27_codes; // populated only when explicitly enabled
-    std::vector<int32_t> row_kirchhoff_sums;
-    std::vector<uint8_t> brusentsov_3x256_tiles;
-    uint64_t total_packed_bytes{0u};
-    double ratio_vs_int8{1.0};
-};
-
 struct ZvdPolarZero2Matrix {
     uint32_t rows{0u};
     uint32_t cols{0u};
@@ -2395,12 +2385,15 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : eval_polar_zero1_batch (Mode 2 Driver: TernaryPolarZero1)
+// Formula    : eval_polar_zero1_batch (Symbiosis G K-Stationary Driver)
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Barrier-free OpenMP row-range driver for ZvdPolarZero1Matrix
-//              over 64-agent slices using kernels::eval_polar_zero1_rows_3x8.
+// Description: K-Stationary OpenMP batch driver for ZvdPolarZero1Matrix.
+//              Partitions rows into 4-row-aligned strips (r_begin % 4 == 0)
+//              and iterates K-superblocks kt = 0 .. num_ktiles - 1 per
+//              64-agent slice with thread_local acc_i32 so activations stay
+//              resident in L1/L2 cache across the matrix.
 // ----------------------------------------------------------------------------
 inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
                                    const uint8_t* x_u8,
@@ -2421,6 +2414,8 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
     const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
     const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
                                   static_cast<uint32_t>(kQuantum64);
+    const uint32_t num_ktiles = kernels::polar_ktile_count(mat.cols);
+    const uint32_t total_strips4 = (mat.rows + kernels::kRowTile4 - 1u) / kernels::kRowTile4;
 
 #if defined(_OPENMP)
 #pragma omp parallel if(mat.rows >= 64u)
@@ -2428,28 +2423,45 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
     {
         uint32_t r_begin = 0u, r_end = mat.rows;
 #if defined(_OPENMP)
-        const int tid = omp_get_thread_num();
-        const int nth = omp_get_num_threads();
-        const uint32_t raw_chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
-                       static_cast<uint32_t>(nth);
-        const uint32_t chunk = ((raw_chunk + 2u) / 3u) * 3u;
-        
-        r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
-        r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
+        const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
+        const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
+        const uint32_t strip_begin = (tid * total_strips4) / nth;
+        const uint32_t strip_end   = ((tid + 1u) * total_strips4) / nth;
+        r_begin = std::min<uint32_t>(mat.rows, strip_begin * kernels::kRowTile4);
+        r_end   = std::min<uint32_t>(mat.rows, strip_end * kernels::kRowTile4);
 #endif
-        for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
-            const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
-            const uint32_t agents = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
-            const float* a_ptr = (act_scales != nullptr) ? (act_scales + b0) : nullptr;
-            int32_t* y_ptr = (out_y_i32 != nullptr)
-                ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
-            float* f_ptr = (dst_matrix_f32 != nullptr)
-                ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
-            kernels::eval_polar_zero1_rows_3x8(
-                mat, r_begin, r_end,
-                x_u8 + static_cast<std::size_t>(b0) * x_ld,
-                agents, x_ld, w_scale, a_ptr,
-                y_ptr, y_ld_i32, f_ptr, dst_ld_f32, barrier_acc);
+        static thread_local std::vector<int32_t> tl_acc_i32;
+
+        if (r_begin < r_end && num_ktiles > 0u) {
+            for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
+                const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
+                const uint32_t agents = std::min<uint32_t>(
+                    static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+                const std::size_t need_acc =
+                    static_cast<std::size_t>(agents) * static_cast<std::size_t>(mat.rows);
+                if (tl_acc_i32.size() < need_acc) {
+                    tl_acc_i32.resize(need_acc);
+                }
+
+                const float* a_ptr = (act_scales != nullptr) ? (act_scales + b0) : nullptr;
+                int32_t* y_ptr = (out_y_i32 != nullptr)
+                    ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
+                float* f_ptr = (dst_matrix_f32 != nullptr)
+                    ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
+
+                for (uint32_t kt = 0u; kt < num_ktiles; ++kt) {
+                    kernels::eval_polar_zero1_ktile_rows_4x6<false>(
+                        mat, kt, r_begin, r_end,
+                        x_u8 + static_cast<std::size_t>(b0) * x_ld,
+                        agents, x_ld,
+                        (kt == 0u), (kt + 1u == num_ktiles),
+                        tl_acc_i32.data(), mat.rows,
+                        w_scale, a_ptr,
+                        y_ptr, y_ld_i32,
+                        f_ptr, dst_ld_f32,
+                        barrier_acc);
+                }
+            }
         }
     }
     return true;
