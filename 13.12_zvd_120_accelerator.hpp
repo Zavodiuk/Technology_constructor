@@ -1760,8 +1760,7 @@ inline constexpr float    kPolarQuantMinScl = 1e-8f;
 //                    ALL RIGHTS RESERVED.
 // Description: Quantizes FP32 activations into signed Polar Zero int8
 //              [-63, +63] with 3^3 = 27 cubic vacuum filtering (tau = 0.05*rms)
-//              and an AVX-512F fast path over the first 16 lanes via
-//              _mm512_maskz_mul_ps and _mm512_cvtsepi32_epi8.
+//              and an AVX-512F/BW/VL fast path with safe tail staging.
 // ----------------------------------------------------------------------------
 inline void quantize_activations_cube27_polar(const float* x_f32,
                                               uint32_t batch_size,
@@ -1820,7 +1819,7 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
         }
 
         uint32_t col_idx = 0u;
-                if ((cols % kCube27) == 0u) {
+        if ((cols % kCube27) == 0u) {
             const uint32_t num_cubes = cols / kCube27;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
             constexpr __mmask16 kTail11Mask = 0x07FFu;
@@ -1831,20 +1830,18 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
             const __m512 sign_mask_q = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
             const __m128i v_zero128  = _mm_setzero_si128();
 
-            for (uint32_t q = 0u; q < num_cubes; ++q) {
-                const uint32_t base = q * kCube27;
-
-                const __m512 v0 = _mm512_loadu_ps(row_in + base);
-                const __m512 v1 = _mm512_maskz_loadu_ps(kTail11Mask, row_in + base + kCube27Vec16);
+            const auto process_cube27_avx512 = [&](const float* src_ptr, int8_t* dst_ptr) noexcept {
+                const __m512 v0 = _mm512_loadu_ps(src_ptr);
+                const __m512 v1 = _mm512_maskz_loadu_ps(kTail11Mask, src_ptr + kCube27Vec16);
 
                 const __m512 a0 = _mm512_and_ps(v0, sign_mask_q);
                 const __m512 a1 = _mm512_and_ps(v1, sign_mask_q);
 
                 const float cube_max = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
                 if (cube_max <= tau) {
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + base), v_zero128);
-                    _mm_mask_storeu_epi8(row_out + base + kCube27Vec16, kTail11Mask, v_zero128);
-                    continue;
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr), v_zero128);
+                    _mm_mask_storeu_epi8(dst_ptr + kCube27Vec16, kTail11Mask, v_zero128);
+                    return;
                 }
 
                 const __mmask16 nz0 = _mm512_cmp_ps_mask(a0, v_tau, _CMP_GT_OQ);
@@ -1858,8 +1855,24 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
                 const __m128i q8_lo = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(s0));
                 const __m128i q8_hi = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(s1));
 
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + base), q8_lo);
-                _mm_mask_storeu_epi8(row_out + base + kCube27Vec16, kTail11Mask, q8_hi);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr), q8_lo);
+                _mm_mask_storeu_epi8(dst_ptr + kCube27Vec16, kTail11Mask, q8_hi);
+            };
+
+            for (uint32_t q = 0u; q + 1u < num_cubes; ++q) {
+                const uint32_t base = q * kCube27;
+                process_cube27_avx512(row_in + base, row_out + base);
+            }
+
+            if (num_cubes > 0u) {
+                const uint32_t tail_base = (num_cubes - 1u) * kCube27;
+                alignas(64) float safe_in[32]{};
+                alignas(64) int8_t safe_out[32]{};
+                std::memcpy(safe_in, row_in + tail_base,
+                            static_cast<std::size_t>(kCube27) * sizeof(float));
+                process_cube27_avx512(safe_in, safe_out);
+                std::memcpy(row_out + tail_base, safe_out,
+                            static_cast<std::size_t>(kCube27) * sizeof(int8_t));
             }
 #else
             for (uint32_t q = 0u; q < num_cubes; ++q) {
@@ -1886,8 +1899,8 @@ inline void quantize_activations_cube27_polar(const float* x_f32,
             }
 #endif
             col_idx = cols;
-                }
-        
+        }
+
         for (; col_idx < cols; ++col_idx) {
             const float v = row_in[col_idx];
             if (std::fabs(v) <= tau) {
