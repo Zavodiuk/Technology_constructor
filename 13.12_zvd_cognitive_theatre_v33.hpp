@@ -1074,7 +1074,8 @@ public:
 
         const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
-        const int32_t guided_score = (factorial_power << 8) + (bias_q15 >> 2);
+        const int32_t guided_score =
+            static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
         if (gl_extreme || conflict_nodes >= 38) {
             res.verdict = 0;
