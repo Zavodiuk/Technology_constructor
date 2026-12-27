@@ -32,13 +32,13 @@
 #include <span>
 #include <atomic>
 
-#if !defined(ZVD_HAS_SPHERICAL_ROUTER_V32) && !defined(ZVD_HAS_DATACENTER_CORE)
+#if !defined(ZVD_MONOLITH334_DEFINED)
+#define ZVD_MONOLITH334_DEFINED 1
 struct ZVD_Monolith334 {
     uint8_t face_packed[167];
     uint8_t vertex_packed[167];
 };
 #endif
-
 // =====================================================================
 // 0. CONFIGURATION & Q16 ENTROPY CALIBRATION
 // =====================================================================
