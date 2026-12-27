@@ -853,6 +853,66 @@ inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
     );
 }
 
+// ----------------------------------------------------------------------------
+// Formula    : factorial_pyramid_captain_12_4_1
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1):
+//              4 Rashomon groups of 3 masks elect group leaders via 2-of-3
+//              quorum and factorial cascade (1!=1, 2!=2, 3!=6 via shifts),
+//              followed by pyramidal elimination into Captain 4!=24 resonance
+//              ((x<<4)+(x<<3)) without multiplications or LUTs.
+// ----------------------------------------------------------------------------
+inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
+                                               int8_t out_group_trits[4],
+                                               int32_t& out_factorial_power) noexcept {
+    int32_t leaders[4]{};
+
+    for (int g = 0; g < 4; ++g) {
+        const int base = g * 3;
+        const int32_t a = static_cast<int32_t>(mask_trits[base]);
+        const int32_t b = static_cast<int32_t>(mask_trits[base + 1]);
+        const int32_t c = static_cast<int32_t>(mask_trits[base + 2]);
+
+        const int32_t w_sum = a + (b << 1) + ((c << 2) + (c << 1));
+        const int32_t quorum = a + b + c;
+
+        int32_t leader_imp = 0;
+        if (quorum >= 2) {
+            leader_imp = 6;
+            out_group_trits[g] = 1;
+        } else if (quorum <= -2) {
+            leader_imp = -6;
+            out_group_trits[g] = -1;
+        } else if (w_sum > 0) {
+            leader_imp = 1;
+            out_group_trits[g] = 1;
+        } else if (w_sum < 0) {
+            leader_imp = -1;
+            out_group_trits[g] = -1;
+        } else {
+            leader_imp = 0;
+            out_group_trits[g] = 0;
+        }
+        leaders[g] = leader_imp;
+    }
+
+    const int32_t semi_a = leaders[0] + leaders[1];
+    const int32_t semi_b = leaders[2] + leaders[3];
+    const int32_t final_raw = semi_a + semi_b;
+
+    out_factorial_power = (final_raw << 4) + (final_raw << 3); // 24 * final_raw = 4! * final_raw
+
+    if (final_raw > 0) {
+        return 1;
+    }
+    if (final_raw < 0) {
+        return -1;
+    }
+    return 0;
+}
+
 class ZvdCognitiveTheatre120D {
 private:
     alignas(64) PolarZero2Line120 pz2_line_{};
@@ -918,50 +978,30 @@ public:
         monolith_.apply_polar2_trace(pz2_line_);
         unpack_pz2_to_synth_120();
 
-        // Stage 2: 12 orthogonal Pythagorean masks -> 4 Rashomon groups -> Captain
+        // Stage 2: 12 shift-folded masks -> 4 Rashomon groups -> Factorial Pyramid Captain
         int8_t mask_trits[12]{};
-        int mask_idx = 0;
-        int deg_cursor = bicore_.angle_deg_a;
-
-        for (int i = 0; i < ZVD_DIM_120; i += 10) {
-            int32_t acc_a = 0;
-            int32_t acc_b = 0;
-            for (int lane = 0; lane < 5; ++lane) {
-                const int32_t v_a = static_cast<int32_t>(synth_120_[i + lane]);
-                const int32_t v_b = static_cast<int32_t>(synth_120_[i + 5 + lane]);
-                const int32_t s_a = ZvdTheatreMath::sin_q15_from_deg(deg_cursor + lane * 3);
-                const int32_t s_b = ZvdTheatreMath::sin_q15_from_deg(deg_cursor + (lane + 5) * 3);
-                acc_a += (v_a * s_a) >> 12;
-                acc_b += (v_b * s_b) >> 12;
+        for (int m = 0; m < 12; ++m) {
+            const int base = m * 10;
+            int32_t acc = 0;
+            for (int lane = 0; lane < 10; ++lane) {
+                const int idx = base + lane;
+                const int m_idx = (idx < 25)
+                    ? idx
+                    : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(idx * 25u)));
+                const int32_t v = static_cast<int32_t>(synth_120_[idx]);
+                const int32_t phase_a = static_cast<int32_t>(bicore_.matrix_a[m_idx]);
+                const int32_t phase_b = static_cast<int32_t>(bicore_.matrix_b[m_idx]);
+                const int32_t fold = (lane < 5)
+                    ? (v + (phase_a >> 1) - (phase_b >> 2))
+                    : (v - (phase_b >> 1) + (phase_a >> 2));
+                acc += (lane & 1) ? (fold << 1) : fold;
             }
-
-            const int64_t bridge = ZvdTheatreMath::factorial_bridge_q10(
-                acc_a - acc_b,
-                ZvdTheatreMath::sin_q15_from_deg(deg_cursor),
-                bicore_.step_deg
-            );
-            const int32_t mask_score = acc_a + acc_b + static_cast<int32_t>(bridge >> 10);
-
-            if (mask_score > 12) {
-                mask_trits[mask_idx] = 1;
-            } else if (mask_score < -12) {
-                mask_trits[mask_idx] = -1;
-            } else {
-                mask_trits[mask_idx] = 0;
-            }
-
-            ++mask_idx;
-            if (mask_idx >= 12) {
-                mask_idx = 0;
-            }
-            deg_cursor += 6;
-            if (deg_cursor >= 360) {
-                deg_cursor -= 360;
-            }
+            mask_trits[m] = static_cast<int8_t>((acc > 6) ? 1 : ((acc < -6) ? -1 : 0));
         }
 
         int8_t group_trits[4]{};
-        const int8_t captain_trit = pythagorean_345_captain_vote(mask_trits, group_trits);
+        int32_t factorial_power = 0;
+        (void)factorial_pyramid_captain_12_4_1(mask_trits, group_trits, factorial_power);
 
         // Stage 3: 60x60 counter-rotating Moire via Prosthaphaeresis & 62-63-64 Triad (Zero-LUT)
         constexpr int64_t kTriad62_63_64 = (62LL + 63LL + 64LL) * 689LL + 133LL; // 2*cos(6 deg) in Q16
@@ -1034,7 +1074,7 @@ public:
 
         const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
-        const int32_t guided_score = (static_cast<int32_t>(captain_trit) * 16384) + (bias_q15 >> 2);
+        const int32_t guided_score = (factorial_power << 8) + (bias_q15 >> 2);
 
         if (gl_extreme || conflict_nodes >= 38) {
             res.verdict = 0;
@@ -1077,7 +1117,6 @@ public:
         }
     }
 };
-
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
