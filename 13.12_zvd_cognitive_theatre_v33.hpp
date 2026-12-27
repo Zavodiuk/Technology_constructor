@@ -423,7 +423,7 @@ inline int32_t polar_zero2_dot_120(const PolarZero2Line120& a,
                                 (a.pos2_lo & b.pos1_lo) | (a.neg2_lo & b.neg1_lo);
     const uint64_t opp12_lo   = (a.pos1_lo & b.neg2_lo) | (a.neg1_lo & b.pos2_lo) |
                                 (a.pos2_lo & b.neg1_lo) | (a.neg2_lo & b.pos1_lo);
-    const uint64_t cross12_hi = (a_p1_hi & b_p2_hi) | (a.n1_hi & b_n2_hi) |
+    const uint64_t cross12_hi = (a_p1_hi & b_p2_hi) | (a_n1_hi & b_n2_hi) |
                                 (a_p2_hi & b_p1_hi) | (a_n2_hi & b_n1_hi);
     const uint64_t opp12_hi   = (a_p1_hi & b_n2_hi) | (a_n1_hi & b_p2_hi) |
                                 (a_p2_hi & b_n1_hi) | (a_n2_hi & b_p1_hi);
