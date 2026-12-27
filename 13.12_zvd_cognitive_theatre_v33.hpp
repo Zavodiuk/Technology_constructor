@@ -32,11 +32,11 @@
 #include <span>
 #include <atomic>
 
-#if defined(__has_include)
-#if __has_include("13.12_zvd_spherical_router_v32.hpp")
-#define ZVD_HAS_SPHERICAL_ROUTER_V32 1
-#include "13.12_zvd_spherical_router_v32.hpp"
-#endif
+#if !defined(ZVD_HAS_SPHERICAL_ROUTER_V32) && !defined(ZVD_HAS_DATACENTER_CORE)
+struct ZVD_Monolith334 {
+    uint8_t face_packed[167];
+    uint8_t vertex_packed[167];
+};
 #endif
 
 // =====================================================================
