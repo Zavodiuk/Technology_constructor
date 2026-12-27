@@ -583,13 +583,105 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 } // namespace zvd_cognitive_duel
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2A: SWARM WORKSPACE, COGNITIVE PLANNER & BARRIER-FREE 4x6 RUNNER
+// SECTION 2A (PART 1/2): REAL DATASET LOADER, ZERO-DIV & SWARM PLANNER
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd_cognitive_duel {
+
+// === SECTION 2A.1: REAL DATASET PROMPT LOADER (GSM8K + BOOLQ) ===
+#define ZVD_HAS_REAL_PROMPT_BANK 1
+
+inline constexpr uint32_t kPromptBankMagic = 0x5A564450u; // "ZVDP"
+
+struct RealPromptEntry {
+    int8_t gl_inv{0};
+    double entropy{0.0};
+    std::string text{};
+};
+
+// ----------------------------------------------------------------------------
+// Formula    : get_real_prompt_bank
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Lazy-loaded binary prompt bank reader for cognitive_prompts_1024.bin
+//              (ZVDP format), precomputing live Shannon entropy per record
+//              via ::zvd_shannon_entropy with graceful empty fallback.
+// ----------------------------------------------------------------------------
+inline const std::vector<RealPromptEntry>& get_real_prompt_bank() noexcept {
+    static const std::vector<RealPromptEntry> kBank = []() -> std::vector<RealPromptEntry> {
+        std::vector<RealPromptEntry> entries;
+        std::ifstream ifs("cognitive_prompts_1024.bin", std::ios::binary);
+        if (!ifs.is_open()) {
+            return entries;
+        }
+
+        uint32_t magic = 0u;
+        uint32_t count = 0u;
+        ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+        ifs.read(reinterpret_cast<char*>(&count), sizeof(count));
+        if (!ifs.good() || magic != kPromptBankMagic || count == 0u || count > 1000000u) {
+            entries.clear();
+            return entries;
+        }
+
+        entries.reserve(static_cast<std::size_t>(count));
+        for (uint32_t i = 0u; i < count; ++i) {
+            int8_t gl_inv = 0;
+            uint8_t reserved = 0u;
+            uint16_t text_len = 0u;
+            ifs.read(reinterpret_cast<char*>(&gl_inv), sizeof(gl_inv));
+            ifs.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
+            ifs.read(reinterpret_cast<char*>(&text_len), sizeof(text_len));
+            (void)reserved;
+            if (!ifs.good()) {
+                break;
+            }
+
+            std::string text(static_cast<std::size_t>(text_len), '\0');
+            if (text_len > 0u) {
+                ifs.read(text.data(), static_cast<std::streamsize>(text_len));
+                if (!ifs.good()) {
+                    break;
+                }
+            }
+
+            const double h = ::zvd_shannon_entropy(
+                reinterpret_cast<const uint8_t*>(text.data()), text.size());
+            entries.push_back(RealPromptEntry{gl_inv, h, std::move(text)});
+        }
+        return entries;
+    }();
+    return kBank;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : try_get_real_prompt
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-allocation lookup into the ZVDP prompt bank by req_id,
+//              returning false when absent for seamless standalone fallback.
+// ----------------------------------------------------------------------------
+inline bool try_get_real_prompt(uint32_t req_id,
+                                std::string_view& out_sv,
+                                int8_t& out_gl,
+                                double& out_entropy) noexcept {
+    const auto& bank = get_real_prompt_bank();
+    if (bank.empty()) {
+        return false;
+    }
+    const std::size_t idx = static_cast<std::size_t>(req_id) % bank.size();
+    const RealPromptEntry& item = bank[idx];
+    out_sv = std::string_view(item.text);
+    out_gl = item.gl_inv;
+    out_entropy = item.entropy;
+    return true;
+}
+// === END OF SECTION 2A.1 ===
 
 // ----------------------------------------------------------------------------
 // Formula    : mod20_zero_div_u32
@@ -690,8 +782,8 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Description: Arbitrates a cognitive swarm chunk using the 12-Mask
 //              Pythagorean Arbiter, Huygens C120 Captain 120->1 election
 //              anchored to a stack-resident ZVD_Monolith334, Zero-DIV bucket
-//              routing, coherent LGZ-4 resonant packets, and direct theatre
-//              verification feedback.
+//              routing, optional ZVDP real dataset prompts, and direct
+//              theatre verification feedback.
 // ----------------------------------------------------------------------------
 inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
                                        uint32_t chunk_idx,
@@ -708,6 +800,10 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
     std::array<uint32_t, kCaptainTotalBlocks> block_hist{};
     uint64_t sum_budgets = 0u;
     auto& theatre = ::get_thread_theatre();
+
+#if defined(ZVD_HAS_REAL_PROMPT_BANK)
+    (void)get_real_prompt_bank();
+#endif
 
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -750,7 +846,11 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         }
         const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
 
-        const ::ArbitrationResult res = theatre.arbitrate(prompt_sv, gl_inv, entropy);
+        std::string_view active_prompt_sv = prompt_sv;
+#if defined(ZVD_HAS_REAL_PROMPT_BANK)
+        (void)try_get_real_prompt(req_id, active_prompt_sv, gl_inv, entropy);
+#endif
+        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, gl_inv, entropy);
 
         uint64_t req_hash = 0xCBF29CE484222325ULL ^
                           (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
@@ -815,6 +915,12 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
     return true;
 }
+// ============================================================================
+// SECTION 2A (PART 2/2): CUBE27 PREP & SINGLE-BARRIER 3x8 SWARM RUNNER
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
 
 // ----------------------------------------------------------------------------
 // Formula    : prepare_swarm_batch_accel120
