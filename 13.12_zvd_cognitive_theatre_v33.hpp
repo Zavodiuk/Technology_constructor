@@ -93,9 +93,6 @@ inline constexpr uint64_t rotr64(uint64_t x, int n) noexcept {
 }
 
 inline uint64_t fast_hash64(const uint8_t* data, size_t len) noexcept {
-#if defined(ZVD_HAS_DATACENTER_CORE)
-    return ::zvd_fast_hash64(data, len);
-#else
     constexpr uint64_t K1 = 0x9E3779B97F4A7C15ULL;
     constexpr uint64_t K2 = 0xBF58476D1CE4E5B9ULL;
     constexpr uint64_t K3 = 0xFF51AFD7ED558CCDULL;
@@ -141,7 +138,6 @@ inline uint64_t fast_hash64(const uint8_t* data, size_t len) noexcept {
     h *= K3;
     h ^= h >> 32;
     return h;
-#endif
 }
 
 inline uint64_t fast_hash64(std::string_view sv) noexcept {
@@ -229,7 +225,6 @@ inline int64_t factorial_bridge_q10(int32_t x_q12, int32_t wave_q15, int32_t tri
 
 } // namespace ZvdTheatreMath
 
-#if !defined(ZVD_HAS_DATACENTER_CORE)
 inline constexpr int ZVD_DIM_120 = 120;
 inline constexpr int ZVD_DIM_60 = 60;
 
@@ -315,7 +310,6 @@ inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
     }
     return std::clamp((h / 8.0) * 3.61, 0.0, 3.61);
 }
-#endif
 // =====================================================================
 // 2. 1024-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B, 16 CACHE LINES)
 // =====================================================================
@@ -527,19 +521,7 @@ public:
         const bool gl_extreme = (gl_invariant == -2);
 
         // Stage 1: Prompt collapse + 120D synthesis + Huygens C120 spherical routing
-#if defined(ZVD_HAS_DATACENTER_CORE)
-        if (!prompt.empty()) {
-            ::zvd_stride_collapse_to_120(
-                reinterpret_cast<const uint8_t*>(prompt.data()),
-                prompt.size(),
-                collapsed_120_.data()
-            );
-        } else {
-            collapsed_120_.fill(0.0f);
-        }
-#else
         collapse_prompt_fallback(prompt);
-#endif
 
         uint8_t res_lock = 0u;
         (void)zvd_enterprise_synthesis_120d(
@@ -549,20 +531,6 @@ public:
             &res_lock
         );
         res.resonance_lock = res_lock;
-
-#if defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-        const auto coord = ::zvd_spherical_route_120d_fast(
-            synth_120_.data(),
-            prompt_hash,
-            res_lock,
-            gl_invariant,
-            ZvdSphereDomain::AUTO
-        );
-        res.target_sector = static_cast<uint8_t>(
-            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(coord.sector_id))
-        );
-        res.resonance_lock = coord.resonance_lock;
-#endif
 
         // Stage 2: 12 orthogonal Pythagorean masks -> 4 Rashomon groups -> Captain
         int8_t mask_trits[12]{};
@@ -753,7 +721,7 @@ public:
 //    SELF-CONTAINED REGISTRAR
 // =====================================================================
 
-#if !defined(ZVD_HAS_DATACENTER_CORE) && !defined(ZVD_HAS_DDOS_AEGIS_1312) && !defined(ZVD_HAS_PIPELINE_CONTEXT)
+#if !defined(ZVD_HAS_PIPELINE_CONTEXT)
 #define ZVD_HAS_PIPELINE_CONTEXT 1
 struct ZvdPipelineContext {
     std::string_view prompt{};
