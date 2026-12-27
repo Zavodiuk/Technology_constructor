@@ -1,0 +1,371 @@
+name: ZVD-120D Cognitive Theatre vs MS-BITNET Duel
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (ubuntu-latest)"
+        required: true
+        default: "ubuntu-latest"
+        type: choice
+        options:
+          - ubuntu-latest
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-cognitive-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_cognitive_duel.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-cognitive-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_cognitive_duel.cpp"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_NUM_THREADS: "2"
+  OMP_PROC_BIND: "close"
+  OMP_PLACES: "cores"
+  ZVD_BENCH_THREADS: "2"
+  DUEL_GEN_TOKENS: "128"
+  DUEL_SWARM_AGENTS: "64"
+
+jobs:
+  duel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect CPU and pick 2 physical cores
+        id: cpu_topo
+        run: |
+          set -euo pipefail
+          MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo || true)
+          FLAGS=$(awk -F: '/flags/{print tolower($2); exit}' /proc/cpuinfo || true)
+          echo "CPU Model: ${MODEL:-unknown}"
+          echo "AVX-512 flags: $(tr ' ' '\n' <<<"$FLAGS" | grep -E '^avx512' | sort -u | tr '\n' ' ' || true)"
+          echo "AVX-512VNNI present: $(grep -qw 'avx512_vnni' <<<"$FLAGS" && echo 'yes' || echo 'no')"
+
+          if ! grep -qw "avx2" <<<"$FLAGS"; then
+            echo "ERROR: avx2 is required" >&2
+            exit 1
+          fi
+
+          ISA=$(grep -qw 'avx512f' <<<"$FLAGS" && echo 'avx512' || echo 'avx2')
+          echo "Detected ISA bucket: $ISA"
+          echo "isa=$ISA" >> "$GITHUB_OUTPUT"
+
+          echo "--- Cache sizes (sysfs cpu0) ---"
+          for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
+            [ -d "$idx" ] || continue
+            ctype=$(cat "$idx/type" 2>/dev/null || echo "?")
+            clevel=$(cat "$idx/level" 2>/dev/null || echo "?")
+            csize=$(cat "$idx/size" 2>/dev/null || echo "?")
+            echo "L${clevel} ${ctype}: ${csize}"
+          done
+          lscpu -C 2>/dev/null || true
+
+          CORES=$(
+            lscpu -p=CORE,CPU \
+              | grep -v '^#' \
+              | sort -t, -k1,1n -k2,2n \
+              | awk -F, '!seen[$1]++ {print $2}' \
+              | head -n 2 \
+              | paste -sd, -
+          )
+          if [ -z "$CORES" ]; then
+            CORES="0,1"
+          fi
+          echo "Selected physical cores: $CORES"
+          echo "cores=$CORES" >> "$GITHUB_OUTPUT"
+
+      - name: Cache official Microsoft BitNet build
+        id: bitnet_cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/BitNet
+          key: ms-bitnet-static-x64-v6-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+
+      - name: Build official Microsoft BitNet static libraries
+        if: steps.bitnet_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf third_party/BitNet
+          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
+
+          cmake -S third_party/BitNet -B third_party/BitNet/build \
+            -DGGML_NATIVE=ON \
+            -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_BITNET_X86_TL2=ON
+
+          cmake --build third_party/BitNet/build -j"$(nproc)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install extractor dependencies
+        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy ml_dtypes
+
+      - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "[TIMER] Extract start: $(date -u +"%H:%M:%S")"
+          python - <<'PY'
+          import os
+          import struct
+          import ml_dtypes  # noqa: F401 - registers bfloat16 dtype for numpy/safetensors
+          import numpy as np
+          from huggingface_hub import hf_hub_download
+          from safetensors import safe_open
+
+          REPO_ID = "microsoft/BitNet-b1.58-2B-4T"
+          TARGET_ROWS = 2560
+          TARGET_COLS = 6912
+          MAGIC = 0x424E3135
+          LUT = np.array([-1, 0, 1, 0], dtype=np.int8)
+
+          token = os.environ.get("HF_TOKEN") or None
+          weights_path = hf_hub_download(
+              repo_id=REPO_ID,
+              filename="model.safetensors",
+              token=token,
+          )
+
+          scales = []
+          weights = []
+
+          with safe_open(weights_path, framework="numpy", device="cpu") as f:
+              keys = list(f.keys())
+              key_set = set(keys)
+
+              for layer_idx in range(30):
+                  for proj in ("gate_proj", "up_proj", "down_proj"):
+                      w_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight",
+                          f"layers.{layer_idx}.mlp.{proj}.weight",
+                      ]
+                      w_key = next((k for k in w_candidates if k in key_set), None)
+                      if w_key is None:
+                          print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
+                          continue
+
+                      raw = f.get_tensor(w_key)
+
+                      if raw.dtype == np.uint8:
+                          packed = raw
+                          if packed.ndim == 2 and (
+                              (packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS)
+                              or (packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS)
+                          ):
+                              n = packed.shape[0]
+                              mat = np.empty((n * 4, packed.shape[1]), dtype=np.int8)
+                              for b in range(4):
+                                  mat[b * n : (b + 1) * n, :] = LUT[(packed >> (2 * b)) & 0x3]
+                          elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
+                              codes = np.stack([(packed >> (2 * b)) & 0x3 for b in range(4)], axis=-1)
+                              mat = LUT[codes.reshape(packed.shape[0], -1)]
+                          else:
+                              print(f"[SKIP] Unexpected uint8 shape {packed.shape} for {w_key}")
+                              continue
+                      else:
+                          mat = np.clip(np.rint(raw), -1, 1).astype(np.int8)
+
+                      if mat.shape == (TARGET_COLS, TARGET_ROWS):
+                          mat = mat.T
+
+                      if mat.shape != (TARGET_ROWS, TARGET_COLS):
+                          print(f"[SKIP] Unsupported shape {mat.shape} for {w_key}")
+                          continue
+
+                      s_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight_scale",
+                          f"layers.{layer_idx}.mlp.{proj}.weight_scale",
+                      ]
+                      s_key = next((k for k in s_candidates if k in key_set), None)
+                      if s_key is not None:
+                          s_arr = np.asarray(f.get_tensor(s_key), dtype=np.float32)
+                          scale_val = float(np.mean(s_arr)) if s_arr.size > 0 else 1.0
+                      else:
+                          scale_val = 1.0
+
+                      scales.append(scale_val)
+                      weights.append(np.ascontiguousarray(mat, dtype=np.int8))
+
+          num_matrices = len(weights)
+          print(f"Collected {num_matrices} MLP matrices ({TARGET_ROWS}x{TARGET_COLS}).")
+
+          scales_arr = np.asarray(scales, dtype=np.float32)
+          weights_arr = (
+              np.stack(weights, axis=0).astype(np.int8, copy=False)
+              if num_matrices > 0
+              else np.empty((0, TARGET_ROWS, TARGET_COLS), dtype=np.int8)
+          )
+
+          with open("bitnet158_bank.bin", "wb") as out:
+              out.write(struct.pack("<4I", MAGIC, num_matrices, TARGET_ROWS, TARGET_COLS))
+              out.write(scales_arr.tobytes(order="C"))
+              out.write(weights_arr.tobytes(order="C"))
+          PY
+          echo "[TIMER] Extract end: $(date -u +"%H:%M:%S")"
+
+      - name: Install profiling tools (best effort)
+        run: |
+          set -euo pipefail
+          if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          fi
+          echo "perf: $(command -v perf || echo 'unavailable')"
+          echo "gdb: $(command -v gdb || echo 'unavailable')"
+          echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
+
+      - name: Compile and run duel on 2 physical cores
+        run: |
+          set -euo pipefail
+          T_START=$(date +%s)
+          echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
+
+          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
+          GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
+          GGML_BASE_SRC=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
+          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+
+          SYS_INCS=(
+            -isystem third_party/BitNet/include
+            ${GGML_INC:+-isystem "$GGML_INC"}
+            ${GGML_SRC:+-isystem "$GGML_SRC"}
+            ${GGML_IMPL:+-isystem "$GGML_IMPL"}
+            ${GGML_BASE_SRC:+-isystem "$GGML_BASE_SRC"}
+            ${BITNET_INC:+-isystem "$BITNET_INC"}
+          )
+
+          rm -rf build_duel_objs
+          mkdir -p build_duel_objs
+          BITNET_OBJS=()
+          OBJ_COUNT=0
+          for src in ${BITNET_SRCS}; do
+            obj="build_duel_objs/$(basename "${src%.cpp}").o"
+            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+              "${SYS_INCS[@]}" -c "$src" -o "$obj"
+            BITNET_OBJS+=("$obj")
+            OBJ_COUNT=$((OBJ_COUNT + 1))
+          done
+
+          g++ -O3 -march=native -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
+            -fopt-info-vec-missed=vec_missed.log \
+            -I. "${SYS_INCS[@]}" \
+            13.12_zvd_cognitive_duel.cpp \
+            "${BITNET_OBJS[@]}" \
+            -Wl,--allow-multiple-definition \
+            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+            -lm -ldl -pthread -o ./zvd_cognitive_duel
+
+          T_END=$(date +%s)
+          echo "[TIMER] Build end: $(date -u +"%H:%M:%S")"
+          echo "[BUILD] BitNet objs=${OBJ_COUNT}, duel binary compiled in $((T_END - T_START))s (0 warnings)."
+          echo "--- Stack/Vec diagnostics summary ---"
+          wc -l vec_missed.log 2>/dev/null || true
+          head -n 25 vec_missed.log 2>/dev/null || true
+
+          CORES="${{ steps.cpu_topo.outputs.cores }}"
+          WATCHDOG_SEC=500
+          TIME_LOG="time_v.log"
+          PERF_LOG="perf_stat.log"
+          PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
+          PERF_OK=0
+          if command -v perf >/dev/null 2>&1; then
+            if perf stat -x, -o perf_stat.csv -e cycles -- taskset -c "$CORES" true >/dev/null 2>&1; then
+              PERF_OK=1
+            fi
+          fi
+
+          rm -f duel_stdout.log watchdog_bt.log
+          touch duel_stdout.log
+          echo "[TIMER] Duel run start: $(date -u +"%H:%M:%S") (watchdog=${WATCHDOG_SEC}s)"
+
+          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_cognitive_duel)
+          if [ -x /usr/bin/time ] && [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          elif [ -x /usr/bin/time ]; then
+            echo "[PROFILE] perf unavailable; running with /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
+          elif [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] time unavailable; running with perf stat on cores $CORES"
+            RUNNER_CMD=(perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          fi
+
+          "${RUNNER_CMD[@]}" > >(tee -a duel_stdout.log) 2>&1 &
+          WRAPPER_PID=$!
+
+          WATCHDOG_FIRED=0
+          ELAPSED=0
+          while kill -0 "$WRAPPER_PID" 2>/dev/null; do
+            if [ "$ELAPSED" -ge "$WATCHDOG_SEC" ]; then
+              WATCHDOG_FIRED=1
+              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s; capturing backtraces..." | tee -a watchdog_bt.log
+              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_cognitive_duel" | head -n 1 || true)
+              [ -z "$TARGET_PID" ] && TARGET_PID=$(pgrep -f "zvd_cognitive_duel" | head -n 1 || true)
+              if command -v gdb >/dev/null 2>&1 && [ -n "$TARGET_PID" ]; then
+                sudo gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> watchdog_bt.log 2>&1 || true
+              else
+                echo "[WATCHDOG] gdb or target PID unavailable (target=${TARGET_PID:-none})" >> watchdog_bt.log
+              fi
+              pkill -9 -P "$WRAPPER_PID" 2>/dev/null || true
+              kill -9 "$WRAPPER_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+          wait "$WRAPPER_PID" 2>/dev/null || true
+
+          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED})"
+
+          {
+            echo "=== DUEL STDOUT ==="
+            cat duel_stdout.log
+            if [ -f watchdog_bt.log ]; then
+              echo ""
+              echo "=== WATCHDOG BACKTRACE ==="
+              cat watchdog_bt.log
+            fi
+            if [ -f "$PERF_LOG" ]; then
+              echo ""
+              echo "=== PERF STAT ==="
+              cat "$PERF_LOG"
+            fi
+            if [ -f "$TIME_LOG" ]; then
+              echo ""
+              echo "=== TIME -V ==="
+              cat "$TIME_LOG"
+            fi
+          } | tee duel_output.log
+
+          grep -q "ALL_ZVD_COGNITIVE_DUEL_PASSED=1" duel_output.log
+
+      - name: Upload duel log artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: zvd-cognitive-duel-log
+          path: duel_output.log
+          if-no-files-found: ignore
+          
