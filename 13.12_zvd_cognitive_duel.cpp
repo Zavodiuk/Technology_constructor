@@ -57,7 +57,14 @@ struct ZvdPipelineContext {
     uint8_t target_sector{0u};
 };
 #endif
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstack-usage="
+#endif
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ZVD_DUEL_NOINLINE __attribute__((noinline))
