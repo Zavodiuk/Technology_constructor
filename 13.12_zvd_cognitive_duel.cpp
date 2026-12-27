@@ -47,10 +47,14 @@ extern "C" {
 #include "ggml-bitnet.h"
 #include "13.12_zvd_120_accelerator.hpp"
 
-#if !defined(ZVD_HAS_SPHERICAL_ROUTER_V32)
-struct ZVD_Monolith334 {
-    uint8_t face_packed[167];
-    uint8_t vertex_packed[167];
+#if !defined(ZVD_HAS_PIPELINE_CONTEXT)
+#define ZVD_HAS_PIPELINE_CONTEXT 1
+struct ZvdPipelineContext {
+    std::string_view prompt{};
+    int8_t gl_invariant{0};
+    double entropy{0.0};
+    std::string routing_directive{};
+    uint8_t target_sector{0u};
 };
 #endif
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
