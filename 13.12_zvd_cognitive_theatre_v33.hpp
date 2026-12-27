@@ -1036,19 +1036,18 @@ public:
         const int32_t bias_q15 = branch.get_bias_q15();
         const int32_t guided_score = (static_cast<int32_t>(captain_trit) * 16384) + (bias_q15 >> 2);
 
-        if (!asil_ok || gl_extreme) {
+        if (gl_extreme || conflict_nodes >= 38) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
+        } else if (!asil_ok) {
+            res.verdict = 0;
+            res.routing_directive = "THEATRE_DEEP_COT";
         } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 3200u) {
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
             res.verdict = 0;
-            if (conflict_nodes >= 38 || avg_tension_q8 > 4200u) {
-                res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-            } else {
-                res.routing_directive = "THEATRE_DEEP_COT";
-            }
+            res.routing_directive = "THEATRE_DEEP_COT";
         }
 
         const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
@@ -1078,6 +1077,7 @@ public:
         }
     }
 };
+
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
