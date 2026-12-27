@@ -798,6 +798,7 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
     return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
 }
 // =====================================================================
+// =====================================================================
 // 4. 12-MASK PYTHAGOREAN ARBITER, 60x60 COUNTER-ROTATING MOIRE &
 //    HUYGENS C120 GEODESIC SYNTHESIS
 // =====================================================================
@@ -1080,6 +1081,10 @@ public:
         if (gl_extreme || conflict_nodes >= 38) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
+        } else if (gl_invariant > 0 && avg_tension_q8 <= 3600u &&
+                   (guided_score >= 0 || coincidence_nodes >= 18)) {
+            res.verdict = 1;
+            res.routing_directive = "THEATRE_FAST_CONCISE";
         } else if (!asil_ok) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT";
