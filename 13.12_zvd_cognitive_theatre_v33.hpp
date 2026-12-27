@@ -586,7 +586,9 @@ struct alignas(64) ZvdSupremeMonolith1000B {
     uint64_t total_cycles;
     uint64_t resonance_hits;
     uint64_t feedback_updates;
-    uint8_t  padding[40];
+    uint64_t polar_pos_trace;
+    uint64_t polar_neg_trace;
+    uint8_t  padding[24];
 
     void init_default() noexcept {
         std::memset(this, 0, sizeof(*this));
@@ -626,13 +628,27 @@ struct alignas(64) ZvdSupremeMonolith1000B {
             );
         }
     }
+
+    // ----------------------------------------------------------------------------
+    // Formula    : apply_polar2_trace
+    // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    //                    ALL RIGHTS RESERVED.
+    // Description: Folds 120D Double Polar Zero masks (pos1/neg1/pos2/neg2)
+    //              into 64-bit orthogonal hemispherical memory traces via shifts.
+    // ----------------------------------------------------------------------------
+    void apply_polar2_trace(const PolarZero2Line120& pz2) noexcept {
+        const uint64_t p_fold = pz2.pos1_lo ^ (pz2.pos1_hi << 8u) ^ (pz2.pos2_lo << 1u);
+        const uint64_t n_fold = pz2.neg1_lo ^ (pz2.neg1_hi << 8u) ^ (pz2.neg2_lo << 1u);
+        polar_pos_trace = (polar_pos_trace >> 1u) | (p_fold & ~n_fold);
+        polar_neg_trace = (polar_neg_trace >> 1u) | (n_fold & ~p_fold);
+    }
 };
 
 static_assert(sizeof(ZvdSupremeMonolith1000B) == 1024u,
               "ZvdSupremeMonolith1000B must be exactly 1024 bytes (16 cache lines)");
 static_assert(alignof(ZvdSupremeMonolith1000B) == 64u,
               "ZvdSupremeMonolith1000B must be aligned to 64 bytes");
-
 // =====================================================================
 // 3. FEDERATED LOMONOSOV ATOMIC TREE (81 BRANCHES = 3^4)
 // =====================================================================
@@ -707,6 +723,24 @@ inline std::array<FederatedLomonosovBranch, ZVD_LOMONOSOV_BRANCHES>& get_lomonos
     static std::array<FederatedLomonosovBranch, ZVD_LOMONOSOV_BRANCHES> forest{};
     return forest;
 }
+
+// ----------------------------------------------------------------------------
+// Formula    : evaluate_lomonosov_asil_gate
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: ASIL-D branch resonance gate combining Lomonosov quarantine
+//              check with Double Polar Zero dot product and pentary veto
+//              threshold 5^3 = 125 (kTheatreVeto125).
+// ----------------------------------------------------------------------------
+inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
+                                         int32_t polar_dot) noexcept {
+    if (branch.is_quarantined()) {
+        return false;
+    }
+    const int32_t bias_scaled = branch.get_bias_q15() >> 8;
+    return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
+}
 // =====================================================================
 // 4. 12-MASK PYTHAGOREAN ARBITER, 60x60 COUNTER-ROTATING MOIRE &
 //    HUYGENS C120 GEODESIC SYNTHESIS
@@ -720,38 +754,77 @@ struct ArbitrationResult {
     size_t branch_idx{0u};
 };
 
+// ----------------------------------------------------------------------------
+// Formula    : pythagorean_345_captain_vote
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Multiplier-free 12-mask Pythagorean 3:4:5 reduction into
+//              4 Rashomon groups and Captain trit using shifts (3x=(x<<1)+x,
+//              4x=x<<2, 5x=(x<<2)+x) and exact Base-5 sign quantization.
+// ----------------------------------------------------------------------------
+inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
+                                           int8_t out_group_trits[4]) noexcept {
+    int32_t group_sums[4]{};
+    for (int g = 0; g < 4; ++g) {
+        const int base = g * 3;
+        const int32_t a = static_cast<int32_t>(mask_trits[base]);
+        const int32_t b = static_cast<int32_t>(mask_trits[base + 1]);
+        const int32_t c = static_cast<int32_t>(mask_trits[base + 2]);
+
+        const int32_t w3 = (a << 1) + a;
+        const int32_t w4 = b << 2;
+        const int32_t w5 = (c << 2) + c;
+        const int32_t g_sum = w3 + w4 + w5;
+        group_sums[g] = g_sum;
+
+        out_group_trits[g] = static_cast<int8_t>(
+            (g_sum > 0) ? 1 : ((g_sum < 0) ? -1 : 0)
+        );
+    }
+
+    const int32_t g0 = static_cast<int32_t>(out_group_trits[0]);
+    const int32_t g1 = static_cast<int32_t>(out_group_trits[1]);
+    const int32_t g2 = static_cast<int32_t>(out_group_trits[2]);
+    const int32_t g3 = static_cast<int32_t>(out_group_trits[3]);
+
+    const int32_t cap_sum = ((g0 << 1) + g0) + (g1 << 2) + ((g2 << 2) + g2) + (g3 << 1);
+    const int32_t combined = cap_sum + (group_sums[0] >> 3) + (group_sums[1] >> 3) +
+                             (group_sums[2] >> 3) + (group_sums[3] >> 3);
+
+    return static_cast<int8_t>(
+        (combined > 0) ? 1 : ((combined < 0) ? -1 : 0)
+    );
+}
+
 class ZvdCognitiveTheatre120D {
 private:
-    alignas(64) std::array<float, ZVD_DIM_120> collapsed_120_{};
+    alignas(64) PolarZero2Line120 pz2_line_{};
     alignas(64) std::array<int8_t, ZVD_DIM_120> synth_120_{};
     ZvdSupremeMonolith1000B monolith_{};
     ZVD_BiCore120D bicore_{};
 
-    void collapse_prompt_fallback(std::string_view prompt) noexcept {
-        collapsed_120_.fill(0.0f);
-        if (prompt.empty()) {
-            return;
-        }
-        const auto* bytes = reinterpret_cast<const uint8_t*>(prompt.data());
-        const size_t len = prompt.size();
-        size_t pos = 0u;
-        int deg = 0;
-
+    void unpack_pz2_to_synth_120() noexcept {
         for (int i = 0; i < ZVD_DIM_120; ++i) {
-            const uint8_t b = bytes[pos];
-            const int32_t s_q15 = ZvdTheatreMath::sin_q15_from_deg(deg);
-            const float norm_b = (static_cast<float>(b) - 127.5f) / 127.5f;
-            const float wave_f = static_cast<float>(s_q15) / 32768.0f;
-            collapsed_120_[i] = std::clamp((norm_b * 0.75f) + (wave_f * 0.25f), -1.0f, 1.0f);
+            const uint64_t mask = (i < 64)
+                ? (1ULL << static_cast<unsigned>(i))
+                : (1ULL << static_cast<unsigned>(i - 64));
+            const uint64_t p1 = (i < 64) ? pz2_line_.pos1_lo : pz2_line_.pos1_hi;
+            const uint64_t n1 = (i < 64) ? pz2_line_.neg1_lo : pz2_line_.neg1_hi;
+            const uint64_t p2 = (i < 64) ? pz2_line_.pos2_lo : pz2_line_.pos2_hi;
+            const uint64_t n2 = (i < 64) ? pz2_line_.neg2_lo : pz2_line_.neg2_hi;
 
-            ++pos;
-            if (pos >= len) {
-                pos = 0u;
+            int8_t w = 0;
+            if ((p2 & mask) != 0u) {
+                w = 2;
+            } else if ((n2 & mask) != 0u) {
+                w = -2;
+            } else if ((p1 & mask) != 0u) {
+                w = 1;
+            } else if ((n1 & mask) != 0u) {
+                w = -1;
             }
-            deg += 3;
-            if (deg >= 360) {
-                deg -= 360;
-            }
+            synth_120_[i] = w;
         }
     }
 
@@ -776,17 +849,17 @@ public:
         }
         const bool gl_extreme = (gl_invariant == -2);
 
-        // Stage 1: Prompt collapse + 120D synthesis + Huygens C120 spherical routing
-        collapse_prompt_fallback(prompt);
-
+        // Stage 1: Double Polar Zero (PZ2) 120D synthesis & monolith trace
         uint8_t res_lock = 0u;
-        (void)zvd_enterprise_synthesis_120d(
-            collapsed_120_.data(),
+        const int32_t k_balance = zvd_polar2_bicore_synthesis_120d(
+            prompt,
             &bicore_,
-            synth_120_.data(),
-            &res_lock
+            pz2_line_,
+            res_lock
         );
         res.resonance_lock = res_lock;
+        monolith_.apply_polar2_trace(pz2_line_);
+        unpack_pz2_to_synth_120();
 
         // Stage 2: 12 orthogonal Pythagorean masks -> 4 Rashomon groups -> Captain
         int8_t mask_trits[12]{};
@@ -831,31 +904,7 @@ public:
         }
 
         int8_t group_trits[4]{};
-        for (int g = 0; g < 4; ++g) {
-            const int base = g * 3;
-            const int32_t a = static_cast<int32_t>(mask_trits[base]);
-            const int32_t b = static_cast<int32_t>(mask_trits[base + 1]);
-            const int32_t c = static_cast<int32_t>(mask_trits[base + 2]);
-            const int64_t pyth345 = ((3LL * a) + (4LL * b) + (5LL * c)) * 6554LL;
-            const int32_t g_val = static_cast<int32_t>(pyth345 >> 16);
-
-            if (g_val > 0) {
-                group_trits[g] = 1;
-            } else if (g_val < 0) {
-                group_trits[g] = -1;
-            } else {
-                group_trits[g] = 0;
-            }
-        }
-
-        const int64_t cap_num = ((3LL * static_cast<int64_t>(group_trits[0])) +
-                                 (4LL * static_cast<int64_t>(group_trits[1])) +
-                                 (5LL * static_cast<int64_t>(group_trits[2])) +
-                                 (2LL * static_cast<int64_t>(group_trits[3]))) * 6554LL;
-        const int32_t cap_val = static_cast<int32_t>(cap_num >> 16);
-        const int8_t captain_trit = static_cast<int8_t>(
-            (cap_val > 0) ? 1 : ((cap_val < 0) ? -1 : 0)
-        );
+        const int8_t captain_trit = pythagorean_345_captain_vote(mask_trits, group_trits);
 
         // Stage 3: 60x60 counter-rotating Moire via Prosthaphaeresis & 62-63-64 Triad (Zero-LUT)
         constexpr int64_t kTriad62_63_64 = (62LL + 63LL + 64LL) * 689LL + 133LL; // 2*cos(6 deg) in Q16
@@ -926,11 +975,11 @@ public:
         auto& forest = get_lomonosov_forest();
         auto& branch = forest[res.branch_idx];
 
-        const bool quarantined = branch.is_quarantined();
+        const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
         const int32_t guided_score = (static_cast<int32_t>(captain_trit) * 16384) + (bias_q15 >> 2);
 
-        if (quarantined || gl_extreme) {
+        if (!asil_ok || gl_extreme) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 3200u) {
@@ -938,7 +987,7 @@ public:
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
             res.verdict = 0;
-            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 3200u || res.resonance_lock > 210u) {
+            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 3200u) {
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.routing_directive = "THEATRE_DEEP_COT";
