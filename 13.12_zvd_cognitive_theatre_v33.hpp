@@ -288,6 +288,8 @@ inline constexpr int ZVD_DIM_60 = 60;
 // 1.2 DOUBLE POLAR ZERO (PZ2), BICORE 120D & ENTROPY
 // =====================================================================
 
+#include <bit>
+
 // ----------------------------------------------------------------------------
 // Formula    : PolarZero2Line120
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -373,6 +375,22 @@ struct alignas(64) PolarZero2Line120 {
 };
 
 // ----------------------------------------------------------------------------
+// Formula    : lgz4_unpack_byte_to_4weights
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks 1 binary byte (8 bits = 4x2-bit quadrants) into 4
+//              symmetric Lukasiewicz pentary weights {-2, -1, +1, +2} in
+//              one register step via Zero-LUT LGZ-4 projection w=q-2+(q>>1).
+// ----------------------------------------------------------------------------
+inline void lgz4_unpack_byte_to_4weights(uint8_t byte_val, int8_t out_w[4]) noexcept {
+    out_w[0] = ZvdTheatreMath::lgz4_quad_to_weight(byte_val & 0x03u);
+    out_w[1] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 2u) & 0x03u);
+    out_w[2] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 4u) & 0x03u);
+    out_w[3] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 6u) & 0x03u);
+}
+
+// ----------------------------------------------------------------------------
 // Formula    : polar_zero2_dot_120
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -405,8 +423,8 @@ inline int32_t polar_zero2_dot_120(const PolarZero2Line120& a,
                                 (a.pos2_lo & b.pos1_lo) | (a.neg2_lo & b.neg1_lo);
     const uint64_t opp12_lo   = (a.pos1_lo & b.neg2_lo) | (a.neg1_lo & b.pos2_lo) |
                                 (a.pos2_lo & b.neg1_lo) | (a.neg2_lo & b.pos1_lo);
-    const uint64_t cross12_hi = (a_p1_hi & b_p2_hi) | (a_n1_hi & b_n2_hi) |
-                                (a_p2_hi & b_p1_hi) | (a_n2_hi & b_p1_hi);
+    const uint64_t cross12_hi = (a_p1_hi & b_p2_hi) | (a.n1_hi & b_n2_hi) |
+                                (a_p2_hi & b_p1_hi) | (a_n2_hi & b_n1_hi);
     const uint64_t opp12_hi   = (a_p1_hi & b_n2_hi) | (a_n1_hi & b_p2_hi) |
                                 (a_p2_hi & b_n1_hi) | (a_n2_hi & b_p1_hi);
 
@@ -469,53 +487,91 @@ inline void zvd_bicore_init(ZVD_BiCore120D* core, int tid, int step_deg) noexcep
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Zero-DIV / Zero-LUT single-pass 120D Double Polar Zero
-//              synthesis using rotl64 phase expansion, lgz4_quad_to_weight,
-//              BiCore120D matrices, 3^3 = 27 cubic vacuum suppression, and
-//              round_to_5_lock phase lock; returns Kirchhoff balance.
+// Description: Direct 30x4=120 LGZ-4 stream expansion into Double Polar
+//              Zero (PZ2) contours with Brusentsov 3^3=27 cubic vacuum
+//              suppression (center code 13 zeroed branchlessly), BiCore120D
+//              phase coupling, and gl_invariant bias lock.
 // ----------------------------------------------------------------------------
 inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
                                                   const ZVD_BiCore120D* core,
                                                   PolarZero2Line120& out_pz2,
-                                                  uint8_t& out_resonance_lock) noexcept {
+                                                  uint8_t& out_resonance_lock,
+                                                  int8_t gl_invariant = 0) noexcept {
     out_pz2.clear();
     out_resonance_lock = 0u;
     if (!core) {
         return 0;
     }
 
-    const uint64_t h0 = ZvdTheatreMath::fast_hash64(prompt);
-    uint64_t state = h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(core->angle_deg_a)) << 16) ^
-                     static_cast<uint64_t>(static_cast<uint32_t>(core->angle_deg_b));
+    const auto* bytes = reinterpret_cast<const uint8_t*>(prompt.data());
+    const size_t len = prompt.size();
+
+    int8_t lanes[ZVD_DIM_120]{};
+    const unsigned phase_rot = static_cast<unsigned>(
+        ZvdTheatreMath::wrap_deg_360(core->angle_deg_a ^ core->angle_deg_b) & 7
+    );
+
+    // 30 bytes x 4 LGZ-4 quadrants = 120 symmetric pentary lanes
+    for (int step = 0; step < 30; ++step) {
+        const uint8_t raw_b = (len > 0u)
+            ? bytes[static_cast<size_t>(step) % len]
+            : static_cast<uint8_t>(0x55u);
+        const uint8_t shifted_b = static_cast<uint8_t>(
+            (raw_b << phase_rot) | (raw_b >> ((8u - phase_rot) & 7u))
+        );
+
+        int8_t w4[4]{};
+        lgz4_unpack_byte_to_4weights(shifted_b, w4);
+
+        const int base = step * 4;
+        for (int k = 0; k < 4; ++k) {
+            const int idx = base + k;
+            const int m_idx = (idx < 25)
+                ? idx
+                : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(idx * 25u)));
+            const int m_sum = static_cast<int>(core->matrix_a[m_idx]) +
+                              static_cast<int>(core->matrix_b[m_idx]) +
+                              static_cast<int>(gl_invariant);
+            const int fused = static_cast<int>(w4[k]) + (m_sum >> 1);
+            lanes[idx] = zvd_lukasiewicz_clamp(fused);
+        }
+    }
+
+    // Brusentsov 3^3 = 27 cubic vacuum filter: center cell (1,1,1) => code 13 => 0
     int32_t res_acc = 0;
+    for (int i = 0; i < ZVD_DIM_120; i += 3) {
+        const int t0 = (lanes[i]     > 0) ? 1 : ((lanes[i]     < 0) ? -1 : 0);
+        const int t1 = (lanes[i + 1] > 0) ? 1 : ((lanes[i + 1] < 0) ? -1 : 0);
+        const int t2 = (lanes[i + 2] > 0) ? 1 : ((lanes[i + 2] < 0) ? -1 : 0);
 
-    for (int i = 0; i < ZVD_DIM_120; ++i) {
-        const int idx25 = (i < 25)
-            ? i
-            : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(i * 25u)));
-        const int m_idx = (idx25 < 25) ? idx25 : 0;
+        const unsigned cube_code = static_cast<unsigned>(((t0 + 1) * 3 + (t1 + 1)) * 3 + (t2 + 1));
+        const unsigned keep_mask = (cube_code == 13u) ? 0u : ~0u;
 
-        state = ZvdTheatreMath::rotl64(state, static_cast<int>((i + core->step_deg) & 63)) ^
-                0x9E3779B97F4A7C15ULL;
+        for (int k = 0; k < 3; ++k) {
+            const int idx = i + k;
+            const int8_t w = static_cast<int8_t>(
+                static_cast<int>(lanes[idx]) & static_cast<int>(keep_mask)
+            );
+            res_acc += static_cast<int32_t>(w);
 
-        const unsigned quad = static_cast<unsigned>((state >> ((i & 31) * 2)) & 3ULL);
-        const int8_t q_w = ZvdTheatreMath::lgz4_quad_to_weight(quad);
-        const int8_t m_w = zvd_lukasiewicz_clamp(
-            static_cast<int>(core->matrix_a[m_idx]) + static_cast<int>(core->matrix_b[m_idx]));
+            const uint64_t bit = (idx < 64)
+                ? (1ULL << static_cast<unsigned>(idx))
+                : (1ULL << static_cast<unsigned>(idx - 64));
+            uint64_t& p1 = (idx < 64) ? out_pz2.pos1_lo : out_pz2.pos1_hi;
+            uint64_t& n1 = (idx < 64) ? out_pz2.neg1_lo : out_pz2.neg1_hi;
+            uint64_t& p2 = (idx < 64) ? out_pz2.pos2_lo : out_pz2.pos2_hi;
+            uint64_t& n2 = (idx < 64) ? out_pz2.neg2_lo : out_pz2.neg2_hi;
 
-        int32_t fused = static_cast<int32_t>(q_w) + (static_cast<int32_t>(m_w) >> 1);
-
-        // 3^3 = 27 cubic vacuum suppression on 27-lane blocks
-        if ((i % static_cast<int>(ZvdTheatreMath::kTheatreCube27)) == 0) {
-            const uint32_t vac_bits = static_cast<uint32_t>((state >> 48) & 0xFFu);
-            if (std::popcount(vac_bits) <= 1) {
-                fused = 0;
+            if (w == 1) {
+                p1 |= bit;
+            } else if (w == -1) {
+                n1 |= bit;
+            } else if (w >= 2) {
+                p2 |= bit;
+            } else if (w <= -2) {
+                n2 |= bit;
             }
         }
-
-        const int8_t w5 = zvd_lukasiewicz_clamp(fused);
-        out_pz2.set_lane(i, w5);
-        res_acc += static_cast<int32_t>(w5);
     }
 
     const int locked = ZvdTheatreMath::round_to_5_lock(res_acc);
