@@ -603,7 +603,8 @@ namespace zvd_cognitive_duel {
 inline uint32_t mod20_zero_div_u32(uint32_t x) noexcept {
     const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 3277ULL) >> 16);
     const uint32_t mul20 = (q << 4u) + (q << 2u);
-    return (x >= mul20) ? (x - mul20) : 0u;
+    const uint32_t r = (x >= mul20) ? (x - mul20) : 0u;
+    return (r >= 20u) ? (r - 20u) : r;
 }
 
 // ----------------------------------------------------------------------------
@@ -611,14 +612,27 @@ inline uint32_t mod20_zero_div_u32(uint32_t x) noexcept {
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Zero-DIV / Zero-LUT modulo-24 reduction using reciprocal
-//              shift q = (x * 2731) >> 16 and r = x - ((q << 4) + (q << 3))
-//              with 64-bit intermediate product for overflow safety.
+// Description: Zero-DIV / Zero-LUT modulo-24 reduction guaranteed in [0..23]
+//              using reciprocal shift q = (x * 2731) >> 16 and
+//              r = x - ((q << 4) + (q << 3)).
 // ----------------------------------------------------------------------------
 inline uint32_t mod24_zero_div_u32(uint32_t x) noexcept {
     const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 2731ULL) >> 16);
     const uint32_t mul24 = (q << 4u) + (q << 3u);
-    return (x >= mul24) ? (x - mul24) : 0u;
+    const uint32_t r = (x >= mul24) ? (x - mul24) : 0u;
+    return (r >= 24u) ? (r - 24u) : r;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : div3_zero_div_u32
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-DIV exact integer division by 3 for x < 65536 using
+//              reciprocal shift (x * 21846ULL) >> 16.
+// ----------------------------------------------------------------------------
+inline uint32_t div3_zero_div_u32(uint32_t x) noexcept {
+    return static_cast<uint32_t>((static_cast<uint64_t>(x) * 21846ULL) >> 16);
 }
 
 // ----------------------------------------------------------------------------
@@ -647,6 +661,7 @@ struct CognitiveBatchPlan {
     uint32_t deep_count{0u};
     uint32_t search_count{0u};
     uint8_t dominant_captain_block{0u};
+    bool use_captain_window{false};
     double arbiter_sec{0.0};
 };
 
@@ -675,7 +690,8 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Description: Arbitrates a cognitive swarm chunk using the 12-Mask
 //              Pythagorean Arbiter, Huygens C120 Captain 120->1 election
 //              anchored to a stack-resident ZVD_Monolith334, Zero-DIV bucket
-//              routing, and direct theatre verification feedback.
+//              routing, coherent LGZ-4 resonant packets, and direct theatre
+//              verification feedback.
 // ----------------------------------------------------------------------------
 inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
                                        uint32_t chunk_idx,
@@ -717,12 +733,21 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         const uint64_t seed64 = (static_cast<uint64_t>(chunk_idx) << 32) |
                                 static_cast<uint64_t>(req_id);
-        uint64_t pkt[4]{
-            ZvdTheatreMath::rotl64(seed64 ^ 0x9E3779B97F4A7C15ULL, static_cast<int>(b & 63u)),
-            ZvdTheatreMath::rotl64(seed64 ^ 0xBF58476D1CE4E5B9ULL, static_cast<int>((b + 17u) & 63u)),
-            ZvdTheatreMath::rotl64(seed64 ^ 0x94D049BB133111EBULL, static_cast<int>((b + 33u) & 63u)),
-            ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u))
-        };
+        uint64_t pkt[4]{};
+        if (bucket < 11u) {
+            constexpr uint64_t kCoherentBase = 0xEEEEEEEEEEEEEEEEULL;
+            constexpr uint64_t kPhaseMask    = 0x1111111111111111ULL;
+            const uint64_t phase = seed64 & kPhaseMask;
+            pkt[0] = kCoherentBase ^ phase;
+            pkt[1] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 2);
+            pkt[2] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 4);
+            pkt[3] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 6);
+        } else {
+            pkt[0] = ZvdTheatreMath::rotl64(seed64 ^ 0x9E3779B97F4A7C15ULL, static_cast<int>(b & 63u));
+            pkt[1] = ZvdTheatreMath::rotl64(seed64 ^ 0xBF58476D1CE4E5B9ULL, static_cast<int>((b + 17u) & 63u));
+            pkt[2] = ZvdTheatreMath::rotl64(seed64 ^ 0x94D049BB133111EBULL, static_cast<int>((b + 33u) & 63u));
+            pkt[3] = ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u));
+        }
         const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
 
         const ::ArbitrationResult res = theatre.arbitrate(prompt_sv, gl_inv, entropy);
@@ -756,8 +781,9 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         sum_budgets += static_cast<uint64_t>(budget);
 
+        const uint32_t blk_u32 = mod24_zero_div_u32(static_cast<uint32_t>(captain.captain_block_24));
         const uint8_t blk = static_cast<uint8_t>(
-            mod24_zero_div_u32(static_cast<uint32_t>(captain.captain_block_24)) % kCaptainTotalBlocks
+            (blk_u32 < kCaptainTotalBlocks) ? blk_u32 : 0u
         );
         ++block_hist[blk];
     }
@@ -774,6 +800,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         }
     }
     out_plan.dominant_captain_block = best_blk;
+    out_plan.use_captain_window =
+        (out_plan.fast_count >= (((batch_size << 1u) + batch_size) >> 3u));
 
     if (std::has_single_bit(batch_size)) {
         const unsigned shift = static_cast<unsigned>(std::countr_zero(batch_size));
@@ -824,16 +852,18 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Executes a full swarm step across all BN15 matrices in
-//              kQuantum64 chunks with 3-row tile partitioning, optional
-//              Captain resonant 50% row window, and optional prep/gemm timing.
+// Description: Single-barrier fused OpenMP swarm step combining cube27
+//              activation quantization and 3x8 polar GEMM across all BN15
+//              matrices with Zero-DIV indexing, optional Captain 50% window,
+//              and active row reporting.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x_f32,
                                       uint32_t batch_size, ZvdSwarmWorkspace& ws,
                                       float* out_all_y, std::size_t out_all_y_elems = 0u,
                                       DuelStepTiming* timing = nullptr,
                                       uint8_t captain_sector = 0u,
-                                      bool resonant_fast_window = false) {
+                                      bool resonant_fast_window = false,
+                                      uint32_t* out_active_rows = nullptr) {
     if (x_f32 == nullptr || batch_size == 0u || bank.num_matrices == 0u ||
         bank.rows == 0u || bank.cols == 0u || bank.polar_matrices.size() != bank.num_matrices ||
         (bank.cols % kQuantum64) != 0u) {
@@ -855,58 +885,91 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
         return false;
     }
 
-    const uint32_t threads = get_bench_threads();
-    if (timing != nullptr) {
-        timing->prep_sec = 0.0;
-        timing->gemm_sec = 0.0;
-    }
-
-    const auto t_prep0 = (timing != nullptr) ? std::chrono::steady_clock::now()
-                                             : std::chrono::steady_clock::time_point{};
-    if (!prepare_swarm_batch_accel120(x_f32, batch_size, cols, ws, threads)) return false;
-    if (timing != nullptr) {
-        const auto t_prep1 = std::chrono::steady_clock::now();
-        timing->prep_sec = std::chrono::duration<double>(t_prep1 - t_prep0).count();
-    }
+    const std::size_t total_elems = static_cast<std::size_t>(batch_size) * cols;
+    if (ws.x_q.size() < total_elems) ws.x_q.resize(total_elems);
+    if (ws.x_u8.size() < total_elems) ws.x_u8.resize(total_elems);
+    if (ws.act_scales.size() < batch_size) ws.act_scales.resize(batch_size);
 
     uint32_t win_begin = 0u;
     uint32_t win_end = rows;
     if (resonant_fast_window && rows >= 2u) {
         const uint32_t half_rows = rows >> 1u;
-        const uint32_t raw_off = captain_sector_row_offset_108(captain_sector) % rows;
-        const uint32_t aligned_off = (raw_off / 3u) * 3u;
+        const uint32_t raw_off = captain_sector_row_offset_108(captain_sector);
+        const uint32_t wrapped_off = std::has_single_bit(rows)
+            ? (raw_off & (rows - 1u))
+            : (raw_off % rows);
+        const uint32_t aligned_off = div3_zero_div_u32(wrapped_off) * 3u;
+        const uint32_t half_tiles3 = div3_zero_div_u32(half_rows);
+        const uint32_t aligned_half = (half_tiles3 > 0u) ? (half_tiles3 * 3u) : 3u;
         win_begin = std::min<uint32_t>(aligned_off, rows);
-        win_end = std::min<uint32_t>(rows, win_begin + std::max<uint32_t>(3u, (half_rows / 3u) * 3u));
+        win_end = std::min<uint32_t>(rows, win_begin + aligned_half);
         if (win_begin >= win_end) {
             win_begin = 0u;
             win_end = rows;
         }
     }
 
-    const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
     const uint32_t active_rows = win_end - win_begin;
-    const uint32_t total_tiles3 = (active_rows + 2u) / 3u;
+    if (out_active_rows != nullptr) {
+        *out_active_rows = active_rows;
+    }
+
+    const uint32_t threads = get_bench_threads();
+    const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
+    const uint32_t total_tiles3 = div3_zero_div_u32(active_rows + 2u);
     uint64_t barrier_acc = 0u;
+    double t_prep_start = 0.0;
+    double t_gemm_start = 0.0;
+    double t_gemm_end = 0.0;
 
-    const auto t_gemm0 = (timing != nullptr) ? std::chrono::steady_clock::now()
-                                             : std::chrono::steady_clock::time_point{};
+    #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
+    {
+        const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
+        const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
+        const bool nth_pow2 = std::has_single_bit(nth);
+        const unsigned nth_shift = nth_pow2 ? static_cast<unsigned>(std::countr_zero(nth)) : 0u;
 
-    for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
-        const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
-        const uint8_t* x_u8_chunk = ws.x_u8.data() + static_cast<std::size_t>(b_base) * cols;
-        const float* scales_chunk = ws.act_scales.data() + b_base;
-        const std::size_t chunk_out_off = static_cast<std::size_t>(b_base) * rows;
+        if (tid == 0u) {
+            t_prep_start = omp_get_wtime();
+        }
 
-        #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
-        {
-            const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
-            const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
-            const uint32_t t_begin = (tid * total_tiles3) / nth;
-            const uint32_t t_end = ((tid + 1u) * total_tiles3) / nth;
-            const uint32_t r_begin = std::min<uint32_t>(win_end, win_begin + (3u * t_begin));
-            const uint32_t r_end = std::min<uint32_t>(win_end, win_begin + (3u * t_end));
+        const uint32_t b_begin = nth_pow2
+            ? ((tid * batch_size) >> nth_shift)
+            : static_cast<uint32_t>((static_cast<uint64_t>(tid) * batch_size) / nth);
+        const uint32_t b_end = nth_pow2
+            ? (((tid + 1u) * batch_size) >> nth_shift)
+            : static_cast<uint32_t>((static_cast<uint64_t>(tid + 1u) * batch_size) / nth);
 
-            if (r_begin < r_end) {
+        for (uint32_t b = b_begin; b < b_end; ++b) {
+            const std::size_t row_off = static_cast<std::size_t>(b) * cols;
+            zvd::accel120::quantize_activations_cube27_polar(
+                x_f32 + row_off, 1u, cols, ws.x_q.data() + row_off, ws.act_scales.data() + b);
+            zvd::accel120::prepare_polar_u8_xor80(
+                ws.x_q.data() + row_off, cols, ws.x_u8.data() + row_off);
+        }
+
+        #pragma omp barrier
+
+        if (tid == 0u) {
+            t_gemm_start = omp_get_wtime();
+        }
+
+        const uint32_t t_begin = nth_pow2
+            ? ((tid * total_tiles3) >> nth_shift)
+            : static_cast<uint32_t>((static_cast<uint64_t>(tid) * total_tiles3) / nth);
+        const uint32_t t_end = nth_pow2
+            ? (((tid + 1u) * total_tiles3) >> nth_shift)
+            : static_cast<uint32_t>((static_cast<uint64_t>(tid + 1u) * total_tiles3) / nth);
+        const uint32_t r_begin = std::min<uint32_t>(win_end, win_begin + (3u * t_begin));
+        const uint32_t r_end = std::min<uint32_t>(win_end, win_begin + (3u * t_end));
+
+        if (r_begin < r_end) {
+            for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
+                const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
+                const uint8_t* x_u8_chunk = ws.x_u8.data() + static_cast<std::size_t>(b_base) * cols;
+                const float* scales_chunk = ws.act_scales.data() + b_base;
+                const std::size_t chunk_out_off = static_cast<std::size_t>(b_base) * rows;
+
                 for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
                     const auto& polar_mat = bank.polar_matrices[m];
                     const float w_scale = (m < bank.scales.size()) ? bank.scales[m] : 1.0f;
@@ -920,11 +983,15 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
                 }
             }
         }
+
+        if (tid == 0u) {
+            t_gemm_end = omp_get_wtime();
+        }
     }
 
     if (timing != nullptr) {
-        const auto t_gemm1 = std::chrono::steady_clock::now();
-        timing->gemm_sec = std::chrono::duration<double>(t_gemm1 - t_gemm0).count();
+        timing->prep_sec = std::max(0.0, t_gemm_start - t_prep_start);
+        timing->gemm_sec = std::max(0.0, t_gemm_end - t_gemm_start);
     }
 
     if (out_all_y == nullptr) (void)compiler_barrier_u64(barrier_acc);
@@ -1475,6 +1542,7 @@ int main() {
     uint32_t deep_total = 0u;
     uint32_t search_total = 0u;
     uint64_t total_zvd_steps = 0u;
+    uint64_t total_zvd_row_steps = 0u;
     uint8_t last_captain_block = 0u;
 
     const auto t0_zvd = std::chrono::steady_clock::now();
@@ -1493,14 +1561,15 @@ int main() {
         search_total += plan.search_count;
         last_captain_block = plan.dominant_captain_block;
 
-        const bool use_captain_window = (plan.fast_count > (zvd_agents >> 1u));
         for (uint32_t step = 0u; step < plan.effective_steps; ++step) {
             DuelStepTiming step_t{};
+            uint32_t step_active_rows = bank.rows;
             const uint32_t ring_idx = (chunk * kBudgetSearchSteps + step) & 3u;
             if (!run_zvd_bitnet_swarm_step(bank, x_ring[ring_idx].data(), zvd_agents,
                                            ws_zvd, nullptr, 0u, &step_t,
                                            plan.dominant_captain_block,
-                                           use_captain_window)) {
+                                           plan.use_captain_window,
+                                           &step_active_rows)) {
                 std::fprintf(stderr, "[ERR] ZVD-120D chunk=%u step=%u failed.\n",
                              chunk, step);
                 std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
@@ -1508,6 +1577,7 @@ int main() {
             }
             zvd_sum.prep_sec += step_t.prep_sec;
             zvd_sum.gemm_sec += step_t.gemm_sec;
+            total_zvd_row_steps += static_cast<uint64_t>(step_active_rows);
             ++total_zvd_steps;
         }
     }
@@ -1522,10 +1592,15 @@ int main() {
         static_cast<double>(bank.rows) *
         static_cast<double>(bank.cols);
 
+    const double ops_per_row_step =
+        static_cast<double>(bank.num_matrices) * 2.0 *
+        static_cast<double>(zvd_agents) *
+        static_cast<double>(bank.cols);
+
     const double dense_equiv_ops =
         static_cast<double>(total_ms_steps) * ops_per_step;
     const double physical_zvd_ops =
-        static_cast<double>(total_zvd_steps) * ops_per_step;
+        static_cast<double>(total_zvd_row_steps) * ops_per_row_step;
 
     const double raw_gops_ms =
         (ms_sum.gemm_sec > 0.0) ? (dense_equiv_ops / ms_sum.gemm_sec / 1e9) : 0.0;
@@ -1549,8 +1624,15 @@ int main() {
         static_cast<uint64_t>(zvd_agents) * bank.cols * sizeof(float);
     const uint64_t dram_bytes_ms =
         total_ms_steps * (dram_traffic.ms_i2s_bytes + x_bytes_per_step);
+    const double active_row_ratio =
+        (total_zvd_steps > 0u && bank.rows > 0u)
+            ? (static_cast<double>(total_zvd_row_steps) /
+               (static_cast<double>(total_zvd_steps) * static_cast<double>(bank.rows)))
+            : 1.0;
     const uint64_t dram_bytes_zvd =
-        total_zvd_steps * (dram_traffic.zvd_polar_bytes + x_bytes_per_step);
+        static_cast<uint64_t>(
+            static_cast<double>(total_zvd_steps * dram_traffic.zvd_polar_bytes) * active_row_ratio
+        ) + (total_zvd_steps * x_bytes_per_step);
 
     const double work_ms_j =
         compute_physical_work_joules(physical_cores, dt_ms, dram_bytes_ms);
