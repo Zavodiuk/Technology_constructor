@@ -911,7 +911,8 @@ public:
             prompt,
             &bicore_,
             pz2_line_,
-            res_lock
+            res_lock,
+            gl_invariant
         );
         res.resonance_lock = res_lock;
         monolith_.apply_polar2_trace(pz2_line_);
@@ -1043,7 +1044,7 @@ public:
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
             res.verdict = 0;
-            if (conflict_nodes > coincidence_nodes || avg_tension_q8 > 3200u) {
+            if (conflict_nodes >= 38 || avg_tension_q8 > 4200u) {
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.routing_directive = "THEATRE_DEEP_COT";
