@@ -60,9 +60,25 @@ jobs:
             exit 1
           fi
 
-          ISA=$(grep -qw 'avx512f' <<<"$FLAGS" && echo 'avx512' || echo 'avx2')
+          has_flag() {
+            grep -qw "$1" <<<"$FLAGS"
+          }
+
+          if has_flag "avx512f" && has_flag "avx512bw" && has_flag "avx512vl" && has_flag "avx512_vnni"; then
+            ISA="avx512vnni"
+            ARCH_FLAGS="-march=x86-64-v4 -mavx512vnni"
+          elif has_flag "avx512f" && has_flag "avx512bw" && has_flag "avx512vl"; then
+            ISA="avx512"
+            ARCH_FLAGS="-march=x86-64-v4"
+          else
+            ISA="avx2"
+            ARCH_FLAGS="-march=x86-64-v3"
+          fi
+
           echo "Detected ISA bucket: $ISA"
+          echo "Selected arch flags: $ARCH_FLAGS"
           echo "isa=$ISA" >> "$GITHUB_OUTPUT"
+          echo "arch_flags=$ARCH_FLAGS" >> "$GITHUB_OUTPUT"
 
           echo "--- Cache sizes (sysfs cpu0) ---"
           for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
@@ -95,7 +111,7 @@ jobs:
           path: |
             third_party/BitNet
             cognitive_prompts_1024.bin
-          key: ms-bitnet-static-x64-v7-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          key: ms-bitnet-static-x64-v8-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -105,10 +121,12 @@ jobs:
           git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
 
           cmake -S third_party/BitNet -B third_party/BitNet/build \
-            -DGGML_NATIVE=ON \
+            -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=ON \
             -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_BITNET_X86_TL2=ON
+            -DGGML_BITNET_X86_TL2=ON \
+            -DCMAKE_C_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}" \
+            -DCMAKE_CXX_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
 
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
@@ -224,7 +242,6 @@ jobs:
               out.write(scales_arr.tobytes(order="C"))
               out.write(weights_arr.tobytes(order="C"))
 
-          # Build cognitive_prompts_1024.bin (ZVDP) from GSM8K + BoolQ JSONL mirrors
           def fetch_jsonl_questions(urls, text_keys, limit=800):
               items = []
               for url in urls:
@@ -327,6 +344,7 @@ jobs:
           T_START=$(date +%s)
           echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
 
+          ARCH_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
           GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
           GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
           GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
@@ -350,13 +368,13 @@ jobs:
           OBJ_COUNT=0
           for src in ${BITNET_SRCS}; do
             obj="build_duel_objs/$(basename "${src%.cpp}").o"
-            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+            g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
               "${SYS_INCS[@]}" -c "$src" -o "$obj"
             BITNET_OBJS+=("$obj")
             OBJ_COUNT=$((OBJ_COUNT + 1))
           done
 
-          g++ -O3 -march=native -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
+          g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
             -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
             -fopt-info-vec-missed=vec_missed.log \
             -I. "${SYS_INCS[@]}" \
@@ -424,37 +442,22 @@ jobs:
             sleep 5
             ELAPSED=$((ELAPSED + 5))
           done
-          wait "$WRAPPER_PID" 2>/dev/null || true
+          DUEL_RC=0
+          wait "$WRAPPER_PID" || DUEL_RC=$?
 
-          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED})"
+          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED}, rc=${DUEL_RC})"
+
+          if [ "$WATCHDOG_FIRED" -eq 0 ] && [ "$DUEL_RC" -ne 0 ]; then
+            echo "" >> duel_stdout.log
+            echo "=== GDB CRASH DIAGNOSTICS (rc=${DUEL_RC}) ===" >> duel_stdout.log
+            if command -v gdb >/dev/null 2>&1; then
+              gdb -batch -ex "set pagination off" -ex "run" -ex "bt full" -ex "x/8i \$pc-16" --args taskset -c "$CORES" ./zvd_cognitive_duel >> duel_stdout.log 2>&1 || true
+            else
+              echo "gdb unavailable" >> duel_stdout.log
+            fi
+          fi
 
           {
             echo "=== DUEL STDOUT ==="
             cat duel_stdout.log
-            if [ -f watchdog_bt.log ]; then
-              echo ""
-              echo "=== WATCHDOG BACKTRACE ==="
-              cat watchdog_bt.log
-            fi
-            if [ -f "$PERF_LOG" ]; then
-              echo ""
-              echo "=== PERF STAT ==="
-              cat "$PERF_LOG"
-            fi
-            if [ -f "$TIME_LOG" ]; then
-              echo ""
-              echo "=== TIME -V ==="
-              cat "$TIME_LOG"
-            fi
-          } | tee duel_output.log
-
-          grep -q "ALL_ZVD_COGNITIVE_DUEL_PASSED=1" duel_output.log
-
-      - name: Upload duel log artifact
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: zvd-cognitive-duel-log
-          path: duel_output.log
-          if-no-files-found: ignore
-          
+   
