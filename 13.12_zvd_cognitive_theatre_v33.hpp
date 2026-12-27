@@ -77,10 +77,28 @@ inline double get_cached_entropy_limit() noexcept {
 
 } // namespace ZvdTheatreConfig
 // =====================================================================
-// 1. FORMULAIC WAVE64, Q15/FACTORIAL MATH & STANDALONE CORE FALLBACKS
+// 1.1 FORMULAIC WAVE64, Q15/FACTORIAL MATH & STANDALONE CORE FALLBACKS
 // =====================================================================
 
 namespace ZvdTheatreMath {
+
+// ----------------------------------------------------------------------------
+// Formula    : ZvdTheatreCanon62_63_64
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Base-5 neutral vacuum triplet (62), Z_64 shift mask (63),
+//              L1d/ZMM quantum (64), ASIL-D veto threshold (125 = 5^3),
+//              3^3 = 27 cubic vacuum filter, and 56-bit high-word mask
+//              kTheatreMask120Hi (64 + 56 = 120 lanes) under Horner-Zavodiuk
+//              power law b^b.
+// ----------------------------------------------------------------------------
+inline constexpr uint32_t   kTheatreVacuum62    = 62u;
+inline constexpr uint32_t   kTheatreMask63      = 63u;
+inline constexpr uint32_t   kTheatreQuantum64   = 64u;
+inline constexpr uint32_t   kTheatreVeto125     = 125u;
+inline constexpr uint32_t   kTheatreCube27      = 27u;
+inline constexpr uint64_t   kTheatreMask120Hi   = 0x00FFFFFFFFFFFFFFULL; // 64 + 56 = 120
 
 inline constexpr uint64_t rotl64(uint64_t x, int n) noexcept {
     const unsigned shift = static_cast<unsigned>(n) & 63u;
@@ -90,6 +108,45 @@ inline constexpr uint64_t rotl64(uint64_t x, int n) noexcept {
 inline constexpr uint64_t rotr64(uint64_t x, int n) noexcept {
     const unsigned shift = static_cast<unsigned>(n) & 63u;
     return (shift == 0u) ? x : ((x >> shift) | (x << ((64u - shift) & 63u)));
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : lgz4_trit_to_quad
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-LUT LGZ-4 forward bijection mapping non-zero pentary
+//              digits d in {0,1,3,4} into 2-bit quadrants q in {0,1,2,3}
+//              via q = (d - ((d + 1) >> 2)) & 0x03.
+// ----------------------------------------------------------------------------
+inline constexpr uint8_t lgz4_trit_to_quad(unsigned d) noexcept {
+    return static_cast<uint8_t>((d - ((d + 1u) >> 2u)) & 0x03u);
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : lgz4_quad_to_weight
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-LUT LGZ-4 inverse projection mapping 2-bit quadrants
+//              q in {0,1,2,3} to symmetric Lukasiewicz weights
+//              {-2, -1, +1, +2} via q - 2 + (q >> 1).
+// ----------------------------------------------------------------------------
+inline constexpr int8_t lgz4_quad_to_weight(unsigned q) noexcept {
+    const unsigned q2 = q & 0x03u;
+    return static_cast<int8_t>(static_cast<int>(q2) - 2 + static_cast<int>(q2 >> 1u));
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : kirchhoff_bias_corr120
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: First Kirchhoff law bias compensation for XOR 0x80 (offset
+//              +128) activation shifts: 128 * k_sum = k_sum << 7.
+// ----------------------------------------------------------------------------
+inline constexpr int64_t kirchhoff_bias_corr120(int64_t k_sum) noexcept {
+    return k_sum << 7; // 128 * k_sum via pure shift
 }
 
 inline uint64_t fast_hash64(const uint8_t* data, size_t len) noexcept {
@@ -227,6 +284,146 @@ inline int64_t factorial_bridge_q10(int32_t x_q12, int32_t wave_q15, int32_t tri
 
 inline constexpr int ZVD_DIM_120 = 120;
 inline constexpr int ZVD_DIM_60 = 60;
+// =====================================================================
+// 1.2 DOUBLE POLAR ZERO (PZ2), BICORE 120D & ENTROPY
+// =====================================================================
+
+// ----------------------------------------------------------------------------
+// Formula    : PolarZero2Line120
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Double Polar Zero (--0 / -0 / 0 / +0 / ++0) 120-lane contour
+//              packed into 64-bit lo and 56-bit hi words across four pairwise
+//              orthogonal masks (pos1, neg1, pos2, neg2) with shift-based
+//              Kirchhoff balance b1 + (b2 << 1).
+// ----------------------------------------------------------------------------
+struct alignas(64) PolarZero2Line120 {
+    uint64_t pos1_lo{0u};
+    uint64_t pos1_hi{0u};
+    uint64_t neg1_lo{0u};
+    uint64_t neg1_hi{0u};
+    uint64_t pos2_lo{0u};
+    uint64_t pos2_hi{0u};
+    uint64_t neg2_lo{0u};
+    uint64_t neg2_hi{0u};
+
+    void clear() noexcept {
+        pos1_lo = pos1_hi = 0u;
+        neg1_lo = neg1_hi = 0u;
+        pos2_lo = pos2_hi = 0u;
+        neg2_lo = neg2_hi = 0u;
+    }
+
+    void set_lane(int idx, int8_t weight) noexcept {
+        if (idx < 0 || idx >= ZVD_DIM_120) {
+            return;
+        }
+        const uint64_t mask = (idx < 64)
+            ? (1ULL << static_cast<unsigned>(idx))
+            : (1ULL << static_cast<unsigned>(idx - 64));
+        uint64_t& p1 = (idx < 64) ? pos1_lo : pos1_hi;
+        uint64_t& n1 = (idx < 64) ? neg1_lo : neg1_hi;
+        uint64_t& p2 = (idx < 64) ? pos2_lo : pos2_hi;
+        uint64_t& n2 = (idx < 64) ? neg2_lo : neg2_hi;
+
+        const uint64_t inv = ~mask;
+        p1 &= inv;
+        n1 &= inv;
+        p2 &= inv;
+        n2 &= inv;
+
+        if (weight == 1) {
+            p1 |= mask;
+        } else if (weight == -1) {
+            n1 |= mask;
+        } else if (weight >= 2) {
+            p2 |= mask;
+        } else if (weight <= -2) {
+            n2 |= mask;
+        }
+    }
+
+    bool is_orthogonal() const noexcept {
+        const uint64_t lo_err =
+            (pos1_lo & neg1_lo) | (pos2_lo & neg2_lo) |
+            ((pos1_lo | neg1_lo) & (pos2_lo | neg2_lo));
+        const uint64_t hi_err =
+            (pos1_hi & neg1_hi) | (pos2_hi & neg2_hi) |
+            ((pos1_hi | neg1_hi) & (pos2_hi | neg2_hi)) |
+            (pos1_hi & ~ZvdTheatreMath::kTheatreMask120Hi) |
+            (neg1_hi & ~ZvdTheatreMath::kTheatreMask120Hi) |
+            (pos2_hi & ~ZvdTheatreMath::kTheatreMask120Hi) |
+            (neg2_hi & ~ZvdTheatreMath::kTheatreMask120Hi);
+        return (lo_err | hi_err) == 0u;
+    }
+
+    int32_t kirchhoff_balance() const noexcept {
+        const uint64_t p1_hi_m = pos1_hi & ZvdTheatreMath::kTheatreMask120Hi;
+        const uint64_t n1_hi_m = neg1_hi & ZvdTheatreMath::kTheatreMask120Hi;
+        const uint64_t p2_hi_m = pos2_hi & ZvdTheatreMath::kTheatreMask120Hi;
+        const uint64_t n2_hi_m = neg2_hi & ZvdTheatreMath::kTheatreMask120Hi;
+
+        const int32_t b1 = static_cast<int32_t>(std::popcount(pos1_lo) + std::popcount(p1_hi_m)) -
+                           static_cast<int32_t>(std::popcount(neg1_lo) + std::popcount(n1_hi_m));
+        const int32_t b2 = static_cast<int32_t>(std::popcount(pos2_lo) + std::popcount(p2_hi_m)) -
+                           static_cast<int32_t>(std::popcount(neg2_lo) + std::popcount(n2_hi_m));
+        return b1 + (b2 << 1);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Formula    : polar_zero2_dot_120
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Multiplier-free 120D Double Polar Zero resonance dot product
+//              using bitwise AND/OR, kTheatreMask120Hi masking on hi words,
+//              and std::popcount with << 1 cross-contour and << 2 double-pole
+//              weights.
+// ----------------------------------------------------------------------------
+inline int32_t polar_zero2_dot_120(const PolarZero2Line120& a,
+                                   const PolarZero2Line120& b) noexcept {
+    constexpr uint64_t kHiMask = ZvdTheatreMath::kTheatreMask120Hi;
+
+    const uint64_t a_p1_hi = a.pos1_hi & kHiMask;
+    const uint64_t a_n1_hi = a.neg1_hi & kHiMask;
+    const uint64_t a_p2_hi = a.pos2_hi & kHiMask;
+    const uint64_t a_n2_hi = a.neg2_hi & kHiMask;
+
+    const uint64_t b_p1_hi = b.pos1_hi & kHiMask;
+    const uint64_t b_n1_hi = b.neg1_hi & kHiMask;
+    const uint64_t b_p2_hi = b.pos2_hi & kHiMask;
+    const uint64_t b_n2_hi = b.neg2_hi & kHiMask;
+
+    const uint64_t same1_lo = (a.pos1_lo & b.pos1_lo) | (a.neg1_lo & b.neg1_lo);
+    const uint64_t opp1_lo  = (a.pos1_lo & b.neg1_lo) | (a.neg1_lo & b.pos1_lo);
+    const uint64_t same1_hi = (a_p1_hi & b_p1_hi) | (a_n1_hi & b_n1_hi);
+    const uint64_t opp1_hi  = (a_p1_hi & b_n1_hi) | (a_n1_hi & b_p1_hi);
+
+    const uint64_t cross12_lo = (a.pos1_lo & b.pos2_lo) | (a.neg1_lo & b.neg2_lo) |
+                                (a.pos2_lo & b.pos1_lo) | (a.neg2_lo & b.neg1_lo);
+    const uint64_t opp12_lo   = (a.pos1_lo & b.neg2_lo) | (a.neg1_lo & b.pos2_lo) |
+                                (a.pos2_lo & b.neg1_lo) | (a.neg2_lo & b.pos1_lo);
+    const uint64_t cross12_hi = (a_p1_hi & b_p2_hi) | (a_n1_hi & b_n2_hi) |
+                                (a_p2_hi & b_p1_hi) | (a_n2_hi & b_p1_hi);
+    const uint64_t opp12_hi   = (a_p1_hi & b_n2_hi) | (a_n1_hi & b_p2_hi) |
+                                (a_p2_hi & b_n1_hi) | (a_n2_hi & b_p1_hi);
+
+    const uint64_t same2_lo = (a.pos2_lo & b.pos2_lo) | (a.neg2_lo & b.neg2_lo);
+    const uint64_t opp2_lo  = (a.pos2_lo & b.neg2_lo) | (a.neg2_lo & b.pos2_lo);
+    const uint64_t same2_hi = (a_p2_hi & b_p2_hi) | (a_n2_hi & b_n2_hi);
+    const uint64_t opp2_hi  = (a_p2_hi & b_n2_hi) | (a_n2_hi & b_p2_hi);
+
+    const int32_t s1 = static_cast<int32_t>(std::popcount(same1_lo) + std::popcount(same1_hi)) -
+                       static_cast<int32_t>(std::popcount(opp1_lo)  + std::popcount(opp1_hi));
+    const int32_t c12 = static_cast<int32_t>(std::popcount(cross12_lo) + std::popcount(cross12_hi)) -
+                        static_cast<int32_t>(std::popcount(opp12_lo)   + std::popcount(opp12_hi));
+    const int32_t s2 = static_cast<int32_t>(std::popcount(same2_lo) + std::popcount(same2_hi)) -
+                       static_cast<int32_t>(std::popcount(opp2_lo)  + std::popcount(opp2_hi));
+
+    return s1 + (c12 << 1) + (s2 << 2);
+}
 
 struct ZVD_BiCore120D {
     alignas(64) int8_t matrix_a[25];
@@ -265,6 +462,65 @@ inline void zvd_bicore_init(ZVD_BiCore120D* core, int tid, int step_deg) noexcep
         if (tri_b >= 6) tri_b -= 6;
         if (tri_b >= 3) tri_b -= 3;
     }
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : zvd_polar2_bicore_synthesis_120d
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-DIV / Zero-LUT single-pass 120D Double Polar Zero
+//              synthesis using rotl64 phase expansion, lgz4_quad_to_weight,
+//              BiCore120D matrices, 3^3 = 27 cubic vacuum suppression, and
+//              round_to_5_lock phase lock; returns Kirchhoff balance.
+// ----------------------------------------------------------------------------
+inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
+                                                  const ZVD_BiCore120D* core,
+                                                  PolarZero2Line120& out_pz2,
+                                                  uint8_t& out_resonance_lock) noexcept {
+    out_pz2.clear();
+    out_resonance_lock = 0u;
+    if (!core) {
+        return 0;
+    }
+
+    const uint64_t h0 = ZvdTheatreMath::fast_hash64(prompt);
+    uint64_t state = h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(core->angle_deg_a)) << 16) ^
+                     static_cast<uint64_t>(static_cast<uint32_t>(core->angle_deg_b));
+    int32_t res_acc = 0;
+
+    for (int i = 0; i < ZVD_DIM_120; ++i) {
+        const int idx25 = (i < 25)
+            ? i
+            : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(i * 25u)));
+        const int m_idx = (idx25 < 25) ? idx25 : 0;
+
+        state = ZvdTheatreMath::rotl64(state, static_cast<int>((i + core->step_deg) & 63)) ^
+                0x9E3779B97F4A7C15ULL;
+
+        const unsigned quad = static_cast<unsigned>((state >> ((i & 31) * 2)) & 3ULL);
+        const int8_t q_w = ZvdTheatreMath::lgz4_quad_to_weight(quad);
+        const int8_t m_w = zvd_lukasiewicz_clamp(
+            static_cast<int>(core->matrix_a[m_idx]) + static_cast<int>(core->matrix_b[m_idx]));
+
+        int32_t fused = static_cast<int32_t>(q_w) + (static_cast<int32_t>(m_w) >> 1);
+
+        // 3^3 = 27 cubic vacuum suppression on 27-lane blocks
+        if ((i % static_cast<int>(ZvdTheatreMath::kTheatreCube27)) == 0) {
+            const uint32_t vac_bits = static_cast<uint32_t>((state >> 48) & 0xFFu);
+            if (std::popcount(vac_bits) <= 1) {
+                fused = 0;
+            }
+        }
+
+        const int8_t w5 = zvd_lukasiewicz_clamp(fused);
+        out_pz2.set_lane(i, w5);
+        res_acc += static_cast<int32_t>(w5);
+    }
+
+    const int locked = ZvdTheatreMath::round_to_5_lock(res_acc);
+    out_resonance_lock = static_cast<uint8_t>(std::clamp<int>(locked, 0, 255));
+    return out_pz2.kirchhoff_balance();
 }
 
 inline float zvd_enterprise_synthesis_120d(const float* collapsed_120,
