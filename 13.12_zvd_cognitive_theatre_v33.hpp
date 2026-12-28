@@ -1088,9 +1088,10 @@ public:
 
         monolith_.apply_polar2_trace(pz2_line_);
 
-        // Stage 2: 12 SWAR popcount masks with intra-triad factorial slot transfer (1! -> 2! -> 3!)
+        // Stage 2: 12 SWAR popcount masks with stack-cached base_charges & intra-triad transfer (1! -> 2! -> 3!)
         int8_t mask_trits[12]{};
         int32_t mask_scores[12]{};
+        int32_t base_charges[12]{};
         int m_phase = 0;
         int m_tail_recheck = 11; // strictly local second-pass phase counter
 
@@ -1098,6 +1099,8 @@ public:
             const int32_t base_charge = ZvdTheatreDetail::swar_mask_charge_10(
                 pz2_line_, static_cast<unsigned>(m)
             );
+            base_charges[m] = base_charge;
+
             const int32_t phase_a = static_cast<int32_t>(bicore_.matrix_a[m_phase]);
             const int32_t phase_b = static_cast<int32_t>(bicore_.matrix_b[m_phase]);
             m_phase += 5;
@@ -1111,7 +1114,7 @@ public:
             mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));
         }
 
-        // Intra-triad local redistribution (1! -> 2! -> 3!) with cross-phase SWAR recheck
+        // Intra-triad local redistribution (1! -> 2! -> 3!) with cross-phase cached SWAR recheck
         for (int g = 0; g < 4; ++g) {
             const int base = g * 3;
             const int8_t t0 = mask_trits[base];
@@ -1142,9 +1145,7 @@ public:
                     m_tail_recheck -= 25;
                 }
 
-                const int32_t leader_charge = ZvdTheatreDetail::swar_mask_charge_10(
-                    pz2_line_, static_cast<unsigned>(leader_slot)
-                );
+                const int32_t leader_charge = base_charges[leader_slot];
                 const int64_t recheck_acc = static_cast<int64_t>(mask_scores[leader_slot]) +
                                             static_cast<int64_t>(leader_charge) +
                                             static_cast<int64_t>((cross_a << 1) - cross_b);
@@ -1189,9 +1190,18 @@ public:
             : res.branch_idx;
         const int64_t delta_w = static_cast<int64_t>(monolith_.face_weight[sector60]) -
                                 static_cast<int64_t>(monolith_.vertex_weight[sector60]);
+
+        const uint64_t pos_fold =
+            pz2_line_.pos1_lo ^
+            ((pz2_line_.pos1_hi & ZvdTheatreMath::kTheatreMask120Hi) << 8u) ^
+            (pz2_line_.pos2_lo << 1u);
+        const uint64_t neg_fold =
+            pz2_line_.neg1_lo ^
+            ((pz2_line_.neg1_hi & ZvdTheatreMath::kTheatreMask120Hi) << 8u) ^
+            (pz2_line_.neg2_lo << 1u);
         const int64_t trace_match =
-            static_cast<int64_t>(std::popcount(pz2_line_.pos1_lo & monolith_.polar_pos_trace)) -
-            static_cast<int64_t>(std::popcount(pz2_line_.neg1_lo & monolith_.polar_neg_trace));
+            static_cast<int64_t>(std::popcount(pos_fold & monolith_.polar_pos_trace)) -
+            static_cast<int64_t>(std::popcount(neg_fold & monolith_.polar_neg_trace));
 
         // Safe int64_t accumulation with saturation to int32_t (no UB on signed shifts)
         const int64_t fact_scaled_64 = static_cast<int64_t>(factorial_power) * 16;
