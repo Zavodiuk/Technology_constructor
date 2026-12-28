@@ -686,20 +686,76 @@ inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
 }
 
 // ----------------------------------------------------------------------------
+// Formula    : zvd_egyptian_hypot_345_shift
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Multiplier-free, Zero-DIV, Zero-SQRT Egyptian 3:4:5 pair
+//              fusion H_345(X,Y) = 4*max(|X|,|Y|) + 3*min(|X|,|Y|) with
+//              dominant-magnitude sign and hard_veto propagation.
+// ----------------------------------------------------------------------------
+inline int32_t zvd_egyptian_pair_fuse(int32_t x,
+                                      int32_t y,
+                                      int8_t& out_sign,
+                                      bool& out_hard_veto) noexcept {
+    constexpr int64_t kInt32Max = 2147483647LL;
+    constexpr int64_t kInt32Min = -2147483647LL - 1LL;
+
+    const int64_t x64 = static_cast<int64_t>(x);
+    const int64_t y64 = static_cast<int64_t>(y);
+
+    const uint64_t abs_x = (x64 < 0) ? static_cast<uint64_t>(0 - x64) : static_cast<uint64_t>(x64);
+    const uint64_t abs_y = (y64 < 0) ? static_cast<uint64_t>(0 - y64) : static_cast<uint64_t>(y64);
+
+    const uint64_t maj = (abs_x >= abs_y) ? abs_x : abs_y;
+    const uint64_t min_v = (abs_x >= abs_y) ? abs_y : abs_x;
+
+    // H_345 = 4 * maj + 3 * min_v = (maj << 2) + (min_v << 1) + min_v
+    const uint64_t h345 = (maj << 2) + (min_v << 1) + min_v;
+
+    if (x < 0 && y < 0) {
+        out_hard_veto = true;
+    }
+
+    if (abs_x > abs_y) {
+        out_sign = (x > 0) ? int8_t{1} : ((x < 0) ? int8_t{-1} : int8_t{0});
+    } else if (abs_y > abs_x) {
+        out_sign = (y > 0) ? int8_t{1} : ((y < 0) ? int8_t{-1} : int8_t{0});
+    } else {
+        const int64_t sum = x64 + y64;
+        out_sign = (sum > 0) ? int8_t{1} : ((sum < 0) ? int8_t{-1} : int8_t{0});
+    }
+
+    const int64_t signed_h = (out_sign < 0) ? -static_cast<int64_t>(h345) : static_cast<int64_t>(h345);
+    if (signed_h > kInt32Max) {
+        return static_cast<int32_t>(kInt32Max);
+    }
+    if (signed_h < kInt32Min) {
+        return static_cast<int32_t>(kInt32Min);
+    }
+    return static_cast<int32_t>(signed_h);
+}
+
+// ----------------------------------------------------------------------------
 // Formula    : factorial_pyramid_captain_12_4_1
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1):
-//              4 Rashomon groups of 3 masks elect group leaders via 2-of-3
-//              quorum and factorial cascade (1!=1, 2!=2, 3!=6 via shifts),
-//              followed by pyramidal elimination into Captain 4!=24 resonance
-//              ((x<<4)+(x<<3)) without multiplications or LUTs.
+// Description: Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1)
+//              with orthogonal Egyptian 3:4:5 pair fusion, consensus
+//              hard_veto detection (veto_triads >= 2 || (veto_ab && veto_cd)),
+//              and 4! = 24 resonance scaling.
 // ----------------------------------------------------------------------------
 inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
                                                int8_t out_group_trits[4],
-                                               int32_t& out_factorial_power) noexcept {
+                                               int32_t& out_factorial_power,
+                                               bool& out_hard_veto) noexcept {
+    constexpr int64_t kInt32Max = 2147483647LL;
+    constexpr int64_t kInt32Min = -2147483647LL - 1LL;
+
     int32_t leaders[4]{};
+    int veto_triads = 0;
+    out_hard_veto = false;
 
     for (int g = 0; g < 4; ++g) {
         const int base = g * 3;
@@ -711,7 +767,11 @@ inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
         const int32_t quorum = a + b + c;
 
         int32_t leader_imp = 0;
-        if (quorum >= 2) {
+        if (quorum <= -3 || (a < 0 && b < 0 && c < 0)) {
+            leader_imp = -6; // -3! = -6 (local triad veto)
+            out_group_trits[g] = -1;
+            ++veto_triads;
+        } else if (quorum >= 2) {
             leader_imp = 6;
             out_group_trits[g] = 1;
         } else if (quorum <= -2) {
@@ -730,16 +790,37 @@ inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
         leaders[g] = leader_imp;
     }
 
-    const int32_t semi_a = leaders[0] + leaders[1];
-    const int32_t semi_b = leaders[2] + leaders[3];
-    const int32_t final_raw = semi_a + semi_b;
+    int8_t sign_ab = 0;
+    int8_t sign_cd = 0;
+    bool veto_ab = false;
+    bool veto_cd = false;
 
-    out_factorial_power = (final_raw << 4) + (final_raw << 3); // 24 * final_raw = 4! * final_raw
+    const int32_t h_ab = zvd_egyptian_pair_fuse(leaders[0], leaders[1], sign_ab, veto_ab);
+    const int32_t h_cd = zvd_egyptian_pair_fuse(leaders[2], leaders[3], sign_cd, veto_cd);
 
-    if (final_raw > 0) {
+    if (veto_triads >= 2 || (veto_ab && veto_cd)) {
+        out_hard_veto = true;
+    }
+
+    const int64_t final_raw_64 = static_cast<int64_t>(h_ab) + static_cast<int64_t>(h_cd);
+    // Captain 4! = 24 scaling via shifts: (x << 4) + (x << 3)
+    const int64_t scaled_64 = (final_raw_64 << 4) + (final_raw_64 << 3);
+
+    if (scaled_64 > kInt32Max) {
+        out_factorial_power = static_cast<int32_t>(kInt32Max);
+    } else if (scaled_64 < kInt32Min) {
+        out_factorial_power = static_cast<int32_t>(kInt32Min);
+    } else {
+        out_factorial_power = static_cast<int32_t>(scaled_64);
+    }
+
+    if (out_hard_veto) {
+        return -1;
+    }
+    if (final_raw_64 > 0) {
         return 1;
     }
-    if (final_raw < 0) {
+    if (final_raw_64 < 0) {
         return -1;
     }
     return 0;
@@ -788,6 +869,9 @@ public:
     }
 
     ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
+        constexpr int64_t kInt32Max = 2147483647LL;
+        constexpr int64_t kInt32Min = -2147483647LL - 1LL;
+
         ArbitrationResult res{};
         const uint64_t prompt_hash = ZvdTheatreMath::fast_hash64(prompt);
         res.target_sector = static_cast<uint8_t>(
@@ -815,9 +899,12 @@ public:
         monolith_.apply_polar2_trace(pz2_line_);
         unpack_pz2_to_synth_120();
 
-        // Stage 2: 12 shift-folded masks -> 4 Rashomon groups -> Factorial Pyramid Captain
+        // Stage 2: 12 shift-folded masks with intra-triad factorial slot transfer (1! -> 2! -> 3!)
         int8_t mask_trits[12]{};
+        int32_t mask_scores[12]{};
         int m_tail = 5;
+        int m_tail_recheck = 11; // strictly local second-pass phase counter
+
         for (int m = 0; m < 12; ++m) {
             const int base = m * 10;
             int32_t acc = 0;
@@ -843,7 +930,64 @@ public:
                     : (v - (phase_b >> 1) + (phase_a >> 2));
                 acc += (lane & 1) ? (fold << 1) : fold;
             }
+            mask_scores[m] = acc;
             mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));
+        }
+
+        // Intra-triad local redistribution (1! -> 2! -> 3!) with cross-phase recheck
+        for (int g = 0; g < 4; ++g) {
+            const int base = g * 3;
+            const int8_t t0 = mask_trits[base];
+            const int8_t t1 = mask_trits[base + 1];
+            const int8_t t2 = mask_trits[base + 2];
+
+            const int neg_cnt = (t0 < 0 ? 1 : 0) + (t1 < 0 ? 1 : 0) + (t2 < 0 ? 1 : 0);
+            const int pos_cnt = (t0 > 0 ? 1 : 0) + (t1 > 0 ? 1 : 0) + (t2 > 0 ? 1 : 0);
+
+            if (neg_cnt == 3) {
+                // Full triad contradiction: immediate -3! veto, no recheck
+                continue;
+            }
+
+            if (pos_cnt >= 1 && (neg_cnt >= 1 || pos_cnt < 3)) {
+                int leader_slot = base;
+                int32_t best_score = mask_scores[base];
+                for (int k = 1; k < 3; ++k) {
+                    if (mask_scores[base + k] > best_score) {
+                        best_score = mask_scores[base + k];
+                        leader_slot = base + k;
+                    }
+                }
+
+                // Cross-phase recheck on leader's 10 lanes using swapped matrix_b / matrix_a
+                const int lane_base = leader_slot * 10;
+                int64_t recheck_acc = static_cast<int64_t>(mask_scores[leader_slot]);
+                for (int lane = 0; lane < 10; ++lane) {
+                    const int idx = lane_base + lane;
+                    const int32_t v = static_cast<int32_t>(synth_120_[idx]);
+                    const int32_t cross_a = static_cast<int32_t>(bicore_.matrix_b[m_tail_recheck]);
+                    const int32_t cross_b = static_cast<int32_t>(bicore_.matrix_a[m_tail_recheck]);
+                    m_tail_recheck += 7;
+                    if (m_tail_recheck >= 25) {
+                        m_tail_recheck -= 25;
+                    }
+                    const int32_t fold = (lane < 5)
+                        ? (v + (cross_a >> 1) - (cross_b >> 2))
+                        : (v - (cross_b >> 1) + (cross_a >> 2));
+                    recheck_acc += (lane & 1) ? (fold << 1) : fold;
+                }
+
+                // Transfer 3! = 6 impulse weight to surviving leader
+                const int8_t recheck_trit = (recheck_acc > 0) ? int8_t{1} : ((recheck_acc < 0) ? int8_t{-1} : int8_t{0});
+                for (int k = 0; k < 3; ++k) {
+                    const int slot = base + k;
+                    if (slot == leader_slot) {
+                        mask_trits[slot] = (recheck_trit != 0) ? recheck_trit : int8_t{1};
+                    } else if (mask_trits[slot] < 0) {
+                        mask_trits[slot] = 0; // reallocated slot neutralizes prior veto
+                    }
+                }
+            }
         }
 
         int8_t pyth_groups[4]{};
@@ -851,8 +995,9 @@ public:
 
         int8_t group_trits[4]{};
         int32_t factorial_power = 0;
+        bool hard_veto = false;
         const int8_t captain_trit = factorial_pyramid_captain_12_4_1(
-            mask_trits, group_trits, factorial_power
+            mask_trits, group_trits, factorial_power, hard_veto
         );
 
         // Stage 3: Federated Lomonosov Tree consultation & Pythagorean-Factorial verdict
@@ -864,10 +1009,25 @@ public:
 
         const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
-        const int32_t vote_score =
-            static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
-                if (gl_invariant == -2) {
+        // Safe int64_t accumulation with saturation to int32_t (no UB on signed shifts)
+        const int64_t fact_scaled_64 = static_cast<int64_t>(factorial_power) * 16;
+        const int64_t bias_scaled_64 = static_cast<int64_t>(bias_q15) << 1;
+        const int64_t vote_score_64 = fact_scaled_64 + bias_scaled_64;
+
+        int32_t vote_score = 0;
+        if (vote_score_64 > kInt32Max) {
+            vote_score = static_cast<int32_t>(kInt32Max);
+        } else if (vote_score_64 < kInt32Min) {
+            vote_score = static_cast<int32_t>(kInt32Min);
+        } else {
+            vote_score = static_cast<int32_t>(vote_score_64);
+        }
+
+        if (gl_invariant == -2) {
+            res.verdict = -1;
+            res.routing_directive = "THEATRE_VETO";
+        } else if (hard_veto) {
             res.verdict = -1;
             res.routing_directive = "THEATRE_VETO";
         } else if (!asil_ok) {
@@ -877,7 +1037,7 @@ public:
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
-            if (pyth_trit == captain_trit && factorial_power != 0 && vote_score >= -16384) {
+            if (pyth_trit == captain_trit && factorial_power != 0 && vote_score >= 0) {
                 res.verdict = 1;
                 res.routing_directive = "THEATRE_FAST_CONCISE";
             } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -49152) {
@@ -887,7 +1047,7 @@ public:
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
-    }
+        }
 
         get_thread_last_branch() = res.branch_idx;
         return res;
@@ -914,6 +1074,7 @@ public:
         }
     }
 };
+
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
