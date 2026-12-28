@@ -578,7 +578,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 } // namespace zvd_cognitive_duel
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2A (PART 1/2): REAL DATASET LOADER, ZERO-DIV & SWARM PLANNER
+// SECTION 2.1: REAL DATASET LOADER, ZERO-DIV & SWARM PLANNER
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
@@ -586,7 +586,7 @@ inline bool load_bitnet_duel_bank(const std::string& bank_path,
 
 namespace zvd_cognitive_duel {
 
-// === SECTION 2A.1: REAL DATASET PROMPT LOADER (GSM8K + BOOLQ) ===
+// === SECTION 2.1.1: REAL DATASET PROMPT LOADER (GSM8K + BOOLQ) ===
 #define ZVD_HAS_REAL_PROMPT_BANK 1
 
 inline constexpr uint32_t kPromptBankMagic = 0x5A564450u; // "ZVDP"
@@ -603,8 +603,7 @@ struct RealPromptEntry {
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Lazy-loaded binary prompt bank reader for cognitive_prompts_1024.bin
-//              (ZVDP format), precomputing live Shannon entropy per record
-//              via ::zvd_shannon_entropy with graceful empty fallback.
+//              (ZVDP format) with graceful empty fallback.
 // ----------------------------------------------------------------------------
 inline const std::vector<RealPromptEntry>& get_real_prompt_bank() noexcept {
     static const std::vector<RealPromptEntry> kBank = []() -> std::vector<RealPromptEntry> {
@@ -644,9 +643,7 @@ inline const std::vector<RealPromptEntry>& get_real_prompt_bank() noexcept {
                 }
             }
 
-            const double h = ::zvd_shannon_entropy(
-                reinterpret_cast<const uint8_t*>(text.data()), text.size());
-            entries.push_back(RealPromptEntry{gl_inv, h, std::move(text)});
+            entries.push_back(RealPromptEntry{gl_inv, 0.0, std::move(text)});
         }
         return entries;
     }();
@@ -659,7 +656,7 @@ inline const std::vector<RealPromptEntry>& get_real_prompt_bank() noexcept {
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Zero-allocation lookup into the ZVDP prompt bank by req_id,
-//              returning false when absent for seamless standalone fallback.
+//              preserving gl_inv for downstream arbitration.
 // ----------------------------------------------------------------------------
 inline bool try_get_real_prompt(uint32_t req_id,
                                 std::string_view& out_sv,
@@ -672,11 +669,11 @@ inline bool try_get_real_prompt(uint32_t req_id,
     const std::size_t idx = static_cast<std::size_t>(req_id) % bank.size();
     const RealPromptEntry& item = bank[idx];
     out_sv = std::string_view(item.text);
-    out_gl = 0; 
+    out_gl = item.gl_inv;
     out_entropy = item.entropy;
     return true;
 }
-// === END OF SECTION 2A.1 ===
+// === END OF SECTION 2.1.1 ===
 
 // ----------------------------------------------------------------------------
 // Formula    : mod20_zero_div_u32
@@ -840,17 +837,12 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
             pkt[3] = ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u));
         }
         const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
-            (void)gl_inv;
-        
+
         std::string_view active_prompt_sv = prompt_sv;
 #if defined(ZVD_HAS_REAL_PROMPT_BANK)
         (void)try_get_real_prompt(req_id, active_prompt_sv, gl_inv, entropy);
 #endif
-        const double live_entropy = ::zvd_shannon_entropy(
-            reinterpret_cast<const uint8_t*>(active_prompt_sv.data()),
-            active_prompt_sv.size());
-        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, 0, live_entropy);
-        
+        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, gl_inv, 0.0);
 
         uint64_t req_hash = 0xCBF29CE484222325ULL ^
                           (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
@@ -859,8 +851,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         const bool resonance_locked = (res.resonance_lock > 0u);
         const auto captain = ::zvd_cognitive_theatre_elect_captain_120d(
-             mono, req_hash, 0, resonance_locked);
-        
+            mono, req_hash, gl_inv, resonance_locked);
+
         const bool verified_ok = (res.verdict >= 0);
         theatre.record_verification_feedback(res.branch_idx, verified_ok);
 
@@ -900,8 +892,9 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         }
     }
     out_plan.dominant_captain_block = best_blk;
-    out_plan.use_captain_window = false;
-    
+    out_plan.use_captain_window =
+        (out_plan.fast_count > (out_plan.deep_count + out_plan.search_count));
+
     if (std::has_single_bit(batch_size)) {
         const unsigned shift = static_cast<unsigned>(std::countr_zero(batch_size));
         const uint64_t half = (shift > 0u) ? (1ULL << (shift - 1u)) : 0ULL;
@@ -914,12 +907,17 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
     return true;
 }
+
+} // namespace zvd_cognitive_duel
+// === END OF SECTION 2.1 ===
 // ============================================================================
-// SECTION 2A (PART 2/2): CUBE27 PREP & SINGLE-BARRIER 3x8 SWARM RUNNER
+// SECTION 2.2: CUBE27 PREP & SINGLE-BARRIER 3x8 SWARM RUNNER
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
 // ============================================================================
+
+namespace zvd_cognitive_duel {
 
 // ----------------------------------------------------------------------------
 // Formula    : prepare_swarm_batch_accel120
@@ -1104,9 +1102,9 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
 }
 
 } // namespace zvd_cognitive_duel
-// === END OF SECTION 2A ===
+// === END OF SECTION 2.2 ===
 // ============================================================================
-// SECTION 2B: OFFICIAL MS-BITNET I2_S RUNNER, SWARM ACTIVATIONS & COSINE AUDIT
+// SECTION 2.3: OFFICIAL MS-BITNET I2_S RUNNER, SWARM ACTIVATIONS & COSINE AUDIT
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
@@ -1429,7 +1427,7 @@ private:
 };
 
 } // namespace zvd_cognitive_duel
-// === END OF SECTION 2B ===
+// === END OF SECTION 2.3 ===
 // ============================================================================
 // SECTION 3: COGNITIVE THEATRE 1024-REQUEST DUEL HARNESS & ENTRYPOINT
 // Project          : ZVD-120D COGNITIVE THEATRE vs OFFICIAL MICROSOFT BITNET B1.58
