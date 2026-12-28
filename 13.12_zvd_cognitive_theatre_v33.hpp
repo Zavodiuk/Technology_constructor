@@ -1021,25 +1021,30 @@ public:
         const int32_t vote_score =
             static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
-        if (gl_invariant == -2) {
+            if (gl_invariant == -2) {
             res.verdict = -1;
             res.routing_directive = "THEATRE_VETO";
         } else if (!asil_ok) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (gl_invariant > 0 && captain_trit >= 0 && vote_score >= 0) {
-            res.verdict = 1;
-            res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (captain_trit > 0 && vote_score > 0) {
-            res.verdict = 1;
-            res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (captain_trit < 0 || vote_score < -1024) {
-            res.verdict = 0;
-            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
+        } else if (gl_invariant > 0) {
+            if (captain_trit >= 0 || vote_score >= -2048) {
+                res.verdict = 1;
+                res.routing_directive = "THEATRE_FAST_CONCISE";
+            } else {
+                res.verdict = 0;
+                res.routing_directive = "THEATRE_DEEP_COT";
+            }
         } else {
-            res.verdict = 0;
-            res.routing_directive = "THEATRE_DEEP_COT";
-        }
+            if (captain_trit < 0 && vote_score < -2048) {
+                res.verdict = 0;
+                res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
+            } else {
+                res.verdict = 0;
+                res.routing_directive = "THEATRE_DEEP_COT";
+            }
+                }
+        
 
         const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
         branch.record_outcome(delta_q16, false);
