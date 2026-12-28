@@ -343,7 +343,7 @@ struct ZvdKirchhoffNodeStats {
         const uint32_t abs_k = (k_balance < 0)
             ? static_cast<uint32_t>(0u - static_cast<uint32_t>(k_balance))
             : static_cast<uint32_t>(k_balance);
-        return (active_lanes >= 96u) && (polar2_energy >= 50u) && (abs_k <= 14u);
+        return (active_lanes >= 112u) && (polar2_energy >= 58u) && (abs_k <= 6u);      
     }
 };
 
@@ -1206,7 +1206,7 @@ public:
         // Safe int64_t accumulation with saturation to int32_t (no UB on signed shifts)
         const int64_t fact_scaled_64 = static_cast<int64_t>(factorial_power) * 16;
         const int64_t bias_scaled_64 = static_cast<int64_t>(bias_q15) << 1;
-        const int64_t monolith_scaled_64 = (delta_w >> 3) + (trace_match << 5);
+        const int64_t monolith_scaled_64 = (delta_w >> 3) + (trace_match << 3);
         const int64_t vote_score_64 = fact_scaled_64 + bias_scaled_64 + monolith_scaled_64;
 
         int32_t vote_score = 0;
