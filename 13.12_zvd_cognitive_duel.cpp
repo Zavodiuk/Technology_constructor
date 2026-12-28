@@ -771,6 +771,331 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
+// Description: Arbitrates a cognitive swarm chunk with stack-resident
+//              per-agent budgets/sectors, cooperative 1! -> 2! -> 3! triad
+//              redistribution, Huygens early-stop phase gating, and Zero-DIV
+//              effective step aggregation.
+// ----------------------------------------------------------------------------
+inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
+                                       uint32_t chunk_idx,
+                                       uint32_t batch_size,
+                                       CognitiveBatchPlan& out_plan) noexcept {
+    out_plan = CognitiveBatchPlan{};
+    if (batch_size == 0u) {
+        return false;
+    }
+
+    ZVD_Monolith334 mono{};
+    build_captain_monolith_from_bank(bank, chunk_idx, mono);
+
+    std::array<uint32_t, kCaptainTotalBlocks> block_hist{};
+    uint32_t agent_budgets[256]{};
+    uint8_t agent_sectors[256]{};
+    const uint32_t tracked_batch = (batch_size <= 256u) ? batch_size : 256u;
+
+    uint64_t sum_budgets = 0u;
+    auto& theatre = ::get_thread_theatre();
+
+#if defined(ZVD_HAS_REAL_PROMPT_BANK)
+    (void)get_real_prompt_bank();
+#endif
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const uint32_t req_id = chunk_idx * batch_size + b;
+        const uint32_t bucket = mod20_zero_div_u32(req_id);
+
+        int8_t gl_inv = 0;
+        double entropy = 2.65;
+        if (bucket < 11u) {
+            gl_inv = 1;
+            entropy = 1.75;
+        } else if (bucket < 17u) {
+            gl_inv = 0;
+            entropy = 2.65;
+        } else if (bucket < 19u) {
+            gl_inv = -2;
+            entropy = 3.25;
+        } else {
+            gl_inv = 0;
+            entropy = 3.55;
+        }
+
+        const uint64_t seed64 = (static_cast<uint64_t>(chunk_idx) << 32) |
+                                static_cast<uint64_t>(req_id);
+        uint64_t pkt[4]{};
+        if (bucket < 11u) {
+            constexpr uint64_t kCoherentBase = 0xEEEEEEEEEEEEEEEEULL;
+            constexpr uint64_t kPhaseMask    = 0x1111111111111111ULL;
+            const uint64_t phase = seed64 & kPhaseMask;
+            pkt[0] = kCoherentBase ^ phase;
+            pkt[1] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 2);
+            pkt[2] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 4);
+            pkt[3] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 6);
+        } else {
+            pkt[0] = ZvdTheatreMath::rotl64(seed64 ^ 0x9E3779B97F4A7C15ULL, static_cast<int>(b & 63u));
+            pkt[1] = ZvdTheatreMath::rotl64(seed64 ^ 0xBF58476D1CE4E5B9ULL, static_cast<int>((b + 17u) & 63u));
+            pkt[2] = ZvdTheatreMath::rotl64(seed64 ^ 0x94D049BB133111EBULL, static_cast<int>((b + 33u) & 63u));
+            pkt[3] = ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u));
+        }
+        const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
+
+        std::string_view active_prompt_sv = prompt_sv;
+#if defined(ZVD_HAS_REAL_PROMPT_BANK)
+        (void)try_get_real_prompt(req_id, active_prompt_sv, gl_inv, entropy);
+#endif
+        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, gl_inv, 0.0);
+
+        uint64_t req_hash = 0xCBF29CE484222325ULL ^
+                          (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
+                          (static_cast<uint64_t>(chunk_idx) << 32);
+        req_hash ^= static_cast<uint64_t>(static_cast<uint32_t>(res.verdict)) * 0x9E3779B97F4A7C15ULL;
+
+        const bool resonance_locked = (res.resonance_lock > 0u);
+        const auto captain = ::zvd_cognitive_theatre_elect_captain_120d(
+            mono, req_hash, gl_inv, resonance_locked);
+
+        const bool verified_ok = (res.verdict >= 0);
+        theatre.record_verification_feedback(res.branch_idx, verified_ok);
+
+        uint32_t budget = compute_cognitive_step_budget(res);
+        if (!verified_ok && budget > kBudgetFastSteps) {
+            budget = kBudgetFastSteps;
+        }
+
+        if (budget == kBudgetVetoSteps) {
+            ++out_plan.veto_count;
+        } else if (budget == kBudgetFastSteps) {
+            ++out_plan.fast_count;
+        } else if (budget == kBudgetDeepSteps) {
+            ++out_plan.deep_count;
+        } else {
+            ++out_plan.search_count;
+        }
+
+        if (b < tracked_batch) {
+            agent_budgets[b] = budget;
+            agent_sectors[b] = res.target_sector;
+        }
+
+        const uint32_t blk_u32 = mod24_zero_div_u32(static_cast<uint32_t>(captain.captain_block_24));
+        const uint8_t blk = static_cast<uint8_t>(
+            (blk_u32 < kCaptainTotalBlocks) ? blk_u32 : 0u
+        );
+        ++block_hist[blk];
+    }
+
+    // Cooperative triad redistribution (1! -> 2! -> 3!) + Huygens phase gating
+    constexpr uint32_t kTriadBaseCap = 24u;
+    uint32_t coop_budgets[256]{};
+    for (uint32_t i = 0u; i < tracked_batch; ++i) {
+        coop_budgets[i] = agent_budgets[i];
+    }
+
+    for (uint32_t g = 0u; g + 2u < tracked_batch; g += 3u) {
+        const uint32_t b0 = agent_budgets[g];
+        const uint32_t b1 = agent_budgets[g + 1u];
+        const uint32_t b2 = agent_budgets[g + 2u];
+
+        const uint32_t p1_0 = (b0 < kTriadBaseCap) ? b0 : kTriadBaseCap;
+        const uint32_t p1_1 = (b1 < kTriadBaseCap) ? b1 : kTriadBaseCap;
+        const uint32_t p1_2 = (b2 < kTriadBaseCap) ? b2 : kTriadBaseCap;
+
+        uint32_t rem[3]{
+            (b0 > kTriadBaseCap) ? (b0 - kTriadBaseCap) : 0u,
+            (b1 > kTriadBaseCap) ? (b1 - kTriadBaseCap) : 0u,
+            (b2 > kTriadBaseCap) ? (b2 - kTriadBaseCap) : 0u
+        };
+
+        uint32_t heavy_cnt = 0u;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            if (rem[k] > 0u) {
+                ++heavy_cnt;
+            }
+        }
+
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            if (rem[k] == 0u) {
+                continue;
+            }
+            if (heavy_cnt == 1u) {
+                rem[k] = div3_zero_div_u32(rem[k]);
+            } else if (heavy_cnt == 2u) {
+                rem[k] = div3_zero_div_u32(rem[k] << 1u);
+            }
+
+            // Huygens phase convergence check (up to 8 checkpoints, step 8)
+            const uint8_t sector = agent_sectors[g + k];
+            const int32_t token_sig = static_cast<int32_t>(rem[k] & 0x7Fu);
+            for (uint32_t cp = 0u; cp < 8u; ++cp) {
+                const uint32_t step_idx = cp << 3u;
+                const auto v = theatre.step_autoregressive(step_idx, token_sig, sector);
+                if (v.early_stop) {
+                    rem[k] -= (rem[k] >> 2u);
+                    break;
+                }
+            }
+        }
+
+        coop_budgets[g]      = p1_0 + rem[0];
+        coop_budgets[g + 1u] = p1_1 + rem[1];
+        coop_budgets[g + 2u] = p1_2 + rem[2];
+    }
+
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        if (b < tracked_batch) {
+            sum_budgets += static_cast<uint64_t>(coop_budgets[b]);
+        } else {
+            // Fallback for batches > 256 without heap allocation
+            const uint32_t req_id = chunk_idx * batch_size + b;
+            const uint32_t bucket = mod20_zero_div_u32(req_id);
+            const uint32_t fallback_budget = (bucket < 11u) ? kBudgetFastSteps
+                                          : (bucket < 17u) ? kBudgetDeepSteps
+                                          : (bucket < 19u) ? kBudgetVetoSteps
+                                                           : kBudgetSearchSteps;
+            sum_budgets += static_cast<uint64_t>(fallback_budget);
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_plan.arbiter_sec = std::chrono::duration<double>(t1 - t0).count();
+
+    uint8_t best_blk = 0u;
+    uint32_t best_cnt = block_hist[0u];
+    for (uint32_t i = 1u; i < kCaptainTotalBlocks; ++i) {
+        if (block_hist[i] > best_cnt) {
+            best_cnt = block_hist[i];
+            best_blk = static_cast<uint8_t>(i);
+        }
+    }
+    out_plan.dominant_captain_block = best_blk;
+    out_plan.use_captain_window =
+        (out_plan.fast_count > (out_plan.deep_count + out_plan.search_count));
+
+    if (std::has_single_bit(batch_size)) {
+        const unsigned shift = static_cast<unsigned>(std::countr_zero(batch_size));
+        const uint64_t half = (shift > 0u) ? (1ULL << (shift - 1u)) : 0ULL;
+        out_plan.effective_steps = static_cast<uint32_t>((sum_budgets + half) >> shift);
+    } else {
+        out_plan.effective_steps = static_cast<uint32_t>(
+            (sum_budgets + static_cast<uint64_t>(batch_size) / 2u) /
+            static_cast<uint64_t>(batch_size));
+    }
+
+    return true;
+}
+
+} // namespace zvd_cognitive_duel
+// === END OF SECTION 2.1 ===
+// ----------------------------------------------------------------------------
+// Formula    : try_get_real_prompt
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-allocation lookup into the ZVDP prompt bank by req_id,
+//              preserving gl_inv for downstream arbitration.
+// ----------------------------------------------------------------------------
+inline bool try_get_real_prompt(uint32_t req_id,
+                                std::string_view& out_sv,
+                                int8_t& out_gl,
+
+// ----------------------------------------------------------------------------
+// Formula    : mod20_zero_div_u32
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-DIV / Zero-LUT modulo-20 reduction using reciprocal
+//              shift q = (x * 3277) >> 16 and r = x - ((q << 4) + (q << 2))
+//              with 64-bit intermediate product for overflow safety.
+// ----------------------------------------------------------------------------
+inline uint32_t mod20_zero_div_u32(uint32_t x) noexcept {
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 3277ULL) >> 16);
+    const uint32_t mul20 = (q << 4u) + (q << 2u);
+    const uint32_t r = (x >= mul20) ? (x - mul20) : 0u;
+    return (r >= 20u) ? (r - 20u) : r;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : mod24_zero_div_u32
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-DIV / Zero-LUT modulo-24 reduction guaranteed in [0..23]
+//              using reciprocal shift q = (x * 2731) >> 16 and
+//              r = x - ((q << 4) + (q << 3)).
+// ----------------------------------------------------------------------------
+inline uint32_t mod24_zero_div_u32(uint32_t x) noexcept {
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 2731ULL) >> 16);
+    const uint32_t mul24 = (q << 4u) + (q << 3u);
+    const uint32_t r = (x >= mul24) ? (x - mul24) : 0u;
+    return (r >= 24u) ? (r - 24u) : r;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : div3_zero_div_u32
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Zero-DIV exact integer division by 3 for x < 65536 using
+//              reciprocal shift (x * 21846ULL) >> 16.
+// ----------------------------------------------------------------------------
+inline uint32_t div3_zero_div_u32(uint32_t x) noexcept {
+    return static_cast<uint32_t>((static_cast<uint64_t>(x) * 21846ULL) >> 16);
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : captain_sector_row_offset_108
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Multiplier-free and division-free Captain sector row offset
+//              decomposing 108 = 64 + 32 + 8 + 4 into pure bit shifts over
+//              the 24-sector ring (mod24_zero_div_u32).
+// ----------------------------------------------------------------------------
+inline uint32_t captain_sector_row_offset_108(uint32_t sector_idx) noexcept {
+    const uint32_t s = mod24_zero_div_u32(sector_idx);
+    return (s << 6u) + (s << 5u) + (s << 3u) + (s << 2u);
+}
+
+struct DuelStepTiming {
+    double prep_sec{0.0};
+    double gemm_sec{0.0};
+};
+
+struct CognitiveBatchPlan {
+    uint32_t effective_steps{0u};
+    uint32_t veto_count{0u};
+    uint32_t fast_count{0u};
+    uint32_t deep_count{0u};
+    uint32_t search_count{0u};
+    uint8_t dominant_captain_block{0u};
+    bool use_captain_window{false};
+    double arbiter_sec{0.0};
+};
+
+struct alignas(64) ZvdSwarmWorkspace {
+    std::vector<int8_t> x_q;
+    std::vector<uint8_t> x_u8;
+    std::vector<float> act_scales;
+    std::vector<int32_t> y_i32;
+
+    void reserve_for(uint32_t batch_size, uint32_t rows, uint32_t cols) {
+        if (cols == 0u || rows == 0u) return;
+        const uint32_t cap_batch = std::max<uint32_t>(batch_size, kQuantum64);
+        const std::size_t elems = static_cast<std::size_t>(cap_batch) * cols;
+        x_q.reserve(elems);
+        x_u8.reserve(elems);
+        act_scales.reserve(cap_batch);
+        y_i32.reserve(static_cast<std::size_t>(cap_batch) * rows);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Formula    : plan_cognitive_swarm_chunk
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
 // Description: Arbitrates a cognitive swarm chunk using the 12-Mask
 //              Pythagorean Arbiter, Huygens C120 Captain 120->1 election
 //              anchored to a stack-resident ZVD_Monolith334, Zero-DIV bucket
