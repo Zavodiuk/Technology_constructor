@@ -840,12 +840,17 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
             pkt[3] = ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u));
         }
         const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
-
+            (void)gl_inv;
+        
         std::string_view active_prompt_sv = prompt_sv;
 #if defined(ZVD_HAS_REAL_PROMPT_BANK)
         (void)try_get_real_prompt(req_id, active_prompt_sv, gl_inv, entropy);
 #endif
-        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, gl_inv, entropy);
+        const double live_entropy = ::zvd_shannon_entropy(
+            reinterpret_cast<const uint8_t*>(active_prompt_sv.data()),
+            active_prompt_sv.size());
+        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, 0, live_entropy);
+        
 
         uint64_t req_hash = 0xCBF29CE484222325ULL ^
                           (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
@@ -854,8 +859,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         const bool resonance_locked = (res.resonance_lock > 0u);
         const auto captain = ::zvd_cognitive_theatre_elect_captain_120d(
-            mono, req_hash, gl_inv, resonance_locked);
-
+             mono, req_hash, 0, resonance_locked);
+        
         const bool verified_ok = (res.verdict >= 0);
         theatre.record_verification_feedback(res.branch_idx, verified_ok);
 
