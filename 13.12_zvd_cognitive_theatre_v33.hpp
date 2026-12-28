@@ -1000,7 +1000,7 @@ public:
                     : (v - (phase_b >> 1) + (phase_a >> 2));
                 acc += (lane & 1) ? (fold << 1) : fold;
             }
-            mask_trits[m] = static_cast<int8_t>((acc > 6) ? 1 : ((acc < -6) ? -1 : 0));
+            mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));  
         }
 
         int8_t pyth_groups[4]{};
@@ -1039,7 +1039,7 @@ public:
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
         } else {
-            if (pyth_trit > 0 || captain_trit > 0) {
+            if ((pyth_trit + captain_trit) >= 0 && vote_score >= 0) {
                 res.verdict = 1;
                 res.routing_directive = "THEATRE_FAST_CONCISE";
             } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -2048) {
