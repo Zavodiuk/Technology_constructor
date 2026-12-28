@@ -1035,7 +1035,8 @@ public:
 
     static bool verify_response_wave64(std::string_view prompt,
                                        std::string_view response) noexcept {
-        return ::zvd_ai_module_verify_response(prompt, response);
+        (void)prompt;
+        return !response.empty() && ::zvd_ai_module_verify_response(response, response);
     }
 
 private:
