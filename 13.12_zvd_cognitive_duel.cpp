@@ -95,7 +95,7 @@ inline constexpr uint32_t kAuditRows          = 64u;
 inline constexpr double kWattsPerCore          = 15.0;
 inline constexpr double kDramPicoJoulesPerByte = 64.0;
 
-inline constexpr uint32_t kCognitiveRequestsTotal = 1024u; // 16 chunks x 64 agents
+inline constexpr uint32_t kCognitiveRequestsTotal = 256u; // 4 chunks x 64 agents
 inline constexpr uint32_t kBudgetVetoSteps        = 0u;
 inline constexpr uint32_t kBudgetFastSteps        = 24u;
 inline constexpr uint32_t kBudgetDeepSteps        = 64u;
@@ -1615,26 +1615,24 @@ int main() {
     DuelStepTiming ms_sum{};
     DuelStepTiming zvd_sum{};
 
-    // [A] MS-BITNET timed duel (1 reference chunk scaled to num_chunks for CI watchdog safety)
+    // [A] MS-BITNET timed duel (all num_chunks executed live for 100% symmetric comparison)
     const auto t0_ms = std::chrono::steady_clock::now();
-    for (uint32_t step = 0u; step < full_steps_per_chunk; ++step) {
-        DuelStepTiming step_t{};
-        const uint32_t ring_idx = step & 3u;
-        if (!runner_ms.run_step(x_ring[ring_idx].data(), zvd_agents,
-                                static_cast<int>(n_threads), nullptr, 0u, &step_t)) {
-            std::fprintf(stderr, "[ERR] MS-BitNet step=%u failed.\n", step);
-            std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
-            return 1;
+    for (uint32_t chunk = 0u; chunk < num_chunks; ++chunk) {
+        for (uint32_t step = 0u; step < full_steps_per_chunk; ++step) {
+            DuelStepTiming step_t{};
+            const uint32_t ring_idx = (chunk * full_steps_per_chunk + step) & 3u;
+            if (!runner_ms.run_step(x_ring[ring_idx].data(), zvd_agents,
+                                    static_cast<int>(n_threads), nullptr, 0u, &step_t)) {
+                std::fprintf(stderr, "[ERR] MS-BitNet chunk=%u step=%u failed.\n", chunk, step);
+                std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
+                return 1;
+            }
+            ms_sum.prep_sec += step_t.prep_sec;
+            ms_sum.gemm_sec += step_t.gemm_sec;
         }
-        ms_sum.prep_sec += step_t.prep_sec;
-        ms_sum.gemm_sec += step_t.gemm_sec;
     }
     const auto t1_ms = std::chrono::steady_clock::now();
-    const double dt_ms_single_chunk = std::chrono::duration<double>(t1_ms - t0_ms).count();
-    const double chunk_scale = static_cast<double>(num_chunks);
-    const double dt_ms = dt_ms_single_chunk * chunk_scale;
-    ms_sum.prep_sec *= chunk_scale;
-    ms_sum.gemm_sec *= chunk_scale;
+    const double dt_ms = std::chrono::duration<double>(t1_ms - t0_ms).count();
 
     // [B] ZVD-120D + Cognitive Theatre V33 timed duel
     double total_arbiter_sec = 0.0;
