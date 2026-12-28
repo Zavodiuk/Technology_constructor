@@ -435,7 +435,6 @@ class ZvdCognitiveDispatcher {
 public:
     ZvdCognitiveDispatcher() noexcept {
         init_monolith_canon_62_63_64();
-        ::get_thread_theatre().set_entropy_limit(5.60);
     }
 
     ZvdDispatchPlan plan_request(std::string_view prompt,
@@ -452,7 +451,8 @@ public:
             : 0.0;
 
         const int8_t gl_inv = classify_gl_invariant(prompt, ent);
-        const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, ent);
+        const double theatre_ent = (ent > 5.80) ? ent : 0.0;
+        const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, theatre_ent);
 
         const uint64_t prompt_hash = ::ZvdTheatreMath::fast_hash64(prompt);
         const auto cap = ::zvd_cognitive_theatre_elect_captain_120d(
