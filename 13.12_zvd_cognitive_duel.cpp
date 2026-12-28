@@ -1,5 +1,5 @@
 // ============================================================================
-// SECTION 0: FILE HEADER, COGNITIVE THEATRE BRIDGE & BN15 DUEL CONTRACT
+// SECTION 00: FILE HEADER, COGNITIVE THEATRE BRIDGE & BN15 DUEL CONTRACT
 // Project          : ZVD-120D COGNITIVE THEATRE vs OFFICIAL MICROSOFT BITNET B1.58
 // File             : 13.12_zvd_cognitive_duel.cpp
 // Author & Inventor: Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
