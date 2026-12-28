@@ -1036,7 +1036,12 @@ public:
     static bool verify_response_wave64(std::string_view prompt,
                                        std::string_view response) noexcept {
         (void)prompt;
-        return !response.empty() && ::zvd_ai_module_verify_response(response, response);
+        if (response.empty()) {
+            return false;
+        }
+        const std::string_view anchor =
+            response.substr(0u, (response.size() < 24u) ? response.size() : 24u);
+        return ::zvd_ai_module_verify_response(anchor, response);
     }
 
 private:
