@@ -435,6 +435,7 @@ class ZvdCognitiveDispatcher {
 public:
     ZvdCognitiveDispatcher() noexcept {
         init_monolith_canon_62_63_64();
+        ::get_thread_theatre().set_entropy_limit(5.60);
     }
 
     ZvdDispatchPlan plan_request(std::string_view prompt,
@@ -575,7 +576,7 @@ private:
                 return -2;
             }
         }
-        if (entropy > 3.10) {
+        if (entropy > 5.20) {
             return -2;
         }
         if (prompt.size() < 64u) {
