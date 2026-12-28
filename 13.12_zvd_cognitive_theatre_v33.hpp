@@ -511,6 +511,8 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         ZvdTheatreMath::wrap_deg_360(core->angle_deg_a ^ core->angle_deg_b) & 7
     );
 
+    int m_idx = 0;
+
     // 30 bytes x 4 LGZ-4 quadrants = 120 symmetric pentary lanes
     for (int step = 0; step < 30; ++step) {
         const uint8_t raw_b = (len > 0u)
@@ -526,14 +528,16 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         const int base = step * 4;
         for (int k = 0; k < 4; ++k) {
             const int idx = base + k;
-            const int m_idx = (idx < 25)
-                ? idx
-                : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(idx * 25u)));
             const int m_sum = static_cast<int>(core->matrix_a[m_idx]) +
                               static_cast<int>(core->matrix_b[m_idx]) +
                               static_cast<int>(gl_invariant);
             const int fused = static_cast<int>(w4[k]) + (m_sum >> 1);
             lanes[idx] = zvd_lukasiewicz_clamp(fused);
+
+            m_idx += 5;
+            if (m_idx >= 25) {
+                m_idx -= 25;
+            }
         }
     }
 
@@ -612,15 +616,33 @@ inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
     for (size_t i = 0; i < len; ++i) {
         ++freq[data[i]];
     }
-    double h = 0.0;
+    double h1 = 0.0;
     const double n = static_cast<double>(len);
     for (int b = 0; b < 256; ++b) {
         if (freq[b] > 0u) {
             const double p = static_cast<double>(freq[b]) / n;
-            h -= p * std::log2(p);
+            h1 -= p * std::log2(p);
         }
     }
-    return std::clamp((h / 8.0) * 3.61, 0.0, 3.61);
+
+    double h_diff = 0.0;
+    if (len >= 2u) {
+        uint32_t diff_freq[256]{};
+        for (size_t i = 1u; i < len; ++i) {
+            const uint8_t delta = static_cast<uint8_t>(data[i] - data[i - 1u]);
+            ++diff_freq[delta];
+        }
+        const double dn = static_cast<double>(len - 1u);
+        for (int b = 0; b < 256; ++b) {
+            if (diff_freq[b] > 0u) {
+                const double p = static_cast<double>(diff_freq[b]) / dn;
+                h_diff -= p * std::log2(p);
+            }
+        }
+    }
+
+    const double h_max = (h1 >= h_diff) ? h1 : h_diff;
+    return std::clamp((h_max / 8.0) * 3.61, 0.0, 3.61);
 }
 // =====================================================================
 // 2. 1024-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B, 16 CACHE LINES)
@@ -984,23 +1006,25 @@ public:
 
         // Stage 2: 12 shift-folded masks -> 4 Rashomon groups -> Factorial Pyramid Captain
         int8_t mask_trits[12]{};
+        int m_idx = 0;
         for (int m = 0; m < 12; ++m) {
             const int base = m * 10;
             int32_t acc = 0;
             for (int lane = 0; lane < 10; ++lane) {
                 const int idx = base + lane;
-                const int m_idx = (idx < 25)
-                    ? idx
-                    : static_cast<int>(ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(idx * 25u)));
                 const int32_t v = static_cast<int32_t>(synth_120_[idx]);
                 const int32_t phase_a = static_cast<int32_t>(bicore_.matrix_a[m_idx]);
                 const int32_t phase_b = static_cast<int32_t>(bicore_.matrix_b[m_idx]);
+                m_idx += 5;
+                if (m_idx >= 25) {
+                    m_idx -= 25;
+                }
                 const int32_t fold = (lane < 5)
                     ? (v + (phase_a >> 1) - (phase_b >> 2))
                     : (v - (phase_b >> 1) + (phase_a >> 2));
                 acc += (lane & 1) ? (fold << 1) : fold;
             }
-            mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));  
+            mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));
         }
 
         int8_t pyth_groups[4]{};
@@ -1049,10 +1073,7 @@ public:
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
-    }
-
-        const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
-        branch.record_outcome(delta_q16, false);
+        }
 
         get_thread_last_branch() = res.branch_idx;
         return res;
