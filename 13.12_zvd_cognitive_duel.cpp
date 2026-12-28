@@ -1786,6 +1786,8 @@ int main() {
     std::printf("TOTAL GAIN      : \033[1;31m%.2fx faster | %+.1f%% energy\033[0m\n",
                 eff_speedup, -energy_save_pct);
     std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=%d\n", gates_ok ? 1 : 0);
-    
+    return gates_ok ? 0 : 1;
 }
+
+
 // === END OF SECTION 3 ===
