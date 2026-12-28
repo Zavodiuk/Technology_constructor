@@ -1047,6 +1047,12 @@ private:
     uint8_t active_sector_{0u};
 
 public:
+    struct TriadCoopVerdict {
+        ArbitrationResult results[3]{};
+        uint32_t adjusted_steps[3]{};
+        uint8_t concentration_factorial{1u}; // 1 (1!), 2 (2!), or 6 (3!)
+    };
+
     explicit ZvdCognitiveTheatre120D(int tid = 0) noexcept {
         monolith_.init_default();
         zvd_bicore_init(&bicore_, tid, 3);
@@ -1247,6 +1253,65 @@ public:
         return res;
     }
 
+    TriadCoopVerdict arbitrate_triad_coop(const std::string_view prompts[3],
+                                          const int8_t gl_invariants[3],
+                                          const uint32_t base_budgets[3]) noexcept {
+        constexpr uint32_t kBaseCap = 24u;
+        constexpr uint64_t kInv3Q16 = 21846ULL;
+
+        TriadCoopVerdict out{};
+        uint32_t p1[3]{};
+        uint32_t rem[3]{};
+        uint32_t heavy_cnt = 0u;
+
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            out.results[k] = arbitrate(prompts[k], gl_invariants[k], 0.0);
+            const uint32_t b_k = (out.results[k].verdict < 0) ? 0u : base_budgets[k];
+            p1[k] = (b_k < kBaseCap) ? b_k : kBaseCap;
+            rem[k] = (b_k > kBaseCap) ? (b_k - kBaseCap) : 0u;
+            if (rem[k] > 0u) {
+                ++heavy_cnt;
+            }
+        }
+
+        if (heavy_cnt == 1u) {
+            out.concentration_factorial = 6u; // 3!
+        } else if (heavy_cnt == 2u) {
+            out.concentration_factorial = 2u; // 2!
+        } else {
+            out.concentration_factorial = 1u; // 1!
+        }
+
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            if (rem[k] == 0u) {
+                out.adjusted_steps[k] = p1[k];
+                continue;
+            }
+
+            if (heavy_cnt == 1u) {
+                rem[k] = static_cast<uint32_t>((static_cast<uint64_t>(rem[k]) * kInv3Q16) >> 16);
+            } else if (heavy_cnt == 2u) {
+                rem[k] = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(rem[k] << 1u) * kInv3Q16) >> 16
+                );
+            }
+
+            const int32_t token_sig = static_cast<int32_t>(rem[k] & 0x7Fu);
+            const uint8_t sector = out.results[k].target_sector;
+            for (uint32_t cp = 0u; cp < 8u; ++cp) {
+                const AutoregressiveStepVerdict v = step_autoregressive(cp << 3u, token_sig, sector);
+                if (v.early_stop) {
+                    rem[k] -= (rem[k] >> 2u);
+                    break;
+                }
+            }
+
+            out.adjusted_steps[k] = p1[k] + rem[k];
+        }
+
+        return out;
+    }
+
     AutoregressiveStepVerdict step_autoregressive(uint32_t step_idx,
                                                   int32_t token_signal,
                                                   uint8_t target_sector) noexcept {
@@ -1291,7 +1356,11 @@ public:
         if (step_idx >= 4u && resonance_q15 < -16384) {
             out.escalate_deep = true;
         }
-        if (step_idx >= 6u && resonance_q15 >= 22000 && abs_delta <= 4u) {
+        const bool fast_coherent_stop =
+            (step_idx >= 4u && resonance_q15 >= 24576 && abs_delta <= 2u);
+        const bool nominal_coherent_stop =
+            (step_idx >= 6u && resonance_q15 >= 22000 && abs_delta <= 4u);
+        if (fast_coherent_stop || nominal_coherent_stop) {
             out.early_stop = true;
         }
 
