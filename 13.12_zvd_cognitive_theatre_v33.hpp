@@ -451,7 +451,7 @@ inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
         }
     }
 
-    const double h_diff_scaled = h_diff * 0.90;
+    const double h_diff_scaled = h_diff * 0.82;
     const double h_max = (h1 >= h_diff_scaled) ? h1 : h_diff_scaled;
     return std::clamp((h_max / 8.0) * 3.61, 0.0, 3.61);
 }
@@ -867,32 +867,27 @@ public:
         const int32_t vote_score =
             static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
-        if (gl_invariant == -2) {
+                if (gl_invariant == -2) {
             res.verdict = -1;
             res.routing_directive = "THEATRE_VETO";
         } else if (!asil_ok) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else if (gl_invariant > 0) {
-            if (captain_trit >= 0 || pyth_trit >= 0 || vote_score >= -2048) {
-                res.verdict = 1;
-                res.routing_directive = "THEATRE_FAST_CONCISE";
-            } else {
-                res.verdict = 0;
-                res.routing_directive = "THEATRE_DEEP_COT";
-            }
+            res.verdict = 1;
+            res.routing_directive = "THEATRE_FAST_CONCISE";
         } else {
-            if ((pyth_trit + captain_trit) >= 0 && vote_score >= 0) {
+            if (pyth_trit == captain_trit && factorial_power != 0 && vote_score >= -16384) {
                 res.verdict = 1;
                 res.routing_directive = "THEATRE_FAST_CONCISE";
-            } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -2048) {
+            } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -49152) {
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
-        }
+    }
 
         get_thread_last_branch() = res.branch_idx;
         return res;
