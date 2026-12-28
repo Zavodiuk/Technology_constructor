@@ -789,9 +789,9 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
     build_captain_monolith_from_bank(bank, chunk_idx, mono);
 
     std::array<uint32_t, kCaptainTotalBlocks> block_hist{};
-    uint32_t agent_budgets[256]{};
-    uint8_t agent_sectors[256]{};
-    const uint32_t tracked_batch = (batch_size <= 256u) ? batch_size : 256u;
+    uint32_t agent_budgets[128]{};
+    uint8_t agent_sectors[128]{};
+    const uint32_t tracked_batch = (batch_size <= 128u) ? batch_size : 128u;
 
     uint64_t sum_budgets = 0u;
     auto& theatre = ::get_thread_theatre();
@@ -942,7 +942,7 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         if (b < tracked_batch) {
             sum_budgets += static_cast<uint64_t>(agent_budgets[b]);
         } else {
-            // Fallback for batches > 256 without heap allocation
+            // Fallback for batches > 128 without heap allocation
             const uint32_t req_id = chunk_idx * batch_size + b;
             const uint32_t bucket = mod20_zero_div_u32(req_id);
             const uint32_t fallback_budget = (bucket < 11u) ? kBudgetFastSteps
