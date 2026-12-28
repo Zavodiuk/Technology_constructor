@@ -464,7 +464,7 @@ public:
         plan.target_sector = cap.captain_sector;
         plan.captain_block = cap.captain_block_24;
 
-        if (arb.verdict < 0) {
+        if (arb.verdict < 0 || gl_inv <= -2) {
             plan.contour = AgentContour::VETO;
             plan.max_tokens = 0u;
             plan.temperature = 0.0f;
