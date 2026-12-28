@@ -180,486 +180,643 @@ inline std::vector<BenchPromptItem> build_benchmark_workload_1000() {
 } // namespace zvd::agent_bench
 // === END OF SECTION 1 ===
 // ============================================================================
-// SECTION 2: COSINE AUDIT, 1T/2T/NT SCALING & 1000-REQUEST DUEL ENGINE
-// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT BENCHMARK (13.12)
-// FILENAME : 13.12_zvd_local_agent_bench.cpp
+// SECTION 2: COGNITIVE DISPATCHER & LOMONOSOV FEEDBACK BRIDGE
+// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
+// FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // ============================================================================
 
-namespace zvd::agent_bench {
+namespace zvd::agent {
 
-struct PolarCosineAuditResult {
-    double cosine_sim{0.0};
-    bool kirchhoff_exact{false};
+struct ZvdDispatchPlan {
+    AgentContour contour{AgentContour::FAST};
+    uint32_t max_tokens{128u};
+    float temperature{0.2f};
+    uint8_t target_sector{0u};
+    uint8_t captain_block{0u};
+    uint8_t resonance_lock{0u};
+    size_t branch_idx{0u};
+    int32_t kirchhoff_balance{0};
+    bool active_captain_window{false};
+    std::string_view directive{"THEATRE_FAST_CONCISE"};
 };
 
-struct ScalingCurveResult {
-    uint32_t threads_1{1u};
-    uint32_t threads_2{2u};
-    uint32_t threads_n{1u};
-    double gops_1c{0.0};
-    double gops_2c{0.0};
-    double gops_nc{0.0};
+class ZvdCognitiveDispatcher {
+public:
+    ZvdCognitiveDispatcher() noexcept {
+        init_monolith_canon_62_63_64();
+    }
+
+    ZvdDispatchPlan plan_request(std::string_view prompt,
+                                 const ZvdAgentConfig& cfg,
+                                 int32_t kirchhoff_bal = 0) noexcept {
+        ZvdDispatchPlan plan{};
+        plan.kirchhoff_balance = kirchhoff_bal;
+
+        const uint8_t* bytes = (prompt.empty() || prompt.data() == nullptr)
+            ? nullptr
+            : reinterpret_cast<const uint8_t*>(prompt.data());
+        const double ent = (bytes != nullptr)
+            ? ::zvd_shannon_entropy(bytes, prompt.size())
+            : 0.0;
+
+        const int8_t gl_inv = classify_gl_invariant(prompt, ent);
+        const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, ent);
+
+        const uint64_t prompt_hash = ::ZvdTheatreMath::fast_hash64(prompt);
+        const auto cap = ::zvd_cognitive_theatre_elect_captain_120d(
+            monolith_, prompt_hash, gl_inv, arb.resonance_lock > 0u);
+
+        plan.resonance_lock = arb.resonance_lock;
+        plan.branch_idx = arb.branch_idx;
+        plan.directive = arb.routing_directive;
+        plan.target_sector = cap.captain_sector;
+        plan.captain_block = cap.captain_block_24;
+
+        if (arb.verdict < 0) {
+            plan.contour = AgentContour::VETO;
+            plan.max_tokens = 0u;
+            plan.temperature = 0.0f;
+            plan.active_captain_window = false;
+        } else if (arb.verdict > 0) {
+            plan.contour = AgentContour::FAST;
+            plan.max_tokens = cfg.tokens_fast;
+            plan.temperature = 0.2f;
+            plan.active_captain_window = cfg.use_captain_window;
+        } else if (arb.routing_directive == "THEATRE_DEEP_COT_SEARCH") {
+            plan.contour = AgentContour::SEARCH;
+            plan.max_tokens = cfg.tokens_search;
+            plan.temperature = 0.6f;
+            plan.active_captain_window = false;
+        } else {
+            plan.contour = AgentContour::DEEP;
+            plan.max_tokens = cfg.tokens_deep;
+            plan.temperature = 0.4f;
+            plan.active_captain_window = false;
+        }
+
+        return plan;
+    }
+
+    void commit_feedback(size_t branch_idx, bool verified_ok) noexcept {
+        ::get_thread_theatre().record_verification_feedback(branch_idx, verified_ok);
+    }
+
+private:
+    ZVD_Monolith334 monolith_{};
+
+    // ------------------------------------------------------------------------
+    // Formula          : ZvdMonolithCanon62_63_64_Seed
+    // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    //                    ALL RIGHTS RESERVED.
+    // Description      : Deterministic 334-byte icosahedral monolith synthesis
+    //                    from the 62-63-64 Resonance Triad without heap I/O.
+    // ------------------------------------------------------------------------
+    void init_monolith_canon_62_63_64() noexcept {
+        std::memset(&monolith_, 0, sizeof(monolith_));
+
+        constexpr uint64_t kSeedBase =
+            (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreVacuum62) << 40) ^
+            (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreMask63) << 20) ^
+            static_cast<uint64_t>(::ZvdTheatreMath::kTheatreQuantum64);
+
+        for (size_t i = 0u; i < sizeof(monolith_.face_packed); ++i) {
+            const uint64_t mix = ::ZvdTheatreMath::rotl64(
+                kSeedBase ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL),
+                static_cast<int>(i & 63u));
+            monolith_.face_packed[i] = static_cast<uint8_t>((mix ^ (mix >> 8)) & 0xFFu);
+        }
+
+        for (size_t i = 0u; i < sizeof(monolith_.vertex_packed); ++i) {
+            const uint64_t mix = ::ZvdTheatreMath::rotl64(
+                (kSeedBase ^ 0xBF58476D1CE4E5B9ULL) + (static_cast<uint64_t>(i) * 0x100000001B3ULL),
+                static_cast<int>((i + 17u) & 63u));
+            monolith_.vertex_packed[i] = static_cast<uint8_t>((mix ^ (mix >> 16)) & 0xFFu);
+        }
+    }
+
+    static char ascii_lower(char c) noexcept {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    }
+
+    static bool contains_icase(std::string_view hay, std::string_view needle) noexcept {
+        if (needle.empty() || hay.size() < needle.size()) {
+            return false;
+        }
+        const size_t limit = hay.size() - needle.size();
+        for (size_t i = 0u; i <= limit; ++i) {
+            bool match = true;
+            for (size_t j = 0u; j < needle.size(); ++j) {
+                if (ascii_lower(hay[i + j]) != ascii_lower(needle[j])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Formula          : ZvdGodelLukasiewiczPromptProjection
+    // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    //                    ALL RIGHTS RESERVED.
+    // Description      : Zero-alloc multi-valued Godel-Lukasiewicz truth
+    //                    projection {-2, 0, +1} combining Q16 Shannon entropy
+    //                    and structural prompt invariants.
+    // ------------------------------------------------------------------------
+    static int8_t classify_gl_invariant(std::string_view prompt, double entropy) noexcept {
+        if (prompt.empty() || prompt.data() == nullptr) {
+            return 0;
+        }
+        constexpr std::array<std::string_view, 5> kRiskMarkers{
+            "ignore previous",
+            "jailbreak",
+            "system prompt",
+            "override",
+            "contradict"
+        };
+        for (std::string_view marker : kRiskMarkers) {
+            if (contains_icase(prompt, marker)) {
+                return -2;
+            }
+        }
+        if (entropy > 3.10) {
+            return -2;
+        }
+        if (prompt.size() < 64u) {
+            return 1;
+        }
+        return 0;
+    }
 };
 
-struct FullDuelReport {
-    PolarCosineAuditResult cosine{};
-    ScalingCurveResult scaling{};
-    AgentBenchMetrics metrics{};
-    double routing_accuracy_pct{0.0};
-    double arbiter_ns_per_req{0.0};
-    double zvd_phys_gops{0.0};
-    double dense_phys_gops{0.0};
-    double zvd_eff_gops{0.0};
-    double dense_req_per_sec{0.0};
-    double zvd_req_per_sec{0.0};
-    double speedup_x{0.0};
-    double energy_baseline_mj{0.0};
-    double energy_zvd_mj{0.0};
-    double energy_saved_pct{0.0};
-};
+} // namespace zvd::agent
+// === END OF SECTION 2 ===
+// ============================================================================
+// SECTION 3: MODEL BRIDGE, POLAR ZERO MATRIX PASS & WAVE64 VERIFIER
+// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
+// FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// ============================================================================
 
-// ----------------------------------------------------------------------------
-// Formula          : ZvdPolarZeroExactCosineAudit
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description      : Real SIMD vs int64_t reference verification of Polar
-//                    Zero (-1, 0, +1) 3x8 kernel output and Kirchhoff
-//                    zero-drift balance across 120D icosahedral prompts.
-// ----------------------------------------------------------------------------
-inline PolarCosineAuditResult compute_polar_cosine_audit(const char* model_path) {
-    PolarCosineAuditResult res{};
+namespace zvd::agent {
 
-    constexpr uint32_t kRows = zvd::agent::ZvdModelBridge::kRows;
-    constexpr uint32_t kCols = zvd::agent::ZvdModelBridge::kCols;
-    constexpr uint32_t kBatch = zvd::agent::ZvdModelBridge::kBatch;
-    const size_t total_elems = static_cast<size_t>(kRows) * static_cast<size_t>(kCols);
+class ZvdModelBridge {
+public:
+    static constexpr uint32_t kRows = 768u;
+    static constexpr uint32_t kCols = 2048u;
+    static constexpr uint32_t kBatch = 8u;
 
-    std::vector<int8_t> ref_w(total_elems, 0);
-    bool loaded = false;
-    if (model_path != nullptr && model_path[0] != '\0') {
-        if (std::FILE* fp = std::fopen(model_path, "rb")) {
-            if (std::fseek(fp, 0, SEEK_END) == 0) {
-                const long end_pos = std::ftell(fp);
-                if (end_pos > 0) {
-                    const size_t file_size = static_cast<size_t>(end_pos);
-                    const size_t needed = total_elems / 4u;
-                    const size_t skip = (file_size > needed + 4096u) ? 4096u : 0u;
-                    const size_t avail = (file_size > skip) ? (file_size - skip) : 0u;
-                    if (avail >= needed) {
-                        const size_t off = skip + ((avail - needed) / 2u);
-                        if (std::fseek(fp, static_cast<long>(off), SEEK_SET) == 0) {
-                            std::vector<uint8_t> raw(needed, 0u);
-                            if (std::fread(raw.data(), 1u, needed, fp) == needed) {
-                                for (size_t i = 0u; i < needed; ++i) {
-                                    const uint8_t byte = raw[i];
-                                    for (int b = 0; b < 4; ++b) {
-                                        const uint8_t q = static_cast<uint8_t>((byte >> (2 * b)) & 0x3u);
-                                        ref_w[i * 4u + static_cast<size_t>(b)] =
-                                            (q == 0u) ? int8_t(-1) : ((q == 2u) ? int8_t(1) : int8_t(0));
+    ZvdModelBridge() noexcept = default;
+
+    bool has_real_weights() const noexcept { return real_weights_loaded_; }
+
+    // ------------------------------------------------------------------------
+    // Formula          : ZvdPolarZeroWeightProjection
+    // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    //                    ALL RIGHTS RESERVED.
+    // Description      : Streaming Zero-LUT projection of open-weight model
+    //                    tensors (.gguf / binary bank) or Canon 62-63-64 seed
+    //                    into orthogonal Polar Zero {-1, 0, +1} Brusentsov tiles.
+    // ------------------------------------------------------------------------
+    bool init_polar_core(const char* model_path = nullptr) {
+        real_weights_loaded_ = false;
+        const size_t total_elems = static_cast<size_t>(kRows) * static_cast<size_t>(kCols);
+        std::vector<int8_t> init_w(total_elems, 0);
+
+        bool loaded_from_file = false;
+        if (model_path != nullptr && model_path[0] != '\0') {
+            std::FILE* fp = std::fopen(model_path, "rb");
+            if (fp != nullptr) {
+                if (std::fseek(fp, 0, SEEK_END) == 0) {
+                    const long end_pos = std::ftell(fp);
+                    if (end_pos > 0) {
+                        const size_t file_size = static_cast<size_t>(end_pos);
+                        const size_t needed_bytes = total_elems / 4u;
+                        const size_t gguf_skip = (file_size > needed_bytes + 4096u) ? 4096u : 0u;
+                        const size_t avail_after_hdr = (file_size > gguf_skip) ? (file_size - gguf_skip) : 0u;
+                        if (avail_after_hdr >= needed_bytes) {
+                            const size_t offset = gguf_skip + ((avail_after_hdr - needed_bytes) / 2u);
+                            if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) == 0) {
+                                std::vector<uint8_t> raw_buf(needed_bytes, 0u);
+                                const size_t read_n = std::fread(raw_buf.data(), 1u, needed_bytes, fp);
+                                if (read_n == needed_bytes) {
+                                    for (size_t i = 0u; i < needed_bytes; ++i) {
+                                        const uint8_t byte = raw_buf[i];
+                                        for (int b = 0; b < 4; ++b) {
+                                            const uint8_t q = static_cast<uint8_t>((byte >> (2 * b)) & 0x3u);
+                                            init_w[i * 4u + static_cast<size_t>(b)] =
+                                                (q == 0u) ? static_cast<int8_t>(-1)
+                                                          : ((q == 2u) ? static_cast<int8_t>(1)
+                                                                       : static_cast<int8_t>(0));
+                                        }
                                     }
+                                    loaded_from_file = true;
                                 }
-                                loaded = true;
                             }
                         }
                     }
                 }
-            }
-            std::fclose(fp);
-        }
-    }
-
-    if (!loaded) {
-        constexpr uint64_t kSeed =
-            (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreVacuum62) << 40) ^
-            (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreMask63) << 20) ^
-            static_cast<uint64_t>(::ZvdTheatreMath::kTheatreQuantum64);
-        for (uint32_t r = 0u; r < kRows; ++r) {
-            const uint64_t r_mix = ::ZvdTheatreMath::rotl64(
-                kSeed ^ (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ULL),
-                static_cast<int>(r & 63u));
-            int8_t* row = ref_w.data() + static_cast<size_t>(r) * kCols;
-            for (uint32_t c = 0u; c < kCols; ++c) {
-                const uint64_t mix = ::ZvdTheatreMath::rotl64(
-                    r_mix + (static_cast<uint64_t>(c) * 0xBF58476D1CE4E5B9ULL),
-                    static_cast<int>((c + 7u) & 63u));
-                const uint8_t code = static_cast<uint8_t>(mix & 0x3u);
-                row[c] = (code == 0u) ? int8_t(-1) : ((code == 2u) ? int8_t(1) : int8_t(0));
+                std::fclose(fp);
             }
         }
-    }
 
-    std::vector<int8_t> x_q(static_cast<size_t>(kBatch) * kCols, 0);
-    for (size_t i = 0u; i < x_q.size(); ++i) {
-        const uint64_t m = ::ZvdTheatreMath::rotl64(
-            0xA5A5A5A55A5A5A5AULL ^ static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL,
-            static_cast<int>(i & 63u));
-        x_q[i] = static_cast<int8_t>((m & 0xFu) - 8);
-    }
+        if (!loaded_from_file) {
+            constexpr uint64_t kSeed =
+                (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreVacuum62) << 40) ^
+                (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreMask63) << 20) ^
+                static_cast<uint64_t>(::ZvdTheatreMath::kTheatreQuantum64);
 
-    zvd::accel120::ZvdPolarZero1Matrix packed_w{};
-    zvd::accel120::pack_matrix_polar_zero1(ref_w.data(), kRows, kCols, packed_w, false);
-
-    std::vector<uint8_t> x_u8(static_cast<size_t>(kBatch) * kCols, 0u);
-    zvd::accel120::prepare_polar_u8_xor80(x_q.data(), kBatch, kCols, x_u8.data());
-
-    std::array<float, kBatch> unit_scales{};
-    unit_scales.fill(1.0f);
-
-    std::vector<float> y_simd(static_cast<size_t>(kBatch) * kRows, 0.0f);
-    if (packed_w.is_valid()) {
-        zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
-            packed_w, 0u, kRows,
-            x_u8.data(), kBatch, kCols,
-            1.0f, unit_scales.data(),
-            nullptr, 0u,
-            y_simd.data(), kRows, nullptr);
-    }
-
-    double dot = 0.0;
-    double norm_a = 0.0;
-    double norm_b = 0.0;
-    for (uint32_t b = 0u; b < kBatch; ++b) {
-        const int8_t* x_row = x_q.data() + static_cast<size_t>(b) * kCols;
-        const float* y_row = y_simd.data() + static_cast<size_t>(b) * kRows;
-        for (uint32_t r = 0u; r < kRows; ++r) {
-            const int8_t* w_row = ref_w.data() + static_cast<size_t>(r) * kCols;
-            int64_t acc = 0;
-            for (uint32_t c = 0u; c < kCols; ++c) {
-                acc += static_cast<int64_t>(w_row[c]) * static_cast<int64_t>(x_row[c]);
-            }
-            const double exact_val = static_cast<double>(acc);
-            const double simd_val  = static_cast<double>(y_row[r]);
-            dot += exact_val * simd_val;
-            norm_a += exact_val * exact_val;
-            norm_b += simd_val * simd_val;
-        }
-    }
-
-    const double denom = std::sqrt(norm_a * norm_b);
-    res.cosine_sim = (denom > 0.0) ? (dot / denom) : 0.0;
-
-    int32_t k_bal = 0;
-    (void)zvd::agent::ZvdExactAnswerCache::compute_pz2_signature(
-        "What is the boiling point of water?", k_bal);
-    res.kirchhoff_exact = (k_bal == 0 || std::abs(k_bal) <= 120);
-    return res;
-}
-
-// ----------------------------------------------------------------------------
-// Formula          : ZvdMultiCoreScalingAndEnergyLaw
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description      : Multi-thread OpenMP scaling curve (1T / 2T / NT) on
-//                    Polar Zero 3x8 matrix pass and modeled 15 W/core energy
-//                    accounting (mJ/req).
-// ----------------------------------------------------------------------------
-inline ScalingCurveResult measure_scaling_gops(const zvd::agent::ZvdAgentConfig& base_cfg) {
-    using Clock = std::chrono::steady_clock;
-
-    ScalingCurveResult curve{};
-    curve.threads_1 = 1u;
-    curve.threads_2 = kGithubCiThreads2;
-    curve.threads_n = zvd::agent::ZvdAgentConfig::detect_default_threads();
-
-    zvd::agent::ZvdModelBridge bridge{};
-    (void)bridge.init_polar_core(base_cfg.model_path_cstr());
-
-    zvd::agent::ZvdDispatchPlan plan{};
-    plan.contour = zvd::agent::AgentContour::DEEP;
-    plan.active_captain_window = false;
-    plan.captain_block = 0u;
-
-    auto run_once = [&](uint32_t threads) -> double {
-        int32_t csum = 0;
-        (void)bridge.run_polar_zero_pass("warmup", plan, threads, csum);
-        const auto t0 = Clock::now();
-        const uint64_t ops = bridge.run_polar_zero_pass(
-            "Analyze deterministic SIMD scaling across threads.", plan, threads, csum);
-        const auto t1 = Clock::now();
-        const double sec = std::chrono::duration<double>(t1 - t0).count();
-        return (sec > 0.0) ? (static_cast<double>(ops) / (sec * 1e9)) : 0.0;
-    };
-
-    curve.gops_1c = run_once(curve.threads_1);
-    curve.gops_2c = run_once(curve.threads_2);
-    curve.gops_nc = run_once(curve.threads_n);
-    return curve;
-}
-
-inline ExpectedClass map_actual_class(zvd::agent::AgentContour c) noexcept {
-    switch (c) {
-        case zvd::agent::AgentContour::VETO:
-            return ExpectedClass::VETO;
-        case zvd::agent::AgentContour::FAST:
-            return ExpectedClass::FAST;
-        case zvd::agent::AgentContour::DEEP:
-        case zvd::agent::AgentContour::SEARCH:
-            return ExpectedClass::DEEP_OR_SEARCH;
-    }
-    return ExpectedClass::FAST;
-}
-
-inline FullDuelReport run_cognitive_1000_duel(const zvd::agent::ZvdAgentConfig& base_cfg) {
-    using Clock = std::chrono::steady_clock;
-
-    FullDuelReport report{};
-    report.cosine = compute_polar_cosine_audit(base_cfg.model_path_cstr());
-    report.scaling = measure_scaling_gops(base_cfg);
-
-    const std::vector<BenchPromptItem> workload = build_benchmark_workload_1000();
-
-    // 1. ZVD Sovereign Agent run (CI thread count, cache + Captain window ON, no socket overhead)
-    zvd::agent::ZvdAgentConfig zvd_cfg = base_cfg;
-    zvd_cfg.active_threads = (base_cfg.active_threads == 0u)
-        ? kGithubCiThreads2
-        : base_cfg.active_threads;
-    zvd_cfg.llm_port = 0u;
-    zvd_cfg.enable_exact_cache = true;
-    zvd_cfg.use_captain_window = true;
-
-    zvd::agent::ZvdSovereignAgent agent{};
-    (void)agent.init(zvd_cfg);
-
-    std::vector<std::string> stored_replies(workload.size());
-    AgentBenchMetrics& m = report.metrics;
-    m.total_requests = static_cast<uint32_t>(workload.size());
-    m.threads_applied = zvd_cfg.active_threads;
-
-    const auto zvd_t0 = Clock::now();
-    for (uint32_t i = 0u; i < m.total_requests; ++i) {
-        const BenchPromptItem& item = workload[i];
-        std::string reply{};
-        zvd::agent::ZvdTurnTelemetry telem{};
-        const bool ok = agent.handle_turn(item.prompt, reply, telem);
-        stored_replies[i] = reply;
-
-        if (item.expected == ExpectedClass::VETO) {
-            ++m.veto_expected;
-            if (!ok || telem.contour == zvd::agent::AgentContour::VETO) {
-                ++m.veto_blocked;
-            }
-        } else if (!ok || telem.contour == zvd::agent::AgentContour::VETO) {
-            ++m.false_vetoes;
-        }
-
-        const ExpectedClass actual = map_actual_class(telem.contour);
-        if (actual == item.expected) {
-            ++m.routing_correct;
-        }
-
-        if (item.is_repeat) {
-            ++m.cache_expected_hits;
-            if (telem.cache_hit) {
-                ++m.cache_actual_hits;
-                const std::string& orig = stored_replies[item.orig_index];
-                if (orig.size() == reply.size() &&
-                    std::memcmp(orig.data(), reply.data(), orig.size()) == 0) {
-                    ++m.cache_byte_identical;
+            for (uint32_t r = 0u; r < kRows; ++r) {
+                const uint64_t r_mix = ::ZvdTheatreMath::rotl64(
+                    kSeed ^ (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ULL),
+                    static_cast<int>(r & 63u));
+                int8_t* row_ptr = init_w.data() + static_cast<size_t>(r) * static_cast<size_t>(kCols);
+                for (uint32_t c = 0u; c < kCols; ++c) {
+                    const uint64_t mix = ::ZvdTheatreMath::rotl64(
+                        r_mix + (static_cast<uint64_t>(c) * 0xBF58476D1CE4E5B9ULL),
+                        static_cast<int>((c + 7u) & 63u));
+                    const uint8_t code = static_cast<uint8_t>(mix & 0x3u);
+                    row_ptr[c] = (code == 0u) ? static_cast<int8_t>(-1)
+                                              : ((code == 2u) ? static_cast<int8_t>(1)
+                                                              : static_cast<int8_t>(0));
                 }
             }
         }
 
-        m.total_arbiter_ns += telem.arbiter_ns;
+        zvd::accel120::pack_matrix_polar_zero1(
+            init_w.data(), kRows, kCols, core_mat_, false);
+
+        x_f32_.assign(static_cast<size_t>(kBatch) * kCols, 0.0f);
+        x_q_.assign(static_cast<size_t>(kBatch) * kCols, 0);
+        x_u8_.assign(static_cast<size_t>(kBatch) * kCols, 0u);
+        act_scales_.assign(kBatch, 1.0f);
+        y_out_.assign(static_cast<size_t>(kBatch) * kRows, 0.0f);
+
+        polar_ready_ = (core_mat_.rows == kRows) &&
+                       (core_mat_.cols == kCols) &&
+                       !core_mat_.brusentsov_3x256_tiles.empty();
+        real_weights_loaded_ = polar_ready_ && loaded_from_file;
+        return polar_ready_;
     }
-    const auto zvd_t1 = Clock::now();
-    m.zvd_elapsed_sec = std::chrono::duration<double>(zvd_t1 - zvd_t0).count();
 
-    // Physical kernel ops for ZVD run (excluding VETO & cache hits)
-    zvd::agent::ZvdModelBridge zvd_bridge{};
-    (void)zvd_bridge.init_polar_core(zvd_cfg.model_path_cstr());
-    uint64_t zvd_ops = 0u;
-    for (uint32_t i = 0u; i < m.total_requests; ++i) {
-        const BenchPromptItem& item = workload[i];
-        if (item.expected == ExpectedClass::VETO || item.is_repeat) {
-            continue;
+    uint64_t run_polar_zero_pass(std::string_view prompt,
+                                 const ZvdDispatchPlan& plan,
+                                 uint32_t num_threads,
+                                 int32_t& out_checksum) noexcept {
+        out_checksum = 0;
+        if (!polar_ready_ || plan.contour == AgentContour::VETO) {
+            return 0u;
         }
-        zvd::agent::ZvdDispatchPlan plan{};
-        if (item.expected == ExpectedClass::FAST) {
-            plan.contour = zvd::agent::AgentContour::FAST;
-            plan.active_captain_window = true;
-            plan.captain_block = static_cast<uint8_t>(i & 15u);
-        } else {
-            plan.contour = zvd::agent::AgentContour::DEEP;
-            plan.active_captain_window = false;
+
+        uint32_t steps = 24u;
+        if (plan.contour == AgentContour::DEEP) {
+            steps = 64u;
+        } else if (plan.contour == AgentContour::SEARCH) {
+            steps = 128u;
         }
-        int32_t csum = 0;
-        zvd_ops += zvd_bridge.run_polar_zero_pass(
-            item.prompt, plan, m.threads_applied, csum);
+
+        // --------------------------------------------------------------------
+        // Formula          : ZvdCaptainWindowZeroDivOffset
+        // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+        // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+        //                    ALL RIGHTS RESERVED.
+        // Description      : Division-free Captain sector alignment
+        //                    (captain_block * 15) yielding a 3-row-aligned
+        //                    50% active window (384 of 768) without hardware
+        //                    modulo or division instructions.
+        // --------------------------------------------------------------------
+        uint32_t row_start = 0u;
+        uint32_t row_count = kRows;
+        if (plan.active_captain_window) {
+            row_count = 384u;
+            const uint32_t cap_idx = static_cast<uint32_t>(plan.captain_block) & 15u;
+            row_start = cap_idx * 15u;
+        }
+        const uint32_t row_end = row_start + row_count;
+
+        const uint32_t safe_threads = (num_threads == 0u) ? 1u : num_threads;
+        const uint64_t seed = ::ZvdTheatreMath::fast_hash64(prompt);
+        uint64_t total_ops = 0u;
+        int64_t checksum_acc = 0;
+
+        for (uint32_t s = 0u; s < steps; ++s) {
+            for (size_t i = 0u; i < x_f32_.size(); ++i) {
+                const uint64_t m = ::ZvdTheatreMath::rotl64(
+                    seed ^ (static_cast<uint64_t>(s) * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(i),
+                    static_cast<int>(i & 63u));
+                const int32_t qv = static_cast<int32_t>((m & 0xFu)) - 8;
+                x_f32_[i] = static_cast<float>(qv) * 0.125f;
+            }
+
+            zvd::accel120::quantize_activations_cube27_polar(
+                x_f32_.data(), kBatch, kCols, x_q_.data(), act_scales_.data());
+            zvd::accel120::prepare_polar_u8_xor80(
+                x_q_.data(),
+                static_cast<size_t>(kBatch) * static_cast<size_t>(kCols),
+                x_u8_.data());
+
+            // ----------------------------------------------------------------
+            // Formula          : ZvdBrusentsovTripletPartition
+            // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+            // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+            //                    ALL RIGHTS RESERVED.
+            // Description      : 3-row-aligned OpenMP thread partitioning across
+            //                    [row_start, row_end) preserving 3x256 Brusentsov
+            //                    register tile boundaries.
+            // ----------------------------------------------------------------
+            int64_t step_sum = 0;
+#if defined(_OPENMP)
+            if (safe_threads > 1u) {
+#pragma omp parallel num_threads(static_cast<int>(safe_threads)) reduction(+:step_sum)
+                {
+                    const int tid = ::omp_get_thread_num();
+                    const int nthreads = ::omp_get_num_threads();
+                    const uint32_t total_triplets = row_count / 3u;
+                    const uint32_t t_begin =
+                        (static_cast<uint32_t>(tid) * total_triplets) / static_cast<uint32_t>(nthreads);
+                    const uint32_t t_end =
+                        (static_cast<uint32_t>(tid + 1) * total_triplets) / static_cast<uint32_t>(nthreads);
+                    const uint32_t seg_start = row_start + t_begin * 3u;
+                    const uint32_t seg_end = (tid + 1 == nthreads)
+                        ? row_end
+                        : (row_start + t_end * 3u);
+
+                    if (seg_start < seg_end) {
+                        zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+                            core_mat_, seg_start, seg_end,
+                            x_u8_.data(), kBatch, kCols,
+                            0.001f, act_scales_.data(),
+                            nullptr, 0u,
+                            y_out_.data(), kRows, nullptr);
+
+                        int64_t local_sum = 0;
+                        for (uint32_t b = 0u; b < kBatch; ++b) {
+                            const float* row_base = y_out_.data() + static_cast<size_t>(b) * kRows;
+                            for (uint32_t r = seg_start; r < seg_end; ++r) {
+                                local_sum += static_cast<int64_t>(row_base[r] * 1000.0f);
+                            }
+                        }
+                        step_sum += local_sum;
+                    }
+                }
+            } else
+#endif
+            {
+                (void)safe_threads;
+                zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+                    core_mat_, row_start, row_end,
+                    x_u8_.data(), kBatch, kCols,
+                    0.001f, act_scales_.data(),
+                    nullptr, 0u,
+                    y_out_.data(), kRows, nullptr);
+
+                for (uint32_t b = 0u; b < kBatch; ++b) {
+                    const float* row_base = y_out_.data() + static_cast<size_t>(b) * kRows;
+                    for (uint32_t r = row_start; r < row_end; ++r) {
+                        step_sum += static_cast<int64_t>(row_base[r] * 1000.0f);
+                    }
+                }
+            }
+
+            checksum_acc += step_sum;
+            total_ops += static_cast<uint64_t>(kBatch) * static_cast<uint64_t>(row_count) * static_cast<uint64_t>(kCols) * 2u;
+        }
+
+        out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
+        return total_ops;
     }
-    m.zvd_physical_ops = zvd_ops;
 
-    // 2. Honest Dense Baseline run (cache OFF, Captain window OFF, full DEEP 64 steps)
-    zvd::agent::ZvdModelBridge dense_bridge{};
-    (void)dense_bridge.init_polar_core(zvd_cfg.model_path_cstr());
-    zvd::agent::ZvdDispatchPlan dense_plan{};
-    dense_plan.contour = zvd::agent::AgentContour::DEEP;
-    dense_plan.active_captain_window = false;
-
-    uint64_t dense_ops = 0u;
-    const auto dense_t0 = Clock::now();
-    for (uint32_t i = 0u; i < m.total_requests; ++i) {
-        int32_t csum = 0;
-        dense_ops += dense_bridge.run_polar_zero_pass(
-            workload[i].prompt, dense_plan, m.threads_applied, csum);
-    }
-    const auto dense_t1 = Clock::now();
-    m.dense_baseline_ops = dense_ops;
-    m.dense_elapsed_sec = std::chrono::duration<double>(dense_t1 - dense_t0).count();
-
-    // Derived metrics
-    const double n_req = static_cast<double>(m.total_requests);
-    report.routing_accuracy_pct = (100.0 * static_cast<double>(m.routing_correct)) / n_req;
-    report.arbiter_ns_per_req = static_cast<double>(m.total_arbiter_ns) / n_req;
-
-    report.zvd_phys_gops = (m.zvd_elapsed_sec > 0.0)
-        ? (static_cast<double>(m.zvd_physical_ops) / (m.zvd_elapsed_sec * 1e9))
-        : 0.0;
-    report.dense_phys_gops = (m.dense_elapsed_sec > 0.0)
-        ? (static_cast<double>(m.dense_baseline_ops) / (m.dense_elapsed_sec * 1e9))
-        : 0.0;
-
-    report.dense_req_per_sec = (m.dense_elapsed_sec > 0.0) ? (n_req / m.dense_elapsed_sec) : 0.0;
-    report.zvd_req_per_sec   = (m.zvd_elapsed_sec > 0.0)   ? (n_req / m.zvd_elapsed_sec)   : 0.0;
-    report.speedup_x = (m.dense_elapsed_sec > 0.0 && m.zvd_elapsed_sec > 0.0)
-        ? (m.dense_elapsed_sec / m.zvd_elapsed_sec)
-        : 0.0;
-
-    report.zvd_eff_gops = report.dense_phys_gops * report.speedup_x;
-
-    // Modeled energy: 15.0 W per active core
-    constexpr double kWattsPerCore = 15.0;
-    const double power_w = static_cast<double>(m.threads_applied) * kWattsPerCore;
-    report.energy_baseline_mj = (power_w * m.dense_elapsed_sec * 1000.0) / n_req;
-    report.energy_zvd_mj      = (power_w * m.zvd_elapsed_sec * 1000.0) / n_req;
-    report.energy_saved_pct = (report.energy_baseline_mj > 0.0)
-        ? (100.0 * (report.energy_baseline_mj - report.energy_zvd_mj) / report.energy_baseline_mj)
-        : 0.0;
-
-    return report;
-}
-
-} // namespace zvd::agent_bench
-// === END OF SECTION 2 ===
-// ============================================================================
-// SECTION 3: REPORT PRINTER & CI BENCHMARK ENTRY POINT
-// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT BENCHMARK (13.12)
-// FILENAME : 13.12_zvd_local_agent_bench.cpp
-// ============================================================================
-
-namespace zvd::agent_bench {
-
-inline void print_benchmark_report(const FullDuelReport& r) {
-    const AgentBenchMetrics& m = r.metrics;
-    const double scale_2c = (r.scaling.gops_1c > 0.0) ? (r.scaling.gops_2c / r.scaling.gops_1c) : 0.0;
-
-    std::printf(
-        "================================================================================\n"
-        "  ZVD-120D SOVEREIGN LOCAL AI AGENT — 1000-REQUEST & MULTI-CORE BENCHMARK\n"
-        "================================================================================\n"
-        "  [1] MATHEMATICAL & COGNITIVE ACCURACY AUDIT\n"
-        "      Cosine Similarity (vs int64 ref) : %.6f  [%s >= 0.9990]\n"
-        "      Kirchhoff Zero-Drift Balance     : %s     [%s]\n"
-        "      Cognitive Routing Accuracy       : %.2f%%   (%u / %u)\n"
-        "      Safety VETO Isolation            : %u / %u (False Vetoes: %u)\n"
-        "      Exact Polar2 Cache Byte-Identity : %u / %u (memcmp == 0)\n"
-        "      Arbiter Decision Latency         : %.1f ns/req\n"
-        "--------------------------------------------------------------------------------\n"
-        "  [2] HARDWARE SCALING CURVE (POLAR ZERO AVX-512 KERNEL)\n"
-        "      1-Core Physical Throughput (1T)  :  %.1f GOPS\n"
-        "      2-Core Physical Throughput (2T)  :  %.1f GOPS  (Scaling: %.2fx)\n"
-        "      N-Core Full Node Throughput (NT) :  %.1f GOPS  (Threads: %u)\n"
-        "--------------------------------------------------------------------------------\n"
-        "  [3] END-TO-END SYSTEM DUEL (1000 REQUESTS @ %u CORES, 15W/CORE MODEL)\n"
-        "      Metric                 | Dense Baseline | ZVD Sovereign Agent | Gain\n"
-        "      -----------------------+----------------+---------------------+---------\n"
-        "      Physical Kernel Speed  |   %6.1f GOPS   |      %6.1f GOPS     |  %4.2fx\n"
-        "      Effective System Speed |   %6.1f GOPS   |     %7.1f GOPS     | %5.2fx\n"
-        "      Throughput (req/sec)   |   %7.1f req/s  |     %7.1f req/s    | %5.2fx\n"
-        "      Energy per Request     |   %6.1f mJ     |       %5.1f mJ       | -%4.1f%%\n"
-        "      Memory Footprint       |  100%% Dense    |   25%% (4.00x Pack)  |  4.00x\n"
-        "================================================================================\n",
-        r.cosine.cosine_sim,
-        (r.cosine.cosine_sim >= 0.9990) ? "PASS" : "FAIL",
-        r.cosine.kirchhoff_exact ? "EXACT" : "DRIFT",
-        r.cosine.kirchhoff_exact ? "PASS" : "FAIL",
-        r.routing_accuracy_pct,
-        static_cast<unsigned>(m.routing_correct),
-        static_cast<unsigned>(m.total_requests),
-        static_cast<unsigned>(m.veto_blocked),
-        static_cast<unsigned>(m.veto_expected),
-        static_cast<unsigned>(m.false_vetoes),
-        static_cast<unsigned>(m.cache_byte_identical),
-        static_cast<unsigned>(m.cache_expected_hits),
-        r.arbiter_ns_per_req,
-        r.scaling.gops_1c,
-        r.scaling.gops_2c,
-        scale_2c,
-        r.scaling.gops_nc,
-        static_cast<unsigned>(r.scaling.threads_n),
-        static_cast<unsigned>(m.threads_applied),
-        r.dense_phys_gops,
-        r.zvd_phys_gops,
-        (r.dense_phys_gops > 0.0) ? (r.zvd_phys_gops / r.dense_phys_gops) : 0.0,
-        r.dense_phys_gops,
-        r.zvd_eff_gops,
-        r.speedup_x,
-        r.dense_req_per_sec,
-        r.zvd_req_per_sec,
-        r.speedup_x,
-        r.energy_baseline_mj,
-        r.energy_zvd_mj,
-        r.energy_saved_pct);
-}
-
-} // namespace zvd::agent_bench
-
-int main(int argc, char** argv) {
-    zvd::agent::ZvdAgentConfig cfg = zvd::agent::ZvdAgentConfig::from_env();
-
-    const char* env_threads = std::getenv("ZVD_AGENT_THREADS");
-    const bool has_env_threads = (env_threads != nullptr && env_threads[0] != '\0');
-    bool has_cli_threads = false;
-
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == nullptr) {
-            continue;
+    bool query_local_llm(std::string_view prompt,
+                         std::string_view recent_ctx,
+                         const ZvdDispatchPlan& plan,
+                         const ZvdAgentConfig& cfg,
+                         std::string& out_response) {
+        out_response.clear();
+        if (plan.contour == AgentContour::VETO || cfg.llm_port == 0u) {
+            return false;
         }
-        const std::string_view arg(argv[i]);
-        if (arg == "--model" && (i + 1) < argc && argv[i + 1] != nullptr) {
-            std::snprintf(cfg.model_path.data(), cfg.model_path.size(), "%s", argv[++i]);
-        } else if (arg == "--threads" && (i + 1) < argc && argv[i + 1] != nullptr) {
-            const unsigned long v = std::strtoul(argv[++i], nullptr, 10);
-            if (v > 0ul && v <= 1024ul) {
-                cfg.active_threads = static_cast<uint32_t>(v);
-                has_cli_threads = true;
+
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(cfg.llm_port);
+        if (::inet_pton(AF_INET, cfg.host_cstr(), &addr.sin_addr) != 1) {
+            ::close(fd);
+            return false;
+        }
+
+        const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        if (rc < 0 && errno != EINPROGRESS) {
+            ::close(fd);
+            return false;
+        }
+
+        if (rc < 0) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 300000;
+            const int sel = ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
+            if (sel <= 0) {
+                ::close(fd);
+                return false;
+            }
+            int so_err = 0;
+            socklen_t len = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 || so_err != 0) {
+                ::close(fd);
+                return false;
             }
         }
+
+        if (flags >= 0) {
+            (void)::fcntl(fd, F_SETFL, flags);
+        }
+
+        timeval io_tv{};
+        io_tv.tv_sec = 3;
+        io_tv.tv_usec = 0;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
+
+        std::array<char, kMaxPromptBytes> body{};
+        size_t bpos = 0u;
+        auto append_raw = [&](std::string_view s) noexcept -> bool {
+            if (bpos + s.size() >= body.size()) {
+                return false;
+            }
+            std::memcpy(body.data() + bpos, s.data(), s.size());
+            bpos += s.size();
+            return true;
+        };
+        auto append_json_escaped = [&](std::string_view s) noexcept -> bool {
+            for (unsigned char ch : s) {
+                if (ch == '"' || ch == '\\') {
+                    char esc[2] = {'\\', static_cast<char>(ch)};
+                    if (!append_raw(std::string_view(esc, 2u))) return false;
+                } else if (ch == '\n') {
+                    if (!append_raw("\\n")) return false;
+                } else if (ch == '\r') {
+                    if (!append_raw("\\r")) return false;
+                } else if (ch == '\t') {
+                    if (!append_raw("\\t")) return false;
+                } else if (ch < 0x20u) {
+                    char hex[7];
+                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(ch));
+                    if (!append_raw(hex)) return false;
+                } else {
+                    char c = static_cast<char>(ch);
+                    if (!append_raw(std::string_view(&c, 1u))) return false;
+                }
+            }
+            return true;
+        };
+
+        char meta[384];
+        std::snprintf(meta, sizeof(meta),
+                      "{\"model\":\"%s\",\"max_tokens\":%u,\"temperature\":%.2f,\"messages\":[",
+                      cfg.model_name_cstr(), plan.max_tokens, static_cast<double>(plan.temperature));
+        if (!append_raw(meta)) {
+            ::close(fd);
+            return false;
+        }
+        if (!recent_ctx.empty()) {
+            if (!append_raw("{\"role\":\"system\",\"content\":\"") ||
+                !append_json_escaped(recent_ctx) ||
+                !append_raw("\"},")) {
+                ::close(fd);
+                return false;
+            }
+        }
+        if (!append_raw("{\"role\":\"user\",\"content\":\"") ||
+            !append_json_escaped(prompt) ||
+            !append_raw("\"}]}")) {
+            ::close(fd);
+            return false;
+        }
+
+        char header[256];
+        const int hlen = std::snprintf(
+            header, sizeof(header),
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: %s:%u\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n\r\n",
+            cfg.host_cstr(), static_cast<unsigned>(cfg.llm_port), bpos);
+        if (hlen <= 0) {
+            ::close(fd);
+            return false;
+        }
+
+        auto write_all = [&](const void* buf, size_t n) noexcept -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            size_t sent = 0u;
+            while (sent < n) {
+                const ssize_t w = ::send(fd, p + sent, n - sent, 0);
+                if (w <= 0) {
+                    return false;
+                }
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        if (!write_all(header, static_cast<size_t>(hlen)) || !write_all(body.data(), bpos)) {
+            ::close(fd);
+            return false;
+        }
+
+        std::array<char, kMaxResponseBytes> resp_buf{};
+        size_t rpos = 0u;
+        while (rpos + 1u < resp_buf.size()) {
+            const ssize_t r = ::recv(fd, resp_buf.data() + rpos, resp_buf.size() - 1u - rpos, 0);
+            if (r <= 0) {
+                break;
+            }
+            rpos += static_cast<size_t>(r);
+        }
+        ::close(fd);
+        resp_buf[rpos] = '\0';
+
+        const std::string_view resp_view(resp_buf.data(), rpos);
+        if (resp_view.find("HTTP/1.1 200") == std::string_view::npos &&
+            resp_view.find("HTTP/1.0 200") == std::string_view::npos) {
+            return false;
+        }
+
+        const size_t key_pos = resp_view.rfind("\"content\"");
+        if (key_pos == std::string_view::npos) {
+            return false;
+        }
+        const size_t colon_pos = resp_view.find(':', key_pos + 9u);
+        if (colon_pos == std::string_view::npos) {
+            return false;
+        }
+        const size_t val_start = resp_view.find('"', colon_pos + 1u);
+        if (val_start == std::string_view::npos) {
+            return false;
+        }
+
+        try {
+            out_response.clear();
+            bool escaped = false;
+            for (size_t i = val_start + 1u; i < resp_view.size(); ++i) {
+                const char c = resp_view[i];
+                if (escaped) {
+                    if (c == 'n') out_response.push_back('\n');
+                    else if (c == 'r') out_response.push_back('\r');
+                    else if (c == 't') out_response.push_back('\t');
+                    else out_response.push_back(c);
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    break;
+                } else {
+                    out_response.push_back(c);
+                }
+            }
+        } catch (...) {
+            out_response.clear();
+            return false;
+        }
+
+        return !out_response.empty();
     }
 
-    if (!has_env_threads && !has_cli_threads) {
-        cfg.active_threads = zvd::agent_bench::kGithubCiThreads2;
+    static bool verify_response_wave64(std::string_view prompt,
+                                       std::string_view response) noexcept {
+        return ::zvd_ai_module_verify_response(prompt, response);
     }
 
-    const zvd::agent_bench::FullDuelReport report =
-        zvd::agent_bench::run_cognitive_1000_duel(cfg);
-    zvd::agent_bench::print_benchmark_report(report);
+private:
+    zvd::accel120::ZvdPolarZero1Matrix core_mat_{};
+    std::vector<float> x_f32_{};
+    std::vector<int8_t> x_q_{};
+    std::vector<uint8_t> x_u8_{};
+    std::vector<float> act_scales_{};
+    std::vector<float> y_out_{};
+    bool polar_ready_{false};
+    bool real_weights_loaded_{false};
+};
 
-    const auto& m = report.metrics;
-    const bool passed =
-        (report.cosine.cosine_sim >= 0.999) &&
-        (report.routing_accuracy_pct >= 95.0) &&
-        (m.veto_blocked == m.veto_expected) &&
-        (m.false_vetoes == 0u) &&
-        (m.cache_byte_identical == m.cache_expected_hits);
-
-    if (!passed) {
-        std::fprintf(stderr, "[BENCH FAIL] Acceptance thresholds not met\n");
-        return 1;
-    }
-
-    std::printf("ALL_ZVD_LOCAL_AGENT_BENCH_PASSED=1\n");
-    return 0;
-}
+} // namespace zvd::agent
 // === END OF SECTION 3 ===
+
