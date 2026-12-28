@@ -205,6 +205,80 @@ inline int wrap_deg_360(int deg) noexcept {
     return d;
 }
 
+// ----------------------------------------------------------------------------
+// Formula    : huygens_sin_q15
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: LUT-free, DIV-free, float-free Q15 sine over [0..359] deg
+//              via quadrant symmetry and degree-5 Horner polynomial in int64_t.
+// ----------------------------------------------------------------------------
+inline int32_t huygens_sin_q15(int deg) noexcept {
+    constexpr int64_t kQ15 = 32768LL;
+    constexpr int64_t kPiHalfQ16 = 102944LL; // round(pi/2 * 65536)
+    constexpr int64_t kInv90Q24 = 186414LL;   // round(2^24 / 90)
+    constexpr int64_t kInv120Q16 = 546LL;
+    constexpr int64_t kInv6Q16   = 10923LL;
+    constexpr int64_t kOneQ16    = 65536LL;
+
+    const int wrapped = wrap_deg_360(deg);
+    int q_deg = 0;
+    int sign = 1;
+
+    if (wrapped <= 90) {
+        q_deg = wrapped;
+        sign = 1;
+    } else if (wrapped < 180) {
+        q_deg = 180 - wrapped;
+        sign = 1;
+    } else if (wrapped <= 270) {
+        q_deg = wrapped - 180;
+        sign = -1;
+    } else {
+        q_deg = 360 - wrapped;
+        sign = -1;
+    }
+
+    if (q_deg == 0) {
+        return 0;
+    }
+    if (q_deg == 90) {
+        return (sign > 0) ? 32767 : -32768;
+    }
+
+    const int64_t t_q16 = (static_cast<int64_t>(q_deg) * kInv90Q24) >> 16; // in [0..65536]
+    const int64_t x = (t_q16 * kPiHalfQ16) >> 16;                          // x in Q16 radians
+    const int64_t x2 = (x * x) >> 16;                                       // x^2 in Q16
+
+    // Horner degree-5 Taylor sine: sin(x) ≈ x * (1 - x^2/6 + x^4/120)
+    const int64_t poly_q16 = kOneQ16 - ((x2 * (kInv6Q16 - ((x2 * kInv120Q16) >> 16))) >> 16);
+    const int64_t sin_q16 = (x * poly_q16) >> 16;
+    const int64_t raw_q15 = (sin_q16 * kQ15) >> 16;
+
+    const int64_t signed_q15 = (sign < 0) ? -raw_q15 : raw_q15;
+    if (signed_q15 > 32767LL) {
+        return 32767;
+    }
+    if (signed_q15 < -32768LL) {
+        return -32768;
+    }
+    return static_cast<int32_t>(signed_q15);
+}
+
+inline int32_t huygens_cos_q15(int deg) noexcept {
+    return huygens_sin_q15(90 - deg);
+}
+
+inline int32_t huygens_sector_sin_q15(uint32_t sector) noexcept {
+    const uint32_t s120 = mod120_u32(sector);
+    const int deg = static_cast<int>((s120 << 1) + s120); // 3 * sector
+    return huygens_sin_q15(deg);
+}
+
+inline int32_t huygens_interference_q15(int deg_a, int deg_b) noexcept {
+    return huygens_cos_q15(deg_a - deg_b);
+}
+
 } // namespace ZvdTheatreMath
 
 inline constexpr int ZVD_DIM_120 = 120;
@@ -688,7 +762,7 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
     return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
 }
 // =====================================================================
-// 4. 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS
+// 4.1 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS (PART 1)
 // =====================================================================
 
 struct ArbitrationResult {
@@ -697,6 +771,13 @@ struct ArbitrationResult {
     uint8_t target_sector{0u};
     uint8_t resonance_lock{0u};
     size_t branch_idx{0u};
+};
+
+struct AutoregressiveStepVerdict {
+    bool early_stop{false};
+    bool escalate_deep{false};
+    int32_t huygens_resonance_q15{0};
+    int32_t kirchhoff_delta{0};
 };
 
 // ----------------------------------------------------------------------------
@@ -927,13 +1008,43 @@ inline int32_t swar_mask_charge_10(const PolarZero2Line120& pz2, unsigned mask_i
     return pos_sum - neg_sum;
 }
 
+// Zero-DIV logarithmic-step normalization of arbitrary logit signal to [-64, +64].
+inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
+    if (token_signal == 0) {
+        return 0;
+    }
+    const bool neg = (token_signal < 0);
+    const uint64_t abs_v = neg
+        ? static_cast<uint64_t>(0u - static_cast<uint32_t>(token_signal))
+        : static_cast<uint64_t>(token_signal);
+
+    const unsigned bw = static_cast<unsigned>(std::bit_width(abs_v));
+    int32_t mag = 0;
+    if (bw <= 3u) {
+        mag = 1;
+    } else {
+        const unsigned shift = (bw > 7u) ? (bw - 7u) : 0u;
+        const uint64_t scaled = (shift == 0u) ? abs_v : (abs_v >> shift);
+        mag = static_cast<int32_t>((scaled > 64ULL) ? 64ULL : scaled);
+        if (mag == 0) {
+            mag = 1;
+        }
+    }
+    return neg ? -mag : mag;
+}
+
 } // namespace ZvdTheatreDetail
+// =====================================================================
+// 4.2 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS (PART 2)
+// =====================================================================
 
 class ZvdCognitiveTheatre120D {
 private:
     alignas(64) PolarZero2Line120 pz2_line_{};
     ZvdSupremeMonolith1000B monolith_{};
     ZVD_BiCore120D bicore_{};
+    int32_t prev_k_balance_{0};
+    uint8_t active_sector_{0u};
 
 public:
     explicit ZvdCognitiveTheatre120D(int tid = 0) noexcept {
@@ -951,6 +1062,8 @@ public:
         res.target_sector = static_cast<uint8_t>(
             ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(prompt_hash))
         );
+        active_sector_ = res.target_sector;
+        prev_k_balance_ = 0;
 
         // Stage 1: Double Polar Zero (PZ2) 120D synthesis, Kirchhoff vacuum gate & monolith trace
         uint8_t res_lock = 0u;
@@ -964,6 +1077,7 @@ public:
             node_stats
         );
         res.resonance_lock = res_lock;
+        prev_k_balance_ = k_balance;
 
         if (node_stats.is_noise_vacuum()) {
             res.verdict = -1;
@@ -1121,6 +1235,57 @@ public:
 
         get_thread_last_branch() = res.branch_idx;
         return res;
+    }
+
+    AutoregressiveStepVerdict step_autoregressive(uint32_t step_idx,
+                                                  int32_t token_signal,
+                                                  uint8_t target_sector) noexcept {
+        AutoregressiveStepVerdict out{};
+
+        const uint32_t s120 = ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(target_sector));
+        active_sector_ = static_cast<uint8_t>(s120);
+        const size_t sector60 = (s120 >= 60u) ? static_cast<size_t>(s120 - 60u) : static_cast<size_t>(s120);
+
+        const int32_t cur_k_balance = ZvdTheatreDetail::normalize_token_signal_64(token_signal);
+        const int64_t delta_64 = static_cast<int64_t>(cur_k_balance) - static_cast<int64_t>(prev_k_balance_);
+        out.kirchhoff_delta = static_cast<int32_t>(
+            (delta_64 > 2147483647LL) ? 2147483647LL : ((delta_64 < -2147483648LL) ? -2147483648LL : delta_64)
+        );
+        prev_k_balance_ = cur_k_balance;
+
+        // Update Monolith cycle counter & phase synchronization
+        ++monolith_.total_cycles;
+        const uint32_t step3 = (step_idx << 1) + step_idx; // 3 * step_idx deg
+        const int sector_deg = static_cast<int>((sector60 << 1) + sector60);
+        const int step_deg = static_cast<int>(step3) + bicore_.angle_deg_a + static_cast<int>(cur_k_balance >> 1);
+
+        const int32_t resonance_q15 = ZvdTheatreMath::huygens_interference_q15(sector_deg, step_deg);
+        out.huygens_resonance_q15 = resonance_q15;
+
+        const int32_t phase_delta_i8 = resonance_q15 >> 11; // диапазон [-16..+16]
+        if (sector60 < 60u) {
+            const int32_t face_next = static_cast<int32_t>(monolith_.face_phase_sync[sector60]) + phase_delta_i8;
+            const int32_t vert_next = static_cast<int32_t>(monolith_.vertex_phase_sync[sector60]) - (phase_delta_i8 >> 1);
+            monolith_.face_phase_sync[sector60] = static_cast<uint8_t>(
+                (face_next > 255) ? 255 : ((face_next < 0) ? 0 : face_next)
+            );
+            monolith_.vertex_phase_sync[sector60] = static_cast<uint8_t>(
+                (vert_next > 255) ? 255 : ((vert_next < 0) ? 0 : vert_next)
+            );
+        }
+
+        const uint32_t abs_delta = (out.kirchhoff_delta < 0)
+            ? static_cast<uint32_t>(0u - static_cast<uint32_t>(out.kirchhoff_delta))
+            : static_cast<uint32_t>(out.kirchhoff_delta);
+
+        if (step_idx >= 4u && resonance_q15 < -16384) {
+            out.escalate_deep = true;
+        }
+        if (step_idx >= 6u && resonance_q15 >= 22000 && abs_delta <= 4u) {
+            out.early_stop = true;
+        }
+
+        return out;
     }
 
     void record_verification_feedback(size_t branch_idx, bool verified_ok) noexcept {
