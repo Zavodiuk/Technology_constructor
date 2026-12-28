@@ -796,11 +796,9 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
     }
     const int32_t bias_scaled = branch.get_bias_q15() >> 8;
     return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
-}
+};
 // =====================================================================
-// =====================================================================
-// 4. 12-MASK PYTHAGOREAN ARBITER, 60x60 COUNTER-ROTATING MOIRE &
-//    HUYGENS C120 GEODESIC SYNTHESIS
+// 4. 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS
 // =====================================================================
 
 struct ArbitrationResult {
@@ -914,6 +912,11 @@ inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
     return 0;
 }
 
+inline size_t& get_thread_last_branch() noexcept {
+    thread_local size_t last_branch = 0u;
+    return last_branch;
+}
+
 class ZvdCognitiveTheatre120D {
 private:
     alignas(64) PolarZero2Line120 pz2_line_{};
@@ -962,9 +965,9 @@ public:
         if (!std::isfinite(entropy) || entropy > entropy_limit) {
             res.verdict = -1;
             res.routing_directive = "THEATRE_Q16_ENTROPY_VETO";
+            get_thread_last_branch() = res.branch_idx;
             return res;
         }
-        const bool gl_extreme = (gl_invariant == -2);
 
         // Stage 1: Double Polar Zero (PZ2) 120D synthesis & monolith trace
         uint8_t res_lock = 0u;
@@ -1002,71 +1005,11 @@ public:
 
         int8_t group_trits[4]{};
         int32_t factorial_power = 0;
-        (void)factorial_pyramid_captain_12_4_1(mask_trits, group_trits, factorial_power);
+        const int8_t captain_trit = factorial_pyramid_captain_12_4_1(
+            mask_trits, group_trits, factorial_power
+        );
 
-        // Stage 3: 60x60 counter-rotating Moire via Prosthaphaeresis & 62-63-64 Triad (Zero-LUT)
-        constexpr int64_t kTriad62_63_64 = (62LL + 63LL + 64LL) * 689LL + 133LL; // 2*cos(6 deg) in Q16
-        const int32_t cos_diff = ZvdTheatreMath::cos_q15_from_deg(bicore_.angle_deg_a - bicore_.angle_deg_b);
-        const int sum_deg0 = bicore_.angle_deg_a + bicore_.angle_deg_b;
-        int32_t c_prev = ZvdTheatreMath::cos_q15_from_deg(sum_deg0);
-        int32_t c_curr = ZvdTheatreMath::cos_q15_from_deg(sum_deg0 + 6);
-
-        int coincidence_nodes = 0;
-        int conflict_nodes = 0;
-        uint32_t tension_sum_q8 = 0u;
-        uint32_t k_sq = 0u; // Newton incremental square: (k+1)^2 = k^2 + 2*k + 1
-
-        for (uint32_t k = 0u; k < 60u; ++k) {
-            const int f_val = static_cast<int>(synth_120_[k]);
-            const int v_val = static_cast<int>(synth_120_[60u + k]);
-
-            const int32_t moire_q15 = (cos_diff - c_prev) >> 1;
-
-            const int32_t prod = static_cast<int32_t>(f_val) * static_cast<int32_t>(v_val);
-            if (prod >= 0 && moire_q15 >= 0) {
-                ++coincidence_nodes;
-                monolith_.face_phase_sync[k] = static_cast<uint8_t>(
-                    std::min<unsigned>(255u, static_cast<unsigned>(monolith_.face_phase_sync[k]) + 1u)
-                );
-                monolith_.vertex_phase_sync[k] = static_cast<uint8_t>(
-                    std::min<unsigned>(255u, static_cast<unsigned>(monolith_.vertex_phase_sync[k]) + 1u)
-                );
-            } else if (prod < 0) {
-                ++conflict_nodes;
-            }
-
-            const uint32_t w_f = monolith_.face_weight[k];
-            const uint32_t w_v = monolith_.vertex_weight[k];
-            const int32_t abs_diff = (f_val >= v_val) ? (f_val - v_val) : (v_val - f_val);
-            const uint32_t abs_moire = static_cast<uint32_t>((moire_q15 >= 0) ? moire_q15 : -moire_q15);
-
-            const uint32_t t_f_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_f) >> 20;
-            const uint32_t t_v_u32 = (static_cast<uint32_t>(abs_diff) * abs_moire * w_v) >> 20;
-            const uint16_t t_f = static_cast<uint16_t>(std::min<uint32_t>(t_f_u32, 8192u));
-            const uint16_t t_v = static_cast<uint16_t>(std::min<uint32_t>(t_v_u32, 8192u));
-
-            monolith_.face_tension[k] = t_f;
-            monolith_.vertex_tension[k] = t_v;
-            monolith_.face_residual[k] = static_cast<int8_t>(std::clamp(f_val, -127, 127));
-            monolith_.vertex_residual[k] = static_cast<int8_t>(std::clamp(v_val, -127, 127));
-            monolith_.face_bruns[k] = static_cast<int16_t>(
-                std::clamp<uint32_t>(k_sq, 0u, 32767u)
-            );
-            monolith_.vertex_bruns[k] = static_cast<int16_t>(
-                std::clamp<int32_t>(static_cast<int32_t>(moire_q15) >> 2, -32768, 32767)
-            );
-
-            tension_sum_q8 += static_cast<uint32_t>(t_f);
-
-            k_sq += (k << 1u) + 1u;
-            const int32_t c_next = static_cast<int32_t>(((kTriad62_63_64 * c_curr) >> 16) - c_prev);
-            c_prev = c_curr;
-            c_curr = std::clamp<int32_t>(c_next, -32768, 32767);
-        }
-
-        const uint32_t avg_tension_q8 = (tension_sum_q8 * 1093u) >> 16;
-
-        // Stage 4: Federated Lomonosov Tree consultation & verdict
+        // Stage 3: Federated Lomonosov Tree consultation & pure mask-vote verdict
         res.branch_idx = compute_lomonosov_branch_idx(
             group_trits[0], group_trits[1], group_trits[2], group_trits[3]
         );
@@ -1075,22 +1018,24 @@ public:
 
         const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
-        const int32_t guided_score =
+        const int32_t vote_score =
             static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
-        if (gl_extreme || conflict_nodes >= 38) {
-            res.verdict = 0;
-            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (gl_invariant > 0 && avg_tension_q8 <= 3600u &&
-                   (guided_score >= 0 || coincidence_nodes >= 18)) {
-            res.verdict = 1;
-            res.routing_directive = "THEATRE_FAST_CONCISE";
+        if (gl_invariant == -2) {
+            res.verdict = -1;
+            res.routing_directive = "THEATRE_VETO";
         } else if (!asil_ok) {
             res.verdict = 0;
-            res.routing_directive = "THEATRE_DEEP_COT";
-        } else if (guided_score > 0 && coincidence_nodes >= conflict_nodes && avg_tension_q8 <= 3200u) {
+            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
+        } else if (gl_invariant > 0 && captain_trit >= 0 && vote_score >= 0) {
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
+        } else if (captain_trit > 0 && vote_score > 0) {
+            res.verdict = 1;
+            res.routing_directive = "THEATRE_FAST_CONCISE";
+        } else if (captain_trit < 0 || vote_score < -1024) {
+            res.verdict = 0;
+            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT";
@@ -1099,6 +1044,7 @@ public:
         const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
         branch.record_outcome(delta_q16, false);
 
+        get_thread_last_branch() = res.branch_idx;
         return res;
     }
 
@@ -1149,11 +1095,6 @@ inline ZvdCognitiveTheatre120D& get_thread_theatre() noexcept {
     return inst;
 }
 
-inline size_t& get_thread_last_branch() noexcept {
-    thread_local size_t last_branch = 0u;
-    return last_branch;
-}
-
 inline int zvd_ai_module_evaluate(std::string_view prompt, int8_t gl_inv, double entropy) noexcept {
     const ArbitrationResult res = get_thread_theatre().arbitrate(prompt, gl_inv, entropy);
     get_thread_last_branch() = res.branch_idx;
@@ -1192,21 +1133,17 @@ inline bool zvd_ai_module_verify_response(std::string_view prompt, std::string_v
         return false;
     }
 
+    bool has_nul = false;
+    for (char ch : response) {
+        if (ch == '\0') {
+            has_nul = true;
+            break;
+        }
+    }
     const uint64_t h_prompt = ZvdTheatreMath::fast_hash64(prompt);
     const uint64_t h_resp = ZvdTheatreMath::fast_hash64(response);
-    constexpr uint64_t GOLDEN = 0x9E3779B97F4A7C15ULL;
+    const bool verified_ok = !has_nul && (h_prompt != 0ULL) && (h_resp != 0ULL);
 
-    int trit_sum = 0;
-    for (int pass = 0; pass < 3; ++pass) {
-        const int rot = 17 + (pass * 13);
-        const uint64_t pass_salt = static_cast<uint64_t>(pass) * GOLDEN;
-        const uint64_t mix = h_prompt ^ ZvdTheatreMath::rotl64(h_resp, rot) ^ pass_salt;
-        const unsigned top2 = static_cast<unsigned>((mix >> 62) & 3ULL);
-        const int trit = (top2 == 0u) ? -1 : ((top2 == 3u) ? 1 : 0);
-        trit_sum += trit;
-    }
-
-    const bool verified_ok = (trit_sum >= 0);
     get_thread_theatre().record_verification_feedback(last_branch, verified_ok);
     return verified_ok;
 }
