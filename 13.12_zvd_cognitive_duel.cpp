@@ -886,13 +886,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         ++block_hist[blk];
     }
 
-    // Cooperative triad redistribution (1! -> 2! -> 3!) + Huygens phase gating
+    // Cooperative triad redistribution (1! -> 2! -> 3!) + Huygens phase gating (in-place)
     constexpr uint32_t kTriadBaseCap = 24u;
-    uint32_t coop_budgets[256]{};
-    for (uint32_t i = 0u; i < tracked_batch; ++i) {
-        coop_budgets[i] = agent_budgets[i];
-    }
-
     for (uint32_t g = 0u; g + 2u < tracked_batch; g += 3u) {
         const uint32_t b0 = agent_budgets[g];
         const uint32_t b1 = agent_budgets[g + 1u];
@@ -938,14 +933,14 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
             }
         }
 
-        coop_budgets[g]      = p1_0 + rem[0];
-        coop_budgets[g + 1u] = p1_1 + rem[1];
-        coop_budgets[g + 2u] = p1_2 + rem[2];
+        agent_budgets[g]      = p1_0 + rem[0];
+        agent_budgets[g + 1u] = p1_1 + rem[1];
+        agent_budgets[g + 2u] = p1_2 + rem[2];
     }
 
     for (uint32_t b = 0u; b < batch_size; ++b) {
         if (b < tracked_batch) {
-            sum_budgets += static_cast<uint64_t>(coop_budgets[b]);
+            sum_budgets += static_cast<uint64_t>(agent_budgets[b]);
         } else {
             // Fallback for batches > 256 without heap allocation
             const uint32_t req_id = chunk_idx * batch_size + b;
