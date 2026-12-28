@@ -511,14 +511,14 @@ private:
             (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreMask63) << 20) ^
             static_cast<uint64_t>(::ZvdTheatreMath::kTheatreQuantum64);
 
-        for (size_t i = 0u; i < monolith_.face_packed.size(); ++i) {
+        for (size_t i = 0u; i < sizeof(monolith_.face_packed); ++i) {
             const uint64_t mix = ::ZvdTheatreMath::rotl64(
                 kSeedBase ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL),
                 static_cast<int>(i & 63u));
             monolith_.face_packed[i] = static_cast<uint8_t>((mix ^ (mix >> 8)) & 0xFFu);
         }
 
-        for (size_t i = 0u; i < monolith_.vertex_packed.size(); ++i) {
+        for (size_t i = 0u; i < sizeof(monolith_.vertex_packed); ++i) {
             const uint64_t mix = ::ZvdTheatreMath::rotl64(
                 (kSeedBase ^ 0xBF58476D1CE4E5B9ULL) + (static_cast<uint64_t>(i) * 0x100000001B3ULL),
                 static_cast<int>((i + 17u) & 63u));
@@ -688,7 +688,9 @@ public:
         act_scales_.assign(kBatch, 1.0f);
         y_out_.assign(static_cast<size_t>(kBatch) * kRows, 0.0f);
 
-        polar_ready_ = core_mat_.is_valid();
+        polar_ready_ = (core_mat_.rows == kRows) &&
+                       (core_mat_.cols == kCols) &&
+                       !core_mat_.brusentsov_3x256_tiles.empty();
         real_weights_loaded_ = polar_ready_ && loaded_from_file;
         return polar_ready_;
     }
@@ -745,7 +747,9 @@ public:
             zvd::accel120::quantize_activations_cube27_polar(
                 x_f32_.data(), kBatch, kCols, x_q_.data(), act_scales_.data());
             zvd::accel120::prepare_polar_u8_xor80(
-                x_q_.data(), kBatch, kCols, x_u8_.data());
+                x_q_.data(),
+                static_cast<size_t>(kBatch) * static_cast<size_t>(kCols),
+                x_u8_.data());
 
             // ----------------------------------------------------------------
             // Formula          : ZvdBrusentsovTripletPartition
@@ -824,7 +828,7 @@ public:
                          const ZvdAgentConfig& cfg,
                          std::string& out_response) {
         out_response.clear();
-        if (plan.contour == AgentContour::VETO) {
+        if (plan.contour == AgentContour::VETO || cfg.llm_port == 0u) {
             return false;
         }
 
