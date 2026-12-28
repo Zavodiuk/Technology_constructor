@@ -1003,13 +1003,16 @@ public:
             mask_trits[m] = static_cast<int8_t>((acc > 6) ? 1 : ((acc < -6) ? -1 : 0));
         }
 
+        int8_t pyth_groups[4]{};
+        const int8_t pyth_trit = pythagorean_345_captain_vote(mask_trits, pyth_groups);
+
         int8_t group_trits[4]{};
         int32_t factorial_power = 0;
         const int8_t captain_trit = factorial_pyramid_captain_12_4_1(
             mask_trits, group_trits, factorial_power
         );
 
-        // Stage 3: Federated Lomonosov Tree consultation & pure mask-vote verdict
+        // Stage 3: Federated Lomonosov Tree consultation & Pythagorean-Factorial verdict
         res.branch_idx = compute_lomonosov_branch_idx(
             group_trits[0], group_trits[1], group_trits[2], group_trits[3]
         );
@@ -1021,14 +1024,14 @@ public:
         const int32_t vote_score =
             static_cast<int32_t>(static_cast<uint32_t>(factorial_power) << 8u) + (bias_q15 >> 2);
 
-            if (gl_invariant == -2) {
+        if (gl_invariant == -2) {
             res.verdict = -1;
             res.routing_directive = "THEATRE_VETO";
         } else if (!asil_ok) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else if (gl_invariant > 0) {
-            if (captain_trit >= 0 || vote_score >= -2048) {
+            if (captain_trit >= 0 || pyth_trit >= 0 || vote_score >= -2048) {
                 res.verdict = 1;
                 res.routing_directive = "THEATRE_FAST_CONCISE";
             } else {
@@ -1036,15 +1039,17 @@ public:
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
         } else {
-            if (captain_trit < 0 && vote_score < -2048) {
+            if (pyth_trit > 0 || captain_trit > 0) {
+                res.verdict = 1;
+                res.routing_directive = "THEATRE_FAST_CONCISE";
+            } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -2048) {
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
             } else {
                 res.verdict = 0;
                 res.routing_directive = "THEATRE_DEEP_COT";
             }
-                }
-        
+    }
 
         const int32_t delta_q16 = static_cast<int32_t>(res.verdict) * 4096;
         branch.record_outcome(delta_q16, false);
