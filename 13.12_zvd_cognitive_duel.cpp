@@ -1273,7 +1273,7 @@ public:
         const std::size_t x_bytes = static_cast<std::size_t>(cols_) * max_batch_size_ * sizeof(float);
         const std::size_t y_bytes =
             static_cast<std::size_t>(num_matrices_) * rows_ * max_batch_size_ * sizeof(float);
-        static constexpr std::size_t kSlackBytes = 128u * 1024u * 1024u;
+        static constexpr std::size_t kSlackBytes = 256u * 1024u * 1024u;
         const std::size_t meta_bytes = static_cast<std::size_t>(num_matrices_ * 2u + 4u) * 512u;
 
         ggml_init_params params{};
