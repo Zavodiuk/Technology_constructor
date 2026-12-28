@@ -210,7 +210,7 @@ inline int wrap_deg_360(int deg) noexcept {
 inline constexpr int ZVD_DIM_120 = 120;
 // ==========
 // =====================================================================
-// 1.2 DOUBLE POLAR ZERO (PZ2), BICORE 120D & ENTROPY
+// 1.2 DOUBLE POLAR ZERO (PZ2), BICORE 120D & KIRCHHOFF VACUUM
 // =====================================================================
 
 #include <bit>
@@ -253,6 +253,23 @@ struct alignas(64) PolarZero2Line120 {
         const int32_t b2 = static_cast<int32_t>(std::popcount(pos2_lo) + std::popcount(p2_hi_m)) -
                            static_cast<int32_t>(std::popcount(neg2_lo) + std::popcount(n2_hi_m));
         return b1 + (b2 << 1);
+    }
+};
+
+struct ZvdKirchhoffNodeStats {
+    int32_t k_balance{0};
+    uint32_t vacuum_triplets{0u}; // out of 40 triplets (cube_code == 13u before zeroing)
+    uint32_t active_lanes{0u};    // out of 120 lanes (masked hi words)
+    uint32_t polar2_energy{0u};   // popcount(pos2) + popcount(neg2) (masked hi words)
+
+    bool is_noise_vacuum() const noexcept {
+        if (active_lanes == 0u || vacuum_triplets >= 36u) {
+            return true;
+        }
+        const uint32_t abs_k = (k_balance < 0)
+            ? static_cast<uint32_t>(0u - static_cast<uint32_t>(k_balance))
+            : static_cast<uint32_t>(k_balance);
+        return (active_lanes >= 96u) && (polar2_energy >= 50u) && (abs_k <= 14u);
     }
 };
 
@@ -311,29 +328,74 @@ inline void zvd_bicore_init(ZVD_BiCore120D* core, int tid, int step_deg) noexcep
     }
 }
 
+namespace ZvdTheatreDetail {
+
+inline constexpr uint8_t rotl8(uint8_t x, unsigned n) noexcept {
+    const unsigned shift = n & 7u;
+    return (shift == 0u) ? x : static_cast<uint8_t>((x << shift) | (x >> (8u - shift)));
+}
+
+} // namespace ZvdTheatreDetail
+
 // ----------------------------------------------------------------------------
 // Formula    : zvd_polar2_bicore_synthesis_120d
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Direct 30x4=120 LGZ-4 stream expansion into Double Polar
-//              Zero (PZ2) contours with Brusentsov 3^3=27 cubic vacuum
-//              suppression (center code 13 zeroed branchlessly), BiCore120D
-//              phase coupling, and gl_invariant bias lock.
+// Description: Zero-DIV, Zero-LUT 30-byte ring folding into 120 LGZ-4 lanes
+//              and Double Polar Zero (PZ2) contours with Brusentsov 3^3=27
+//              cubic vacuum suppression and Kirchhoff node diagnostics.
 // ----------------------------------------------------------------------------
 inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
                                                   const ZVD_BiCore120D* core,
                                                   PolarZero2Line120& out_pz2,
                                                   uint8_t& out_resonance_lock,
-                                                  int8_t gl_invariant = 0) noexcept {
+                                                  int8_t gl_invariant,
+                                                  ZvdKirchhoffNodeStats& out_stats) noexcept {
     out_pz2.clear();
     out_resonance_lock = 0u;
+    out_stats = ZvdKirchhoffNodeStats{};
     if (!core) {
         return 0;
     }
 
     const auto* bytes = reinterpret_cast<const uint8_t*>(prompt.data());
     const size_t len = prompt.size();
+    if (len == 0u) {
+        out_stats.vacuum_triplets = 40u;
+        return 0;
+    }
+
+    // Deterministic non-zero seed for ring30[30] (no LUT, no division)
+    uint8_t ring30[30]{};
+    for (int i = 0; i < 30; ++i) {
+        const uint8_t seed = static_cast<uint8_t>(0x5Au ^ static_cast<uint8_t>(static_cast<unsigned>(i) * 17u));
+        ring30[i] = ZvdTheatreDetail::rotl8(seed, static_cast<unsigned>(i) & 7u);
+    }
+
+    // Fold entire prompt into ring30 without % or division
+    int r_idx = 0;
+    for (size_t pos = 0u; pos < len; ++pos) {
+        const uint8_t b = bytes[pos];
+        const unsigned rot = static_cast<unsigned>(pos & 7u);
+        const uint8_t mix = static_cast<uint8_t>(
+            ZvdTheatreDetail::rotl8(ring30[r_idx], 1u) ^
+            ZvdTheatreDetail::rotl8(b, rot) ^
+            static_cast<uint8_t>(pos & 0x1Fu)
+        );
+        ring30[r_idx] = mix;
+        ++r_idx;
+        if (r_idx == 30) {
+            r_idx = 0;
+        }
+    }
+
+    // Single diffusion sweep across tail when 0 < len < 30
+    if (len < 30u) {
+        for (int i = 1; i < 30; ++i) {
+            ring30[i] = static_cast<uint8_t>(ring30[i] ^ ZvdTheatreDetail::rotl8(ring30[i - 1], 3u));
+        }
+    }
 
     int8_t lanes[ZVD_DIM_120]{};
     const unsigned phase_rot = static_cast<unsigned>(
@@ -344,12 +406,8 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
 
     // 30 bytes x 4 LGZ-4 quadrants = 120 symmetric pentary lanes
     for (int step = 0; step < 30; ++step) {
-        const uint8_t raw_b = (len > 0u)
-            ? bytes[static_cast<size_t>(step) % len]
-            : static_cast<uint8_t>(0x55u);
-        const uint8_t shifted_b = static_cast<uint8_t>(
-            (raw_b << phase_rot) | (raw_b >> ((8u - phase_rot) & 7u))
-        );
+        const uint8_t raw_b = ring30[step];
+        const uint8_t shifted_b = ZvdTheatreDetail::rotl8(raw_b, phase_rot);
 
         int8_t w4[4]{};
         lgz4_unpack_byte_to_4weights(shifted_b, w4);
@@ -380,19 +438,21 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
 
     // Brusentsov 3^3 = 27 cubic vacuum filter: center cell (1,1,1) => code 13 => 0
     int32_t res_acc = 0;
+    uint32_t vacuum_cnt = 0u;
     for (int i = 0; i < ZVD_DIM_120; i += 3) {
         const int t0 = (lanes[i]     > 0) ? 1 : ((lanes[i]     < 0) ? -1 : 0);
         const int t1 = (lanes[i + 1] > 0) ? 1 : ((lanes[i + 1] < 0) ? -1 : 0);
         const int t2 = (lanes[i + 2] > 0) ? 1 : ((lanes[i + 2] < 0) ? -1 : 0);
 
         const unsigned cube_code = static_cast<unsigned>(((t0 + 1) * 3 + (t1 + 1)) * 3 + (t2 + 1));
-        const unsigned keep_mask = (cube_code == 13u) ? 0u : ~0u;
+        const bool is_center_vacuum = (cube_code == 13u);
+        if (is_center_vacuum) {
+            ++vacuum_cnt;
+        }
 
         for (int k = 0; k < 3; ++k) {
             const int idx = i + k;
-            const int8_t w = static_cast<int8_t>(
-                static_cast<int>(lanes[idx]) & static_cast<int>(keep_mask)
-            );
+            const int8_t w = is_center_vacuum ? int8_t{0} : lanes[idx];
             res_acc += static_cast<int32_t>(w);
 
             const uint64_t bit = (idx < 64)
@@ -415,45 +475,42 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         }
     }
 
+    constexpr uint64_t kHiMask = ZvdTheatreMath::kTheatreMask120Hi;
+    const uint64_t p1_hi_m = out_pz2.pos1_hi & kHiMask;
+    const uint64_t n1_hi_m = out_pz2.neg1_hi & kHiMask;
+    const uint64_t p2_hi_m = out_pz2.pos2_hi & kHiMask;
+    const uint64_t n2_hi_m = out_pz2.neg2_hi & kHiMask;
+
+    const uint64_t active_lo = out_pz2.pos1_lo | out_pz2.neg1_lo | out_pz2.pos2_lo | out_pz2.neg2_lo;
+    const uint64_t active_hi = p1_hi_m | n1_hi_m | p2_hi_m | n2_hi_m;
+
+    out_stats.vacuum_triplets = vacuum_cnt;
+    out_stats.active_lanes = static_cast<uint32_t>(std::popcount(active_lo) + std::popcount(active_hi));
+    out_stats.polar2_energy = static_cast<uint32_t>(
+        std::popcount(out_pz2.pos2_lo) + std::popcount(p2_hi_m) +
+        std::popcount(out_pz2.neg2_lo) + std::popcount(n2_hi_m)
+    );
+    out_stats.k_balance = out_pz2.kirchhoff_balance();
+
     const int locked = ZvdTheatreMath::round_to_5_lock(res_acc);
     out_resonance_lock = static_cast<uint8_t>(std::clamp<int>(locked, 0, 255));
-    return out_pz2.kirchhoff_balance();
+    return out_stats.k_balance;
 }
 
-inline double zvd_shannon_entropy(const uint8_t* data, size_t len) noexcept {
-    if (!data || len == 0u) return 0.0;
-    uint32_t freq[256]{};
-    for (size_t i = 0; i < len; ++i) {
-        ++freq[data[i]];
-    }
-    double h1 = 0.0;
-    const double n = static_cast<double>(len);
-    for (int b = 0; b < 256; ++b) {
-        if (freq[b] > 0u) {
-            const double p = static_cast<double>(freq[b]) / n;
-            h1 -= p * std::log2(p);
-        }
-    }
+inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
+                                                  const ZVD_BiCore120D* core,
+                                                  PolarZero2Line120& out_pz2,
+                                                  uint8_t& out_resonance_lock,
+                                                  int8_t gl_invariant = 0) noexcept {
+    ZvdKirchhoffNodeStats stats{};
+    return zvd_polar2_bicore_synthesis_120d(
+        prompt, core, out_pz2, out_resonance_lock, gl_invariant, stats
+    );
+}
 
-    double h_diff = 0.0;
-    if (len >= 2u) {
-        uint32_t diff_freq[256]{};
-        for (size_t i = 1u; i < len; ++i) {
-            const uint8_t delta = static_cast<uint8_t>(data[i] - data[i - 1u]);
-            ++diff_freq[delta];
-        }
-        const double dn = static_cast<double>(len - 1u);
-        for (int b = 0; b < 256; ++b) {
-            if (diff_freq[b] > 0u) {
-                const double p = static_cast<double>(diff_freq[b]) / dn;
-                h_diff -= p * std::log2(p);
-            }
-        }
-    }
-
-    const double h_diff_scaled = h_diff * 0.82;
-    const double h_max = (h1 >= h_diff_scaled) ? h1 : h_diff_scaled;
-    return std::clamp((h_max / 8.0) * 3.61, 0.0, 3.61);
+// Legacy signature stub: entropy filtering migrated to Kirchhoff vacuum law.
+inline double zvd_shannon_entropy(const uint8_t* /*data*/, size_t /*len*/) noexcept {
+    return 0.0;
 }
 // =====================================================================
 // 2. 1024-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B, 16 CACHE LINES)
@@ -831,36 +888,52 @@ inline size_t& get_thread_last_branch() noexcept {
     return last_branch;
 }
 
+namespace ZvdTheatreDetail {
+
+// Branchless 10-bit window extraction across 120-bit (lo: 0..63, hi: 0..55) PZ2 mask.
+inline uint64_t extract_win10_120(uint64_t lo, uint64_t hi, unsigned mask_idx) noexcept {
+    constexpr uint64_t kHiMask = ZvdTheatreMath::kTheatreMask120Hi;
+    const uint64_t hi_m = hi & kHiMask;
+
+    const unsigned bit = mask_idx * 10u; // 0, 10, ..., 110
+    const unsigned in_lo = static_cast<unsigned>(bit < 64u);
+    const unsigned crosses = static_cast<unsigned>((bit < 64u) && ((bit + 10u) > 64u));
+    const unsigned in_hi_only = static_cast<unsigned>(bit >= 64u);
+
+    const uint64_t lo_shifted = lo >> (bit & 63u);
+    const uint64_t lo_part = lo_shifted & static_cast<uint64_t>(0 - static_cast<uint64_t>(in_lo));
+
+    const unsigned hi_left_shift = (64u - (bit & 63u)) & 63u;
+    const uint64_t hi_cross_part = (hi_m << hi_left_shift) &
+                                   static_cast<uint64_t>(0 - static_cast<uint64_t>(crosses));
+
+    const unsigned hi_right_shift = (bit >= 64u) ? (bit - 64u) : 0u;
+    const uint64_t hi_only_part = (hi_m >> hi_right_shift) &
+                                  static_cast<uint64_t>(0 - static_cast<uint64_t>(in_hi_only));
+
+    return (lo_part | hi_cross_part | hi_only_part) & 0x3FFULL;
+}
+
+inline int32_t swar_mask_charge_10(const PolarZero2Line120& pz2, unsigned mask_idx) noexcept {
+    const uint64_t p1 = extract_win10_120(pz2.pos1_lo, pz2.pos1_hi, mask_idx);
+    const uint64_t n1 = extract_win10_120(pz2.neg1_lo, pz2.neg1_hi, mask_idx);
+    const uint64_t p2 = extract_win10_120(pz2.pos2_lo, pz2.pos2_hi, mask_idx);
+    const uint64_t n2 = extract_win10_120(pz2.neg2_lo, pz2.neg2_hi, mask_idx);
+
+    const int32_t pos_sum = static_cast<int32_t>(std::popcount(p1)) +
+                            (static_cast<int32_t>(std::popcount(p2)) << 1);
+    const int32_t neg_sum = static_cast<int32_t>(std::popcount(n1)) +
+                            (static_cast<int32_t>(std::popcount(n2)) << 1);
+    return pos_sum - neg_sum;
+}
+
+} // namespace ZvdTheatreDetail
+
 class ZvdCognitiveTheatre120D {
 private:
     alignas(64) PolarZero2Line120 pz2_line_{};
-    alignas(64) std::array<int8_t, ZVD_DIM_120> synth_120_{};
     ZvdSupremeMonolith1000B monolith_{};
     ZVD_BiCore120D bicore_{};
-
-    void unpack_pz2_to_synth_120() noexcept {
-        for (int i = 0; i < ZVD_DIM_120; ++i) {
-            const uint64_t mask = (i < 64)
-                ? (1ULL << static_cast<unsigned>(i))
-                : (1ULL << static_cast<unsigned>(i - 64));
-            const uint64_t p1 = (i < 64) ? pz2_line_.pos1_lo : pz2_line_.pos1_hi;
-            const uint64_t n1 = (i < 64) ? pz2_line_.neg1_lo : pz2_line_.neg1_hi;
-            const uint64_t p2 = (i < 64) ? pz2_line_.pos2_lo : pz2_line_.pos2_hi;
-            const uint64_t n2 = (i < 64) ? pz2_line_.neg2_lo : pz2_line_.neg2_hi;
-
-            int8_t w = 0;
-            if ((p2 & mask) != 0u) {
-                w = 2;
-            } else if ((n2 & mask) != 0u) {
-                w = -2;
-            } else if ((p1 & mask) != 0u) {
-                w = 1;
-            } else if ((n1 & mask) != 0u) {
-                w = -1;
-            }
-            synth_120_[i] = w;
-        }
-    }
 
 public:
     explicit ZvdCognitiveTheatre120D(int tid = 0) noexcept {
@@ -869,6 +942,7 @@ public:
     }
 
     ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
+        (void)entropy;
         constexpr int64_t kInt32Max = 2147483647LL;
         constexpr int64_t kInt32Min = -2147483647LL - 1LL;
 
@@ -878,63 +952,52 @@ public:
             ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(prompt_hash))
         );
 
-        const double entropy_limit = ZvdTheatreConfig::get_cached_entropy_limit();
-        if (!std::isfinite(entropy) || entropy > entropy_limit) {
-            res.verdict = -1;
-            res.routing_directive = "THEATRE_Q16_ENTROPY_VETO";
-            get_thread_last_branch() = res.branch_idx;
-            return res;
-        }
-
-        // Stage 1: Double Polar Zero (PZ2) 120D synthesis & monolith trace
+        // Stage 1: Double Polar Zero (PZ2) 120D synthesis, Kirchhoff vacuum gate & monolith trace
         uint8_t res_lock = 0u;
+        ZvdKirchhoffNodeStats node_stats{};
         const int32_t k_balance = zvd_polar2_bicore_synthesis_120d(
             prompt,
             &bicore_,
             pz2_line_,
             res_lock,
-            gl_invariant
+            gl_invariant,
+            node_stats
         );
         res.resonance_lock = res_lock;
-        monolith_.apply_polar2_trace(pz2_line_);
-        unpack_pz2_to_synth_120();
 
-        // Stage 2: 12 shift-folded masks with intra-triad factorial slot transfer (1! -> 2! -> 3!)
+        if (node_stats.is_noise_vacuum()) {
+            res.verdict = -1;
+            res.routing_directive = "THEATRE_KIRCHHOFF_VACUUM_VETO";
+            get_thread_last_branch() = res.branch_idx;
+            return res;
+        }
+
+        monolith_.apply_polar2_trace(pz2_line_);
+
+        // Stage 2: 12 SWAR popcount masks with intra-triad factorial slot transfer (1! -> 2! -> 3!)
         int8_t mask_trits[12]{};
         int32_t mask_scores[12]{};
-        int m_tail = 5;
+        int m_phase = 0;
         int m_tail_recheck = 11; // strictly local second-pass phase counter
 
         for (int m = 0; m < 12; ++m) {
-            const int base = m * 10;
-            int32_t acc = 0;
-            for (int lane = 0; lane < 10; ++lane) {
-                const int idx = base + lane;
-                int m_idx = 0;
-                if (idx < 25) {
-                    m_idx = idx;
-                } else if (idx == 25) {
-                    m_idx = 0;
-                } else {
-                    m_idx = m_tail;
-                    m_tail += 5;
-                    if (m_tail >= 25) {
-                        m_tail -= 25;
-                    }
-                }
-                const int32_t v = static_cast<int32_t>(synth_120_[idx]);
-                const int32_t phase_a = static_cast<int32_t>(bicore_.matrix_a[m_idx]);
-                const int32_t phase_b = static_cast<int32_t>(bicore_.matrix_b[m_idx]);
-                const int32_t fold = (lane < 5)
-                    ? (v + (phase_a >> 1) - (phase_b >> 2))
-                    : (v - (phase_b >> 1) + (phase_a >> 2));
-                acc += (lane & 1) ? (fold << 1) : fold;
+            const int32_t base_charge = ZvdTheatreDetail::swar_mask_charge_10(
+                pz2_line_, static_cast<unsigned>(m)
+            );
+            const int32_t phase_a = static_cast<int32_t>(bicore_.matrix_a[m_phase]);
+            const int32_t phase_b = static_cast<int32_t>(bicore_.matrix_b[m_phase]);
+            m_phase += 5;
+            if (m_phase >= 25) {
+                m_phase -= 25;
             }
+
+            const int32_t phase_delta = ((phase_a << 1) - phase_b) >> 1;
+            const int32_t acc = base_charge + phase_delta;
             mask_scores[m] = acc;
             mask_trits[m] = static_cast<int8_t>((acc > 0) ? 1 : ((acc < 0) ? -1 : 0));
         }
 
-        // Intra-triad local redistribution (1! -> 2! -> 3!) with cross-phase recheck
+        // Intra-triad local redistribution (1! -> 2! -> 3!) with cross-phase SWAR recheck
         for (int g = 0; g < 4; ++g) {
             const int base = g * 3;
             const int8_t t0 = mask_trits[base];
@@ -945,7 +1008,6 @@ public:
             const int pos_cnt = (t0 > 0 ? 1 : 0) + (t1 > 0 ? 1 : 0) + (t2 > 0 ? 1 : 0);
 
             if (neg_cnt == 3) {
-                // Full triad contradiction: immediate -3! veto, no recheck
                 continue;
             }
 
@@ -959,26 +1021,24 @@ public:
                     }
                 }
 
-                // Cross-phase recheck on leader's 10 lanes using swapped matrix_b / matrix_a
-                const int lane_base = leader_slot * 10;
-                int64_t recheck_acc = static_cast<int64_t>(mask_scores[leader_slot]);
-                for (int lane = 0; lane < 10; ++lane) {
-                    const int idx = lane_base + lane;
-                    const int32_t v = static_cast<int32_t>(synth_120_[idx]);
-                    const int32_t cross_a = static_cast<int32_t>(bicore_.matrix_b[m_tail_recheck]);
-                    const int32_t cross_b = static_cast<int32_t>(bicore_.matrix_a[m_tail_recheck]);
-                    m_tail_recheck += 7;
-                    if (m_tail_recheck >= 25) {
-                        m_tail_recheck -= 25;
-                    }
-                    const int32_t fold = (lane < 5)
-                        ? (v + (cross_a >> 1) - (cross_b >> 2))
-                        : (v - (cross_b >> 1) + (cross_a >> 2));
-                    recheck_acc += (lane & 1) ? (fold << 1) : fold;
+                const int32_t cross_a = static_cast<int32_t>(bicore_.matrix_b[m_tail_recheck]);
+                const int32_t cross_b = static_cast<int32_t>(bicore_.matrix_a[m_tail_recheck]);
+                m_tail_recheck += 7;
+                if (m_tail_recheck >= 25) {
+                    m_tail_recheck -= 25;
                 }
 
-                // Transfer 3! = 6 impulse weight to surviving leader
-                const int8_t recheck_trit = (recheck_acc > 0) ? int8_t{1} : ((recheck_acc < 0) ? int8_t{-1} : int8_t{0});
+                const int32_t leader_charge = ZvdTheatreDetail::swar_mask_charge_10(
+                    pz2_line_, static_cast<unsigned>(leader_slot)
+                );
+                const int64_t recheck_acc = static_cast<int64_t>(mask_scores[leader_slot]) +
+                                            static_cast<int64_t>(leader_charge) +
+                                            static_cast<int64_t>((cross_a << 1) - cross_b);
+
+                const int8_t recheck_trit = (recheck_acc > 0)
+                    ? int8_t{1}
+                    : ((recheck_acc < 0) ? int8_t{-1} : int8_t{0});
+
                 for (int k = 0; k < 3; ++k) {
                     const int slot = base + k;
                     if (slot == leader_slot) {
@@ -1000,7 +1060,7 @@ public:
             mask_trits, group_trits, factorial_power, hard_veto
         );
 
-        // Stage 3: Federated Lomonosov Tree consultation & Pythagorean-Factorial verdict
+        // Stage 3: Federated Lomonosov Tree consultation + Monolith memory feedback
         res.branch_idx = compute_lomonosov_branch_idx(
             group_trits[0], group_trits[1], group_trits[2], group_trits[3]
         );
@@ -1010,10 +1070,20 @@ public:
         const bool asil_ok = evaluate_lomonosov_asil_gate(branch, k_balance);
         const int32_t bias_q15 = branch.get_bias_q15();
 
+        const size_t sector60 = (res.branch_idx >= 60u)
+            ? (res.branch_idx - 60u)
+            : res.branch_idx;
+        const int64_t delta_w = static_cast<int64_t>(monolith_.face_weight[sector60]) -
+                                static_cast<int64_t>(monolith_.vertex_weight[sector60]);
+        const int64_t trace_match =
+            static_cast<int64_t>(std::popcount(pz2_line_.pos1_lo & monolith_.polar_pos_trace)) -
+            static_cast<int64_t>(std::popcount(pz2_line_.neg1_lo & monolith_.polar_neg_trace));
+
         // Safe int64_t accumulation with saturation to int32_t (no UB on signed shifts)
         const int64_t fact_scaled_64 = static_cast<int64_t>(factorial_power) * 16;
         const int64_t bias_scaled_64 = static_cast<int64_t>(bias_q15) << 1;
-        const int64_t vote_score_64 = fact_scaled_64 + bias_scaled_64;
+        const int64_t monolith_scaled_64 = (delta_w >> 3) + (trace_match << 5);
+        const int64_t vote_score_64 = fact_scaled_64 + bias_scaled_64 + monolith_scaled_64;
 
         int32_t vote_score = 0;
         if (vote_score_64 > kInt32Max) {
@@ -1058,9 +1128,9 @@ public:
             return;
         }
         auto& forest = get_lomonosov_forest();
-        const size_t sector60 = static_cast<size_t>(
-            ZvdTheatreMath::mod120_u32(static_cast<uint32_t>(branch_idx))
-        ) & 63u;
+        const size_t sector60 = (branch_idx >= 60u)
+            ? (branch_idx - 60u)
+            : branch_idx;
         if (verified_ok) {
             forest[branch_idx].record_outcome(8192, false);
             if (sector60 < 60u) {
@@ -1074,7 +1144,6 @@ public:
         }
     }
 };
-
 // =====================================================================
 // 5. PERIMETER BUS ENTRYPOINTS, 3-PASS WAVE64 VERIFIER &
 //    SELF-CONTAINED REGISTRAR
