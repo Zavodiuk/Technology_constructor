@@ -537,11 +537,6 @@ inline bool load_bitnet_duel_bank_ex(const std::string& bank_path,
             static_cast<uint64_t>(polar_mat.brusentsov_3x256_tiles.size());
         const bool has_tiles = !polar_mat.brusentsov_3x256_tiles.empty();
         const uint64_t polar_bytes = has_tiles ? tiles_bytes : quanta_bytes;
-
-        if (has_tiles && !polar_mat.quanta.empty()) {
-            std::vector<zvd::accel120::PolarZeroQuantum64>().swap(polar_mat.quanta);
-        }
-
         const uint64_t i2s_bytes = static_cast<uint64_t>(i2s_mat.packed_bytes.size());
         out_bank.dram_traffic.ms_i2s_bytes += i2s_bytes;
         out_bank.dram_traffic.zvd_polar_bytes += polar_bytes;
