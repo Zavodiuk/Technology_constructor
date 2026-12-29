@@ -245,7 +245,6 @@ jobs:
                   ans_type = 2
               else:
                   gl_inv = 0
-                  q = rng.bytes(256).hex()
                   q = rng.randbytes(256).hex()
                   ans_fixed = 0
                   ab = b""
