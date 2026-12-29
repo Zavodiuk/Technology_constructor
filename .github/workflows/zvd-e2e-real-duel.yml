@@ -215,8 +215,8 @@ jobs:
                   if length <= 0:
                       break
                   url = (
-                      "https://huggingface.co/api/datasets/google/boolq/rows"
-                      f"?config=default&split=validation&offset={offset}&length={length}"
+                      "https://datasets-server.huggingface.co/rows"
+                      f"?dataset=google%2Fboolq&config=default&split=validation&offset={offset}&length={length}"
                   )
                   try:
                       req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -304,15 +304,14 @@ jobs:
           print(f"Wrote ZVDP v2 cognitive_prompts_1024.bin ({COUNT} records).")
           PY
           echo "[TIMER] ZVDP v2 build end: $(date -u +"%H:%M:%S")"
-      - name: Install profiling tools (best effort)
-        run: |
+                - name: Install profiling tools (best effort)
+       -run: |
           set -euo pipefail
           if ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq time gdb >/dev/null 2>&1 || true
           fi
           echo "gdb: $(command -v gdb || echo 'unavailable')"
           echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
-
       - name: Compile and link E2E duel directly against BitNet static libraries
         run: |
           set -euo pipefail
