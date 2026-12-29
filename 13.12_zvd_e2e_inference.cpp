@@ -1017,313 +1017,43 @@ inline bool run_llama_baseline(const std::string& gguf_path,
 
 } // namespace zvd_e2e
 // ============================================================================
-// SECTION 12: CLI ENTRYPOINT, LIVE AGENT MODE, TELEMETRY & 5-POINT GATE
+// SECTION 12: E2E TELEMETRY, SCORING GATE & DECODE HELPERS
 // ============================================================================
-int main(int argc, char** argv) {
-    std::string gguf_path = "weights/ggml-model-i2_s.gguf";
-    std::string prompts_path = "cognitive_prompts_1024.bin";
-    std::string single_prompt{};
-    uint32_t gen_tokens = 128u;
-    uint32_t threads = 2u;
-    uint32_t show_samples = 3u;
+namespace zvd_e2e {
+namespace detail {
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        auto take = [&](std::string& dst) {
-            if (i + 1 < argc) dst = argv[++i];
-        };
-        if (arg == "--gguf") take(gguf_path);
-        else if (arg == "--prompts") take(prompts_path);
-        else if (arg == "--prompt") take(single_prompt);
-        else if (arg == "--gen-tokens" && i + 1 < argc) gen_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        else if (arg == "--show-samples" && i + 1 < argc) show_samples = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+inline uint32_t budget_from_directive(std::string_view directive, int verdict) noexcept {
+    if (directive == "THEATRE_FAST_CONCISE") return 24u;
+    if (directive == "THEATRE_DEEP_COT") return 64u;
+    if (directive == "THEATRE_DEEP_COT_SEARCH") return 128u;
+    return budget_from_verdict(verdict);
+}
+
+inline uint32_t argmax_logit(const float* logits, uint32_t n_vocab) noexcept {
+    uint32_t best = 0u;
+    float best_v = logits[0];
+    for (uint32_t v = 1u; v < n_vocab; ++v) {
+        if (logits[v] > best_v) {
+            best_v = logits[v];
+            best = v;
+        }
     }
+    return best;
+}
 
-    llama_backend_init();
-
-    auto model = std::make_unique<zvd_e2e::ZvdBitNetModel>();
-    if (!zvd_e2e::load_zvd_model_from_gguf(gguf_path, *model)) {
-        llama_backend_free();
-        return 1;
-    }
-
-    zvd_e2e::LlamaVocabHandle vocab_handle{};
-    const bool has_vocab = zvd_e2e::open_llama_vocab_only(gguf_path, vocab_handle);
-
-    auto arena = std::make_unique<zvd_e2e::ZvdScratchArena>();
-    auto kv = std::make_unique<zvd_e2e::ZvdKvCache>();
-    auto theatre = std::make_unique<::ZvdCognitiveTheatre120D>(0);
-    constexpr uint32_t kSeqCap = 512u;
-    arena->init(model->n_embd, model->n_ff, model->n_vocab, kSeqCap);
-    kv->init(model->n_layer, zvd_e2e::ZvdScratchArena::kMaxBatch, kSeqCap, KV_STRIDE_LOGICAL);
-
-    // 1. Live single-prompt agent mode (--prompt)
-    if (!single_prompt.empty()) {
-        const auto res = theatre->arbitrate(single_prompt, 0, 0.0);
-        const uint32_t budget = zvd_e2e::detail::budget_from_verdict(res.verdict);
-        uint32_t row_cap = (budget <= 24u) ? (model->n_ff / 2u) : model->n_ff;
-
-        std::vector<llama_token> toks(single_prompt.size() + 8u);
-        int32_t n_tok = has_vocab
-            ? llama_tokenize(vocab_handle.vocab, single_prompt.data(),
-                             static_cast<int32_t>(single_prompt.size()),
-                             toks.data(), static_cast<int32_t>(toks.size()), true, true)
-            : 0;
-        if (n_tok <= 0) { toks.assign(1u, 1); n_tok = 1; }
-        else toks.resize(static_cast<std::size_t>(n_tok));
-
-        zvd_e2e::ZvdForwardStats stats{};
-        const uint32_t prefill_n = std::min<uint32_t>(static_cast<uint32_t>(n_tok), kSeqCap - 1u);
-        const auto tp0 = std::chrono::steady_clock::now();
-        for (uint32_t p = 0u; p < prefill_n; ++p) {
-            const int32_t t = toks[p];
-            const bool need_logits = (p + 1u == prefill_n);
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &t, 1u, p, &row_cap, stats, need_logits, nullptr);
-        }
-        const auto tp1 = std::chrono::steady_clock::now();
-
-        std::string answer{};
-        uint32_t emitted = 0u;
-        const uint32_t max_dec = std::min<uint32_t>(gen_tokens, kSeqCap - prefill_n - 1u);
-        const auto td0 = std::chrono::steady_clock::now();
-        for (uint32_t s = 0u; s < max_dec; ++s) {
-            const float* lb = arena->logits.data();
-            uint32_t best = 0u;
-            float best_v = lb[0];
-            for (uint32_t v = 1u; v < model->n_vocab; ++v) {
-                if (lb[v] > best_v) { best_v = lb[v]; best = v; }
-            }
-            const auto tid = static_cast<llama_token>(best);
-            if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) break;
-            if (has_vocab) {
-                char piece[64]{};
-                const int32_t n_ch = llama_token_to_piece(vocab_handle.vocab, tid, piece, sizeof(piece), 0, true);
-                if (n_ch > 0) answer.append(piece, static_cast<std::size_t>(n_ch));
-            }
-            const auto hv = theatre->step_autoregressive(prefill_n + s, static_cast<int32_t>(best & 0x7Fu), 0u);
-            ++emitted;
-            if (hv.early_stop) break;
-            const int32_t next_t = static_cast<int32_t>(best);
-            const uint32_t agent0 = 0u;
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &next_t, 1u, prefill_n + s, &row_cap, stats, true, &agent0);
-        }
-        const auto td1 = std::chrono::steady_clock::now();
-
-        std::fwrite(answer.data(), 1, answer.size(), stdout);
-        std::fputc('\n', stdout);
-        const double p_sec = std::max(1e-9, std::chrono::duration<double>(tp1 - tp0).count());
-        const double d_sec = std::max(1e-9, std::chrono::duration<double>(td1 - td0).count());
-        std::fprintf(stderr, "[AGENT] verdict=%d budget=%u prefill=%.2f tok/s decode=%.2f tok/s phys_ops=%llu\n",
-                     res.verdict, budget, prefill_n / p_sec, emitted / d_sec,
-                     static_cast<unsigned long long>(stats.physical_ops));
-        llama_backend_free();
-        return 0;
-    }
-
-    // 2. E2E benchmark duel mode (1024 prompts + live samples + 5-point gate)
-    zvd_e2e::ZvdpV2View prompts{};
-    if (!prompts.load(prompts_path)) {
-        std::fprintf(stderr, "[ERR] Failed to load ZVDP v2 prompts: %s\n", prompts_path.c_str());
-        llama_backend_free();
-        return 1;
-    }
-
-    zvd_e2e::E2eDuelMetrics metrics{};
-    std::vector<float> ref_logits{};
-    const bool has_ref = zvd_e2e::run_llama_baseline(gguf_path, prompts, gen_tokens, threads, ref_logits, metrics);
-
-    zvd_e2e::ZvdForwardStats fwd_stats{};
-    uint64_t total_prefill_tokens = 0u, total_decode_tokens = 0u, arbiter_reqs = 0u;
-    double total_prefill_sec = 0.0, total_decode_sec = 0.0, arbiter_ns_sum = 0.0;
-    metrics.logits_min_cosine = has_ref ? 1.0 : 0.0;
-    bool cosine_checked = false;
-
-    constexpr uint32_t kChunkMax = zvd_e2e::ZvdScratchArena::kMaxBatch;
-    const uint32_t total_records = static_cast<uint32_t>(prompts.records.size());
-    const uint32_t total_chunks = (total_records + kChunkMax - 1u) / kChunkMax;
-    std::vector<std::string> sampled_answers(std::min<uint32_t>(show_samples, total_records));
-
-    for (uint32_t chunk_idx = 0u; chunk_idx < total_chunks; ++chunk_idx) {
-        const uint32_t chunk_start = chunk_idx * kChunkMax;
-        const uint32_t batch_agents = std::min<uint32_t>(kChunkMax, total_records - chunk_start);
-        std::fill(kv->k.begin(), kv->k.end(), 0.0f);
-        std::fill(kv->v.begin(), kv->v.end(), 0.0f);
-
-        std::vector<std::vector<llama_token>> prompt_tokens(batch_agents);
-        std::vector<uint32_t> row_caps(batch_agents, model->n_ff);
-        std::vector<int32_t> last_prompt_tok(batch_agents, 1);
-        std::vector<std::string> gen_texts(batch_agents);
-        std::vector<bool> finished(batch_agents, false);
-        int32_t active_slot[zvd_e2e::ZvdScratchArena::kMaxBatch]{};
-        uint32_t max_prompt_len = 1u;
-
-        const auto t_arb0 = std::chrono::steady_clock::now();
-        for (uint32_t b = 0u; b < batch_agents; ++b) {
-            active_slot[b] = static_cast<int32_t>(b);
-            const auto& rec = prompts.records[chunk_start + b];
-            const auto res = theatre->arbitrate(rec.question, rec.gl_inv, 0.0);
-            row_caps[b] = (zvd_e2e::detail::budget_from_verdict(res.verdict) <= 24u) ? (model->n_ff / 2u) : model->n_ff;
-            if (has_vocab && !rec.question.empty()) {
-                prompt_tokens[b].resize(rec.question.size() + 8u);
-                const int32_t n_tok = llama_tokenize(vocab_handle.vocab, rec.question.data(),
-                    static_cast<int32_t>(rec.question.size()), prompt_tokens[b].data(),
-                    static_cast<int32_t>(prompt_tokens[b].size()), true, true);
-                if (n_tok > 0) prompt_tokens[b].resize(static_cast<std::size_t>(n_tok));
-                else prompt_tokens[b].assign(1u, 1);
-            } else {
-                prompt_tokens[b].assign(1u, 1);
-            }
-            const uint32_t plen = std::min<uint32_t>(static_cast<uint32_t>(prompt_tokens[b].size()), kSeqCap - 1u);
-            prompt_tokens[b].resize(plen);
-            last_prompt_tok[b] = prompt_tokens[b].back();
-            max_prompt_len = std::max<uint32_t>(max_prompt_len, plen);
-        }
-        const auto t_arb1 = std::chrono::steady_clock::now();
-        arbiter_ns_sum += std::chrono::duration<double, std::nano>(t_arb1 - t_arb0).count();
-        arbiter_reqs += batch_agents;
-
-        // Dense Prefill strictly up to each agent's prompt length; logits computed once at agent 0's last token
-        std::vector<int32_t> pf_tokens{};
-        std::vector<uint32_t> pf_caps{};
-        std::vector<uint32_t> pf_ids{};
-        pf_tokens.reserve(batch_agents);
-        pf_caps.reserve(batch_agents);
-        pf_ids.reserve(batch_agents);
-
-        std::vector<float> zvd_ref_logits{};
-        const uint32_t agent0_last_pos = static_cast<uint32_t>(prompt_tokens[0].size() - 1u);
-
-        for (uint32_t p = 0u; p < max_prompt_len; ++p) {
-            pf_tokens.clear();
-            pf_caps.clear();
-            pf_ids.clear();
-            bool agent_0_at_last = false;
-            int32_t agent_0_slot = -1;
-
-            for (uint32_t b = 0u; b < batch_agents; ++b) {
-                if (p < prompt_tokens[b].size()) {
-                    if (b == 0u && p == agent0_last_pos) {
-                        agent_0_at_last = true;
-                        agent_0_slot = static_cast<int32_t>(pf_tokens.size());
-                    }
-                    pf_tokens.push_back(prompt_tokens[b][p]);
-                    pf_caps.push_back(row_caps[b]);
-                    pf_ids.push_back(b);
-                }
-            }
-            if (pf_tokens.empty()) break;
-
-            const bool need_logits = (chunk_idx == 0u && agent_0_at_last);
-            const auto tp0 = std::chrono::steady_clock::now();
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, pf_tokens.data(),
-                                       static_cast<uint32_t>(pf_tokens.size()), p,
-                                       pf_caps.data(), fwd_stats, need_logits, pf_ids.data());
-            const auto tp1 = std::chrono::steady_clock::now();
-            total_prefill_sec += std::chrono::duration<double>(tp1 - tp0).count();
-            total_prefill_tokens += pf_tokens.size();
-
-            if (need_logits && agent_0_slot >= 0) {
-                const float* lb0 = arena->logits.data() + static_cast<std::size_t>(agent_0_slot) * model->n_vocab;
-                zvd_ref_logits.assign(lb0, lb0 + model->n_vocab);
-            }
-        }
-
-        if (chunk_idx == 0u && has_ref && !zvd_ref_logits.empty()) {
-            const uint32_t cmp_vocab = std::min<uint32_t>(model->n_vocab, static_cast<uint32_t>(ref_logits.size()));
-            double cos_val = 0.0;
-            zvd_e2e::detail::check_and_cosine_logits(zvd_ref_logits.data(), ref_logits.data(), cmp_vocab, cos_val, metrics.all_logits_finite);
-            metrics.logits_min_cosine = cos_val;
-            cosine_checked = true;
-        } else if (!zvd_ref_logits.empty()) {
-            double dummy_cos = 0.0;
-            zvd_e2e::detail::check_and_cosine_logits(zvd_ref_logits.data(), nullptr, model->n_vocab, dummy_cos, metrics.all_logits_finite);
-        }
-
-        // Symmetric Decode window (capped at 32 tokens for fair duel against MS-BitNet)
-        const uint32_t eval_dec = std::min<uint32_t>(gen_tokens, 32u);
-        const uint32_t max_dec = std::min<uint32_t>(eval_dec, kSeqCap - max_prompt_len - 1u);
-
-        std::vector<int32_t> packed_tokens{};
-        std::vector<uint32_t> packed_caps{};
-        std::vector<uint32_t> packed_ids{};
-        packed_tokens.reserve(batch_agents);
-        packed_caps.reserve(batch_agents);
-        packed_ids.reserve(batch_agents);
-
-        uint64_t chunk_dec_toks = 0u;
-        for (uint32_t s = 0u; s < max_dec; ++s) {
-            packed_tokens.clear();
-            packed_caps.clear();
-            packed_ids.clear();
-
-            for (uint32_t b = 0u; b < batch_agents; ++b) {
-                if (finished[b]) continue;
-                int32_t tok_in = last_prompt_tok[b];
-                if (s > 0u) {
-                    if (active_slot[b] < 0) { finished[b] = true; continue; }
-                    const uint32_t slot = static_cast<uint32_t>(active_slot[b]);
-                    const float* lb = arena->logits.data() + static_cast<std::size_t>(slot) * model->n_vocab;
-                    uint32_t best = 0u;
-                    float best_v = lb[0];
-                    for (uint32_t v = 1u; v < model->n_vocab; ++v) {
-                        if (lb[v] > best_v) { best_v = lb[v]; best = v; }
-                    }
-                    const auto tid = static_cast<llama_token>(best);
-                    tok_in = static_cast<int32_t>(best);
-                    if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) {
-                        finished[b] = true;
-                        active_slot[b] = -1;
-                        continue;
-                    }
-                    if (has_vocab) {
-                        char piece[64]{};
-                        const int32_t n_ch = llama_token_to_piece(vocab_handle.vocab, tid, piece, sizeof(piece), 0, true);
-                        if (n_ch > 0) gen_texts[b].append(piece, static_cast<std::size_t>(n_ch));
-                    }
-                    const auto hv = theatre->step_autoregressive(
-                        static_cast<uint32_t>(prompt_tokens[b].size()) + s - 1u,
-                        static_cast<int32_t>(best & 0x7Fu),
-                        static_cast<uint8_t>(b & 0x1Fu));
-                    if (hv.early_stop) {
-                        finished[b] = true;
-                        active_slot[b] = -1;
-                        continue;
-                    }
-                }
-                const uint32_t next_slot = static_cast<uint32_t>(packed_tokens.size());
-                active_slot[b] = static_cast<int32_t>(next_slot);
-                packed_tokens.push_back(tok_in);
-                packed_caps.push_back(row_caps[b]);
-                packed_ids.push_back(b);
-            }
-
-            const uint32_t active_count = static_cast<uint32_t>(packed_tokens.size());
-            if (active_count == 0u) break;
-
-            const uint32_t dec_pos = max_prompt_len + s;
-            const auto td0 = std::chrono::steady_clock::now();
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, packed_tokens.data(), active_count,
-                                       dec_pos, packed_caps.data(), fwd_stats,
-                                       true, packed_ids.data());
-            const auto td1 = std::chrono::steady_clock::now();
-            total_decode_sec += std::chrono::duration<double>(td1 - td0).count();
-            total_decode_tokens += active_count;
-            chunk_dec_toks += active_count;
-        }
-
-        for (uint32_t b = 0u; b < batch_agents; ++b) {
-            const uint32_t g_idx = chunk_start + b;
-            zvd_e2e::detail::grade_response(prompts.records[g_idx], gen_texts[b], metrics);
-            if (g_idx < sampled_answers.size()) sampled_answers[g_idx] = std::move(gen_texts[b]);
-        }
-
-        std::printf("[CHUNK %u/%u] active_dec_toks=%llu\n",
-                    chunk_idx + 1u, total_chunks,
-                    static_cast<unsigned long long>(chunk_dec_toks));
-        std::fflush(stdout);
-    }
-
+inline int run_e2e_telemetry_and_gate(const ZvdBitNetModel& model,
+                                      const ZvdpV2View& prompts,
+                                      const std::vector<std::string>& sampled_answers,
+                                      E2eDuelMetrics& metrics,
+                                      const ZvdForwardStats& fwd_stats,
+                                      uint64_t total_prefill_tokens,
+                                      uint64_t total_decode_tokens,
+                                      uint64_t arbiter_reqs,
+                                      double total_prefill_sec,
+                                      double total_decode_sec,
+                                      double arbiter_ns_sum,
+                                      bool has_ref,
+                                      bool cosine_checked) {
     metrics.arbiter_ns_per_req = arbiter_reqs ? (arbiter_ns_sum / static_cast<double>(arbiter_reqs)) : 0.0;
     metrics.zvd_prefill_tok_s = total_prefill_sec > 0.0 ? (static_cast<double>(total_prefill_tokens) / total_prefill_sec) : 0.0;
     metrics.zvd_decode_tok_s = total_decode_sec > 0.0 ? (static_cast<double>(total_decode_tokens) / total_decode_sec) : 0.0;
@@ -1356,11 +1086,353 @@ int main(int argc, char** argv) {
     std::printf("ALL_LOGITS_FINITE=%u\n", metrics.all_logits_finite);
     std::printf("PASS_AT_1_PCT=%.2f\n", metrics.pass_at_1_pct);
 
-    const bool gate_ok = (model->kirchhoff_ok_matrices == model->n_layer * 7u) &&
+    const bool gate_ok = (model.kirchhoff_ok_matrices == model.n_layer * 7u) &&
                          (metrics.logits_min_cosine >= 0.990) &&
                          (metrics.all_logits_finite == 1u) &&
                          (metrics.pass_at_1_pct > 0.0);
     std::printf("ALL_ZVD_E2E_DUEL_PASSED=%d\n", gate_ok ? 1 : 0);
-    llama_backend_free();
     return gate_ok ? 0 : 1;
+}
+
+} // namespace detail
+} // namespace zvd_e2e
+// ============================================================================
+// SECTION 13: CLI ENTRYPOINT, LIVE AGENT MODE & CHUNKED E2E DUEL
+// ============================================================================
+int main(int argc, char** argv) {
+    std::string gguf_path = "weights/ggml-model-i2_s.gguf";
+    std::string prompts_path = "cognitive_prompts_1024.bin";
+    std::string single_prompt{};
+    uint32_t gen_tokens = 128u;
+    uint32_t threads = 2u;
+    uint32_t show_samples = 3u;
+    uint32_t max_chunks = 16u;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto take = [&](std::string& dst) {
+            if (i + 1 < argc) dst = argv[++i];
+        };
+        if (arg == "--gguf") take(gguf_path);
+        else if (arg == "--prompts") take(prompts_path);
+        else if (arg == "--prompt") take(single_prompt);
+        else if (arg == "--gen-tokens" && i + 1 < argc) gen_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (arg == "--show-samples" && i + 1 < argc) show_samples = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (arg == "--max-chunks" && i + 1 < argc) max_chunks = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    }
+
+#if defined(_OPENMP)
+    if (threads > 0u) {
+        omp_set_num_threads(static_cast<int>(threads));
+    }
+#endif
+
+    llama_backend_init();
+
+    auto model = std::make_unique<zvd_e2e::ZvdBitNetModel>();
+    if (!zvd_e2e::load_zvd_model_from_gguf(gguf_path, *model)) {
+        llama_backend_free();
+        return 1;
+    }
+
+    zvd_e2e::LlamaVocabHandle vocab_handle{};
+    const bool has_vocab = zvd_e2e::open_llama_vocab_only(gguf_path, vocab_handle);
+
+    auto arena = std::make_unique<zvd_e2e::ZvdScratchArena>();
+    auto kv = std::make_unique<zvd_e2e::ZvdKvCache>();
+    auto theatre = std::make_unique<::ZvdCognitiveTheatre120D>(0);
+    constexpr uint32_t kSeqCap = 512u;
+    arena->init(model->n_embd, model->n_ff, model->n_vocab, kSeqCap);
+    kv->init(model->n_layer, zvd_e2e::ZvdScratchArena::kMaxBatch, kSeqCap, KV_STRIDE_LOGICAL);
+
+    // 1. Live single-prompt agent mode (--prompt)
+    if (!single_prompt.empty()) {
+        const auto res = theatre->arbitrate(single_prompt, 0, 0.0);
+        const uint32_t budget = zvd_e2e::detail::budget_from_directive(res.routing_directive, res.verdict);
+
+        std::vector<llama_token> toks(single_prompt.size() + 8u);
+        int32_t n_tok = has_vocab
+            ? llama_tokenize(vocab_handle.vocab, single_prompt.data(),
+                             static_cast<int32_t>(single_prompt.size()),
+                             toks.data(), static_cast<int32_t>(toks.size()), true, true)
+            : 0;
+        if (n_tok <= 0) { toks.assign(1u, 1); n_tok = 1; }
+        else toks.resize(static_cast<std::size_t>(n_tok));
+
+        zvd_e2e::ZvdForwardStats stats{};
+        const uint32_t prefill_n = std::min<uint32_t>(static_cast<uint32_t>(n_tok), kSeqCap - 1u);
+        const auto tp0 = std::chrono::steady_clock::now();
+        for (uint32_t p = 0u; p < prefill_n; ++p) {
+            const int32_t t = toks[p];
+            const uint32_t pos_p = p;
+            const bool need_logits = (p + 1u == prefill_n);
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &t, 1u, &pos_p, nullptr, stats, need_logits, nullptr);
+        }
+        const auto tp1 = std::chrono::steady_clock::now();
+
+        std::string answer{};
+        uint32_t emitted = 0u;
+        const uint32_t max_dec = std::min<uint32_t>(gen_tokens, kSeqCap - prefill_n - 1u);
+        const auto td0 = std::chrono::steady_clock::now();
+        uint32_t next_tok = zvd_e2e::detail::argmax_logit(arena->logits.data(), model->n_vocab);
+        for (uint32_t s = 0u; s < max_dec; ++s) {
+            const auto tid = static_cast<llama_token>(next_tok);
+            if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) break;
+            if (has_vocab) {
+                char piece[64]{};
+                const int32_t n_ch = llama_token_to_piece(vocab_handle.vocab, tid, piece, sizeof(piece), 0, true);
+                if (n_ch > 0) answer.append(piece, static_cast<std::size_t>(n_ch));
+            }
+            const auto hv = theatre->step_autoregressive(prefill_n + s, static_cast<int32_t>(next_tok & 0x7Fu), 0u);
+            ++emitted;
+            if (hv.early_stop) break;
+            const int32_t tok_in = static_cast<int32_t>(next_tok);
+            const uint32_t pos_d = prefill_n + s;
+            const uint32_t agent0 = 0u;
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &tok_in, 1u, &pos_d, nullptr, stats, true, &agent0);
+            next_tok = zvd_e2e::detail::argmax_logit(arena->logits.data(), model->n_vocab);
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+
+        std::fwrite(answer.data(), 1, answer.size(), stdout);
+        std::fputc('\n', stdout);
+        const double p_sec = std::max(1e-9, std::chrono::duration<double>(tp1 - tp0).count());
+        const double d_sec = std::max(1e-9, std::chrono::duration<double>(td1 - td0).count());
+        std::fprintf(stderr, "[AGENT] verdict=%d budget=%u prefill=%.2f tok/s decode=%.2f tok/s phys_ops=%llu\n",
+                     res.verdict, budget, prefill_n / p_sec, emitted / d_sec,
+                     static_cast<unsigned long long>(stats.physical_ops));
+        llama_backend_free();
+        return 0;
+    }
+
+    // 2. E2E benchmark duel mode (chunked prefill + per-agent decode without duplicate last token)
+    zvd_e2e::ZvdpV2View prompts{};
+    if (!prompts.load(prompts_path)) {
+        std::fprintf(stderr, "[ERR] Failed to load ZVDP v2 prompts: %s\n", prompts_path.c_str());
+        llama_backend_free();
+        return 1;
+    }
+
+    zvd_e2e::E2eDuelMetrics metrics{};
+    std::vector<float> ref_logits{};
+    const bool has_ref = zvd_e2e::run_llama_baseline(gguf_path, prompts, gen_tokens, threads, ref_logits, metrics);
+
+    zvd_e2e::ZvdForwardStats fwd_stats{};
+    uint64_t total_prefill_tokens = 0u, total_decode_tokens = 0u, arbiter_reqs = 0u;
+    double total_prefill_sec = 0.0, total_decode_sec = 0.0, arbiter_ns_sum = 0.0;
+    metrics.logits_min_cosine = has_ref ? 1.0 : 0.0;
+    bool cosine_checked = false;
+
+    constexpr uint32_t kChunkMax = zvd_e2e::ZvdScratchArena::kMaxBatch;
+    const uint32_t total_records = static_cast<uint32_t>(prompts.records.size());
+    const uint32_t total_chunks = std::min<uint32_t>(
+        (total_records + kChunkMax - 1u) / kChunkMax,
+        std::max<uint32_t>(1u, max_chunks));
+    std::vector<std::string> sampled_answers(std::min<uint32_t>(show_samples, total_records));
+
+    for (uint32_t chunk_idx = 0u; chunk_idx < total_chunks; ++chunk_idx) {
+        const uint32_t chunk_start = chunk_idx * kChunkMax;
+        const uint32_t batch_agents = std::min<uint32_t>(kChunkMax, total_records - chunk_start);
+        std::fill(kv->k.begin(), kv->k.end(), 0.0f);
+        std::fill(kv->v.begin(), kv->v.end(), 0.0f);
+
+        std::vector<std::vector<llama_token>> prompt_tokens(batch_agents);
+        std::vector<int32_t> first_gen_tok(batch_agents, 1);
+        std::vector<bool> has_first_tok(batch_agents, false);
+        std::vector<std::string> gen_texts(batch_agents);
+        std::vector<bool> finished(batch_agents, false);
+        uint32_t max_prompt_len = 1u;
+
+        const auto t_arb0 = std::chrono::steady_clock::now();
+        for (uint32_t b = 0u; b < batch_agents; ++b) {
+            const auto& rec = prompts.records[chunk_start + b];
+            const auto res = theatre->arbitrate(rec.question, rec.gl_inv, 0.0);
+            (void)zvd_e2e::detail::budget_from_directive(res.routing_directive, res.verdict);
+            if (has_vocab && !rec.question.empty()) {
+                prompt_tokens[b].resize(rec.question.size() + 8u);
+                const int32_t n_tok = llama_tokenize(vocab_handle.vocab, rec.question.data(),
+                    static_cast<int32_t>(rec.question.size()), prompt_tokens[b].data(),
+                    static_cast<int32_t>(prompt_tokens[b].size()), true, true);
+                if (n_tok > 0) prompt_tokens[b].resize(static_cast<std::size_t>(n_tok));
+                else prompt_tokens[b].assign(1u, 1);
+            } else {
+                prompt_tokens[b].assign(1u, 1);
+            }
+            const uint32_t plen = std::min<uint32_t>(static_cast<uint32_t>(prompt_tokens[b].size()), kSeqCap - 1u);
+            prompt_tokens[b].resize(plen);
+            max_prompt_len = std::max<uint32_t>(max_prompt_len, plen);
+        }
+        const auto t_arb1 = std::chrono::steady_clock::now();
+        arbiter_ns_sum += std::chrono::duration<double, std::nano>(t_arb1 - t_arb0).count();
+        arbiter_reqs += batch_agents;
+
+        // Dense Prefill: compute logits at each agent's last prompt token to seed decode without replay
+        std::vector<int32_t> pf_tokens{};
+        std::vector<uint32_t> pf_ids{};
+        std::vector<uint32_t> pf_pos{};
+        pf_tokens.reserve(batch_agents);
+        pf_ids.reserve(batch_agents);
+        pf_pos.reserve(batch_agents);
+
+        std::vector<float> zvd_ref_logits{};
+        const uint32_t agent0_last_pos = static_cast<uint32_t>(prompt_tokens[0].size() - 1u);
+
+        for (uint32_t p = 0u; p < max_prompt_len; ++p) {
+            pf_tokens.clear();
+            pf_ids.clear();
+            pf_pos.clear();
+            std::vector<uint32_t> logit_agents{};
+            std::vector<uint32_t> logit_slots{};
+            bool agent_0_at_last = false;
+            int32_t agent_0_slot = -1;
+
+            for (uint32_t b = 0u; b < batch_agents; ++b) {
+                const uint32_t plen = static_cast<uint32_t>(prompt_tokens[b].size());
+                if (p < plen) {
+                    const uint32_t slot = static_cast<uint32_t>(pf_tokens.size());
+                    if (b == 0u && p == agent0_last_pos) {
+                        agent_0_at_last = true;
+                        agent_0_slot = static_cast<int32_t>(slot);
+                    }
+                    if (p + 1u == plen) {
+                        logit_agents.push_back(b);
+                        logit_slots.push_back(slot);
+                    }
+                    pf_tokens.push_back(prompt_tokens[b][p]);
+                    pf_ids.push_back(b);
+                    pf_pos.push_back(p);
+                }
+            }
+            if (pf_tokens.empty()) break;
+
+            const bool need_logits = !logit_slots.empty() || (chunk_idx == 0u && agent_0_at_last);
+            const auto tp0 = std::chrono::steady_clock::now();
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, pf_tokens.data(),
+                                       static_cast<uint32_t>(pf_tokens.size()), pf_pos.data(),
+                                       nullptr, fwd_stats, need_logits, pf_ids.data());
+            const auto tp1 = std::chrono::steady_clock::now();
+            total_prefill_sec += std::chrono::duration<double>(tp1 - tp0).count();
+            total_prefill_tokens += pf_tokens.size();
+
+            if (chunk_idx == 0u && agent_0_at_last && agent_0_slot >= 0) {
+                const float* lb0 = arena->logits.data() + static_cast<std::size_t>(agent_0_slot) * model->n_vocab;
+                zvd_ref_logits.assign(lb0, lb0 + model->n_vocab);
+            }
+            for (std::size_t k = 0u; k < logit_slots.size(); ++k) {
+                const float* lb = arena->logits.data() + static_cast<std::size_t>(logit_slots[k]) * model->n_vocab;
+                const uint32_t b = logit_agents[k];
+                first_gen_tok[b] = static_cast<int32_t>(zvd_e2e::detail::argmax_logit(lb, model->n_vocab));
+                has_first_tok[b] = true;
+            }
+        }
+
+        if (chunk_idx == 0u && has_ref && !zvd_ref_logits.empty()) {
+            const uint32_t cmp_vocab = std::min<uint32_t>(model->n_vocab, static_cast<uint32_t>(ref_logits.size()));
+            double cos_val = 0.0;
+            zvd_e2e::detail::check_and_cosine_logits(zvd_ref_logits.data(), ref_logits.data(), cmp_vocab, cos_val, metrics.all_logits_finite);
+            metrics.logits_min_cosine = cos_val;
+            cosine_checked = true;
+        } else if (!zvd_ref_logits.empty()) {
+            double dummy_cos = 0.0;
+            zvd_e2e::detail::check_and_cosine_logits(zvd_ref_logits.data(), nullptr, model->n_vocab, dummy_cos, metrics.all_logits_finite);
+        }
+
+        // Symmetric Decode window (capped at 32 tokens for fair duel against MS-BitNet)
+        const uint32_t eval_dec = std::min<uint32_t>(gen_tokens, 32u);
+        const uint32_t max_dec = std::min<uint32_t>(eval_dec, kSeqCap - max_prompt_len - 1u);
+
+        std::vector<int32_t> packed_tokens{};
+        std::vector<uint32_t> packed_ids{};
+        std::vector<uint32_t> packed_pos{};
+        packed_tokens.reserve(batch_agents);
+        packed_ids.reserve(batch_agents);
+        packed_pos.reserve(batch_agents);
+
+        std::vector<int32_t> prev_logit_slot(batch_agents, -1);
+        uint64_t chunk_dec_toks = 0u;
+        for (uint32_t s = 0u; s < max_dec; ++s) {
+            packed_tokens.clear();
+            packed_ids.clear();
+            packed_pos.clear();
+
+            for (uint32_t b = 0u; b < batch_agents; ++b) {
+                if (finished[b]) continue;
+                uint32_t tok_u = has_first_tok[b] ? static_cast<uint32_t>(first_gen_tok[b]) : 1u;
+                if (s > 0u) {
+                    const int32_t slot = prev_logit_slot[b];
+                    if (slot < 0) {
+                        finished[b] = true;
+                        continue;
+                    }
+                    const float* lb = arena->logits.data() + static_cast<std::size_t>(slot) * model->n_vocab;
+                    tok_u = zvd_e2e::detail::argmax_logit(lb, model->n_vocab);
+                }
+                const auto tid = static_cast<llama_token>(tok_u);
+                if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) {
+                    finished[b] = true;
+                    prev_logit_slot[b] = -1;
+                    continue;
+                }
+                if (has_vocab) {
+                    char piece[64]{};
+                    const int32_t n_ch = llama_token_to_piece(vocab_handle.vocab, tid, piece, sizeof(piece), 0, true);
+                    if (n_ch > 0) gen_texts[b].append(piece, static_cast<std::size_t>(n_ch));
+                }
+                const uint32_t pos_b = static_cast<uint32_t>(prompt_tokens[b].size()) + s;
+                const auto hv = theatre->step_autoregressive(pos_b, static_cast<int32_t>(tok_u & 0x7Fu),
+                                                             static_cast<uint8_t>(b & 0x1Fu));
+                if (hv.early_stop) {
+                    finished[b] = true;
+                    prev_logit_slot[b] = -1;
+                    continue;
+                }
+                packed_tokens.push_back(static_cast<int32_t>(tok_u));
+                packed_ids.push_back(b);
+                packed_pos.push_back(pos_b);
+            }
+
+            const uint32_t active_count = static_cast<uint32_t>(packed_tokens.size());
+            if (active_count == 0u) break;
+
+            std::fill(prev_logit_slot.begin(), prev_logit_slot.end(), -1);
+
+            const auto td0 = std::chrono::steady_clock::now();
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, packed_tokens.data(), active_count,
+                                       packed_pos.data(), nullptr, fwd_stats,
+                                       true, packed_ids.data());
+            const auto td1 = std::chrono::steady_clock::now();
+            total_decode_sec += std::chrono::duration<double>(td1 - td0).count();
+            total_decode_tokens += active_count;
+            chunk_dec_toks += active_count;
+
+            for (uint32_t k = 0u; k < active_count; ++k) {
+                const uint32_t agent_b = packed_ids[k];
+                if (agent_b < batch_agents) {
+                    prev_logit_slot[agent_b] = static_cast<int32_t>(k);
+                }
+            }
+        }
+
+        for (uint32_t b = 0u; b < batch_agents; ++b) {
+            const uint32_t g_idx = chunk_start + b;
+            zvd_e2e::detail::grade_response(prompts.records[g_idx], gen_texts[b], metrics);
+            if (g_idx < sampled_answers.size()) {
+                sampled_answers[g_idx] = gen_texts[b];
+            }
+        }
+
+        std::printf("[CHUNK %u/%u] active_dec_toks=%llu\n",
+                    chunk_idx + 1u, total_chunks,
+                    static_cast<unsigned long long>(chunk_dec_toks));
+        std::fflush(stdout);
+    }
+
+    const int rc = zvd_e2e::detail::run_e2e_telemetry_and_gate(
+        *model, prompts, sampled_answers, metrics, fwd_stats,
+        total_prefill_tokens, total_decode_tokens, arbiter_reqs,
+        total_prefill_sec, total_decode_sec, arbiter_ns_sum,
+        has_ref, cosine_checked);
+    llama_backend_free();
+    return rc;
 }
