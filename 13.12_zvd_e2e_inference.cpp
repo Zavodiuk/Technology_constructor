@@ -25,6 +25,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace zvd_e2e {
 
