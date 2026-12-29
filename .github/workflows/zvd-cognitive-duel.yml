@@ -148,20 +148,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p weights
-          python3 - <<'PY'
-          import os
-          from huggingface_hub import hf_hub_download
-
-          token = os.environ.get("HF_TOKEN") or None
-          path = hf_hub_download(
-              repo_id="microsoft/bitnet-b1.58-2B-4T-gguf",
-              filename="ggml-model-i2_s.gguf",
-              local_dir="weights",
-              token=token,
-          )
-          print(f"Downloaded GGUF: {path} ({os.path.getsize(path)} bytes)")
-          PY
-
+                    AUTH_HEADER=()
+          if [ -n "${HF_TOKEN:-}" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}")
+          fi
+          curl -fL --retry 3 "${AUTH_HEADER[@]}" "https://huggingface.co" -o weights/ggml-model-i2_s.gguf
+          
       - name: Generate cognitive_prompts_1024.bin (ZVDP v2 with canonical answers)
         id: prompts_cache_gen
         run: |
