@@ -723,7 +723,6 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
     }
     const int32_t bias_scaled = branch.get_bias_q15() >> 8;
     return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
-}
 // =====================================================================
 // 4.1 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS (PART 1)
 // =====================================================================
@@ -744,13 +743,13 @@ struct AutoregressiveStepVerdict {
 };
 
 // ----------------------------------------------------------------------------
-// Formula    : pythagorean_345_captain_vote
+// Formula          : pythagorean_345_captain_vote
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Multiplier-free 12-mask Pythagorean 3:4:5 reduction into
-//              4 Rashomon groups and Captain trit using shifts (3x=(x<<1)+x,
-//              4x=x<<2, 5x=(x<<2)+x) and exact Base-5 sign quantization.
+// Description      : Multiplier-free 12-mask Pythagorean 3:4:5 reduction into
+//                    4 Rashomon groups and Captain trit using shifts (3x=(x<<1)+x,
+//                    4x=x<<2, 5x=(x<<2)+x) and exact Base-5 sign quantization.
 // ----------------------------------------------------------------------------
 inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
                                            int8_t out_group_trits[4]) noexcept {
@@ -787,13 +786,13 @@ inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : zvd_egyptian_hypot_345_shift
+// Formula          : zvd_egyptian_hypot_345_shift
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Multiplier-free, Zero-DIV, Zero-SQRT Egyptian 3:4:5 pair
-//              fusion H_345(X,Y) = 4*max(|X|,|Y|) + 3*min(|X|,|Y|) with
-//              dominant-magnitude sign and hard_veto propagation.
+// Description      : Multiplier-free, Zero-DIV, Zero-SQRT Egyptian 3:4:5 pair
+//                    fusion H_345(X,Y) = 4*max(|X|,|Y|) + 3*min(|X|,|Y|) with
+//                    dominant-magnitude sign and hard_veto propagation.
 // ----------------------------------------------------------------------------
 inline int32_t zvd_egyptian_pair_fuse(int32_t x,
                                       int32_t y,
@@ -838,14 +837,14 @@ inline int32_t zvd_egyptian_pair_fuse(int32_t x,
 }
 
 // ----------------------------------------------------------------------------
-// Formula    : factorial_pyramid_captain_12_4_1
+// Formula          : factorial_pyramid_captain_12_4_1
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1)
-//              with orthogonal Egyptian 3:4:5 pair fusion, consensus
-//              hard_veto detection (veto_triads >= 2 || (veto_ab && veto_cd)),
-//              and 4! = 24 resonance scaling.
+// Description      : Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1)
+//                    with orthogonal Egyptian 3:4:5 pair fusion, consensus
+//                    hard_veto detection (veto_triads >= 2 || (veto_ab && veto_cd)),
+//                    and 4! = 24 resonance scaling.
 // ----------------------------------------------------------------------------
 inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
                                                int8_t out_group_trits[4],
@@ -980,7 +979,6 @@ inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
     const uint64_t abs_v = neg
         ? static_cast<uint64_t>(0u - static_cast<uint32_t>(token_signal))
         : static_cast<uint64_t>(token_signal);
-
     const unsigned bw = static_cast<unsigned>(std::bit_width(abs_v));
     int32_t mag = 0;
     if (bw <= 3u) {
@@ -1196,20 +1194,15 @@ public:
         } else if (!asil_ok) {
             res.verdict = 0;
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-        } else if (gl_invariant > 0) {
+        } else if (pyth_trit > 0 && captain_trit > 0 && factorial_power >= 144 && vote_score >= 2048) {
             res.verdict = 1;
             res.routing_directive = "THEATRE_FAST_CONCISE";
+        } else if (pyth_trit < 0 || captain_trit < 0 || vote_score < 0) {
+            res.verdict = 0;
+            res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
         } else {
-            if (pyth_trit == captain_trit && factorial_power != 0 && vote_score >= 0) {
-                res.verdict = 1;
-                res.routing_directive = "THEATRE_FAST_CONCISE";
-            } else if (pyth_trit < 0 && captain_trit < 0 && vote_score < -49152) {
-                res.verdict = 0;
-                res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
-            } else {
-                res.verdict = 0;
-                res.routing_directive = "THEATRE_DEEP_COT";
-            }
+            res.verdict = 0;
+            res.routing_directive = "THEATRE_DEEP_COT";
         }
 
         get_thread_last_branch() = res.branch_idx;
@@ -1320,9 +1313,9 @@ public:
             out.escalate_deep = true;
         }
         const bool fast_coherent_stop =
-            (step_idx >= 4u && resonance_q15 >= 24576 && abs_delta <= 2u);
+            (step_idx >= 16u && resonance_q15 >= 30000 && abs_delta == 0u);
         const bool nominal_coherent_stop =
-            (step_idx >= 6u && resonance_q15 >= 22000 && abs_delta <= 4u);
+            (step_idx >= 24u && resonance_q15 >= 28500 && abs_delta <= 1u);
         if (fast_coherent_stop || nominal_coherent_stop) {
             out.early_stop = true;
         }
