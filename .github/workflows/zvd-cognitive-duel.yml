@@ -164,8 +164,7 @@ jobs:
           import re
           import struct
           import urllib.request
-          import numpy as np
-
+          import random
           MAGIC_V2 = 0x5A564432  # "ZVD2"
           COUNT = 1024
           MAX_TEXT_LEN = 512
@@ -228,7 +227,8 @@ jobs:
               boolq_pairs = [("Is water composed of hydrogen and oxygen atoms?", 1, b"1")]
 
           rng = np.random.default_rng(20261229)
-          records = []
+          rng = random.Random(20261229)
+          
           for idx in range(COUNT):
               bucket = idx % 20
               if bucket < 11:
