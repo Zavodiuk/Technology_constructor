@@ -534,13 +534,15 @@ inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
                                         uint32_t active_batch,
                                         uint32_t pos,
                                         const float* q_batch,
-                                        float* attn_out_batch) noexcept {
+                                        float* attn_out_batch,
+                                        const uint32_t* agent_ids = nullptr) noexcept {
     constexpr uint32_t kHeadDim = 128u;
     constexpr uint32_t kGqaGroup = 4u; // 20 Q / 5 KV
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
     const uint32_t seq_len = std::min(pos + 1u, arena.max_seq);
 
     for (uint32_t b = 0u; b < active_batch; ++b) {
+        const uint32_t kv_agent = agent_ids ? agent_ids[b] : b;
         const float* qb = q_batch + static_cast<std::size_t>(b) * model.n_embd;
         float* ob = attn_out_batch + static_cast<std::size_t>(b) * model.n_embd;
         float* scores = arena.attn_scores.data() + static_cast<std::size_t>(b) * arena.max_seq;
@@ -552,7 +554,7 @@ inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
 
             float max_s = -1e30f;
             for (uint32_t t = 0u; t < seq_len; ++t) {
-                const float* kt = kv.k_ptr(layer, b, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
+                const float* kt = kv.k_ptr(layer, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
                 float dot = 0.0f;
                 for (uint32_t d = 0u; d < kHeadDim; ++d) {
                     dot += qh[d] * kt[d];
@@ -573,7 +575,7 @@ inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
             for (uint32_t d = 0u; d < kHeadDim; ++d) oh[d] = 0.0f;
             for (uint32_t t = 0u; t < seq_len; ++t) {
                 const float w = scores[t] * inv_sum;
-                const float* vt = kv.v_ptr(layer, b, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
+                const float* vt = kv.v_ptr(layer, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
                 for (uint32_t d = 0u; d < kHeadDim; ++d) {
                     oh[d] += w * vt[d];
                 }
@@ -592,7 +594,9 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
                               uint32_t active_batch,
                               uint32_t pos,
                               const uint32_t* active_row_caps,
-                              ZvdForwardStats& stats) noexcept {
+                              ZvdForwardStats& stats,
+                              bool compute_logits = true,
+                              const uint32_t* agent_ids = nullptr) noexcept {
     const uint32_t n_embd = model.n_embd;
     const uint32_t n_ff = model.n_ff;
     const uint32_t head_dim = n_embd / model.n_head;
@@ -633,17 +637,18 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
 
         // 2. RoPE + KV-cache write + GQA
         for (uint32_t b = 0u; b < active_batch; ++b) {
+            const uint32_t kv_agent = agent_ids ? agent_ids[b] : b;
             float* qb = arena.q.data() + static_cast<std::size_t>(b) * n_embd;
             float* kb = arena.k_cur.data() + static_cast<std::size_t>(b) * KV_STRIDE_LOGICAL;
             float* vb = arena.v_cur.data() + static_cast<std::size_t>(b) * KV_STRIDE_LOGICAL;
             detail::apply_rope_heads(qb, model.n_head, head_dim, pos, model.rope_theta);
             detail::apply_rope_heads(kb, model.n_head_kv, head_dim, pos, model.rope_theta);
-            std::memcpy(kv.k_ptr(l, b, pos), kb, KV_STRIDE_LOGICAL * sizeof(float));
-            std::memcpy(kv.v_ptr(l, b, pos), vb, KV_STRIDE_LOGICAL * sizeof(float));
+            std::memcpy(kv.k_ptr(l, kv_agent, pos), kb, KV_STRIDE_LOGICAL * sizeof(float));
+            std::memcpy(kv.v_ptr(l, kv_agent, pos), vb, KV_STRIDE_LOGICAL * sizeof(float));
         }
 
         compute_gqa_attention_batch(model, kv, arena, l, active_batch, pos,
-                                    arena.q.data(), arena.attn_out.data());
+                                    arena.q.data(), arena.attn_out.data(), agent_ids);
 
         // 3. Attention sub-norm + full output projection + residual
         detail::rms_norm_rows(arena.attn_out.data(), lw.attn_sub_norm.data(),
@@ -688,20 +693,24 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
         }
     }
 
-    // Final norm + LM head projection
+    if (!compute_logits) return;
+
+    // Final norm + LM head projection (OpenMP + AVX-512 SIMD)
     detail::rms_norm_rows(arena.h.data(), model.output_norm.data(), arena.norm_buf.data(),
                           active_batch, n_embd);
-    for (uint32_t b = 0u; b < active_batch; ++b) {
+    const uint32_t total_rows = active_batch * model.n_vocab;
+#pragma omp parallel for schedule(static)
+    for (uint32_t idx = 0u; idx < total_rows; ++idx) {
+        const uint32_t b = idx / model.n_vocab;
+        const uint32_t v = idx % model.n_vocab;
         const float* hb = arena.norm_buf.data() + static_cast<std::size_t>(b) * n_embd;
-        float* lb = arena.logits.data() + static_cast<std::size_t>(b) * model.n_vocab;
-        for (uint32_t v = 0u; v < model.n_vocab; ++v) {
-            const float* wv = model.output_head.data() + static_cast<std::size_t>(v) * n_embd;
-            double acc = 0.0;
-            for (uint32_t d = 0u; d < n_embd; ++d) {
-                acc += static_cast<double>(hb[d]) * static_cast<double>(wv[d]);
-            }
-            lb[v] = static_cast<float>(acc);
+        const float* wv = model.output_head.data() + static_cast<std::size_t>(v) * n_embd;
+        float acc = 0.0f;
+#pragma omp simd reduction(+:acc)
+        for (uint32_t d = 0u; d < n_embd; ++d) {
+            acc += hb[d] * wv[d];
         }
+        arena.logits[static_cast<std::size_t>(b) * model.n_vocab + v] = acc;
     }
 }
 // ============================================================================
@@ -1001,7 +1010,8 @@ int main(int argc, char** argv) {
         const auto tp0 = std::chrono::steady_clock::now();
         for (uint32_t p = 0u; p < prefill_n; ++p) {
             const int32_t t = toks[p];
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &t, 1u, p, &row_cap, stats);
+            const bool need_logits = (p + 1u == prefill_n);
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &t, 1u, p, &row_cap, stats, need_logits, nullptr);
         }
         const auto tp1 = std::chrono::steady_clock::now();
 
@@ -1027,7 +1037,8 @@ int main(int argc, char** argv) {
             ++emitted;
             if (hv.early_stop) break;
             const int32_t next_t = static_cast<int32_t>(best);
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &next_t, 1u, prefill_n + s, &row_cap, stats);
+            const uint32_t agent0 = 0u;
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, &next_t, 1u, prefill_n + s, &row_cap, stats, true, &agent0);
         }
         const auto td1 = std::chrono::steady_clock::now();
 
@@ -1074,10 +1085,12 @@ int main(int argc, char** argv) {
         std::vector<int32_t> step_tokens(batch_agents, 1);
         std::vector<std::string> gen_texts(batch_agents);
         std::vector<bool> finished(batch_agents, false);
+        int32_t active_slot[zvd_e2e::ZvdScratchArena::kMaxBatch]{};
         uint32_t max_prompt_len = 1u;
 
         const auto t_arb0 = std::chrono::steady_clock::now();
         for (uint32_t b = 0u; b < batch_agents; ++b) {
+            active_slot[b] = static_cast<int32_t>(b);
             const auto& rec = prompts.records[chunk_start + b];
             const auto res = theatre->arbitrate(rec.question, rec.gl_inv, 0.0);
             row_caps[b] = (zvd_e2e::detail::budget_from_verdict(res.verdict) <= 24u) ? (model->n_ff / 2u) : model->n_ff;
@@ -1102,8 +1115,10 @@ int main(int argc, char** argv) {
             for (uint32_t b = 0u; b < batch_agents; ++b) {
                 step_tokens[b] = prompt_tokens[b][std::min<std::size_t>(p, prompt_tokens[b].size() - 1u)];
             }
+            const bool need_logits = (p + 1u == prefill_steps);
             const auto tp0 = std::chrono::steady_clock::now();
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, step_tokens.data(), batch_agents, p, row_caps.data(), fwd_stats);
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, step_tokens.data(), batch_agents,
+                                       p, row_caps.data(), fwd_stats, need_logits, nullptr);
             const auto tp1 = std::chrono::steady_clock::now();
             total_prefill_sec += std::chrono::duration<double>(tp1 - tp0).count();
             total_prefill_tokens += batch_agents;
@@ -1121,11 +1136,22 @@ int main(int argc, char** argv) {
         }
 
         const uint32_t max_dec = std::min<uint32_t>(gen_tokens, kSeqCap - prefill_steps - 1u);
+        std::vector<int32_t> packed_tokens{};
+        std::vector<uint32_t> packed_caps{};
+        std::vector<uint32_t> packed_ids{};
+        packed_tokens.reserve(batch_agents);
+        packed_caps.reserve(batch_agents);
+        packed_ids.reserve(batch_agents);
+
         for (uint32_t s = 0u; s < max_dec; ++s) {
-            bool any_active = false;
+            packed_tokens.clear();
+            packed_caps.clear();
+            packed_ids.clear();
+
             for (uint32_t b = 0u; b < batch_agents; ++b) {
-                if (finished[b]) continue;
-                const float* lb = arena->logits.data() + static_cast<std::size_t>(b) * model->n_vocab;
+                if (finished[b] || active_slot[b] < 0) continue;
+                const uint32_t slot = static_cast<uint32_t>(active_slot[b]);
+                const float* lb = arena->logits.data() + static_cast<std::size_t>(slot) * model->n_vocab;
                 uint32_t best = 0u;
                 float best_v = lb[0];
                 for (uint32_t v = 1u; v < model->n_vocab; ++v) {
@@ -1133,22 +1159,39 @@ int main(int argc, char** argv) {
                 }
                 const auto tid = static_cast<llama_token>(best);
                 step_tokens[b] = static_cast<int32_t>(best);
-                if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) { finished[b] = true; continue; }
+                if (has_vocab && llama_vocab_is_eog(vocab_handle.vocab, tid)) {
+                    finished[b] = true;
+                    active_slot[b] = -1;
+                    continue;
+                }
                 if (has_vocab) {
                     char piece[64]{};
                     const int32_t n_ch = llama_token_to_piece(vocab_handle.vocab, tid, piece, sizeof(piece), 0, true);
                     if (n_ch > 0) gen_texts[b].append(piece, static_cast<std::size_t>(n_ch));
                 }
                 const auto hv = theatre->step_autoregressive(prefill_steps + s, static_cast<int32_t>(best & 0x7Fu), static_cast<uint8_t>(b & 0x1Fu));
-                if (hv.early_stop) finished[b] = true;
-                else any_active = true;
+                if (hv.early_stop) {
+                    finished[b] = true;
+                    active_slot[b] = -1;
+                    continue;
+                }
+                const uint32_t next_slot = static_cast<uint32_t>(packed_tokens.size());
+                active_slot[b] = static_cast<int32_t>(next_slot);
+                packed_tokens.push_back(step_tokens[b]);
+                packed_caps.push_back(row_caps[b]);
+                packed_ids.push_back(b);
             }
-            if (!any_active) break;
+
+            const uint32_t active_count = static_cast<uint32_t>(packed_tokens.size());
+            if (active_count == 0u) break;
+
             const auto td0 = std::chrono::steady_clock::now();
-            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, step_tokens.data(), batch_agents, prefill_steps + s, row_caps.data(), fwd_stats);
+            zvd_e2e::zvd_forward_batch(*model, *kv, *arena, packed_tokens.data(), active_count,
+                                       prefill_steps + s, packed_caps.data(), fwd_stats,
+                                       true, packed_ids.data());
             const auto td1 = std::chrono::steady_clock::now();
             total_decode_sec += std::chrono::duration<double>(td1 - td0).count();
-            total_decode_tokens += batch_agents;
+            total_decode_tokens += active_count;
         }
 
         for (uint32_t b = 0u; b < batch_agents; ++b) {
