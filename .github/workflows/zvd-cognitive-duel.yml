@@ -258,7 +258,7 @@ jobs:
               out.write(struct.pack("<4I", MAGIC_V2, COUNT, SCALE_FIXED, 0))
               for gl_inv, ans_type, ans_fixed, raw_q, raw_a in records:
                   # Record header (16B packed): gl_inv(i8), ans_type(u8), q_len(u16), a_len(u8), pad(3B), ans_fixed(i64)
-                  out.write(struct.pack("<bBHBB3Bq", gl_inv, ans_type, len(raw_q), len(raw_a), 0, 0, 0, ans_fixed))
+                  out.write(struct.pack("<bBHBBBBq", gl_inv, ans_type, len(raw_q), len(raw_a), 0, 0, 0, ans_fixed))   
                   out.write(raw_q)
                   out.write(raw_a)
           print(f"Wrote ZVDP v2 cognitive_prompts_1024.bin ({COUNT} records).")
