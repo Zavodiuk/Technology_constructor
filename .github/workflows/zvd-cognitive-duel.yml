@@ -139,8 +139,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: weights/ggml-model-i2_s.gguf
-          key: bitnet-2b-4t-i2s-gguf-v1
-
+          key: bitnet-2b-4t-i2s-gguf-v2
+          
       - name: Download ggml-model-i2_s.gguf if cache miss
         if: steps.gguf_cache.outputs.cache-hit != 'true'
         env:
@@ -150,10 +150,9 @@ jobs:
           mkdir -p weights
                     AUTH_HEADER=()
           if [ -n "${HF_TOKEN:-}" ]; then
-            AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}")
-          fi
+            AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}") 
           curl -fL --retry 3 "${AUTH_HEADER[@]}" "https://huggingface.co" -o weights/ggml-model-i2_s.gguf
-          
+            
       - name: Generate cognitive_prompts_1024.bin (ZVDP v2 with canonical answers)
         id: prompts_cache_gen
         run: |
