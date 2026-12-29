@@ -1,0 +1,463 @@
+name: ZVD-120D Cognitive Theatre vs MS-BITNET Duel
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (ubuntu-latest)"
+        required: true
+        default: "ubuntu-latest"
+        type: choice
+        options:
+          - ubuntu-latest
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-cognitive-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_cognitive_duel.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/zvd-cognitive-duel.yml"
+      - "13.12_zvd_120_accelerator.hpp"
+      - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_cognitive_duel.cpp"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_NUM_THREADS: "2"
+  OMP_PROC_BIND: "close"
+  OMP_PLACES: "cores"
+  ZVD_BENCH_THREADS: "2"
+  DUEL_GEN_TOKENS: "128"
+  DUEL_SWARM_AGENTS: "64"
+
+jobs:
+  duel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect CPU and pick 2 physical cores
+        id: cpu_topo
+        run: |
+          set -euo pipefail
+          MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo || true)
+          FLAGS=$(awk -F: '/flags/{print tolower($2); exit}' /proc/cpuinfo || true)
+          echo "CPU Model: ${MODEL:-unknown}"
+          echo "AVX-512 flags: $(tr ' ' '\n' <<<"$FLAGS" | grep -E '^avx512' | sort -u | tr '\n' ' ' || true)"
+          echo "AVX-512VNNI present: $(grep -qw 'avx512_vnni' <<<"$FLAGS" && echo 'yes' || echo 'no')"
+
+          if ! grep -qw "avx2" <<<"$FLAGS"; then
+            echo "ERROR: avx2 is required" >&2
+            exit 1
+          fi
+
+          has_flag() {
+            grep -qw "$1" <<<"$FLAGS"
+          }
+
+          if has_flag "avx512f" && has_flag "avx512bw" && has_flag "avx512vl" && has_flag "avx512_vnni"; then
+            ISA="avx512vnni"
+            ARCH_FLAGS="-march=x86-64-v4 -mavx512vnni"
+          elif has_flag "avx512f" && has_flag "avx512bw" && has_flag "avx512vl"; then
+            ISA="avx512"
+            ARCH_FLAGS="-march=x86-64-v4"
+          else
+            ISA="avx2"
+            ARCH_FLAGS="-march=x86-64-v3"
+          fi
+
+          echo "Detected ISA bucket: $ISA"
+          echo "Selected arch flags: $ARCH_FLAGS"
+          echo "isa=$ISA" >> "$GITHUB_OUTPUT"
+          echo "arch_flags=$ARCH_FLAGS" >> "$GITHUB_OUTPUT"
+
+          echo "--- Cache sizes (sysfs cpu0) ---"
+          for idx in /sys/devices/system/cpu/cpu0/cache/index*; do
+            [ -d "$idx" ] || continue
+            ctype=$(cat "$idx/type" 2>/dev/null || echo "?")
+            clevel=$(cat "$idx/level" 2>/dev/null || echo "?")
+            csize=$(cat "$idx/size" 2>/dev/null || echo "?")
+            echo "L${clevel} ${ctype}: ${csize}"
+          done
+          lscpu -C 2>/dev/null || true
+
+          CORES=$(
+            lscpu -p=CORE,CPU \
+              | grep -v '^#' \
+              | sort -t, -k1,1n -k2,2n \
+              | awk -F, '!seen[$1]++ {print $2}' \
+              | head -n 2 \
+              | paste -sd, -
+          )
+          if [ -z "$CORES" ]; then
+            CORES="0,1"
+          fi
+          echo "Selected physical cores: $CORES"
+          echo "cores=$CORES" >> "$GITHUB_OUTPUT"
+
+      - name: Cache official Microsoft BitNet build and prompt bank
+        id: bitnet_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/BitNet
+            cognitive_prompts_1024.bin
+          key: ms-bitnet-static-x64-v8-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+
+      - name: Build official Microsoft BitNet static libraries
+        if: steps.bitnet_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf third_party/BitNet
+          git clone --recursive --depth 1 https://github.com/microsoft/BitNet.git third_party/BitNet
+
+          cmake -S third_party/BitNet -B third_party/BitNet/build \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_BITNET_X86_TL2=ON \
+            -DCMAKE_C_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}" \
+            -DCMAKE_CXX_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
+
+          cmake --build third_party/BitNet/build -j"$(nproc)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install extractor dependencies
+        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy ml_dtypes
+
+      - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin) and cognitive prompts
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "[TIMER] Extract start: $(date -u +"%H:%M:%S")"
+          python - <<'PY'
+          import json
+          import os
+          import struct
+          import urllib.request
+          import ml_dtypes  # noqa: F401 - registers bfloat16 dtype for numpy/safetensors
+          import numpy as np
+          from huggingface_hub import hf_hub_download
+          from safetensors import safe_open
+
+          REPO_ID = "microsoft/BitNet-b1.58-2B-4T"
+          TARGET_ROWS = 2560
+          TARGET_COLS = 6912
+          MAGIC = 0x424E3135
+          LUT = np.array([-1, 0, 1, 0], dtype=np.int8)
+
+          token = os.environ.get("HF_TOKEN") or None
+          weights_path = hf_hub_download(
+              repo_id=REPO_ID,
+              filename="model.safetensors",
+              token=token,
+          )
+
+          scales = []
+          weights = []
+
+          with safe_open(weights_path, framework="numpy", device="cpu") as f:
+              keys = list(f.keys())
+              key_set = set(keys)
+
+              for layer_idx in range(30):
+                  for proj in ("gate_proj", "up_proj", "down_proj"):
+                      w_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight",
+                          f"layers.{layer_idx}.mlp.{proj}.weight",
+                      ]
+                      w_key = next((k for k in w_candidates if k in key_set), None)
+                      if w_key is None:
+                          print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
+                          continue
+
+                      raw = f.get_tensor(w_key)
+
+                      if raw.dtype == np.uint8:
+                          packed = raw
+                          if packed.ndim == 2 and (
+                              (packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS)
+                              or (packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS)
+                          ):
+                              n = packed.shape[0]
+                              mat = np.empty((n * 4, packed.shape[1]), dtype=np.int8)
+                              for b in range(4):
+                                  mat[b * n : (b + 1) * n, :] = LUT[(packed >> (2 * b)) & 0x3]
+                          elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
+                              codes = np.stack([(packed >> (2 * b)) & 0x3 for b in range(4)], axis=-1)
+                              mat = LUT[codes.reshape(packed.shape[0], -1)]
+                          else:
+                              print(f"[SKIP] Unexpected uint8 shape {packed.shape} for {w_key}")
+                              continue
+                      else:
+                          mat = np.clip(np.rint(raw), -1, 1).astype(np.int8)
+
+                      if mat.shape == (TARGET_COLS, TARGET_ROWS):
+                          mat = mat.T
+
+                      if mat.shape != (TARGET_ROWS, TARGET_COLS):
+                          print(f"[SKIP] Unsupported shape {mat.shape} for {w_key}")
+                          continue
+
+                      s_candidates = [
+                          f"model.layers.{layer_idx}.mlp.{proj}.weight_scale",
+                          f"layers.{layer_idx}.mlp.{proj}.weight_scale",
+                      ]
+                      s_key = next((k for k in s_candidates if k in key_set), None)
+                      if s_key is not None:
+                          s_arr = np.asarray(f.get_tensor(s_key), dtype=np.float32)
+                          scale_val = float(np.mean(s_arr)) if s_arr.size > 0 else 1.0
+                      else:
+                          scale_val = 1.0
+
+                      scales.append(scale_val)
+                      weights.append(np.ascontiguousarray(mat, dtype=np.int8))
+
+          num_matrices = len(weights)
+          print(f"Collected {num_matrices} MLP matrices ({TARGET_ROWS}x{TARGET_COLS}).")
+
+          scales_arr = np.asarray(scales, dtype=np.float32)
+          weights_arr = (
+              np.stack(weights, axis=0).astype(np.int8, copy=False)
+              if num_matrices > 0
+              else np.empty((0, TARGET_ROWS, TARGET_COLS), dtype=np.int8)
+          )
+
+          with open("bitnet158_bank.bin", "wb") as out:
+              out.write(struct.pack("<4I", MAGIC, num_matrices, TARGET_ROWS, TARGET_COLS))
+              out.write(scales_arr.tobytes(order="C"))
+              out.write(weights_arr.tobytes(order="C"))
+
+          def fetch_jsonl_questions(urls, text_keys, limit=800):
+              items = []
+              for url in urls:
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          for raw_line in resp:
+                              line = raw_line.decode("utf-8", errors="ignore").strip()
+                              if not line:
+                                  continue
+                              rec = json.loads(line)
+                              for k in text_keys:
+                                  val = rec.get(k)
+                                  if isinstance(val, str) and len(val.strip()) >= 12:
+                                      items.append(" ".join(val.split()))
+                                      break
+                              if len(items) >= limit:
+                                  return items
+                  except Exception as exc:
+                      print(f"[WARN] Prompt source failed ({url}): {exc}")
+              return items
+
+          gsm8k_urls = [
+              "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
+              "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/train.jsonl",
+          ]
+          boolq_urls = [
+              "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/dev.jsonl",
+              "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/train.jsonl",
+          ]
+
+          gsm8k_items = fetch_jsonl_questions(gsm8k_urls, ("question",), limit=600)
+          boolq_items = fetch_jsonl_questions(boolq_urls, ("question", "passage"), limit=800)
+
+          if not boolq_items:
+              boolq_items = [
+                  "Is water composed of hydrogen and oxygen atoms?",
+                  "Does photosynthesis require light energy in plants?",
+                  "Is the speed of light faster than sound in air?",
+                  "Can penguins fly like other birds?",
+              ]
+          if not gsm8k_items:
+              gsm8k_items = [
+                  "Janet buys 3 dozen eggs at $2 each and sells half for $4 each. What is her net profit?",
+                  "A train travels 120 miles in 2 hours and returns at 40 mph. Compute total time and average speed.",
+              ]
+
+          boolq_short = [q for q in boolq_items if len(q) <= 180] or boolq_items
+          gsm8k_med = [q for q in gsm8k_items if 120 <= len(q) <= 320] or gsm8k_items
+          gsm8k_long = sorted(gsm8k_items, key=len, reverse=True)[:128] or gsm8k_items
+
+          PROMPT_MAGIC = 0x5A564450  # "ZVDP"
+          PROMPT_COUNT = 1024
+          MAX_TEXT_LEN = 512
+
+          rng = np.random.default_rng(20261227)
+          records = []
+          for idx in range(PROMPT_COUNT):
+              bucket = idx % 20
+              if bucket < 11:
+                  gl_inv = 1
+                  txt = boolq_short[idx % len(boolq_short)]
+              elif bucket < 17:
+                  gl_inv = 0
+                  txt = gsm8k_med[idx % len(gsm8k_med)]
+              elif bucket < 19:
+                  gl_inv = -2
+                  txt = gsm8k_long[idx % len(gsm8k_long)]
+              else:
+                  gl_inv = 0
+                  noise_bytes = rng.bytes(256)
+                  txt = noise_bytes.hex()
+
+              raw_utf8 = txt.encode("utf-8", errors="ignore")[:MAX_TEXT_LEN]
+              records.append((gl_inv, raw_utf8))
+
+          with open("cognitive_prompts_1024.bin", "wb") as p_out:
+              p_out.write(struct.pack("<2I", PROMPT_MAGIC, PROMPT_COUNT))
+              for gl_inv, raw_utf8 in records:
+                  p_out.write(struct.pack("<bBH", gl_inv, 0, len(raw_utf8)))
+                  p_out.write(raw_utf8)
+
+          print(f"Wrote cognitive_prompts_1024.bin ({len(records)} records, gsm8k={len(gsm8k_items)}, boolq={len(boolq_items)}).")
+          PY
+          echo "[TIMER] Extract end: $(date -u +"%H:%M:%S")"
+
+      - name: Install profiling tools (best effort)
+        run: |
+          set -euo pipefail
+          if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          fi
+          echo "perf: $(command -v perf || echo 'unavailable')"
+          echo "gdb: $(command -v gdb || echo 'unavailable')"
+          echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
+
+      - name: Compile and run duel on 2 physical cores
+        run: |
+          set -euo pipefail
+          T_START=$(date +%s)
+          echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
+
+          ARCH_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
+          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
+          GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
+          GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
+          GGML_BASE_SRC=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
+          BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
+          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+
+          SYS_INCS=(
+            -isystem third_party/BitNet/include
+            ${GGML_INC:+-isystem "$GGML_INC"}
+            ${GGML_SRC:+-isystem "$GGML_SRC"}
+            ${GGML_IMPL:+-isystem "$GGML_IMPL"}
+            ${GGML_BASE_SRC:+-isystem "$GGML_BASE_SRC"}
+            ${BITNET_INC:+-isystem "$BITNET_INC"}
+          )
+
+          rm -rf build_duel_objs
+          mkdir -p build_duel_objs
+          BITNET_OBJS=()
+          OBJ_COUNT=0
+          for src in ${BITNET_SRCS}; do
+            obj="build_duel_objs/$(basename "${src%.cpp}").o"
+            g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+              "${SYS_INCS[@]}" -c "$src" -o "$obj"
+            BITNET_OBJS+=("$obj")
+            OBJ_COUNT=$((OBJ_COUNT + 1))
+          done
+
+          g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
+            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
+            -fopt-info-vec-missed=vec_missed.log \
+            -I. "${SYS_INCS[@]}" \
+            13.12_zvd_cognitive_duel.cpp \
+            "${BITNET_OBJS[@]}" \
+            -Wl,--allow-multiple-definition \
+            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
+            -lm -ldl -pthread -o ./zvd_cognitive_duel
+
+          T_END=$(date +%s)
+          echo "[TIMER] Build end: $(date -u +"%H:%M:%S")"
+          echo "[BUILD] BitNet objs=${OBJ_COUNT}, duel binary compiled in $((T_END - T_START))s (0 warnings)."
+          echo "--- Stack/Vec diagnostics summary ---"
+          wc -l vec_missed.log 2>/dev/null || true
+          head -n 25 vec_missed.log 2>/dev/null || true
+
+          CORES="${{ steps.cpu_topo.outputs.cores }}"
+          WATCHDOG_SEC=1000
+          TIME_LOG="time_v.log"
+          PERF_LOG="perf_stat.log"
+          PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
+          PERF_OK=0
+          if command -v perf >/dev/null 2>&1; then
+            if perf stat -x, -o perf_stat.csv -e cycles -- taskset -c "$CORES" true >/dev/null 2>&1; then
+              PERF_OK=1
+            fi
+          fi
+
+          rm -f duel_stdout.log watchdog_bt.log
+          touch duel_stdout.log
+          echo "[TIMER] Duel run start: $(date -u +"%H:%M:%S") (watchdog=${WATCHDOG_SEC}s)"
+
+          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_cognitive_duel)
+          if [ -x /usr/bin/time ] && [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          elif [ -x /usr/bin/time ]; then
+            echo "[PROFILE] perf unavailable; running with /usr/bin/time -v on cores $CORES"
+            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
+          elif [ "$PERF_OK" -eq 1 ]; then
+            echo "[PROFILE] time unavailable; running with perf stat on cores $CORES"
+            RUNNER_CMD=(perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
+          fi
+
+          "${RUNNER_CMD[@]}" > >(tee -a duel_stdout.log) 2>&1 &
+          WRAPPER_PID=$!
+
+          WATCHDOG_FIRED=0
+          ELAPSED=0
+          while kill -0 "$WRAPPER_PID" 2>/dev/null; do
+            if [ "$ELAPSED" -ge "$WATCHDOG_SEC" ]; then
+              WATCHDOG_FIRED=1
+              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s; capturing backtraces..." | tee -a watchdog_bt.log
+              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_cognitive_duel" | head -n 1 || true)
+              [ -z "$TARGET_PID" ] && TARGET_PID=$(pgrep -f "zvd_cognitive_duel" | head -n 1 || true)
+              if command -v gdb >/dev/null 2>&1 && [ -n "$TARGET_PID" ]; then
+                sudo gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> watchdog_bt.log 2>&1 || true
+              else
+                echo "[WATCHDOG] gdb or target PID unavailable (target=${TARGET_PID:-none})" >> watchdog_bt.log
+              fi
+              pkill -9 -P "$WRAPPER_PID" 2>/dev/null || true
+              kill -9 "$WRAPPER_PID" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+          DUEL_RC=0
+          wait "$WRAPPER_PID" || DUEL_RC=$?
+
+          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED}, rc=${DUEL_RC})"
+
+          if [ "$WATCHDOG_FIRED" -eq 0 ] && [ "$DUEL_RC" -ne 0 ]; then
+            echo "" >> duel_stdout.log
+            echo "=== GDB CRASH DIAGNOSTICS (rc=${DUEL_RC}) ===" >> duel_stdout.log
+            if command -v gdb >/dev/null 2>&1; then
+              gdb -batch -ex "set pagination off" -ex "run" -ex "bt full" -ex "x/8i \$pc-16" --args taskset -c "$CORES" ./zvd_cognitive_duel >> duel_stdout.log 2>&1 || true
+            else
+              echo "gdb unavailable" >> duel_stdout.log
+            fi
+          fi
+
+          {
+            echo "=== DUEL STDOUT ==="
+            cat duel_stdout.log
+  
