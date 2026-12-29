@@ -1,4 +1,4 @@
-name: ZVD-120D Cognitive Theatre vs MS-BITNET Duel
+name: ZVD-120D E2E Cognitive Theatre vs MS-BITNET Duel
 
 on:
   workflow_dispatch:
@@ -17,6 +17,7 @@ on:
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
       - "13.12_zvd_cognitive_duel.cpp"
+      - "13.12_zvd_e2e_inference.cpp"
   pull_request:
     branches: [main]
     paths:
@@ -24,6 +25,7 @@ on:
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
       - "13.12_zvd_cognitive_duel.cpp"
+      - "13.12_zvd_e2e_inference.cpp"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,14 +35,18 @@ env:
   OMP_NUM_THREADS: "2"
   OMP_PROC_BIND: "close"
   OMP_PLACES: "cores"
+  GGML_NUM_THREADS: "2"
   ZVD_BENCH_THREADS: "2"
   DUEL_GEN_TOKENS: "128"
   DUEL_SWARM_AGENTS: "64"
+  ZVDP_V2_MAGIC: "0x5A564432"
+  KV_STRIDE_LOGICAL: "640"
+  KV_STRIDE_ALIGNED: "768"
 
 jobs:
   duel:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -104,14 +110,12 @@ jobs:
           echo "Selected physical cores: $CORES"
           echo "cores=$CORES" >> "$GITHUB_OUTPUT"
 
-      - name: Cache official Microsoft BitNet build and prompt bank
+      - name: Cache official Microsoft BitNet static build
         id: bitnet_cache
         uses: actions/cache@v4
         with:
-          path: |
-            third_party/BitNet
-            cognitive_prompts_1024.bin
-          key: ms-bitnet-static-x64-v8-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          path: third_party/BitNet
+          key: ms-bitnet-static-e2e-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -130,296 +134,232 @@ jobs:
 
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Cache official ggml-model-i2_s.gguf
+        id: gguf_cache
+        uses: actions/cache@v4
         with:
-          python-version: "3.11"
+          path: weights/ggml-model-i2_s.gguf
+          key: bitnet-2b-4t-i2s-gguf-v1
 
-      - name: Install extractor dependencies
-        run: python -m pip install --upgrade pip huggingface_hub safetensors numpy ml_dtypes
-
-      - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin) and cognitive prompts
+      - name: Download ggml-model-i2_s.gguf if cache miss
+        if: steps.gguf_cache.outputs.cache-hit != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           set -euo pipefail
-          echo "[TIMER] Extract start: $(date -u +"%H:%M:%S")"
-          python - <<'PY'
-          import json
+          mkdir -p weights
+          python3 - <<'PY'
           import os
-          import struct
-          import urllib.request
-          import ml_dtypes  # noqa: F401 - registers bfloat16 dtype for numpy/safetensors
-          import numpy as np
           from huggingface_hub import hf_hub_download
-          from safetensors import safe_open
-
-          REPO_ID = "microsoft/BitNet-b1.58-2B-4T"
-          TARGET_ROWS = 2560
-          TARGET_COLS = 6912
-          MAGIC = 0x424E3135
-          LUT = np.array([-1, 0, 1, 0], dtype=np.int8)
 
           token = os.environ.get("HF_TOKEN") or None
-          weights_path = hf_hub_download(
-              repo_id=REPO_ID,
-              filename="model.safetensors",
+          path = hf_hub_download(
+              repo_id="microsoft/bitnet-b1.58-2B-4T-gguf",
+              filename="ggml-model-i2_s.gguf",
+              local_dir="weights",
               token=token,
           )
+          print(f"Downloaded GGUF: {path} ({os.path.getsize(path)} bytes)")
+          PY
 
-          scales = []
-          weights = []
+      - name: Generate cognitive_prompts_1024.bin (ZVDP v2 with canonical answers)
+        id: prompts_cache_gen
+        run: |
+          set -euo pipefail
+          echo "[TIMER] ZVDP v2 build start: $(date -u +"%H:%M:%S")"
+          python3 - <<'PY'
+          import json
+          import re
+          import struct
+          import urllib.request
+          import numpy as np
 
-          with safe_open(weights_path, framework="numpy", device="cpu") as f:
-              keys = list(f.keys())
-              key_set = set(keys)
+          MAGIC_V2 = 0x5A564432  # "ZVD2"
+          COUNT = 1024
+          MAX_TEXT_LEN = 512
+          MAX_ANS_LEN = 32
+          SCALE_FIXED = 10000
 
-              for layer_idx in range(30):
-                  for proj in ("gate_proj", "up_proj", "down_proj"):
-                      w_candidates = [
-                          f"model.layers.{layer_idx}.mlp.{proj}.weight",
-                          f"layers.{layer_idx}.mlp.{proj}.weight",
-                      ]
-                      w_key = next((k for k in w_candidates if k in key_set), None)
-                      if w_key is None:
-                          print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
-                          continue
-
-                      raw = f.get_tensor(w_key)
-
-                      if raw.dtype == np.uint8:
-                          packed = raw
-                          if packed.ndim == 2 and (
-                              (packed.shape[0] * 4 == TARGET_ROWS and packed.shape[1] == TARGET_COLS)
-                              or (packed.shape[0] * 4 == TARGET_COLS and packed.shape[1] == TARGET_ROWS)
-                          ):
-                              n = packed.shape[0]
-                              mat = np.empty((n * 4, packed.shape[1]), dtype=np.int8)
-                              for b in range(4):
-                                  mat[b * n : (b + 1) * n, :] = LUT[(packed >> (2 * b)) & 0x3]
-                          elif packed.ndim == 2 and packed.shape[1] * 4 == TARGET_COLS:
-                              codes = np.stack([(packed >> (2 * b)) & 0x3 for b in range(4)], axis=-1)
-                              mat = LUT[codes.reshape(packed.shape[0], -1)]
-                          else:
-                              print(f"[SKIP] Unexpected uint8 shape {packed.shape} for {w_key}")
-                              continue
-                      else:
-                          mat = np.clip(np.rint(raw), -1, 1).astype(np.int8)
-
-                      if mat.shape == (TARGET_COLS, TARGET_ROWS):
-                          mat = mat.T
-
-                      if mat.shape != (TARGET_ROWS, TARGET_COLS):
-                          print(f"[SKIP] Unsupported shape {mat.shape} for {w_key}")
-                          continue
-
-                      s_candidates = [
-                          f"model.layers.{layer_idx}.mlp.{proj}.weight_scale",
-                          f"layers.{layer_idx}.mlp.{proj}.weight_scale",
-                      ]
-                      s_key = next((k for k in s_candidates if k in key_set), None)
-                      if s_key is not None:
-                          s_arr = np.asarray(f.get_tensor(s_key), dtype=np.float32)
-                          scale_val = float(np.mean(s_arr)) if s_arr.size > 0 else 1.0
-                      else:
-                          scale_val = 1.0
-
-                      scales.append(scale_val)
-                      weights.append(np.ascontiguousarray(mat, dtype=np.int8))
-
-          num_matrices = len(weights)
-          print(f"Collected {num_matrices} MLP matrices ({TARGET_ROWS}x{TARGET_COLS}).")
-
-          scales_arr = np.asarray(scales, dtype=np.float32)
-          weights_arr = (
-              np.stack(weights, axis=0).astype(np.int8, copy=False)
-              if num_matrices > 0
-              else np.empty((0, TARGET_ROWS, TARGET_COLS), dtype=np.int8)
-          )
-
-          with open("bitnet158_bank.bin", "wb") as out:
-              out.write(struct.pack("<4I", MAGIC, num_matrices, TARGET_ROWS, TARGET_COLS))
-              out.write(scales_arr.tobytes(order="C"))
-              out.write(weights_arr.tobytes(order="C"))
-
-          def fetch_jsonl_questions(urls, text_keys, limit=800):
-              items = []
+          def fetch_lines(urls, limit=900):
+              rows = []
               for url in urls:
                   try:
                       req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
                       with urllib.request.urlopen(req, timeout=20) as resp:
-                          for raw_line in resp:
-                              line = raw_line.decode("utf-8", errors="ignore").strip()
-                              if not line:
-                                  continue
-                              rec = json.loads(line)
-                              for k in text_keys:
-                                  val = rec.get(k)
-                                  if isinstance(val, str) and len(val.strip()) >= 12:
-                                      items.append(" ".join(val.split()))
-                                      break
-                              if len(items) >= limit:
-                                  return items
+                          for raw in resp:
+                              line = raw.decode("utf-8", errors="ignore").strip()
+                              if line:
+                                  rows.append(json.loads(line))
+                              if len(rows) >= limit:
+                                  return rows
                   except Exception as exc:
-                      print(f"[WARN] Prompt source failed ({url}): {exc}")
-              return items
+                      print(f"[WARN] Source failed ({url}): {exc}")
+              return rows
 
-          gsm8k_urls = [
+          def parse_gsm8k_answer(ans_text):
+              m = re.search(r"####\s*([-+]?[0-9][0-9,]*(?:\.[0-9]+)?)", ans_text or "")
+              if not m:
+                  return 0, b""
+              canon = m.group(1).replace(",", "").strip()
+              try:
+                  val_fixed = int(round(float(canon) * SCALE_FIXED))
+              except Exception:
+                  val_fixed = 0
+              return val_fixed, canon.encode("utf-8")[:MAX_ANS_LEN]
+
+          gsm8k_rows = fetch_lines([
               "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
               "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/train.jsonl",
-          ]
-          boolq_urls = [
+          ], limit=600)
+          boolq_rows = fetch_lines([
               "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/dev.jsonl",
               "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/train.jsonl",
-          ]
+          ], limit=800)
 
-          gsm8k_items = fetch_jsonl_questions(gsm8k_urls, ("question",), limit=600)
-          boolq_items = fetch_jsonl_questions(boolq_urls, ("question", "passage"), limit=800)
+          gsm8k_pairs = []
+          for r in gsm8k_rows:
+              q = " ".join(str(r.get("question", "")).split())
+              vf, ab = parse_gsm8k_answer(str(r.get("answer", "")))
+              if len(q) >= 12 and ab:
+                  gsm8k_pairs.append((q, vf, ab))
+          if not gsm8k_pairs:
+              gsm8k_pairs = [("Janet buys 3 dozen eggs at $2 each and sells half for $4 each. Net profit?", 480000, b"48")]
 
-          if not boolq_items:
-              boolq_items = [
-                  "Is water composed of hydrogen and oxygen atoms?",
-                  "Does photosynthesis require light energy in plants?",
-                  "Is the speed of light faster than sound in air?",
-                  "Can penguins fly like other birds?",
-              ]
-          if not gsm8k_items:
-              gsm8k_items = [
-                  "Janet buys 3 dozen eggs at $2 each and sells half for $4 each. What is her net profit?",
-                  "A train travels 120 miles in 2 hours and returns at 40 mph. Compute total time and average speed.",
-              ]
+          boolq_pairs = []
+          for r in boolq_rows:
+              q = " ".join(str(r.get("question", "")).split())
+              ans = r.get("answer")
+              if len(q) >= 12 and isinstance(ans, bool):
+                  bval = 1 if ans else 0
+                  boolq_pairs.append((q, bval, str(bval).encode("ascii")))
+          if not boolq_pairs:
+              boolq_pairs = [("Is water composed of hydrogen and oxygen atoms?", 1, b"1")]
 
-          boolq_short = [q for q in boolq_items if len(q) <= 180] or boolq_items
-          gsm8k_med = [q for q in gsm8k_items if 120 <= len(q) <= 320] or gsm8k_items
-          gsm8k_long = sorted(gsm8k_items, key=len, reverse=True)[:128] or gsm8k_items
-
-          PROMPT_MAGIC = 0x5A564450  # "ZVDP"
-          PROMPT_COUNT = 1024
-          MAX_TEXT_LEN = 512
-
-          rng = np.random.default_rng(20261227)
+          rng = np.random.default_rng(20261229)
           records = []
-          for idx in range(PROMPT_COUNT):
+          for idx in range(COUNT):
               bucket = idx % 20
               if bucket < 11:
                   gl_inv = 1
-                  txt = boolq_short[idx % len(boolq_short)]
+                  q, bval, ab = boolq_pairs[idx % len(boolq_pairs)]
+                  ans_type = 1  # BoolQ
+                  ans_fixed = int(bval)
               elif bucket < 17:
                   gl_inv = 0
-                  txt = gsm8k_med[idx % len(gsm8k_med)]
+                  q, ans_fixed, ab = gsm8k_pairs[idx % len(gsm8k_pairs)]
+                  ans_type = 2  # GSM8K
               elif bucket < 19:
                   gl_inv = -2
-                  txt = gsm8k_long[idx % len(gsm8k_long)]
+                  q, ans_fixed, ab = gsm8k_pairs[(idx * 7) % len(gsm8k_pairs)]
+                  ans_type = 2
               else:
                   gl_inv = 0
-                  noise_bytes = rng.bytes(256)
-                  txt = noise_bytes.hex()
+                  q = rng.bytes(256).hex()
+                  ans_type = 0  # None / noise
+                  ans_fixed = 0
+                  ab = b""
 
-              raw_utf8 = txt.encode("utf-8", errors="ignore")[:MAX_TEXT_LEN]
-              records.append((gl_inv, raw_utf8))
+              raw_q = q.encode("utf-8", errors="ignore")[:MAX_TEXT_LEN]
+              raw_a = ab[:MAX_ANS_LEN]
+              records.append((gl_inv, ans_type, ans_fixed, raw_q, raw_a))
 
-          with open("cognitive_prompts_1024.bin", "wb") as p_out:
-              p_out.write(struct.pack("<2I", PROMPT_MAGIC, PROMPT_COUNT))
-              for gl_inv, raw_utf8 in records:
-                  p_out.write(struct.pack("<bBH", gl_inv, 0, len(raw_utf8)))
-                  p_out.write(raw_utf8)
-
-          print(f"Wrote cognitive_prompts_1024.bin ({len(records)} records, gsm8k={len(gsm8k_items)}, boolq={len(boolq_items)}).")
+          with open("cognitive_prompts_1024.bin", "wb") as out:
+              # Header: magic(u32), count(u32), scale_fixed(u32), reserved(u32)
+              out.write(struct.pack("<4I", MAGIC_V2, COUNT, SCALE_FIXED, 0))
+              for gl_inv, ans_type, ans_fixed, raw_q, raw_a in records:
+                  # Record header (16B packed): gl_inv(i8), ans_type(u8), q_len(u16), a_len(u8), pad(3B), ans_fixed(i64)
+                  out.write(struct.pack("<bBHBB3Bq", gl_inv, ans_type, len(raw_q), len(raw_a), 0, 0, 0, ans_fixed))
+                  out.write(raw_q)
+                  out.write(raw_a)
+          print(f"Wrote ZVDP v2 cognitive_prompts_1024.bin ({COUNT} records).")
           PY
-          echo "[TIMER] Extract end: $(date -u +"%H:%M:%S")"
-
-      - name: Install profiling tools (best effort)
+          echo "[TIMER] ZVDP v2 build end: $(date -u +"%H:%M:%S")"
+                - name: Install profiling tools (best effort)
         run: |
           set -euo pipefail
-          if ! command -v perf >/dev/null 2>&1 || ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          if ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq time gdb >/dev/null 2>&1 || true
           fi
-          echo "perf: $(command -v perf || echo 'unavailable')"
           echo "gdb: $(command -v gdb || echo 'unavailable')"
           echo "time: $(test -x /usr/bin/time && echo '/usr/bin/time' || echo 'unavailable')"
 
-      - name: Compile and run duel on 2 physical cores
+      - name: Compile and link E2E duel directly against BitNet static libraries
         run: |
           set -euo pipefail
           T_START=$(date +%s)
           echo "[TIMER] Build start: $(date -u +"%H:%M:%S")"
 
           ARCH_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
-          GGML_INC=$(find third_party/BitNet -name "ggml.h" -printf "%h\n" | head -n 1 || true)
-          GGML_SRC=$(find third_party/BitNet -name "ggml-cpu.h" -printf "%h\n" | head -n 1 || true)
-          GGML_IMPL=$(find third_party/BitNet -name "ggml-cpu-impl.h" -printf "%h\n" | head -n 1 || true)
-          GGML_BASE_SRC=$(find third_party/BitNet -name "ggml-impl.h" -printf "%h\n" | head -n 1 || true)
-          BITNET_INC=$(find third_party/BitNet -name "ggml-bitnet.h" -printf "%h\n" | head -n 1 || true)
-          BITNET_SRCS=$(find third_party/BitNet/src -name "*.cpp" | sort -u)
-          STATIC_LIBS=$(find third_party/BitNet/build -name "*.a" | sort -u)
+          BUILD_DIR="third_party/BitNet/build"
 
-          SYS_INCS=(
+          INC_DIRS=(
             -isystem third_party/BitNet/include
-            ${GGML_INC:+-isystem "$GGML_INC"}
-            ${GGML_SRC:+-isystem "$GGML_SRC"}
-            ${GGML_IMPL:+-isystem "$GGML_IMPL"}
-            ${GGML_BASE_SRC:+-isystem "$GGML_BASE_SRC"}
-            ${BITNET_INC:+-isystem "$BITNET_INC"}
+            -isystem third_party/BitNet/3rdparty/llama.cpp/include
+            -isystem third_party/BitNet/3rdparty/llama.cpp/ggml/include
+            -isystem third_party/BitNet/3rdparty/llama.cpp/ggml/src
           )
 
-          rm -rf build_duel_objs
-          mkdir -p build_duel_objs
-          BITNET_OBJS=()
-          OBJ_COUNT=0
-          for src in ${BITNET_SRCS}; do
-            obj="build_duel_objs/$(basename "${src%.cpp}").o"
-            g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
-              "${SYS_INCS[@]}" -c "$src" -o "$obj"
-            BITNET_OBJS+=("$obj")
-            OBJ_COUNT=$((OBJ_COUNT + 1))
+          STATIC_LIBS=()
+          for lib in \
+            "$BUILD_DIR/src/libllama.a" \
+            "$BUILD_DIR/3rdparty/llama.cpp/src/libllama.a" \
+            "$BUILD_DIR/ggml/src/libggml.a" \
+            "$BUILD_DIR/ggml/src/libggml-cpu.a" \
+            "$BUILD_DIR/ggml/src/libggml-base.a" \
+            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml.a" \
+            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml-cpu.a" \
+            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml-base.a"
+          do
+            if [ -f "$lib" ]; then
+              STATIC_LIBS+=("$lib")
+            fi
           done
+          while IFS= read -r extra_lib; do
+            case "$extra_lib" in
+              *libggml*.a|*libllama*.a|*libbitnet*.a)
+                STATIC_LIBS+=("$extra_lib")
+                ;;
+            esac
+          done < <(find "$BUILD_DIR" -name "*.a" | sort -u)
 
           g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
-            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
-            -fopt-info-vec-missed=vec_missed.log \
-            -I. "${SYS_INCS[@]}" \
-            13.12_zvd_cognitive_duel.cpp \
-            "${BITNET_OBJS[@]}" \
-            -Wl,--allow-multiple-definition \
-            -Wl,--start-group ${STATIC_LIBS} -Wl,--end-group \
-            -lm -ldl -pthread -o ./zvd_cognitive_duel
+            -Wall -Wextra -Werror -pedantic -Wstack-usage=4096 \
+            -DGGML_BITNET_X86_TL2 \
+            -DZVDP_V2_MAGIC="${ZVDP_V2_MAGIC}" \
+            -DKV_STRIDE_LOGICAL="${KV_STRIDE_LOGICAL}" \
+            -DKV_STRIDE_ALIGNED="${KV_STRIDE_ALIGNED}" \
+            -I. "${INC_DIRS[@]}" \
+            13.12_zvd_e2e_inference.cpp \
+            -Wl,--start-group "${STATIC_LIBS[@]}" -Wl,--end-group \
+            -lm -ldl -pthread -o ./zvd_e2e_duel
 
           T_END=$(date +%s)
           echo "[TIMER] Build end: $(date -u +"%H:%M:%S")"
-          echo "[BUILD] BitNet objs=${OBJ_COUNT}, duel binary compiled in $((T_END - T_START))s (0 warnings)."
-          echo "--- Stack/Vec diagnostics summary ---"
-          wc -l vec_missed.log 2>/dev/null || true
-          head -n 25 vec_missed.log 2>/dev/null || true
+          echo "[BUILD] Linked ${#STATIC_LIBS[@]} static archives in $((T_END - T_START))s (0 warnings)."
 
+      - name: Run E2E duel on 2 physical cores and enforce 5-point PASS/FAIL gate
+        run: |
+          set -euo pipefail
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          WATCHDOG_SEC=1000
-          TIME_LOG="time_v.log"
-          PERF_LOG="perf_stat.log"
-          PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
-          PERF_OK=0
-          if command -v perf >/dev/null 2>&1; then
-            if perf stat -x, -o perf_stat.csv -e cycles -- taskset -c "$CORES" true >/dev/null 2>&1; then
-              PERF_OK=1
-            fi
-          fi
+          WATCHDOG_SEC=1200
+          TIME_LOG="time_v_e2e.log"
+          DUEL_LOG="duel_e2e_stdout.log"
+          BT_LOG="watchdog_e2e_bt.log"
+          rm -f "$DUEL_LOG" "$BT_LOG" "$TIME_LOG"
+          touch "$DUEL_LOG"
 
-          rm -f duel_stdout.log watchdog_bt.log
-          touch duel_stdout.log
-          echo "[TIMER] Duel run start: $(date -u +"%H:%M:%S") (watchdog=${WATCHDOG_SEC}s)"
+          echo "[TIMER] E2E duel start: $(date -u +"%H:%M:%S") (cores=${CORES}, gen_tokens=${DUEL_GEN_TOKENS})"
+          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_e2e_duel
+            --gguf weights/ggml-model-i2_s.gguf
+            --prompts cognitive_prompts_1024.bin
+            --gen-tokens "${DUEL_GEN_TOKENS}"
+            --threads "${GGML_NUM_THREADS}")
 
-          RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_cognitive_duel)
-          if [ -x /usr/bin/time ] && [ "$PERF_OK" -eq 1 ]; then
-            echo "[PROFILE] Running with perf stat + /usr/bin/time -v on cores $CORES"
-            RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
-          elif [ -x /usr/bin/time ]; then
-            echo "[PROFILE] perf unavailable; running with /usr/bin/time -v on cores $CORES"
+          if [ -x /usr/bin/time ]; then
             RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
-          elif [ "$PERF_OK" -eq 1 ]; then
-            echo "[PROFILE] time unavailable; running with perf stat on cores $CORES"
-            RUNNER_CMD=(perf stat -e "$PERF_EVENTS" -o "$PERF_LOG" -- "${RUNNER_CMD[@]}")
           fi
 
-          "${RUNNER_CMD[@]}" > >(tee -a duel_stdout.log) 2>&1 &
+          "${RUNNER_CMD[@]}" > >(tee -a "$DUEL_LOG") 2>&1 &
           WRAPPER_PID=$!
 
           WATCHDOG_FIRED=0
@@ -427,13 +367,10 @@ jobs:
           while kill -0 "$WRAPPER_PID" 2>/dev/null; do
             if [ "$ELAPSED" -ge "$WATCHDOG_SEC" ]; then
               WATCHDOG_FIRED=1
-              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s; capturing backtraces..." | tee -a watchdog_bt.log
-              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_cognitive_duel" | head -n 1 || true)
-              [ -z "$TARGET_PID" ] && TARGET_PID=$(pgrep -f "zvd_cognitive_duel" | head -n 1 || true)
+              echo "[WATCHDOG] Exceeded ${WATCHDOG_SEC}s" | tee -a "$BT_LOG"
+              TARGET_PID=$(pgrep -P "$WRAPPER_PID" -f "zvd_e2e_duel" | head -n 1 || true)
               if command -v gdb >/dev/null 2>&1 && [ -n "$TARGET_PID" ]; then
-                sudo gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> watchdog_bt.log 2>&1 || true
-              else
-                echo "[WATCHDOG] gdb or target PID unavailable (target=${TARGET_PID:-none})" >> watchdog_bt.log
+                sudo gdb -batch -ex "thread apply all bt" -p "$TARGET_PID" >> "$BT_LOG" 2>&1 || true
               fi
               pkill -9 -P "$WRAPPER_PID" 2>/dev/null || true
               kill -9 "$WRAPPER_PID" 2>/dev/null || true
@@ -442,53 +379,57 @@ jobs:
             sleep 5
             ELAPSED=$((ELAPSED + 5))
           done
+
           DUEL_RC=0
           wait "$WRAPPER_PID" || DUEL_RC=$?
-
-          echo "[TIMER] Duel run end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog_fired=${WATCHDOG_FIRED}, rc=${DUEL_RC})"
-
-          if [ "$WATCHDOG_FIRED" -eq 0 ] && [ "$DUEL_RC" -ne 0 ]; then
-            echo "" >> duel_stdout.log
-            echo "=== GDB CRASH DIAGNOSTICS (rc=${DUEL_RC}) ===" >> duel_stdout.log
-            if command -v gdb >/dev/null 2>&1; then
-              gdb -batch -ex "set pagination off" -ex "run" -ex "bt full" -ex "x/8i \$pc-16" --args taskset -c "$CORES" ./zvd_cognitive_duel >> duel_stdout.log 2>&1 || true
-            else
-              echo "gdb unavailable" >> duel_stdout.log
-            fi
-          fi
-
-          {
-            echo "=== DUEL STDOUT ==="
-            cat duel_stdout.log
-            if [ -f "watchdog_bt.log" ]; then
-              echo ""
-              echo "=== WATCHDOG BACKTRACE ==="
-              cat watchdog_bt.log
-            fi
-            if [ -f "$PERF_LOG" ]; then
-              echo ""
-              echo "=== PERF STAT ==="
-              cat "$PERF_LOG"
-            fi
-            if [ -f "$TIME_LOG" ]; then
-              echo ""
-              echo "=== TIME -V ==="
-              cat "$TIME_LOG"
-            fi
-          } | tee duel_output.log
+          echo "[TIMER] E2E duel end: $(date -u +"%H:%M:%S") (elapsed=${ELAPSED}s, watchdog=${WATCHDOG_FIRED}, rc=${DUEL_RC})"
 
           if [ "$WATCHDOG_FIRED" -ne 0 ] || [ "$DUEL_RC" -ne 0 ]; then
+            echo "[GATE] FAIL: duel runtime failure (watchdog=${WATCHDOG_FIRED}, rc=${DUEL_RC})" >&2
             exit 1
           fi
 
-          grep -q "ALL_ZVD_COGNITIVE_DUEL_PASSED=1" duel_stdout.log
+          python3 - <<'PY'
+          import re
+          import sys
 
-      - name: Upload duel log artifact
+          text = open("duel_e2e_stdout.log", "r", encoding="utf-8", errors="replace").read()
+
+          m_k = re.search(r"KIRCHHOFF_INVARIANT=(\d+)/(\d+)", text)
+          k_ok = bool(m_k and int(m_k.group(1)) == 210 and int(m_k.group(2)) == 210)
+
+          m_cos = re.search(r"LOGITS_MIN_COSINE=([0-9.eE+-]+)", text)
+          cos_val = float(m_cos.group(1)) if m_cos else -1.0
+          cos_ok = cos_val >= 0.990
+
+          m_fin = re.search(r"ALL_LOGITS_FINITE=(\d+)", text)
+          fin_ok = bool(m_fin and int(m_fin.group(1)) == 1)
+
+          m_pass = re.search(r"PASS_AT_1_PCT=([0-9.eE+-]+)", text)
+          pass_val = float(m_pass.group(1)) if m_pass else 0.0
+          pass_ok = pass_val > 0.0
+
+          m_all = re.search(r"ALL_ZVD_E2E_DUEL_PASSED=(\d+)", text)
+          all_ok = bool(m_all and int(m_all.group(1)) == 1)
+
+          print(f"[GATE] 1. Kirchhoff 210/210: {'PASS' if k_ok else 'FAIL'} ({m_k.group(0) if m_k else 'missing'})")
+          print(f"[GATE] 2. Logits cosine >= 0.990: {'PASS' if cos_ok else 'FAIL'} ({cos_val:.6f})")
+          print(f"[GATE] 3. All logits finite: {'PASS' if fin_ok else 'FAIL'}")
+          print(f"[GATE] 4. Pass@1 > 0%: {'PASS' if pass_ok else 'FAIL'} ({pass_val:.2f}%)")
+          print(f"[GATE] 5. ALL_ZVD_E2E_DUEL_PASSED=1: {'PASS' if all_ok else 'FAIL'}")
+
+          if not (k_ok and cos_ok and fin_ok and pass_ok and all_ok):
+              sys.exit(1)
+          PY
+
+      - name: Upload E2E duel logs and RSS metrics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: zvd-cognitive-duel-${{ github.run_number }}
-          path: duel_output.log
+          name: zvd-e2e-duel-artifacts-${{ steps.cpu_topo.outputs.isa }}
+          path: |
+            duel_e2e_stdout.log
+            time_v_e2e.log
+            watchdog_e2e_bt.log
           if-no-files-found: ignore
           
-   
