@@ -226,7 +226,6 @@ jobs:
           if not boolq_pairs:
               boolq_pairs = [("Is water composed of hydrogen and oxygen atoms?", 1, b"1")]
 
-          rng = np.random.default_rng(20261229)
           rng = random.Random(20261229)
           
           for idx in range(COUNT):
@@ -247,7 +246,7 @@ jobs:
               else:
                   gl_inv = 0
                   q = rng.bytes(256).hex()
-                  ans_type = 0  # None / noise
+                  q = rng.randbytes(256).hex()
                   ans_fixed = 0
                   ab = b""
 
