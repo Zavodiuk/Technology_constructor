@@ -1,11 +1,11 @@
 // ============================================================================
-// FILE:        13.12_zvd_e2e_inference.cpp (SECTIONS 01 - 12)
+// FILE:        13.12_zvd_e2e_inference.cpp (BLOCK 1: SECTIONS 01 - 04)
 // PROJECT:     Technology Constructor — ZVD-120D Polar Zero E2E Engine
 // AUTHOR:      Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // COPYRIGHT:   (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //              ALL RIGHTS RESERVED.
 // PRIORITY:    Polar Zero (0 in ternary grid), Kirchhoff row-sum conservation,
-//              Brusentsov 3x256 tiling & zero-copy ZVDP v2 audit.privet
+//              Brusentsov 3x256 tiling & zero-copy ZVDP v2 audit.
 // ============================================================================
 #include "13.12_zvd_120_accelerator.hpp"
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
@@ -104,14 +104,11 @@ private:
 // SECTION 02: TERNARY MATRIX & BITNET-B1.58-2B-4T MODEL CONTRACTS
 // ============================================================================
 struct ZvdTernaryMatrix {
-    uint32_t rows{0u};         // padded to multiple of 3 for 3x8 ZMM tiling
     uint32_t logical_rows{0u}; // unpadded output dimension (e.g. 640 for GQA K/V)
     uint32_t logical_cols{0u}; // unpadded input dimension (e.g. 2560 or 6912)
-    uint32_t stride_cols{0u};  // Brusentsov column stride (multiple of 256)
     float w_scale{1.0f};
     double vac_ratio{0.0};
-    std::vector<uint8_t> packed_brusentsov{};
-    std::vector<int32_t> row_kirchhoff_sums{};
+    zvd::accel120::ZvdPolarZero1Matrix pz1{};
 };
 
 struct LayerWeights {
@@ -134,8 +131,8 @@ struct ZvdBitNetModel {
 // [FORMULA 3.1] Scale & Trit Quantization (Polar Zero preserved at 0):
 //   s     = (1 / |NZ|) * sum_{w != 0} |w|
 //   q_r,c = clamp(round(w_r,c / s), -1, +1)  for c < logical_cols, 0 otherwise
-// [FORMULA 3.2] Kirchhoff Row-Sum Conservation Law:
-//   K_r   = sum_{c=0}^{logical_cols-1} q_r,c   (invariant across packing)
+// [FORMULA 3.2] Kirchhoff Row-Sum Conservation Law (zvd::accel120):
+//   K_r   = sum_{c=0}^{cols-1} q_r,c   (verified via verify_polar_zero1_kirchhoff)
 // [FORMULA 3.3] Vacuum Sparsity Ratio:
 //   rho_vac = (count(q == 0) + (rows - logical_rows) * stride_cols + pad_cols)
 //             / (rows * stride_cols)
@@ -196,11 +193,8 @@ inline bool pack_i2s_to_brusentsov(const ggml_tensor* t, uint32_t logical_rows,
     const float inv_s = (dst.w_scale > 0.0f) ? (1.0f / dst.w_scale) : 1.0f;
 
     const uint32_t rows = align_up_u32(logical_rows, 3u);
-    dst.rows = rows;
     dst.logical_rows = logical_rows;
     dst.logical_cols = logical_cols;
-    dst.stride_cols = stride_cols;
-    dst.row_kirchhoff_sums.assign(rows, 0);
 
     std::vector<int8_t> trit_buf(static_cast<std::size_t>(rows) * stride_cols, 0);
     std::size_t vac_cnt = 0u;
@@ -208,35 +202,26 @@ inline bool pack_i2s_to_brusentsov(const ggml_tensor* t, uint32_t logical_rows,
     const uint32_t copy_cols = std::min(src_cols, logical_cols);
 
     for (uint32_t r = 0u; r < copy_rows; ++r) {
-        int32_t rsum = 0;
         for (uint32_t c = 0u; c < copy_cols; ++c) {
             const float q = std::clamp(
                 std::nearbyint(f32[static_cast<std::size_t>(r) * src_cols + c] * inv_s),
                 -1.0f, 1.0f);
             const int8_t tr = static_cast<int8_t>(q);
             trit_buf[static_cast<std::size_t>(r) * stride_cols + c] = tr;
-            rsum += tr;
             if (tr == 0) ++vac_cnt;
         }
         vac_cnt += (stride_cols - copy_cols);
-        dst.row_kirchhoff_sums[r] = rsum;
     }
     vac_cnt += static_cast<std::size_t>(rows - copy_rows) * stride_cols;
 
-    const std::size_t total_padded = static_cast<std::size_t>(rows) * stride_cols;
-    dst.vac_ratio = static_cast<double>(vac_cnt) / static_cast<double>(total_padded);
-    dst.packed_brusentsov.resize((total_padded + 3u) / 4u);
-    zvd::pack_brusentsov_3x256_strip_zero_lut(
-        trit_buf.data(), rows, stride_cols, dst.packed_brusentsov.data());
-
-    for (uint32_t r = 0u; r < logical_rows; ++r) {
-        int32_t chk = 0;
-        for (uint32_t c = 0u; c < logical_cols; ++c) {
-            chk += trit_buf[static_cast<std::size_t>(r) * stride_cols + c];
-        }
-        if (chk != dst.row_kirchhoff_sums[r]) return false;
+    dst.vac_ratio = static_cast<double>(vac_cnt) /
+                    static_cast<double>(static_cast<std::size_t>(rows) * stride_cols);
+    dst.pz1 = zvd::accel120::ZvdPolarZero1Matrix{};
+    if (!zvd::accel120::pack_matrix_polar_zero1(
+            trit_buf.data(), rows, stride_cols, dst.pz1, false)) {
+        return false;
     }
-    return true;
+    return zvd::accel120::verify_polar_zero1_kirchhoff(dst.pz1);
 }
 } // namespace detail
 
@@ -315,7 +300,7 @@ inline bool load_zvd_model_from_gguf(const std::string& gguf_path, ZvdBitNetMode
             }
             ++model.kirchhoff_ok_matrices;
             vac_acc += s.dst->vac_ratio;
-            packed_bytes_total += s.dst->packed_brusentsov.size();
+            packed_bytes_total += s.dst->pz1.brusentsov_3x256_tiles.size();
         }
     }
 
@@ -392,7 +377,6 @@ struct ZvdScratchArena {
     static constexpr uint32_t kMaxBatch = 64u;
     static constexpr uint32_t kMaxStride = 7168u;
     static constexpr uint32_t kMaxRows = 6912u;
-    static constexpr uint32_t kRowTile = 64u;
 
     uint32_t max_seq{512u};
 
@@ -408,11 +392,11 @@ struct ZvdScratchArena {
     std::vector<float> up{};
     std::vector<float> mlp_mid{};
     std::vector<float> logits{};
+    std::vector<float> lane_pack_f32{};
 
+    alignas(64) int8_t  x_s8_8x[8u * kMaxStride]{};
     alignas(64) uint8_t x_u8_8x[8u * kMaxStride]{};
-    alignas(64) zvd::PolarZeroQuantum64 pq_8x[8u]{};
-    alignas(64) int32_t y_i32_tile[kRowTile * 8u]{};
-    alignas(64) float lane_tile[8u][kRowTile]{};
+    alignas(64) float   y_f32_8x[8u * kMaxRows]{};
 
     void init(uint32_t n_embd, uint32_t n_ff, uint32_t n_vocab, uint32_t seq_cap = 512u) {
         max_seq = seq_cap;
@@ -428,6 +412,7 @@ struct ZvdScratchArena {
         up.resize(static_cast<std::size_t>(kMaxBatch) * n_ff);
         mlp_mid.resize(static_cast<std::size_t>(kMaxBatch) * n_ff);
         logits.resize(static_cast<std::size_t>(kMaxBatch) * n_vocab);
+        lane_pack_f32.resize(8u * kMaxStride);
     }
 };
 
@@ -440,10 +425,10 @@ struct ZvdScratchArena {
 //   theta_k = theta^(-2k / d_head),  (x'_{2k}, x'_{2k+1}) = Rot(pos * theta_k) * (x_{2k}, x_{2k+1})
 // [FORMULA 6.3] BitNet Squared-ReLU Gated MLP:
 //   h_ffn = W_down * SubNorm(ReLU^2(W_gate * x) * (W_up * x)),  ReLU^2(z) = max(0, z)^2
-// [FORMULA 6.4] Polar Zero Linear Projection (8-lane L1-tiled dequant):
-//   (q_u8, pq, a_scale) = quantize_activations_cube27_polar(x)
-//   y_i32[r, lane]      = eval_polar_zero1_rows_3x8(W, K_rows, rows, stride, q_u8, pq)
-//   out[lane, r]        = y_i32[r, lane] * (w_scale * a_scale[lane])  for r < logical_rows
+// [FORMULA 6.4] Polar Zero Linear Projection (zvd::accel120 3x8 ZMM):
+//   (x_s8, a_scales) = quantize_activations_cube27_polar(x, lanes, pz1.cols)
+//   x_u8             = prepare_polar_u8_xor80(x_s8, lanes * pz1.cols)
+//   y_f32[lane, r]   = eval_polar_zero1_rows_3x8(pz1, 0, safe_rows, x_u8, w_scale, a_scales)
 // ============================================================================
 namespace detail {
 
@@ -491,61 +476,47 @@ inline void polar_zero_linear_batch(const ZvdTernaryMatrix& mat,
                                     uint32_t out_stride,
                                     ZvdScratchArena& arena,
                                     ZvdForwardStats& stats) noexcept {
+    const uint32_t pz_rows = mat.pz1.rows;
+    const uint32_t pz_cols = mat.pz1.cols;
     const uint32_t clamped_active = std::min(active_rows, mat.logical_rows);
-    const uint32_t rows_3 = (mat.rows / 3u) * 3u;
-    const uint32_t safe_rows = (rows_3 > 0u) ? rows_3 : mat.rows;
-    const uint32_t logical_rows = std::min(mat.logical_rows, safe_rows);
+    const uint32_t safe_rows = std::min<uint32_t>((pz_rows / 3u) * 3u, ZvdScratchArena::kMaxRows);
+    if (safe_rows == 0u || pz_cols == 0u || pz_cols > ZvdScratchArena::kMaxStride) return;
 
     for (uint32_t b0 = 0u; b0 < active_batch; b0 += 8u) {
         const uint32_t lanes = std::min<uint32_t>(8u, active_batch - b0);
-        float a_scales[8]{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        float a_scales[8]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
         for (uint32_t l = 0u; l < lanes; ++l) {
-            uint8_t* u8_dst = arena.x_u8_8x + static_cast<std::size_t>(l) * mat.stride_cols;
-            const float* x_src = x_batch + static_cast<std::size_t>(b0 + l) * mat.logical_cols;
-            zvd::quantize_activations_cube27_polar(
-                x_src, mat.logical_cols, u8_dst, a_scales[l], &arena.pq_8x[l]);
-            if (mat.stride_cols > mat.logical_cols) {
-                std::memset(u8_dst + mat.logical_cols, 0, mat.stride_cols - mat.logical_cols);
+            const float* src = x_batch + static_cast<std::size_t>(b0 + l) * mat.logical_cols;
+            float* dst = arena.lane_pack_f32.data() + static_cast<std::size_t>(l) * pz_cols;
+            const uint32_t copy_n = std::min(mat.logical_cols, pz_cols);
+            std::memcpy(dst, src, copy_n * sizeof(float));
+            if (pz_cols > copy_n) {
+                std::memset(dst + copy_n, 0, (pz_cols - copy_n) * sizeof(float));
             }
         }
-        for (uint32_t l = lanes; l < 8u; ++l) {
-            uint8_t* u8_dst = arena.x_u8_8x + static_cast<std::size_t>(l) * mat.stride_cols;
-            std::memset(u8_dst, 0, mat.stride_cols);
-            arena.pq_8x[l] = zvd::PolarZeroQuantum64{};
-            a_scales[l] = 0.0f;
-        }
 
-        for (uint32_t r0 = 0u; r0 < safe_rows; r0 += ZvdScratchArena::kRowTile) {
-            const uint32_t tile_rows = std::min<uint32_t>(ZvdScratchArena::kRowTile, safe_rows - r0);
-            const uint32_t tile_3 = (tile_rows / 3u) * 3u;
-            if (tile_3 == 0u) continue;
+        zvd::accel120::quantize_activations_cube27_polar(
+            arena.lane_pack_f32.data(), lanes, pz_cols, arena.x_s8_8x, a_scales);
+        zvd::accel120::prepare_polar_u8_xor80(
+            arena.x_s8_8x, static_cast<std::size_t>(lanes) * pz_cols, arena.x_u8_8x);
 
-            const uint8_t* w_ptr = mat.packed_brusentsov.data() +
-                                   (static_cast<std::size_t>(r0) * mat.stride_cols) / 4u;
-            const int32_t* k_ptr = mat.row_kirchhoff_sums.data() + r0;
+        std::memset(arena.y_f32_8x, 0, static_cast<std::size_t>(lanes) * pz_rows * sizeof(float));
+        zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+            mat.pz1, 0u, safe_rows, arena.x_u8_8x, lanes, pz_cols,
+            mat.w_scale, a_scales, nullptr, 0u, arena.y_f32_8x, pz_rows, nullptr);
 
-            zvd::eval_polar_zero1_rows_3x8(
-                w_ptr, k_ptr, tile_3, mat.stride_cols,
-                arena.x_u8_8x, arena.pq_8x, arena.y_i32_tile, nullptr, nullptr);
+        stats.physical_ops += static_cast<uint64_t>(safe_rows) * mat.logical_cols * lanes;
 
-            stats.physical_ops += static_cast<uint64_t>(tile_3) * mat.logical_cols * lanes;
-
-            const uint32_t valid_rows = (r0 < logical_rows)
-                ? std::min<uint32_t>(tile_3, logical_rows - r0)
-                : 0u;
-            for (uint32_t l = 0u; l < lanes; ++l) {
-                const float combined_scale = mat.w_scale * a_scales[l];
-                for (uint32_t r = 0u; r < valid_rows; ++r) {
-                    const int32_t acc = arena.y_i32_tile[r * 8u + l];
-                    arena.lane_tile[l][r] = (r0 + r < clamped_active)
-                        ? (static_cast<float>(acc) * combined_scale)
-                        : 0.0f;
-                }
-                if (valid_rows > 0u) {
-                    float* dst = out_batch + static_cast<std::size_t>(b0 + l) * out_stride + r0;
-                    std::memcpy(dst, arena.lane_tile[l], valid_rows * sizeof(float));
-                }
+        for (uint32_t l = 0u; l < lanes; ++l) {
+            const float* y_lane = arena.y_f32_8x + static_cast<std::size_t>(l) * pz_rows;
+            float* out_lane = out_batch + static_cast<std::size_t>(b0 + l) * out_stride;
+            if (clamped_active > 0u) {
+                std::memcpy(out_lane, y_lane, clamped_active * sizeof(float));
+            }
+            if (mat.logical_rows > clamped_active) {
+                std::memset(out_lane + clamped_active, 0,
+                            (mat.logical_rows - clamped_active) * sizeof(float));
             }
         }
     }
@@ -654,10 +625,10 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
         detail::polar_zero_linear_batch(lw.wq, arena.norm_buf.data(), active_batch,
                                         n_embd, arena.q.data(), n_embd, arena, stats);
         detail::polar_zero_linear_batch(lw.wk, arena.norm_buf.data(), active_batch,
-                                        KV_STRIDE_LOGICAL, arena.k_cur.data(), KV_STRIDE_LOGICAL,
+                                        lw.wk.logical_rows, arena.k_cur.data(), KV_STRIDE_LOGICAL,
                                         arena, stats);
         detail::polar_zero_linear_batch(lw.wv, arena.norm_buf.data(), active_batch,
-                                        KV_STRIDE_LOGICAL, arena.v_cur.data(), KV_STRIDE_LOGICAL,
+                                        lw.wv.logical_rows, arena.v_cur.data(), KV_STRIDE_LOGICAL,
                                         arena, stats);
 
         // 2. RoPE + KV-cache write + GQA
@@ -991,16 +962,21 @@ int main(int argc, char** argv) {
         else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--show-samples" && i + 1 < argc) show_samples = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     }
-        llama_backend_init();
+
+    llama_backend_init();
+
     auto model = std::make_unique<zvd_e2e::ZvdBitNetModel>();
-    if (!zvd_e2e::load_zvd_model_from_gguf(gguf_path, *model)) return 1;
+    if (!zvd_e2e::load_zvd_model_from_gguf(gguf_path, *model)) {
+        llama_backend_free();
+        return 1;
+    }
 
     zvd_e2e::LlamaVocabHandle vocab_handle{};
     const bool has_vocab = zvd_e2e::open_llama_vocab_only(gguf_path, vocab_handle);
 
     auto arena = std::make_unique<zvd_e2e::ZvdScratchArena>();
     auto kv = std::make_unique<zvd_e2e::ZvdKvCache>();
-    auto theatre = std::make_unique<zvd::cognitive::ZVD_BiCore120D>();
+    auto theatre = std::make_unique<::ZvdCognitiveTheatre120D>(0);
     constexpr uint32_t kSeqCap = 512u;
     arena->init(model->n_embd, model->n_ff, model->n_vocab, kSeqCap);
     kv->init(model->n_layer, zvd_e2e::ZvdScratchArena::kMaxBatch, kSeqCap, KV_STRIDE_LOGICAL);
@@ -1062,6 +1038,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[AGENT] verdict=%d budget=%u prefill=%.2f tok/s decode=%.2f tok/s phys_ops=%llu\n",
                      res.verdict, budget, prefill_n / p_sec, emitted / d_sec,
                      static_cast<unsigned long long>(stats.physical_ops));
+        llama_backend_free();
         return 0;
     }
 
@@ -1069,6 +1046,7 @@ int main(int argc, char** argv) {
     zvd_e2e::ZvdpV2View prompts{};
     if (!prompts.load(prompts_path)) {
         std::fprintf(stderr, "[ERR] Failed to load ZVDP v2 prompts: %s\n", prompts_path.c_str());
+        llama_backend_free();
         return 1;
     }
 
@@ -1217,5 +1195,6 @@ int main(int argc, char** argv) {
                          (metrics.all_logits_finite == 1u) &&
                          (metrics.pass_at_1_pct > 0.0);
     std::printf("ALL_ZVD_E2E_DUEL_PASSED=%d\n", gate_ok ? 1 : 0);
+    llama_backend_free();
     return gate_ok ? 0 : 1;
 }
