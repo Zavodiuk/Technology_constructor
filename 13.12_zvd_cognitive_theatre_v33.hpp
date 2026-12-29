@@ -1413,22 +1413,26 @@ inline ZvdCaptainCandidate zvd_ternary_duel_winner(
     const int sb = zvd_sign_i32(b.energy);
     const int sc = zvd_sign_i32(c.energy);
 
-    // Coherent boost for matching sign/phase within the triplet (majority rule)
-    int32_t score_a = zvd_abs_i32(a.energy);
-    int32_t score_b = zvd_abs_i32(b.energy);
-    int32_t score_c = zvd_abs_i32(c.energy);
+    // Coherent boost for matching sign/phase within the triplet (symmetric majority rule)
+    const int32_t orig_a = zvd_abs_i32(a.energy);
+    const int32_t orig_b = zvd_abs_i32(b.energy);
+    const int32_t orig_c = zvd_abs_i32(c.energy);
+
+    int32_t score_a = orig_a;
+    int32_t score_b = orig_b;
+    int32_t score_c = orig_c;
 
     if (sa != 0 && sa == sb) {
-        score_a += (score_b >> 1) + 1;
-        score_b += (score_a >> 1) + 1;
+        score_a += (orig_b >> 1) + 1;
+        score_b += (orig_a >> 1) + 1;
     }
     if (sa != 0 && sa == sc) {
-        score_a += (score_c >> 1) + 1;
-        score_c += (score_a >> 1) + 1;
+        score_a += (orig_c >> 1) + 1;
+        score_c += (orig_a >> 1) + 1;
     }
     if (sb != 0 && sb == sc) {
-        score_b += (score_c >> 1) + 1;
-        score_c += (score_b >> 1) + 1;
+        score_b += (orig_c >> 1) + 1;
+        score_c += (orig_b >> 1) + 1;
     }
 
     // Pythagorean resonance tie-breaking with deterministic phase shift (branch-free heap)
