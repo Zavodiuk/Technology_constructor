@@ -5,7 +5,7 @@
 // COPYRIGHT:   (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //              ALL RIGHTS RESERVED.
 // PRIORITY:    Polar Zero (0 in ternary grid), Kirchhoff row-sum conservation,
-//              Brusentsov 3x256 tiling & zero-copy ZVDP v2 audit.
+//              Brusentsov 3x256 tiling & zero-copy ZVDP v2 audit.privet
 // ============================================================================
 #include "13.12_zvd_120_accelerator.hpp"
 #include "13.12_zvd_cognitive_theatre_v33.hpp"
