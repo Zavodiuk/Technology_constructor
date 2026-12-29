@@ -723,6 +723,7 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
     }
     const int32_t bias_scaled = branch.get_bias_q15() >> 8;
     return (polar_dot + bias_scaled) > -static_cast<int32_t>(ZvdTheatreMath::kTheatreVeto125);
+}
 // =====================================================================
 // 4.1 12-MASK PYTHAGOREAN ARBITER & LOMONOSOV VOTE SYNTHESIS (PART 1)
 // =====================================================================
