@@ -460,4 +460,35 @@ jobs:
           {
             echo "=== DUEL STDOUT ==="
             cat duel_stdout.log
+                      if [ -f "watchdog_bt.log" ]; then
+              echo ""
+              echo "=== WATCHDOG BACKTRACE ==="
+              cat watchdog_bt.log
+            fi
+            if [ -f "$PERF_LOG" ]; then
+              echo ""
+              echo "=== PERF STAT ==="
+              cat "$PERF_LOG"
+            fi
+            if [ -f "$TIME_LOG" ]; then
+              echo ""
+              echo "=== TIME -V ==="
+              cat "$TIME_LOG"
+            fi
+          } | tee duel_output.log
+
+          if [ "$WATCHDOG_FIRED" -ne 0 ] || [ "$DUEL_RC" -ne 0 ]; then
+            exit 1
+          fi
+
+          grep -q "ALL_ZVD_COGNITIVE_DUEL_PASSED=1" duel_stdout.log
+
+      - name: Upload duel log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zvd-cognitive-duel-${{ github.run_number }}
+          path: duel_output.log
+          if-no-files-found: ignore
+          
   
