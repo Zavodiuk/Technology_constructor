@@ -991,7 +991,7 @@ int main(int argc, char** argv) {
         else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--show-samples" && i + 1 < argc) show_samples = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     }
-
+        llama_backend_init();
     auto model = std::make_unique<zvd_e2e::ZvdBitNetModel>();
     if (!zvd_e2e::load_zvd_model_from_gguf(gguf_path, *model)) return 1;
 
@@ -1000,7 +1000,7 @@ int main(int argc, char** argv) {
 
     auto arena = std::make_unique<zvd_e2e::ZvdScratchArena>();
     auto kv = std::make_unique<zvd_e2e::ZvdKvCache>();
-    auto theatre = std::make_unique<zvd::ZVD_BiCore120D>();
+    auto theatre = std::make_unique<zvd::cognitive::ZVD_BiCore120D>();
     constexpr uint32_t kSeqCap = 512u;
     arena->init(model->n_embd, model->n_ff, model->n_vocab, kSeqCap);
     kv->init(model->n_layer, zvd_e2e::ZvdScratchArena::kMaxBatch, kSeqCap, KV_STRIDE_LOGICAL);
