@@ -208,6 +208,31 @@ jobs:
                       print(f"[WARN] Source failed ({url}): {exc}", file=sys.stderr)
               return rows
 
+          def fetch_boolq_hf(limit=200):
+              rows = []
+              for offset in (0, 100):
+                  length = min(100, max(0, limit - len(rows)))
+                  if length <= 0:
+                      break
+                  url = (
+                      "https://huggingface.co/api/datasets/google/boolq/rows"
+                      f"?config=default&split=validation&offset={offset}&length={length}"
+                  )
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                      for item in payload.get("rows", []):
+                          if isinstance(item, dict):
+                              row = item.get("row", {})
+                              if isinstance(row, dict):
+                                  rows.append(row)
+                              if len(rows) >= limit:
+                                  return rows
+                  except Exception as exc:
+                      print(f"[WARN] BoolQ HF API failed (offset={offset}): {exc}", file=sys.stderr)
+              return rows
+
           def parse_gsm8k_answer(ans_text):
               m = re.search(r"####\s*([-+]?[0-9][0-9,]*(?:\.[0-9]+)?)", ans_text or "")
               if not m:
@@ -223,10 +248,7 @@ jobs:
               "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
               "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/train.jsonl",
           ], limit=600)
-          boolq_rows = fetch_lines([
-              "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/dev.jsonl",
-              "https://raw.githubusercontent.com/google-research-datasets/boolean-questions/master/train.jsonl",
-          ], limit=800)
+          boolq_rows = fetch_boolq_hf(limit=200)
 
           gsm8k_pairs = []
           for r in gsm8k_rows:
@@ -282,7 +304,7 @@ jobs:
           print(f"Wrote ZVDP v2 cognitive_prompts_1024.bin ({COUNT} records).")
           PY
           echo "[TIMER] ZVDP v2 build end: $(date -u +"%H:%M:%S")"
-      - name: Install profiling tools (best effort)
+                - name: Install profiling tools (best effort)
         run: |
           set -euo pipefail
           if ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
