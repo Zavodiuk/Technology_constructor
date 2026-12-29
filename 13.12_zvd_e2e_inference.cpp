@@ -428,7 +428,7 @@ struct ZvdScratchArena {
 // [FORMULA 6.4] Polar Zero Linear Projection (zvd::accel120 3x8 ZMM):
 //   (x_s8, a_scales) = quantize_activations_cube27_polar(x, lanes, pz1.cols)
 //   x_u8             = prepare_polar_u8_xor80(x_s8, lanes * pz1.cols)
-//   y_f32[lane, r]   = eval_polar_zero1_rows_3x8(pz1, 0, safe_rows, x_u8, w_scale, a_scales)
+//   y_f32[lane, r]   = eval_polar_zero1_rows_3x8(pz1, r0, r1, x_u8, w_scale, a_scales)
 // ============================================================================
 namespace detail {
 
@@ -479,8 +479,10 @@ inline void polar_zero_linear_batch(const ZvdTernaryMatrix& mat,
     const uint32_t pz_rows = mat.pz1.rows;
     const uint32_t pz_cols = mat.pz1.cols;
     const uint32_t clamped_active = std::min(active_rows, mat.logical_rows);
-    const uint32_t safe_rows = std::min<uint32_t>((pz_rows / 3u) * 3u, ZvdScratchArena::kMaxRows);
-    if (safe_rows == 0u || pz_cols == 0u || pz_cols > ZvdScratchArena::kMaxStride) return;
+    const uint32_t rows_limit = std::min<uint32_t>((pz_rows / 3u) * 3u, ZvdScratchArena::kMaxRows);
+    if (rows_limit == 0u || pz_cols == 0u || pz_cols > ZvdScratchArena::kMaxStride) return;
+
+    uint64_t phys_ops_accum = 0u;
 
     for (uint32_t b0 = 0u; b0 < active_batch; b0 += 8u) {
         const uint32_t lanes = std::min<uint32_t>(8u, active_batch - b0);
@@ -502,59 +504,99 @@ inline void polar_zero_linear_batch(const ZvdTernaryMatrix& mat,
             arena.x_s8_8x, static_cast<std::size_t>(lanes) * pz_cols, arena.x_u8_8x);
 
         std::memset(arena.y_f32_8x, 0, static_cast<std::size_t>(lanes) * pz_rows * sizeof(float));
-        zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
-            mat.pz1, 0u, safe_rows, arena.x_u8_8x, lanes, pz_cols,
-            mat.w_scale, a_scales, nullptr, 0u, arena.y_f32_8x, pz_rows, nullptr);
 
-        stats.physical_ops += static_cast<uint64_t>(safe_rows) * mat.logical_cols * lanes;
+        const uint32_t num_tiles3 = (rows_limit + 2u) / 3u;
+#pragma omp parallel for schedule(static) if(num_tiles3 >= 16u)
+        for (int64_t t = 0; t < static_cast<int64_t>(num_tiles3); ++t) {
+            const uint32_t r0 = static_cast<uint32_t>(t) * 3u;
+            const uint32_t r1 = std::min<uint32_t>(rows_limit, r0 + 3u);
+            zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+                mat.pz1, r0, r1, arena.x_u8_8x, lanes, pz_cols,
+                mat.w_scale, a_scales, nullptr, pz_rows, arena.y_f32_8x, pz_rows, nullptr);
+        }
+
+        phys_ops_accum += static_cast<uint64_t>(rows_limit) * mat.logical_cols * lanes;
 
         for (uint32_t l = 0u; l < lanes; ++l) {
             const float* y_lane = arena.y_f32_8x + static_cast<std::size_t>(l) * pz_rows;
             float* out_lane = out_batch + static_cast<std::size_t>(b0 + l) * out_stride;
-            if (clamped_active > 0u) {
-                std::memcpy(out_lane, y_lane, clamped_active * sizeof(float));
+            const uint32_t copy_rows = std::min(clamped_active, rows_limit);
+            if (copy_rows > 0u) {
+                std::memcpy(out_lane, y_lane, copy_rows * sizeof(float));
             }
-            if (mat.logical_rows > clamped_active) {
-                std::memset(out_lane + clamped_active, 0,
-                            (mat.logical_rows - clamped_active) * sizeof(float));
+            if (mat.logical_rows > copy_rows) {
+                std::memset(out_lane + copy_rows, 0,
+                            (mat.logical_rows - copy_rows) * sizeof(float));
             }
         }
     }
+
+    stats.physical_ops += phys_ops_accum;
 }
 
 } // namespace detail
-
 // ============================================================================
 // SECTION 07: GROUPED-QUERY ATTENTION (20 Q-HEADS / 5 KV-HEADS, GQA 4:1)
+// ----------------------------------------------------------------------------
+// Per-agent positions agent_pos[b] and optional agent_ids[b] mapping so RoPE,
+// KV-cache slots, and causal softmax windows stay aligned under variable
+// prompt lengths and compacted decode batches.
 // ============================================================================
 inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
-                                        const ZvdKvCache& kv,
-                                        ZvdScratchArena& arena,
-                                        uint32_t layer,
-                                        uint32_t active_batch,
-                                        uint32_t pos,
+                                        uint32_t layer_idx,
                                         const float* q_batch,
-                                        float* attn_out_batch,
+                                        const float* k_batch,
+                                        const float* v_batch,
+                                        uint32_t active_batch,
+                                        const uint32_t* agent_pos,
+                                        ZvdKvCache& kv,
+                                        ZvdScratchArena& arena,
+                                        float* attn_out,
                                         const uint32_t* agent_ids = nullptr) noexcept {
     constexpr uint32_t kHeadDim = 128u;
     constexpr uint32_t kGqaGroup = 4u; // 20 Q / 5 KV
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-    const uint32_t seq_len = std::min(pos + 1u, arena.max_seq);
+
+    if (active_batch == 0u || agent_pos == nullptr ||
+        q_batch == nullptr || k_batch == nullptr || v_batch == nullptr ||
+        attn_out == nullptr) {
+        return;
+    }
+
+    const uint32_t n_head = model.n_head;
+    const uint32_t n_head_kv = (model.n_head_kv > 0u) ? model.n_head_kv : (n_head / kGqaGroup);
+    const uint32_t kv_dim = n_head_kv * kHeadDim;
 
     for (uint32_t b = 0u; b < active_batch; ++b) {
-        const uint32_t kv_agent = agent_ids ? agent_ids[b] : b;
+        const uint32_t kv_agent = (agent_ids != nullptr) ? agent_ids[b] : b;
+        const uint32_t pos_b = agent_pos[b];
+        float* ob = attn_out + static_cast<std::size_t>(b) * model.n_embd;
+
+        if (pos_b >= kv.max_seq || pos_b >= arena.max_seq) {
+            std::memset(ob, 0, static_cast<std::size_t>(model.n_embd) * sizeof(float));
+            continue;
+        }
+
         const float* qb = q_batch + static_cast<std::size_t>(b) * model.n_embd;
-        float* ob = attn_out_batch + static_cast<std::size_t>(b) * model.n_embd;
+        const float* kb = k_batch + static_cast<std::size_t>(b) * kv_dim;
+        const float* vb = v_batch + static_cast<std::size_t>(b) * kv_dim;
+
+        float* kv_k_dst = kv.k_ptr(layer_idx, kv_agent, pos_b);
+        float* kv_v_dst = kv.v_ptr(layer_idx, kv_agent, pos_b);
+        std::memcpy(kv_k_dst, kb, static_cast<std::size_t>(kv_dim) * sizeof(float));
+        std::memcpy(kv_v_dst, vb, static_cast<std::size_t>(kv_dim) * sizeof(float));
+
+        const uint32_t seq_len = std::min(pos_b + 1u, std::min(kv.max_seq, arena.max_seq));
         float* scores = arena.attn_scores.data() + static_cast<std::size_t>(b) * arena.max_seq;
 
-        for (uint32_t h = 0u; h < model.n_head; ++h) {
-            const uint32_t kv_h = h / kGqaGroup;
+        for (uint32_t h = 0u; h < n_head; ++h) {
+            const uint32_t kv_h = (n_head_kv > 0u) ? ((h / kGqaGroup) % n_head_kv) : 0u;
             const float* qh = qb + static_cast<std::size_t>(h) * kHeadDim;
             float* oh = ob + static_cast<std::size_t>(h) * kHeadDim;
 
             float max_s = -1e30f;
             for (uint32_t t = 0u; t < seq_len; ++t) {
-                const float* kt = kv.k_ptr(layer, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
+                const float* kt = kv.k_ptr(layer_idx, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
                 float dot = 0.0f;
                 for (uint32_t d = 0u; d < kHeadDim; ++d) {
                     dot += qh[d] * kt[d];
@@ -575,7 +617,7 @@ inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
             for (uint32_t d = 0u; d < kHeadDim; ++d) oh[d] = 0.0f;
             for (uint32_t t = 0u; t < seq_len; ++t) {
                 const float w = scores[t] * inv_sum;
-                const float* vt = kv.v_ptr(layer, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
+                const float* vt = kv.v_ptr(layer_idx, kv_agent, t) + static_cast<std::size_t>(kv_h) * kHeadDim;
                 for (uint32_t d = 0u; d < kHeadDim; ++d) {
                     oh[d] += w * vt[d];
                 }
@@ -583,7 +625,6 @@ inline void compute_gqa_attention_batch(const ZvdBitNetModel& model,
         }
     }
 }
-
 // ============================================================================
 // SECTION 08: FULL 30-LAYER TRANSFORMER FORWARD PASS (PREFILL & DECODE)
 // ============================================================================
@@ -592,11 +633,15 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
                               ZvdScratchArena& arena,
                               const int32_t* tokens,
                               uint32_t active_batch,
-                              uint32_t pos,
+                              const uint32_t* agent_pos,
                               const uint32_t* active_row_caps,
                               ZvdForwardStats& stats,
                               bool compute_logits = true,
                               const uint32_t* agent_ids = nullptr) noexcept {
+    if (active_batch == 0u || tokens == nullptr || agent_pos == nullptr) {
+        return;
+    }
+
     const uint32_t n_embd = model.n_embd;
     const uint32_t n_ff = model.n_ff;
     const uint32_t head_dim = n_embd / model.n_head;
@@ -635,20 +680,19 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
                                         lw.wv.logical_rows, arena.v_cur.data(), KV_STRIDE_LOGICAL,
                                         arena, stats);
 
-        // 2. RoPE + KV-cache write + GQA
+        // 2. Per-agent RoPE + KV-cache update & GQA (Section 07 handles KV writes)
         for (uint32_t b = 0u; b < active_batch; ++b) {
-            const uint32_t kv_agent = agent_ids ? agent_ids[b] : b;
+            const uint32_t pos_b = agent_pos[b];
             float* qb = arena.q.data() + static_cast<std::size_t>(b) * n_embd;
             float* kb = arena.k_cur.data() + static_cast<std::size_t>(b) * KV_STRIDE_LOGICAL;
-            float* vb = arena.v_cur.data() + static_cast<std::size_t>(b) * KV_STRIDE_LOGICAL;
-            detail::apply_rope_heads(qb, model.n_head, head_dim, pos, model.rope_theta);
-            detail::apply_rope_heads(kb, model.n_head_kv, head_dim, pos, model.rope_theta);
-            std::memcpy(kv.k_ptr(l, kv_agent, pos), kb, KV_STRIDE_LOGICAL * sizeof(float));
-            std::memcpy(kv.v_ptr(l, kv_agent, pos), vb, KV_STRIDE_LOGICAL * sizeof(float));
+            detail::apply_rope_heads(qb, model.n_head, head_dim, pos_b, model.rope_theta);
+            detail::apply_rope_heads(kb, model.n_head_kv, head_dim, pos_b, model.rope_theta);
         }
 
-        compute_gqa_attention_batch(model, kv, arena, l, active_batch, pos,
-                                    arena.q.data(), arena.attn_out.data(), agent_ids);
+        compute_gqa_attention_batch(model, l,
+                                    arena.q.data(), arena.k_cur.data(), arena.v_cur.data(),
+                                    active_batch, agent_pos, kv, arena,
+                                    arena.attn_out.data(), agent_ids);
 
         // 3. Attention sub-norm + full output projection + residual
         detail::rms_norm_rows(arena.attn_out.data(), lw.attn_sub_norm.data(),
@@ -693,24 +737,30 @@ inline void zvd_forward_batch(const ZvdBitNetModel& model,
         }
     }
 
-    if (!compute_logits) return;
+    if (!compute_logits || model.output_head.empty()) return;
 
-    // Final norm + LM head projection (OpenMP + AVX-512 SIMD)
+    // Final norm + cache-friendly LM head projection (outer loop over vocab rows)
     detail::rms_norm_rows(arena.h.data(), model.output_norm.data(), arena.norm_buf.data(),
                           active_batch, n_embd);
-    const uint32_t total_rows = active_batch * model.n_vocab;
+
+    const uint32_t n_vocab = model.n_vocab;
+    const float* norm_base = arena.norm_buf.data();
+    const float* head_base = model.output_head.data();
+    float* logits_base = arena.logits.data();
+
 #pragma omp parallel for schedule(static)
-    for (uint32_t idx = 0u; idx < total_rows; ++idx) {
-        const uint32_t b = idx / model.n_vocab;
-        const uint32_t v = idx % model.n_vocab;
-        const float* hb = arena.norm_buf.data() + static_cast<std::size_t>(b) * n_embd;
-        const float* wv = model.output_head.data() + static_cast<std::size_t>(v) * n_embd;
-        float acc = 0.0f;
+    for (int64_t v_i = 0; v_i < static_cast<int64_t>(n_vocab); ++v_i) {
+        const uint32_t v = static_cast<uint32_t>(v_i);
+        const float* wv = head_base + static_cast<std::size_t>(v) * n_embd;
+        for (uint32_t b = 0u; b < active_batch; ++b) {
+            const float* hb = norm_base + static_cast<std::size_t>(b) * n_embd;
+            float acc = 0.0f;
 #pragma omp simd reduction(+:acc)
-        for (uint32_t d = 0u; d < n_embd; ++d) {
-            acc += hb[d] * wv[d];
+            for (uint32_t d = 0u; d < n_embd; ++d) {
+                acc += hb[d] * wv[d];
+            }
+            logits_base[static_cast<std::size_t>(b) * n_vocab + v] = acc;
         }
-        arena.logits[static_cast<std::size_t>(b) * model.n_vocab + v] = acc;
     }
 }
 // ============================================================================
@@ -731,7 +781,6 @@ struct E2eDuelMetrics {
     double pass_at_1_pct{0.0};
     uint64_t zvd_physical_ops{0u};
 };
-
 // ============================================================================
 // SECTION 10: CANONICAL FORMULAS — LOGITS COSINE AUDIT & PASS@1 EXTRACTOR
 // ----------------------------------------------------------------------------
@@ -811,16 +860,36 @@ inline bool parse_last_number_fixed(std::string_view text, int64_t& out_fixed) n
 }
 
 inline int parse_boolq_answer(std::string_view text) noexcept {
-    std::string lower;
-    lower.reserve(text.size());
+    std::vector<std::string> words;
+    std::string cur;
     for (char ch : text) {
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isalpha(uch)) {
+            cur.push_back(static_cast<char>(std::tolower(uch)));
+        } else if (!cur.empty()) {
+            words.push_back(std::move(cur));
+            cur.clear();
+        }
     }
-    if (lower.find("yes") != std::string::npos || lower.find("true") != std::string::npos) {
-        return 1;
+    if (!cur.empty()) {
+        words.push_back(std::move(cur));
     }
-    if (lower.find("no") != std::string::npos || lower.find("false") != std::string::npos) {
-        return 0;
+
+    for (std::size_t i = 0u; i < words.size(); ++i) {
+        if (words[i] == "not" && (i + 1u) < words.size()) {
+            if (words[i + 1u] == "true" || words[i + 1u] == "yes") {
+                return 0;
+            }
+            if (words[i + 1u] == "false" || words[i + 1u] == "no") {
+                return 1;
+            }
+        }
+        if (words[i] == "yes" || words[i] == "true") {
+            return 1;
+        }
+        if (words[i] == "no" || words[i] == "false") {
+            return 0;
+        }
     }
     return -1;
 }
@@ -845,7 +914,6 @@ inline void grade_response(const ZvdpRecordView& rec, std::string_view gen_text,
 }
 
 } // namespace detail
-
 // ============================================================================
 // SECTION 11: REFERENCE MS-BITNET (LLAMA.CPP) BASELINE RUNNER
 // ============================================================================
