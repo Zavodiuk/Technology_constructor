@@ -148,11 +148,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p weights
-                    AUTH_HEADER=()
-          if [ -n "${HF_TOKEN:-}" ]; then
-            AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}") 
-          curl -fL --retry 3 "${AUTH_HEADER[@]}" "https://huggingface.co" -o weights/ggml-model-i2_s.gguf
-            
+            if [ ! -f weights/ggml-model-i2_s.gguf ]; then
+            HF_HOST="https://huggingface.co"
+            HF_PATH="microsoft/BitNet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf"
+            mkdir -p weights
+            curl -fSL --retry 3 --retry-delay 2 -o weights/ggml-model-i2_s.gguf "${HF_HOST}/${HF_PATH}"
+          fi
+               
       - name: Generate cognitive_prompts_1024.bin (ZVDP v2 with canonical answers)
         id: prompts_cache_gen
         run: |
