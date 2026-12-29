@@ -40,38 +40,6 @@ struct ZVD_Monolith334 {
 };
 #endif
 // =====================================================================
-// 0. CONFIGURATION & Q16 ENTROPY CALIBRATION
-// =====================================================================
-
-namespace ZvdTheatreConfig {
-
-inline constexpr double DEFAULT_ENTROPY_LIMIT = 3.45;
-inline constexpr double MIN_ENTROPY_LIMIT     = 2.00;
-inline constexpr double MAX_ENTROPY_LIMIT     = 3.61;
-
-inline double parse_entropy_env() noexcept {
-    const char* raw = std::getenv("ZVD_THEATRE_ENTROPY_LIMIT");
-    if (!raw || raw[0] == '\0') {
-        return DEFAULT_ENTROPY_LIMIT;
-    }
-
-    char* end = nullptr;
-    errno = 0;
-    const double val = std::strtod(raw, &end);
-    if (errno != 0 || end == raw || !std::isfinite(val)) {
-        return DEFAULT_ENTROPY_LIMIT;
-    }
-
-    return std::clamp(val, MIN_ENTROPY_LIMIT, MAX_ENTROPY_LIMIT);
-}
-
-inline double get_cached_entropy_limit() noexcept {
-    static const double limit = parse_entropy_env();
-    return limit;
-}
-
-} // namespace ZvdTheatreConfig
-// =====================================================================
 // 1.1 FORMULAIC WAVE64, Q15/FACTORIAL MATH & STANDALONE CORE FALLBACKS
 // =====================================================================
 
@@ -580,11 +548,6 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
     return zvd_polar2_bicore_synthesis_120d(
         prompt, core, out_pz2, out_resonance_lock, gl_invariant, stats
     );
-}
-
-// Legacy signature stub: entropy filtering migrated to Kirchhoff vacuum law.
-inline double zvd_shannon_entropy(const uint8_t* /*data*/, size_t /*len*/) noexcept {
-    return 0.0;
 }
 // =====================================================================
 // 2. 1024-BYTE SUPREME MONOLITH (ZvdSupremeMonolith1000B, 16 CACHE LINES)
