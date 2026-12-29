@@ -1,5 +1,5 @@
 // ============================================================================
-// FILE:        13.12_zvd_e2e_inference.cpp (BLOCK 1: SECTIONS 01 - 04)
+// FILE:        13.12_zvd_e2e_inference.cpp (BLOCK 01: SECTIONS 01 - 04)
 // PROJECT:     Technology Constructor — ZVD-120D Polar Zero E2E Engine
 // AUTHOR:      Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // COPYRIGHT:   (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
