@@ -10,10 +10,20 @@ on:
         type: choice
         options:
           - ubuntu-latest
+      max_chunks:
+        description: "Max 64-agent chunks to evaluate in E2E duel"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "2"
+          - "4"
+          - "8"
+          - "16"
   push:
     branches: [main]
     paths:
-      - ".github/workflows/zvd-cognitive-duel.yml"
+      - ".github/workflows/zvd-e2e-real-duel.yml"
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
       - "13.12_zvd_cognitive_duel.cpp"
@@ -21,7 +31,7 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - ".github/workflows/zvd-cognitive-duel.yml"
+      - ".github/workflows/zvd-e2e-real-duel.yml"
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
       - "13.12_zvd_cognitive_duel.cpp"
@@ -115,7 +125,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/BitNet
-          key: ms-bitnet-static-e2e-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          key: ms-bitnet-static-i2s-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -128,7 +138,8 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=ON \
             -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_BITNET_X86_TL2=ON \
+            -DGGML_BITNET_X86_I2_S=ON \
+            -DGGML_BITNET_X86_TL2=OFF \
             -DCMAKE_C_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}" \
             -DCMAKE_CXX_FLAGS="${{ steps.cpu_topo.outputs.arch_flags }}"
 
@@ -140,7 +151,7 @@ jobs:
         with:
           path: weights/ggml-model-i2_s.gguf
           key: bitnet-2b-4t-i2s-gguf-v2
-          
+
       - name: Download ggml-model-i2_s.gguf if cache miss
         if: steps.gguf_cache.outputs.cache-hit != 'true'
         env:
@@ -148,24 +159,33 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p weights
-            if [ ! -f weights/ggml-model-i2_s.gguf ]; then
+          if [ ! -f weights/ggml-model-i2_s.gguf ]; then
             HF_HOST="https://huggingface.co"
             HF_PATH="microsoft/BitNet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf"
-            mkdir -p weights
             curl -fSL --retry 3 --retry-delay 2 -o weights/ggml-model-i2_s.gguf "${HF_HOST}/${HF_PATH}"
           fi
-               
+
+      - name: Cache cognitive_prompts_1024.bin
+        id: prompts_cache
+        uses: actions/cache@v4
+        with:
+          path: cognitive_prompts_1024.bin
+          key: zvdp-v2-prompts-clean-1024-v1
+
       - name: Generate cognitive_prompts_1024.bin (ZVDP v2 with canonical answers)
+        if: steps.prompts_cache.outputs.cache-hit != 'true'
         id: prompts_cache_gen
         run: |
           set -euo pipefail
           echo "[TIMER] ZVDP v2 build start: $(date -u +"%H:%M:%S")"
           python3 - <<'PY'
           import json
+          import random
           import re
           import struct
+          import sys
           import urllib.request
-          import random
+
           MAGIC_V2 = 0x5A564432  # "ZVD2"
           COUNT = 1024
           MAX_TEXT_LEN = 512
@@ -185,7 +205,7 @@ jobs:
                               if len(rows) >= limit:
                                   return rows
                   except Exception as exc:
-                      print(f"[WARN] Source failed ({url}): {exc}")
+                      print(f"[WARN] Source failed ({url}): {exc}", file=sys.stderr)
               return rows
 
           def parse_gsm8k_answer(ans_text):
@@ -214,8 +234,6 @@ jobs:
               vf, ab = parse_gsm8k_answer(str(r.get("answer", "")))
               if len(q) >= 12 and ab:
                   gsm8k_pairs.append((q, vf, ab))
-          if not gsm8k_pairs:
-              gsm8k_pairs = [("Janet buys 3 dozen eggs at $2 each and sells half for $4 each. Net profit?", 480000, b"48")]
 
           boolq_pairs = []
           for r in boolq_rows:
@@ -224,11 +242,17 @@ jobs:
               if len(q) >= 12 and isinstance(ans, bool):
                   bval = 1 if ans else 0
                   boolq_pairs.append((q, bval, str(bval).encode("ascii")))
-          if not boolq_pairs:
-              boolq_pairs = [("Is water composed of hydrogen and oxygen atoms?", 1, b"1")]
+
+          if len(gsm8k_pairs) < 50 or len(boolq_pairs) < 50:
+              print(
+                  f"[ERR] Insufficient dataset pairs: gsm8k={len(gsm8k_pairs)} (need >=50), "
+                  f"boolq={len(boolq_pairs)} (need >=50)",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
 
           rng = random.Random(20261229)
-          records = [] 
+          records = []
           for idx in range(COUNT):
               bucket = idx % 20
               if bucket < 11:
@@ -240,32 +264,25 @@ jobs:
                   gl_inv = 0
                   q, ans_fixed, ab = gsm8k_pairs[idx % len(gsm8k_pairs)]
                   ans_type = 2  # GSM8K
-              elif bucket < 19:
-                  gl_inv = -2
-                  q, ans_fixed, ab = gsm8k_pairs[(idx * 7) % len(gsm8k_pairs)]
-                  ans_type = 2
               else:
-                  gl_inv = 0
-                  q = rng.randbytes(256).hex()
-                  ans_fixed = 0
-                  ab = b""
+                  gl_inv = -2
+                  q, ans_fixed, ab = gsm8k_pairs[(idx * 7 + rng.randrange(len(gsm8k_pairs))) % len(gsm8k_pairs)]
+                  ans_type = 2  # GSM8K (hard)
 
               raw_q = q.encode("utf-8", errors="ignore")[:MAX_TEXT_LEN]
               raw_a = ab[:MAX_ANS_LEN]
               records.append((gl_inv, ans_type, ans_fixed, raw_q, raw_a))
 
           with open("cognitive_prompts_1024.bin", "wb") as out:
-              # Header: magic(u32), count(u32), scale_fixed(u32), reserved(u32)
               out.write(struct.pack("<4I", MAGIC_V2, COUNT, SCALE_FIXED, 0))
               for gl_inv, ans_type, ans_fixed, raw_q, raw_a in records:
-                  # Record header (16B packed): gl_inv(i8), ans_type(u8), q_len(u16), a_len(u8), pad(3B), ans_fixed(i64)
-                  out.write(struct.pack("<bBHBBBBq", gl_inv, ans_type, len(raw_q), len(raw_a), 0, 0, 0, ans_fixed))   
+                  out.write(struct.pack("<bBHBBBBq", gl_inv, ans_type, len(raw_q), len(raw_a), 0, 0, 0, ans_fixed))
                   out.write(raw_q)
                   out.write(raw_a)
           print(f"Wrote ZVDP v2 cognitive_prompts_1024.bin ({COUNT} records).")
           PY
           echo "[TIMER] ZVDP v2 build end: $(date -u +"%H:%M:%S")"
-      - name: Install profiling tools (best effort)
+                - name: Install profiling tools (best effort)
         run: |
           set -euo pipefail
           if ! command -v gdb >/dev/null 2>&1 || [ ! -x /usr/bin/time ]; then
@@ -290,32 +307,13 @@ jobs:
             -isystem third_party/BitNet/3rdparty/llama.cpp/ggml/src
           )
 
-          STATIC_LIBS=()
-          for lib in \
-            "$BUILD_DIR/src/libllama.a" \
-            "$BUILD_DIR/3rdparty/llama.cpp/src/libllama.a" \
-            "$BUILD_DIR/ggml/src/libggml.a" \
-            "$BUILD_DIR/ggml/src/libggml-cpu.a" \
-            "$BUILD_DIR/ggml/src/libggml-base.a" \
-            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml.a" \
-            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml-cpu.a" \
-            "$BUILD_DIR/3rdparty/llama.cpp/ggml/src/libggml-base.a"
-          do
-            if [ -f "$lib" ]; then
-              STATIC_LIBS+=("$lib")
-            fi
-          done
-          while IFS= read -r extra_lib; do
-            case "$extra_lib" in
-              *libggml*.a|*libllama*.a|*libbitnet*.a)
-                STATIC_LIBS+=("$extra_lib")
-                ;;
-            esac
-          done < <(find "$BUILD_DIR" -name "*.a" | sort -u)
+          mapfile -t STATIC_LIBS < <(
+            find "$BUILD_DIR" \( -name "libggml*.a" -o -name "libllama*.a" -o -name "libbitnet*.a" \) | sort -u
+          )
 
           g++ -O3 ${ARCH_FLAGS} -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
             -Wall -Wextra -Werror -pedantic -Wstack-usage=4096 \
-            -DGGML_BITNET_X86_TL2 \
+            -DGGML_BITNET_X86_I2_S \
             -DZVDP_V2_MAGIC="${ZVDP_V2_MAGIC}" \
             -DKV_STRIDE_LOGICAL="${KV_STRIDE_LOGICAL}" \
             -DKV_STRIDE_ALIGNED="${KV_STRIDE_ALIGNED}" \
@@ -332,6 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           CORES="${{ steps.cpu_topo.outputs.cores }}"
+          MAX_CHUNKS="${{ github.event.inputs.max_chunks || '2' }}"
           WATCHDOG_SEC=1200
           TIME_LOG="time_v_e2e.log"
           DUEL_LOG="duel_e2e_stdout.log"
@@ -339,12 +338,13 @@ jobs:
           rm -f "$DUEL_LOG" "$BT_LOG" "$TIME_LOG"
           touch "$DUEL_LOG"
 
-          echo "[TIMER] E2E duel start: $(date -u +"%H:%M:%S") (cores=${CORES}, gen_tokens=${DUEL_GEN_TOKENS})"
+          echo "[TIMER] E2E duel start: $(date -u +"%H:%M:%S") (cores=${CORES}, gen_tokens=${DUEL_GEN_TOKENS}, max_chunks=${MAX_CHUNKS})"
           RUNNER_CMD=(stdbuf -oL -eL taskset -c "$CORES" ./zvd_e2e_duel
             --gguf weights/ggml-model-i2_s.gguf
             --prompts cognitive_prompts_1024.bin
             --gen-tokens "${DUEL_GEN_TOKENS}"
-            --threads "${GGML_NUM_THREADS}")
+            --threads "${GGML_NUM_THREADS}"
+            --max-chunks "${MAX_CHUNKS}")
 
           if [ -x /usr/bin/time ]; then
             RUNNER_CMD=(/usr/bin/time -v -o "$TIME_LOG" "${RUNNER_CMD[@]}")
