@@ -227,7 +227,7 @@ jobs:
               boolq_pairs = [("Is water composed of hydrogen and oxygen atoms?", 1, b"1")]
 
           rng = random.Random(20261229)
-          
+          records = [] 
           for idx in range(COUNT):
               bucket = idx % 20
               if bucket < 11:
