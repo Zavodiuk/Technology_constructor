@@ -1276,12 +1276,13 @@ public:
     // Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
     //                       ALL RIGHTS RESERVED.
     // Description         : Cooperative triad budget redistribution (1! -> 2! -> 3!)
-    //                       with Huygens early-stop gating over 3 requests.
+    //                       with Variant A base cap (12) and monotonic Huygens
+    //                       early-stop clamping rem[k] = min(rem[k], cp << 2).
     // ------------------------------------------------------------------------
     TriadCoopVerdict arbitrate_triad_coop(const std::string_view prompts[3],
                                           const int8_t gl_invariants[3],
                                           const uint32_t base_budgets[3]) noexcept {
-        constexpr uint32_t kBaseCap = 24u;
+        constexpr uint32_t kBaseCap = 12u;
         constexpr uint64_t kInv3Q16 = 21846ULL;
 
         TriadCoopVerdict out{};
@@ -1326,7 +1327,7 @@ public:
             for (uint32_t cp = 0u; cp < 8u; ++cp) {
                 const AutoregressiveStepVerdict v = step_autoregressive(cp << 3u, token_sig, sector);
                 if (v.early_stop) {
-                    rem[k] -= (rem[k] >> 2u);
+                    rem[k] = std::min<uint32_t>(rem[k], cp << 2u);
                     break;
                 }
             }
