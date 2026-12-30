@@ -831,12 +831,13 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
 //                       ALL RIGHTS RESERVED.
 // Description         : Exact Pythagorean 3:4:5 resonance angle (37 deg),
 //                       Brusentsov cube step (27 deg; 37 + 27 = 64 = Z_64),
-//                       and structural complexity gates (420 / 620).
+//                       and Horner-Zavodiuk structural complexity gates
+//                       (512 = 2 * 4^4 and 625 = 5^4).
 // ----------------------------------------------------------------------------
 inline constexpr uint32_t kHuygensPythagoreanAngle37 = 37u;
 inline constexpr uint32_t kBrusentsovCubeAngle27     = 27u;
-inline constexpr uint32_t kComplexityGateFast420     = 420u;
-inline constexpr uint32_t kComplexityGateDeep620     = 620u;
+inline constexpr uint32_t kComplexityGateFast512     = 512u;
+inline constexpr uint32_t kComplexityGateDeep625     = 625u;
 
 // ----------------------------------------------------------------------------
 // Formula / Structure : mod40_zero_div_u32
@@ -1129,7 +1130,8 @@ inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
 //                       ALL RIGHTS RESERVED.
 // Description         : 120D Cognitive Theatre class opening, Kirchhoff vacuum
 //                       veto gate, signed 81-branch Lomonosov hemisphere
-//                       routing, and C_task cascade arbitration.
+//                       routing, and C_task cascade arbitration with
+//                       Horner-Zavodiuk gates (512 / 625).
 // ----------------------------------------------------------------------------
 class ZvdCognitiveTheatre120D {
 private:
@@ -1159,7 +1161,7 @@ public:
     // Description         : Synthesizes PZ2 & Kirchhoff stats, enforces the
     //                       single vacuum VETO gate, routes valid prompts across
     //                       81 Lomonosov branches by sign(K), and selects
-    //                       1! / 2! / 3! directive via C_task (420 / 620).
+    //                       1! / 2! / 3! directive via calibrated C_task.
     // ------------------------------------------------------------------------
     ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
         (void)entropy;
@@ -1218,13 +1220,18 @@ public:
         const uint32_t abs_k = (k_balance < 0)
             ? static_cast<uint32_t>(0u - static_cast<uint32_t>(k_balance))
             : static_cast<uint32_t>(k_balance);
-        const uint32_t c_task = static_cast<uint32_t>(stats.energy_345) +
-                                (stats.polar2_energy << 3u) +
-                                (abs_k << 2u);
+        const uint32_t prompt_len_cap = std::min<uint32_t>(
+            static_cast<uint32_t>(prompt.size()),
+            512u
+        );
+        const uint32_t c_task = (static_cast<uint32_t>(stats.energy_345) >> 2u) +
+                                (stats.polar2_energy << 1u) +
+                                abs_k +
+                                prompt_len_cap;
 
-        if (c_task < kComplexityGateFast420) {
+        if (c_task < kComplexityGateFast512) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (c_task < kComplexityGateDeep620) {
+        } else if (c_task < kComplexityGateDeep625) {
             res.routing_directive = "THEATRE_DEEP_COT";
         } else {
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
@@ -1312,7 +1319,8 @@ public:
     //                       ALL RIGHTS RESERVED.
     // Description         : Overflow-safe int64_t Huygens phase interference
     //                       over phi_1 and phi_2 = phi_1 + 37 + step*27 with
-    //                       early_stop convergence gating for step_idx >= 3.
+    //                       mutually exclusive escalate_deep and positive-wave
+    //                       early_stop convergence gating.
     // ------------------------------------------------------------------------
     AutoregressiveStepVerdict step_autoregressive(uint32_t step_idx,
                                                   int32_t token_signal,
@@ -1381,7 +1389,11 @@ public:
         if (step_idx >= 4u && wave_q15 < -16384) {
             out.escalate_deep = true;
         }
-        if (step_idx >= 3u && weighted_wave >= 24576LL && abs_delta <= 2u) {
+        if (!out.escalate_deep &&
+            (wave_q15 > 0) &&
+            step_idx >= 3u &&
+            weighted_wave >= 16384LL &&
+            abs_delta <= 4u) {
             out.early_stop = true;
         }
 
