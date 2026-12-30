@@ -695,6 +695,7 @@ inline bool try_get_real_prompt(const std::vector<RealPromptEntry>& bank,
     return true;
 }
 // === END OF SECTION 2.1.1 ===
+
 // ----------------------------------------------------------------------------
 // Formula    : mod24_zero_div_u32
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -775,8 +776,8 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Arbitrates a cognitive swarm chunk strictly over real ZVDP
-//              prompts with stack-resident 256-slot budgets/sectors, live
-//              Zero-DIV monolith feedback (face_packed / vertex_packed), triad
+//              prompts with stack-resident 128-slot budgets/sectors, triad-
+//              cached Captain election, live monolith feedback, triad
 //              redistribution, and Huygens gating.
 // ----------------------------------------------------------------------------
 inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
@@ -802,6 +803,9 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
     uint64_t sum_budgets = 0u;
     auto& theatre = ::get_thread_theatre();
 
+    uint32_t triad_pos = 0u;
+    uint8_t cached_captain_block = 0u;
+
     const auto t0 = std::chrono::steady_clock::now();
 
     for (uint32_t b = 0u; b < batch_size; ++b) {
@@ -814,26 +818,19 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         const ::ArbitrationResult res = theatre.arbitrate(prompt_sv, gl_inv, 0.0);
 
-        uint64_t req_hash = 0xCBF29CE484222325ULL ^
-                          (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
-                          (static_cast<uint64_t>(chunk_idx) << 32);
-        req_hash ^= static_cast<uint64_t>(static_cast<uint32_t>(res.verdict)) * 0x9E3779B97F4A7C15ULL;
-
-        const bool resonance_locked = (res.resonance_lock > 0u);
-        const auto captain = ::zvd_cognitive_theatre_elect_captain_120d(
-            mono, req_hash, gl_inv, resonance_locked);
+        if (triad_pos == 0u) {
+            const uint64_t req_hash = ZvdTheatreMath::fast_hash64(prompt_sv);
+            const bool resonance_locked = (res.resonance_lock != 0u);
+            const auto cap = ::zvd_cognitive_theatre_elect_captain_120d(
+                mono, req_hash, gl_inv, resonance_locked);
+            cached_captain_block = cap.captain_block_24;
+        }
 
         const bool verified_ok = (res.verdict >= 0);
         theatre.record_verification_feedback(res.branch_idx, verified_ok);
 
-        // Deterministic live Zero-DIV update of Captain monolith (face_packed / vertex_packed)
-        const uint32_t b_idx = static_cast<uint32_t>(res.branch_idx);
-        const uint32_t q167 = static_cast<uint32_t>((static_cast<uint64_t>(b_idx) * 25119ULL) >> 22);
-        const uint32_t mul167 = (q167 << 7u) + (q167 << 5u) + (q167 << 2u) + (q167 << 1u) + q167;
-        uint32_t fb_idx = (b_idx >= mul167) ? (b_idx - mul167) : 0u;
-        if (fb_idx >= sizeof(mono.face_packed)) {
-            fb_idx -= static_cast<uint32_t>(sizeof(mono.face_packed));
-        }
+        // res.branch_idx is already bounded in [0..80] < sizeof(mono.face_packed) (167)
+        const uint32_t fb_idx = static_cast<uint32_t>(res.branch_idx);
         if (verified_ok) {
             mono.face_packed[fb_idx] = static_cast<uint8_t>(mono.face_packed[fb_idx] + 1u);
         } else {
@@ -860,11 +857,16 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
             agent_sectors[b] = res.target_sector;
         }
 
-        const uint32_t blk_u32 = mod24_zero_div_u32(static_cast<uint32_t>(captain.captain_block_24));
+        const uint32_t blk_u32 = mod24_zero_div_u32(static_cast<uint32_t>(cached_captain_block));
         const uint8_t blk = static_cast<uint8_t>(
             (blk_u32 < kCaptainTotalBlocks) ? blk_u32 : 0u
         );
         ++block_hist[blk];
+
+        ++triad_pos;
+        if (triad_pos == 3u) {
+            triad_pos = 0u;
+        }
     }
 
     // Cooperative triad redistribution (1! -> 2! -> 3!) + Huygens phase gating (in-place)
@@ -907,8 +909,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
                 const uint32_t step_idx = cp << 3u;
                 const auto v = theatre.step_autoregressive(step_idx, token_sig, sector);
                 if (v.early_stop) {
-                rem[k] = std::min<uint32_t>(rem[k], cp << 2u);         
-                break;
+                    rem[k] = std::min<uint32_t>(rem[k], cp << 2u);
+                    break;
                 }
             }
         }
