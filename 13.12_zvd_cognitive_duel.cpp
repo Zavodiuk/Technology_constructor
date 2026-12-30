@@ -97,9 +97,9 @@ inline constexpr double kDramPicoJoulesPerByte = 64.0;
 
 inline constexpr uint32_t kCognitiveRequestsTotal = 128u; // 2 chunks x 64 agents
 inline constexpr uint32_t kBudgetVetoSteps        = 0u;
-inline constexpr uint32_t kBudgetFastSteps        = 24u;
-inline constexpr uint32_t kBudgetDeepSteps        = 64u;
-inline constexpr uint32_t kBudgetSearchSteps      = 128u;
+inline constexpr uint32_t kBudgetFastSteps   = 12u;
+inline constexpr uint32_t kBudgetDeepSteps   = 36u;
+inline constexpr uint32_t kBudgetSearchSteps = 72u;
 inline constexpr uint32_t kCaptainTotalBlocks     = 24u;
 
 // ----------------------------------------------------------------------------
@@ -868,7 +868,7 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
     }
 
     // Cooperative triad redistribution (1! -> 2! -> 3!) + Huygens phase gating (in-place)
-    constexpr uint32_t kTriadBaseCap = 24u;
+    constexpr uint32_t kTriadBaseCap = 12u;
     for (uint32_t g = 0u; g + 2u < tracked_batch; g += 3u) {
         const uint32_t b0 = agent_budgets[g];
         const uint32_t b1 = agent_budgets[g + 1u];
@@ -907,8 +907,8 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
                 const uint32_t step_idx = cp << 3u;
                 const auto v = theatre.step_autoregressive(step_idx, token_sig, sector);
                 if (v.early_stop) {
-                    rem[k] -= (rem[k] >> 2u);
-                    break;
+                rem[k] = std::min<uint32_t>(rem[k], cp << 2u);         
+                break;
                 }
             }
         }
