@@ -1204,7 +1204,8 @@ ZVD_ALWAYS_INLINE void eval_col_quad_avx512(const uint8_t* tile_t64,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Evaluates one LGZ-4 row across all Z_64 quanta for a 64-lane
-//              transposed batch slice and applies Kirchhoff +128 bias removal.
+//              transposed batch slice, unscrambles AVX-512 VNNI lanes into
+//              linear order, and applies Kirchhoff +128 bias removal.
 // ----------------------------------------------------------------------------
 inline void eval_lgz4_row_tile64(const ZvdLgz4Matrix& mat,
                                  uint32_t row,
@@ -1263,11 +1264,28 @@ inline void eval_lgz4_row_tile64(const ZvdLgz4Matrix& mat,
         nz_cursor += cnt;
     }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    alignas(64) int32_t linear_acc[kQuantum64]{};
+    for (uint32_t blk = 0u; blk < 4u; ++blk) {
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            const uint32_t true_lane = blk * 16u + sub * 4u;
+            const uint32_t packed_lane = sub * 16u + blk * 4u;
+            linear_acc[true_lane + 0u] = acc_i32[packed_lane + 0u];
+            linear_acc[true_lane + 1u] = acc_i32[packed_lane + 1u];
+            linear_acc[true_lane + 2u] = acc_i32[packed_lane + 2u];
+            linear_acc[true_lane + 3u] = acc_i32[packed_lane + 3u];
+        }
+    }
+    const int32_t* final_acc = linear_acc;
+#else
+    const int32_t* final_acc = acc_i32;
+#endif
+
     const int64_t bias_corr = canon::kirchhoff_bias_corr64(
         static_cast<int64_t>(mat.row_kirchhoff_sums[row]));
     const uint32_t lanes_n = std::min<uint32_t>(active_lanes, static_cast<uint32_t>(kQuantum64));
     for (uint32_t lane = 0u; lane < lanes_n; ++lane) {
-        out_row_acc[lane] += static_cast<int64_t>(acc_i32[lane]) - bias_corr;
+        out_row_acc[lane] += static_cast<int64_t>(final_acc[lane]) - bias_corr;
     }
 }
 
