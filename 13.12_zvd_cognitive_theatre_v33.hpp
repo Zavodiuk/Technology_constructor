@@ -1064,7 +1064,8 @@ public:
             ? ((stats.polar2_energy - 60u) << 2u)
             : 0u;
                  
-        const uint32_t c_task = (abs_k << 3u) + excess_p2 + (prompt_len_cap >> 4u);
+        const uint32_t c_task = ((abs_k << 2u) + (abs_k << 1u)) + excess_p2 + (prompt_len_cap >> 4u);
+        
 
         if (c_task < kComplexityGateFast224) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
