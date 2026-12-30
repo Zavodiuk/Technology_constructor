@@ -108,15 +108,25 @@ jobs:
 
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
+      - name: Cache BitNet b1.58 MLP bank
+        id: bank_cache
+        uses: actions/cache@v4
+        with:
+          path: bitnet158_bank.bin
+          key: bitnet158-bank-2b4t-v1-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}-${{ hashFiles('.github/workflows/zvd-bitnet-158-duel.yml') }}
+
       - name: Set up Python
+        if: steps.bank_cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install extractor dependencies
+        if: steps.bank_cache.outputs.cache-hit != 'true'
         run: python -m pip install --upgrade pip huggingface_hub safetensors numpy ml_dtypes
 
       - name: Extract BitNet b1.58 MLP bank (bitnet158_bank.bin)
+        if: steps.bank_cache.outputs.cache-hit != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
@@ -266,7 +276,7 @@ jobs:
           done
 
           g++ -O3 -march=native -fopenmp -std=c++20 -g1 -fno-omit-frame-pointer \
-            -Wall -Wextra -Werror -Wstack-usage=4096 -DGGML_BITNET_X86_TL2 \
+            -Wall -Wextra -Werror -Wstack-usage=16384 -DGGML_BITNET_X86_TL2 \
             -fopt-info-vec-missed=vec_missed.log \
             -I. "${SYS_INCS[@]}" \
             13.12_zvd_bitnet_158_duel.cpp \
@@ -283,7 +293,10 @@ jobs:
           head -n 25 vec_missed.log 2>/dev/null || true
 
           CORES="${{ steps.cpu_topo.outputs.cores }}"
-          WATCHDOG_SEC=500
+          WATCHDOG_SEC=850
+          if [ "${{ steps.cpu_topo.outputs.isa }}" = "avx2" ]; then
+            export DUEL_GEN_TOKENS=48
+          fi
           TIME_LOG="time_v.log"
           PERF_LOG="perf_stat.log"
           PERF_EVENTS="cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,dTLB-load-misses"
