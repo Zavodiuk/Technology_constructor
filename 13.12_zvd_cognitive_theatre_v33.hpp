@@ -1063,7 +1063,7 @@ public:
         const uint32_t excess_p2 = (stats.polar2_energy > 48u)
             ? ((stats.polar2_energy - 48u) << 3u)
             : 0u;
-        const uint32_t c_task = (abs_k << 4u) + excess_p2 + (prompt_len_cap >> 4u);
+        const uint32_t c_task = (abs_k << 3u) + excess_p2 + (prompt_len_cap >> 4u);
 
         if (c_task < kComplexityGateFast224) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
