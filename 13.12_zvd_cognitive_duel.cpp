@@ -593,76 +593,98 @@ inline constexpr uint32_t kPromptBankMagic = 0x5A564450u; // "ZVDP"
 
 struct RealPromptEntry {
     int8_t gl_inv{0};
-    double entropy{0.0};
     std::string text{};
 };
 
-// ----------------------------------------------------------------------------
-// Formula    : get_real_prompt_bank
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Lazy-loaded binary prompt bank reader for cognitive_prompts_1024.bin
-//              (ZVDP format) with graceful empty fallback.
-// ----------------------------------------------------------------------------
-inline const std::vector<RealPromptEntry>& get_real_prompt_bank() noexcept {
-    static const std::vector<RealPromptEntry> kBank = []() -> std::vector<RealPromptEntry> {
-        std::vector<RealPromptEntry> entries;
-        std::ifstream ifs("cognitive_prompts_1024.bin", std::ios::binary);
-        if (!ifs.is_open()) {
-            return entries;
+struct PromptBankAudit {
+    uint32_t count{0u};
+    int gl_inv_min{0};
+    int gl_inv_max{0};
+    std::size_t len_min{0u};
+    std::size_t len_max{0u};
+};
+
+inline bool load_real_prompt_bank(const char* path,
+                                   std::vector<RealPromptEntry>& out_entries,
+                                   PromptBankAudit* out_audit = nullptr) {
+    out_entries.clear();
+    if (path == nullptr || *path == '\0') {
+        std::fprintf(stderr, "[ERR] Prompt bank path is empty\n");
+        return false;
+    }
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        std::fprintf(stderr, "[ERR] Failed to open prompt bank: %s\n", path);
+        return false;
+    }
+
+    uint32_t magic = 0u;
+    uint32_t count = 0u;
+    ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    ifs.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (!ifs.good() || magic != kPromptBankMagic || count < kCognitiveRequestsTotal || count > 1000000u) {
+        std::fprintf(stderr, "[ERR] Invalid ZVDP header in %s: magic=0x%08X count=%u\n", path, magic, count);
+        return false;
+    }
+
+    out_entries.reserve(static_cast<std::size_t>(count));
+    int gl_min = 127;
+    int gl_max = -128;
+    std::size_t len_min = static_cast<std::size_t>(-1);
+    std::size_t len_max = 0u;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        int8_t gl_inv = 0;
+        uint8_t reserved = 0u;
+        uint16_t text_len = 0u;
+        ifs.read(reinterpret_cast<char*>(&gl_inv), sizeof(gl_inv));
+        ifs.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
+        ifs.read(reinterpret_cast<char*>(&text_len), sizeof(text_len));
+        (void)reserved;
+        if (!ifs.good() || text_len == 0u) {
+            std::fprintf(stderr, "[ERR] Invalid/truncated ZVDP record at index %u (len=%u)\n", i, text_len);
+            out_entries.clear();
+            return false;
         }
 
-        uint32_t magic = 0u;
-        uint32_t count = 0u;
-        ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-        ifs.read(reinterpret_cast<char*>(&count), sizeof(count));
-        if (!ifs.good() || magic != kPromptBankMagic || count == 0u || count > 1000000u) {
-            entries.clear();
-            return entries;
+        std::string text(static_cast<std::size_t>(text_len), '\0');
+        ifs.read(text.data(), static_cast<std::streamsize>(text_len));
+        if (!ifs.good()) {
+            std::fprintf(stderr, "[ERR] Truncated ZVDP payload at index %u\n", i);
+            out_entries.clear();
+            return false;
         }
 
-        entries.reserve(static_cast<std::size_t>(count));
-        for (uint32_t i = 0u; i < count; ++i) {
-            int8_t gl_inv = 0;
-            uint8_t reserved = 0u;
-            uint16_t text_len = 0u;
-            ifs.read(reinterpret_cast<char*>(&gl_inv), sizeof(gl_inv));
-            ifs.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
-            ifs.read(reinterpret_cast<char*>(&text_len), sizeof(text_len));
-            (void)reserved;
-            if (!ifs.good()) {
-                break;
-            }
+        const int gl_i = static_cast<int>(gl_inv);
+        if (gl_i < gl_min) gl_min = gl_i;
+        if (gl_i > gl_max) gl_max = gl_i;
+        if (text.size() < len_min) len_min = text.size();
+        if (text.size() > len_max) len_max = text.size();
 
-            std::string text(static_cast<std::size_t>(text_len), '\0');
-            if (text_len > 0u) {
-                ifs.read(text.data(), static_cast<std::streamsize>(text_len));
-                if (!ifs.good()) {
-                    break;
-                }
-            }
+        out_entries.push_back(RealPromptEntry{gl_inv, std::move(text)});
+    }
 
-            entries.push_back(RealPromptEntry{gl_inv, 0.0, std::move(text)});
-        }
-        return entries;
-    }();
-    return kBank;
+    if (out_entries.size() != static_cast<std::size_t>(count)) {
+        std::fprintf(stderr, "[ERR] ZVDP count mismatch: got %zu, expected %u\n", out_entries.size(), count);
+        out_entries.clear();
+        return false;
+    }
+
+    PromptBankAudit audit{count, gl_min, gl_max, len_min, len_max};
+    if (out_audit != nullptr) {
+        *out_audit = audit;
+    }
+
+    std::printf("[PROMPTS] records=%u gl_inv_range=[%d..%d] len_bytes=[%zu..%zu] PASS\n",
+                audit.count, audit.gl_inv_min, audit.gl_inv_max, audit.len_min, audit.len_max);
+    return true;
 }
 
-// ----------------------------------------------------------------------------
-// Formula    : try_get_real_prompt
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Zero-allocation lookup into the ZVDP prompt bank by req_id,
-//              preserving gl_inv for downstream arbitration.
-// ----------------------------------------------------------------------------
-inline bool try_get_real_prompt(uint32_t req_id,
+inline bool try_get_real_prompt(const std::vector<RealPromptEntry>& bank,
+                                uint32_t req_id,
                                 std::string_view& out_sv,
-                                int8_t& out_gl,
-                                double& out_entropy) noexcept {
-    const auto& bank = get_real_prompt_bank();
+                                int8_t& out_gl) noexcept {
     if (bank.empty()) {
         return false;
     }
@@ -670,27 +692,9 @@ inline bool try_get_real_prompt(uint32_t req_id,
     const RealPromptEntry& item = bank[idx];
     out_sv = std::string_view(item.text);
     out_gl = item.gl_inv;
-    out_entropy = item.entropy;
     return true;
 }
 // === END OF SECTION 2.1.1 ===
-
-// ----------------------------------------------------------------------------
-// Formula    : mod20_zero_div_u32
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Zero-DIV / Zero-LUT modulo-20 reduction using reciprocal
-//              shift q = (x * 3277) >> 16 and r = x - ((q << 4) + (q << 2))
-//              with 64-bit intermediate product for overflow safety.
-// ----------------------------------------------------------------------------
-inline uint32_t mod20_zero_div_u32(uint32_t x) noexcept {
-    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * 3277ULL) >> 16);
-    const uint32_t mul20 = (q << 4u) + (q << 2u);
-    const uint32_t r = (x >= mul20) ? (x - mul20) : 0u;
-    return (r >= 20u) ? (r - 20u) : r;
-}
-
 // ----------------------------------------------------------------------------
 // Formula    : mod24_zero_div_u32
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -745,7 +749,6 @@ struct CognitiveBatchPlan {
     uint32_t deep_count{0u};
     uint32_t search_count{0u};
     uint8_t dominant_captain_block{0u};
-    bool use_captain_window{false};
     double arbiter_sec{0.0};
 };
 
@@ -771,81 +774,45 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Arbitrates a cognitive swarm chunk with stack-resident
-//              per-agent budgets/sectors, cooperative 1! -> 2! -> 3! triad
-//              redistribution, Huygens early-stop phase gating, and Zero-DIV
-//              effective step aggregation.
+// Description: Arbitrates a cognitive swarm chunk strictly over real ZVDP
+//              prompts with stack-resident 256-slot budgets/sectors, live
+//              Zero-DIV monolith feedback (face_packed / vertex_packed), triad
+//              redistribution, and Huygens gating.
 // ----------------------------------------------------------------------------
 inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
+                                       const std::vector<RealPromptEntry>& prompt_bank,
                                        uint32_t chunk_idx,
                                        uint32_t batch_size,
                                        CognitiveBatchPlan& out_plan) noexcept {
     out_plan = CognitiveBatchPlan{};
-    if (batch_size == 0u) {
+    if (batch_size == 0u || prompt_bank.empty()) {
         return false;
     }
+
+    constexpr uint32_t kTrackedCap = 256u;
+    const uint32_t tracked_batch = (batch_size <= kTrackedCap) ? batch_size : kTrackedCap;
 
     ZVD_Monolith334 mono{};
     build_captain_monolith_from_bank(bank, chunk_idx, mono);
 
     std::array<uint32_t, kCaptainTotalBlocks> block_hist{};
-    uint32_t agent_budgets[128]{};
-    uint8_t agent_sectors[128]{};
-    const uint32_t tracked_batch = (batch_size <= 128u) ? batch_size : 128u;
+    uint32_t agent_budgets[kTrackedCap]{};
+    uint8_t agent_sectors[kTrackedCap]{};
 
     uint64_t sum_budgets = 0u;
     auto& theatre = ::get_thread_theatre();
-
-#if defined(ZVD_HAS_REAL_PROMPT_BANK)
-    (void)get_real_prompt_bank();
-#endif
 
     const auto t0 = std::chrono::steady_clock::now();
 
     for (uint32_t b = 0u; b < batch_size; ++b) {
         const uint32_t req_id = chunk_idx * batch_size + b;
-        const uint32_t bucket = mod20_zero_div_u32(req_id);
-
+        std::string_view prompt_sv{};
         int8_t gl_inv = 0;
-        double entropy = 2.65;
-        if (bucket < 11u) {
-            gl_inv = 1;
-            entropy = 1.75;
-        } else if (bucket < 17u) {
-            gl_inv = 0;
-            entropy = 2.65;
-        } else if (bucket < 19u) {
-            gl_inv = -2;
-            entropy = 3.25;
-        } else {
-            gl_inv = 0;
-            entropy = 3.55;
+        if (!try_get_real_prompt(prompt_bank, req_id, prompt_sv, gl_inv)) {
+            return false;
         }
 
-        const uint64_t seed64 = (static_cast<uint64_t>(chunk_idx) << 32) |
-                                static_cast<uint64_t>(req_id);
-        uint64_t pkt[4]{};
-        if (bucket < 11u) {
-            constexpr uint64_t kCoherentBase = 0xEEEEEEEEEEEEEEEEULL;
-            constexpr uint64_t kPhaseMask    = 0x1111111111111111ULL;
-            const uint64_t phase = seed64 & kPhaseMask;
-            pkt[0] = kCoherentBase ^ phase;
-            pkt[1] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 2);
-            pkt[2] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 4);
-            pkt[3] = ZvdTheatreMath::rotl64(kCoherentBase ^ phase, 6);
-        } else {
-            pkt[0] = ZvdTheatreMath::rotl64(seed64 ^ 0x9E3779B97F4A7C15ULL, static_cast<int>(b & 63u));
-            pkt[1] = ZvdTheatreMath::rotl64(seed64 ^ 0xBF58476D1CE4E5B9ULL, static_cast<int>((b + 17u) & 63u));
-            pkt[2] = ZvdTheatreMath::rotl64(seed64 ^ 0x94D049BB133111EBULL, static_cast<int>((b + 33u) & 63u));
-            pkt[3] = ZvdTheatreMath::rotl64(seed64 ^ static_cast<uint64_t>(bucket), static_cast<int>((b + 49u) & 63u));
-        }
-        const std::string_view prompt_sv(reinterpret_cast<const char*>(pkt), sizeof(pkt));
-
-        std::string_view active_prompt_sv = prompt_sv;
-#if defined(ZVD_HAS_REAL_PROMPT_BANK)
-        (void)try_get_real_prompt(req_id, active_prompt_sv, gl_inv, entropy);
-#endif
-        const ::ArbitrationResult res = theatre.arbitrate(active_prompt_sv, gl_inv, 0.0);
+        const ::ArbitrationResult res = theatre.arbitrate(prompt_sv, gl_inv, 0.0);
 
         uint64_t req_hash = 0xCBF29CE484222325ULL ^
                           (static_cast<uint64_t>(req_id) * 0x100000001B3ULL) ^
@@ -858,6 +825,20 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
 
         const bool verified_ok = (res.verdict >= 0);
         theatre.record_verification_feedback(res.branch_idx, verified_ok);
+
+        // Deterministic live Zero-DIV update of Captain monolith (face_packed / vertex_packed)
+        const uint32_t b_idx = static_cast<uint32_t>(res.branch_idx);
+        const uint32_t q167 = static_cast<uint32_t>((static_cast<uint64_t>(b_idx) * 25119ULL) >> 22);
+        const uint32_t mul167 = (q167 << 7u) + (q167 << 5u) + (q167 << 2u) + (q167 << 1u) + q167;
+        uint32_t fb_idx = (b_idx >= mul167) ? (b_idx - mul167) : 0u;
+        if (fb_idx >= sizeof(mono.face_packed)) {
+            fb_idx -= static_cast<uint32_t>(sizeof(mono.face_packed));
+        }
+        if (verified_ok) {
+            mono.face_packed[fb_idx] = static_cast<uint8_t>(mono.face_packed[fb_idx] + 1u);
+        } else {
+            mono.vertex_packed[fb_idx] = static_cast<uint8_t>(mono.vertex_packed[fb_idx] + 1u);
+        }
 
         uint32_t budget = compute_cognitive_step_budget(res);
         if (!verified_ok && budget > kBudgetFastSteps) {
@@ -920,7 +901,6 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
                 rem[k] = div3_zero_div_u32(rem[k] << 1u);
             }
 
-            // Huygens phase convergence check (up to 8 checkpoints, step 8)
             const uint8_t sector = agent_sectors[g + k];
             const int32_t token_sig = static_cast<int32_t>(rem[k] & 0x7Fu);
             for (uint32_t cp = 0u; cp < 8u; ++cp) {
@@ -942,14 +922,7 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         if (b < tracked_batch) {
             sum_budgets += static_cast<uint64_t>(agent_budgets[b]);
         } else {
-            // Fallback for batches > 128 without heap allocation
-            const uint32_t req_id = chunk_idx * batch_size + b;
-            const uint32_t bucket = mod20_zero_div_u32(req_id);
-            const uint32_t fallback_budget = (bucket < 11u) ? kBudgetFastSteps
-                                          : (bucket < 17u) ? kBudgetDeepSteps
-                                          : (bucket < 19u) ? kBudgetVetoSteps
-                                                           : kBudgetSearchSteps;
-            sum_budgets += static_cast<uint64_t>(fallback_budget);
+            sum_budgets += static_cast<uint64_t>(kBudgetFastSteps);
         }
     }
 
@@ -965,8 +938,6 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         }
     }
     out_plan.dominant_captain_block = best_blk;
-    out_plan.use_captain_window =
-        (out_plan.fast_count > (out_plan.deep_count + out_plan.search_count));
 
     if (std::has_single_bit(batch_size)) {
         const unsigned shift = static_cast<unsigned>(std::countr_zero(batch_size));
@@ -1030,16 +1001,12 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
 //                    ALL RIGHTS RESERVED.
 // Description: Single-barrier fused OpenMP swarm step combining cube27
 //              activation quantization and 3x8 polar GEMM across all BN15
-//              matrices with Zero-DIV indexing, optional Captain 50% window,
-//              and active row reporting.
+//              matrices with Zero-DIV indexing over 100% of rows.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x_f32,
                                       uint32_t batch_size, ZvdSwarmWorkspace& ws,
                                       float* out_all_y, std::size_t out_all_y_elems = 0u,
-                                      DuelStepTiming* timing = nullptr,
-                                      uint8_t captain_sector = 0u,
-                                      bool resonant_fast_window = false,
-                                      uint32_t* out_active_rows = nullptr) {
+                                      DuelStepTiming* timing = nullptr) {
     if (x_f32 == nullptr || batch_size == 0u || bank.num_matrices == 0u ||
         bank.rows == 0u || bank.cols == 0u || bank.polar_matrices.size() != bank.num_matrices ||
         (bank.cols % kQuantum64) != 0u) {
@@ -1066,33 +1033,9 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
     if (ws.x_u8.size() < total_elems) ws.x_u8.resize(total_elems);
     if (ws.act_scales.size() < batch_size) ws.act_scales.resize(batch_size);
 
-    uint32_t win_begin = 0u;
-    uint32_t win_end = rows;
-    if (resonant_fast_window && rows >= 2u) {
-        const uint32_t half_rows = rows >> 1u;
-        const uint32_t raw_off = captain_sector_row_offset_108(captain_sector);
-        const uint32_t wrapped_off = std::has_single_bit(rows)
-            ? (raw_off & (rows - 1u))
-            : (raw_off % rows);
-        const uint32_t aligned_off = div3_zero_div_u32(wrapped_off) * 3u;
-        const uint32_t half_tiles3 = div3_zero_div_u32(half_rows);
-        const uint32_t aligned_half = (half_tiles3 > 0u) ? (half_tiles3 * 3u) : 3u;
-        win_begin = std::min<uint32_t>(aligned_off, rows);
-        win_end = std::min<uint32_t>(rows, win_begin + aligned_half);
-        if (win_begin >= win_end) {
-            win_begin = 0u;
-            win_end = rows;
-        }
-    }
-
-    const uint32_t active_rows = win_end - win_begin;
-    if (out_active_rows != nullptr) {
-        *out_active_rows = active_rows;
-    }
-
     const uint32_t threads = get_bench_threads();
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
-    const uint32_t total_tiles3 = div3_zero_div_u32(active_rows + 2u);
+    const uint32_t total_tiles3 = div3_zero_div_u32(rows + 2u);
     uint64_t barrier_acc = 0u;
     double t_prep_start = 0.0;
     double t_gemm_start = 0.0;
@@ -1136,8 +1079,8 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
         const uint32_t t_end = nth_pow2
             ? (((tid + 1u) * total_tiles3) >> nth_shift)
             : static_cast<uint32_t>((static_cast<uint64_t>(tid + 1u) * total_tiles3) / nth);
-        const uint32_t r_begin = std::min<uint32_t>(win_end, win_begin + (3u * t_begin));
-        const uint32_t r_end = std::min<uint32_t>(win_end, win_begin + (3u * t_end));
+        const uint32_t r_begin = std::min<uint32_t>(rows, 3u * t_begin);
+        const uint32_t r_end = std::min<uint32_t>(rows, 3u * t_end);
 
         if (r_begin < r_end) {
             for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
@@ -1553,7 +1496,6 @@ inline std::string detect_cpu_model_short() {
         return "unknown CPU";
     }
 
-    // Strip common vendor prefixes and clock suffixes; collapse whitespace.
     auto strip_token = [](std::string& s, const char* tok) {
         const std::string t(tok);
         std::size_t pos = 0;
@@ -1621,6 +1563,13 @@ int main() {
             "bitnet158_bank.bin", bank, bank_read_bytes, &dram_traffic)) {
         std::fprintf(stderr, "[ERR] Failed to load bitnet158_bank.bin (read=%llu B).\n",
                      static_cast<unsigned long long>(bank_read_bytes));
+        std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
+        return 1;
+    }
+
+    std::vector<RealPromptEntry> prompt_bank{};
+    if (!load_real_prompt_bank("cognitive_prompts_1024.bin", prompt_bank, nullptr)) {
+        std::fprintf(stderr, "[ERR] Failed to load cognitive_prompts_1024.bin.\n");
         std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
         return 1;
     }
@@ -1716,13 +1665,12 @@ int main() {
     uint32_t deep_total = 0u;
     uint32_t search_total = 0u;
     uint64_t total_zvd_steps = 0u;
-    uint64_t total_zvd_row_steps = 0u;
     uint8_t last_captain_block = 0u;
 
     const auto t0_zvd = std::chrono::steady_clock::now();
     for (uint32_t chunk = 0u; chunk < num_chunks; ++chunk) {
         CognitiveBatchPlan plan{};
-        if (!plan_cognitive_swarm_chunk(bank, chunk, zvd_agents, plan)) {
+        if (!plan_cognitive_swarm_chunk(bank, prompt_bank, chunk, zvd_agents, plan)) {
             std::fprintf(stderr, "[ERR] Cognitive planner failed on chunk %u.\n", chunk);
             std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
             return 1;
@@ -1737,13 +1685,9 @@ int main() {
 
         for (uint32_t step = 0u; step < plan.effective_steps; ++step) {
             DuelStepTiming step_t{};
-            uint32_t step_active_rows = bank.rows;
             const uint32_t ring_idx = (chunk * kBudgetSearchSteps + step) & 3u;
             if (!run_zvd_bitnet_swarm_step(bank, x_ring[ring_idx].data(), zvd_agents,
-                                           ws_zvd, nullptr, 0u, &step_t,
-                                           plan.dominant_captain_block,
-                                           plan.use_captain_window,
-                                           &step_active_rows)) {
+                                           ws_zvd, nullptr, 0u, &step_t)) {
                 std::fprintf(stderr, "[ERR] ZVD-120D chunk=%u step=%u failed.\n",
                              chunk, step);
                 std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=0\n");
@@ -1751,7 +1695,6 @@ int main() {
             }
             zvd_sum.prep_sec += step_t.prep_sec;
             zvd_sum.gemm_sec += step_t.gemm_sec;
-            total_zvd_row_steps += static_cast<uint64_t>(step_active_rows);
             ++total_zvd_steps;
         }
     }
@@ -1766,15 +1709,10 @@ int main() {
         static_cast<double>(bank.rows) *
         static_cast<double>(bank.cols);
 
-    const double ops_per_row_step =
-        static_cast<double>(bank.num_matrices) * 2.0 *
-        static_cast<double>(zvd_agents) *
-        static_cast<double>(bank.cols);
-
     const double dense_equiv_ops =
         static_cast<double>(total_ms_steps) * ops_per_step;
     const double physical_zvd_ops =
-        static_cast<double>(total_zvd_row_steps) * ops_per_row_step;
+        static_cast<double>(total_zvd_steps) * ops_per_step;
 
     const double raw_gops_ms =
         (ms_sum.gemm_sec > 0.0) ? (dense_equiv_ops / ms_sum.gemm_sec / 1e9) : 0.0;
@@ -1798,15 +1736,8 @@ int main() {
         static_cast<uint64_t>(zvd_agents) * bank.cols * sizeof(float);
     const uint64_t dram_bytes_ms =
         total_ms_steps * (dram_traffic.ms_i2s_bytes + x_bytes_per_step);
-    const double active_row_ratio =
-        (total_zvd_steps > 0u && bank.rows > 0u)
-            ? (static_cast<double>(total_zvd_row_steps) /
-               (static_cast<double>(total_zvd_steps) * static_cast<double>(bank.rows)))
-            : 1.0;
     const uint64_t dram_bytes_zvd =
-        static_cast<uint64_t>(
-            static_cast<double>(total_zvd_steps * dram_traffic.zvd_polar_bytes) * active_row_ratio
-        ) + (total_zvd_steps * x_bytes_per_step);
+        total_zvd_steps * (dram_traffic.zvd_polar_bytes + x_bytes_per_step);
 
     const double work_ms_j =
         compute_physical_work_joules(physical_cores, dt_ms, dram_bytes_ms);
@@ -1839,7 +1770,7 @@ int main() {
 
     (void)compiler_barrier_u64(static_cast<uint64_t>(last_captain_block));
 
-        const double core_gemm_speedup =
+    const double core_gemm_speedup =
         (raw_gops_ms > 0.0) ? (raw_gops_zvd / raw_gops_ms) : 0.0;
 
     std::printf("=== ZVD-120D COGNITIVE THEATRE vs MS-BITNET (%uC/%uT) ===\n",
@@ -1864,6 +1795,5 @@ int main() {
     std::printf("ALL_ZVD_COGNITIVE_DUEL_PASSED=%d\n", gates_ok ? 1 : 0);
     return gates_ok ? 0 : 1;
 }
-
 
 // === END OF SECTION 3 ===
