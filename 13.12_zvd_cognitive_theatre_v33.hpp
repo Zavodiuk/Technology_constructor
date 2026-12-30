@@ -561,7 +561,7 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
             const int m_sum = static_cast<int>(core->matrix_a[m_idx]) +
                               static_cast<int>(core->matrix_b[m_idx]) +
                               static_cast<int>(gl_invariant);
-            const int fused = static_cast<int>(w4[k]) + (m_sum >> 1);
+            const int fused = static_cast<int>(w4[k]) + (m_sum / 2);            
             lanes[idx] = zvd_lukasiewicz_clamp(fused);
         }
     }
