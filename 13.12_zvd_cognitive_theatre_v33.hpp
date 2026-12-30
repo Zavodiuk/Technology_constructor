@@ -832,12 +832,12 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
 // Description         : Exact Pythagorean 3:4:5 resonance angle (37 deg),
 //                       Brusentsov cube step (27 deg; 37 + 27 = 64 = Z_64),
 //                       and Horner-Zavodiuk structural complexity gates
-//                       (512 = 2 * 4^4 and 625 = 5^4).
+//                       (343 = 7^3 and 512 = 2 * 4^4).
 // ----------------------------------------------------------------------------
 inline constexpr uint32_t kHuygensPythagoreanAngle37 = 37u;
 inline constexpr uint32_t kBrusentsovCubeAngle27     = 27u;
-inline constexpr uint32_t kComplexityGateFast512     = 512u;
-inline constexpr uint32_t kComplexityGateDeep625     = 625u;
+inline constexpr uint32_t kComplexityGateFast343     = 343u;
+inline constexpr uint32_t kComplexityGateDeep512     = 512u;
 
 // ----------------------------------------------------------------------------
 // Formula / Structure : mod40_zero_div_u32
@@ -854,6 +854,14 @@ inline uint32_t mod40_zero_div_u32(uint32_t x) noexcept {
     return (r >= 40u) ? (r - 40u) : r;
 }
 
+// ----------------------------------------------------------------------------
+// Formula / Structure : ArbitrationResult
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Routing verdict, directive, target sector, resonance
+//                       lock, and selected Lomonosov branch index.
+// ----------------------------------------------------------------------------
 struct ArbitrationResult {
     int verdict{0};
     std::string_view routing_directive{};
@@ -862,6 +870,14 @@ struct ArbitrationResult {
     size_t branch_idx{0u};
 };
 
+// ----------------------------------------------------------------------------
+// Formula / Structure : AutoregressiveStepVerdict
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Step-level Huygens convergence flags, resonance Q15,
+//                       and Kirchhoff balance delta.
+// ----------------------------------------------------------------------------
 struct AutoregressiveStepVerdict {
     bool early_stop{false};
     bool escalate_deep{false};
@@ -870,13 +886,14 @@ struct AutoregressiveStepVerdict {
 };
 
 // ----------------------------------------------------------------------------
-// Formula          : pythagorean_345_captain_vote
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description      : Multiplier-free 12-mask Pythagorean 3:4:5 reduction into
-//                    4 Rashomon groups and Captain trit using shifts (3x=(x<<1)+x,
-//                    4x=x<<2, 5x=(x<<2)+x) and exact Base-5 sign quantization.
+// Formula / Structure : pythagorean_345_captain_vote
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Multiplier-free 12-mask Pythagorean 3:4:5 reduction into
+//                       4 Rashomon groups and Captain trit using shifts
+//                       (3x=(x<<1)+x, 4x=x<<2, 5x=(x<<2)+x) and Zero-DIV sign
+//                       quantization.
 // ----------------------------------------------------------------------------
 inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
                                            int8_t out_group_trits[4]) noexcept {
@@ -913,13 +930,13 @@ inline int8_t pythagorean_345_captain_vote(const int8_t mask_trits[12],
 }
 
 // ----------------------------------------------------------------------------
-// Formula          : zvd_egyptian_hypot_345_shift
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description      : Multiplier-free, Zero-DIV, Zero-SQRT Egyptian 3:4:5 pair
-//                    fusion H_345(X,Y) = 4*max(|X|,|Y|) + 3*min(|X|,|Y|) with
-//                    dominant-magnitude sign and hard_veto propagation.
+// Formula / Structure : zvd_egyptian_pair_fuse
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Multiplier-free, Zero-DIV, Zero-SQRT Egyptian 3:4:5
+//                       pair fusion H_345(X,Y) = 4*max(|X|,|Y|) + 3*min(|X|,|Y|)
+//                       with dominant-magnitude sign and hard_veto propagation.
 // ----------------------------------------------------------------------------
 inline int32_t zvd_egyptian_pair_fuse(int32_t x,
                                       int32_t y,
@@ -964,14 +981,13 @@ inline int32_t zvd_egyptian_pair_fuse(int32_t x,
 }
 
 // ----------------------------------------------------------------------------
-// Formula          : factorial_pyramid_captain_12_4_1
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description      : Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1)
-//                    with orthogonal Egyptian 3:4:5 pair fusion, consensus
-//                    hard_veto detection (veto_triads >= 2 || (veto_ab && veto_cd)),
-//                    and 4! = 24 resonance scaling.
+// Formula / Structure : factorial_pyramid_captain_12_4_1
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Zavodiuk Factorial-Pyramidal Mask Arbiter (12 -> 4 -> 1)
+//                       with orthogonal Egyptian 3:4:5 pair fusion, consensus
+//                       hard_veto detection, and 4! = 24 resonance scaling.
 // ----------------------------------------------------------------------------
 inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
                                                int8_t out_group_trits[4],
@@ -1053,6 +1069,14 @@ inline int8_t factorial_pyramid_captain_12_4_1(const int8_t mask_trits[12],
     return 0;
 }
 
+// ----------------------------------------------------------------------------
+// Formula / Structure : get_thread_last_branch
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Thread-local Lomonosov branch index storage for
+//                       autoregressive Huygens feedback weighting.
+// ----------------------------------------------------------------------------
 inline size_t& get_thread_last_branch() noexcept {
     thread_local size_t last_branch = 0u;
     return last_branch;
@@ -1131,7 +1155,7 @@ inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
 // Description         : 120D Cognitive Theatre class opening, Kirchhoff vacuum
 //                       veto gate, signed 81-branch Lomonosov hemisphere
 //                       routing, and C_task cascade arbitration with
-//                       Horner-Zavodiuk gates (512 / 625).
+//                       Horner-Zavodiuk gates (343 / 512).
 // ----------------------------------------------------------------------------
 class ZvdCognitiveTheatre120D {
 private:
@@ -1161,7 +1185,8 @@ public:
     // Description         : Synthesizes PZ2 & Kirchhoff stats, enforces the
     //                       single vacuum VETO gate, routes valid prompts across
     //                       81 Lomonosov branches by sign(K), and selects
-    //                       1! / 2! / 3! directive via calibrated C_task.
+    //                       1! / 2! / 3! directive via C_task with (energy_345>>3)
+    //                       + polar2_energy + abs_k + min(len, 512).
     // ------------------------------------------------------------------------
     ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
         (void)entropy;
@@ -1224,14 +1249,14 @@ public:
             static_cast<uint32_t>(prompt.size()),
             512u
         );
-        const uint32_t c_task = (static_cast<uint32_t>(stats.energy_345) >> 2u) +
-                                (stats.polar2_energy << 1u) +
+        const uint32_t c_task = (static_cast<uint32_t>(stats.energy_345) >> 3u) +
+                                stats.polar2_energy +
                                 abs_k +
                                 prompt_len_cap;
 
-        if (c_task < kComplexityGateFast512) {
+        if (c_task < kComplexityGateFast343) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (c_task < kComplexityGateDeep625) {
+        } else if (c_task < kComplexityGateDeep512) {
             res.routing_directive = "THEATRE_DEEP_COT";
         } else {
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
