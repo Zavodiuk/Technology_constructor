@@ -95,7 +95,7 @@ inline constexpr uint32_t kAuditRows          = 64u;
 inline constexpr double kWattsPerCore          = 15.0;
 inline constexpr double kDramPicoJoulesPerByte = 64.0;
 
-inline constexpr uint32_t kCognitiveRequestsTotal = 256u; // 4 chunks x 64 agents
+inline constexpr uint32_t kCognitiveRequestsTotal = 128u; // 2 chunks x 64 agents
 inline constexpr uint32_t kBudgetVetoSteps        = 0u;
 inline constexpr uint32_t kBudgetFastSteps        = 24u;
 inline constexpr uint32_t kBudgetDeepSteps        = 64u;
