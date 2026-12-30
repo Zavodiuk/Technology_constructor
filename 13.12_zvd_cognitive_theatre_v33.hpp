@@ -267,7 +267,9 @@ inline constexpr uint8_t  kResonanceMask63   = 63u;   // 2^6 - 1: Z_64 shift rin
 inline constexpr uint8_t  kPentaryVetoCode   = 125u;  // 5^3: ASIL-D veto threshold
 inline constexpr uint32_t kPowerLawCube27    = 27u;   // 3^3 = 27
 inline constexpr uint64_t kTheatreMask120Hi  = 0x00FFFFFFFFFFFFFFULL;
-
+[[nodiscard]] constexpr uint32_t popcnt120(uint64_t hi, uint64_t lo) noexcept {
+    return static_cast<uint32_t>(std::popcount(hi & kTheatreMask120Hi) + std::popcount(lo));
+}
 // ----------------------------------------------------------------------------
 // Formula / Structure : quad_to_weight_lgz4
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
