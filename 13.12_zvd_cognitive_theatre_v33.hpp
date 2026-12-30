@@ -831,13 +831,13 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
 //                       ALL RIGHTS RESERVED.
 // Description         : Exact Pythagorean 3:4:5 resonance angle (37 deg),
 //                       Brusentsov cube step (27 deg; 37 + 27 = 64 = Z_64),
-//                       and Horner-Zavodiuk structural complexity gates
-//                       (343 = 7^3 and 512 = 2 * 4^4).
+//                       and Z_64 quantum structural complexity gates
+//                       (384 = 6 * Q_64 and 576 = 9 * Q_64).
 // ----------------------------------------------------------------------------
 inline constexpr uint32_t kHuygensPythagoreanAngle37 = 37u;
 inline constexpr uint32_t kBrusentsovCubeAngle27     = 27u;
-inline constexpr uint32_t kComplexityGateFast343     = 343u;
-inline constexpr uint32_t kComplexityGateDeep512     = 512u;
+inline constexpr uint32_t kComplexityGateFast384     = 384u;
+inline constexpr uint32_t kComplexityGateDeep576     = 576u;
 
 // ----------------------------------------------------------------------------
 // Formula / Structure : mod40_zero_div_u32
@@ -1155,7 +1155,7 @@ inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
 // Description         : 120D Cognitive Theatre class opening, Kirchhoff vacuum
 //                       veto gate, signed 81-branch Lomonosov hemisphere
 //                       routing, and C_task cascade arbitration with
-//                       Horner-Zavodiuk gates (343 / 512).
+//                       Z_64 quantum gates (384 / 576).
 // ----------------------------------------------------------------------------
 class ZvdCognitiveTheatre120D {
 private:
@@ -1254,9 +1254,9 @@ public:
                                 abs_k +
                                 prompt_len_cap;
 
-        if (c_task < kComplexityGateFast343) {
+        if (c_task < kComplexityGateFast384) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (c_task < kComplexityGateDeep512) {
+        } else if (c_task < kComplexityGateDeep576) {
             res.routing_directive = "THEATRE_DEEP_COT";
         } else {
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
