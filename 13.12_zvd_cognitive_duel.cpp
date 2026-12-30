@@ -789,7 +789,7 @@ inline bool plan_cognitive_swarm_chunk(const BitnetDuelBank& bank,
         return false;
     }
 
-    constexpr uint32_t kTrackedCap = 256u;
+    constexpr uint32_t kTrackedCap = 128u;
     const uint32_t tracked_batch = (batch_size <= kTrackedCap) ? batch_size : kTrackedCap;
 
     ZVD_Monolith334 mono{};
