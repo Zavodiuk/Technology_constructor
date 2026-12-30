@@ -35,13 +35,6 @@
 #include <omp.h>
 #endif
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #if !defined(ZVD_GLOBAL_SHUTDOWN_DEFINED)
 #define ZVD_GLOBAL_SHUTDOWN_DEFINED 1
 inline std::atomic<bool> g_zvd_global_shutdown{false};
@@ -85,9 +78,6 @@ enum class AgentContour : uint8_t {
 };
 
 struct ZvdAgentConfig {
-    std::array<char, 64> llm_host{"127.0.0.1"};
-    uint16_t llm_port{8080u};
-    uint16_t agent_api_port{8090u};
     uint32_t tokens_fast{128u};
     uint32_t tokens_deep{512u};
     uint32_t tokens_search{2048u};
@@ -96,10 +86,6 @@ struct ZvdAgentConfig {
     std::array<char, 64> model_name{"bitnet-b1.58-2b"};
     bool use_captain_window{true};
     bool enable_exact_cache{true};
-
-    const char* host_cstr() const noexcept {
-        return llm_host.data();
-    }
 
     const char* model_path_cstr() const noexcept {
         return model_path.data();
@@ -129,27 +115,6 @@ struct ZvdAgentConfig {
     static ZvdAgentConfig from_env() noexcept {
         ZvdAgentConfig cfg{};
         cfg.active_threads = detect_default_threads();
-
-        if (const char* env_host = std::getenv("ZVD_LLM_HOST");
-            env_host != nullptr && env_host[0] != '\0') {
-            std::snprintf(cfg.llm_host.data(), cfg.llm_host.size(), "%s", env_host);
-        }
-
-        if (const char* env_port = std::getenv("ZVD_LLM_PORT");
-            env_port != nullptr && env_port[0] != '\0') {
-            const unsigned long v = std::strtoul(env_port, nullptr, 10);
-            if (v > 0ul && v <= 65535ul) {
-                cfg.llm_port = static_cast<uint16_t>(v);
-            }
-        }
-
-        if (const char* env_api = std::getenv("ZVD_AGENT_PORT");
-            env_api != nullptr && env_api[0] != '\0') {
-            const unsigned long v = std::strtoul(env_api, nullptr, 10);
-            if (v > 0ul && v <= 65535ul) {
-                cfg.agent_api_port = static_cast<uint16_t>(v);
-            }
-        }
 
         if (const char* env_threads = std::getenv("ZVD_AGENT_THREADS");
             env_threads != nullptr && env_threads[0] != '\0') {
@@ -195,6 +160,7 @@ struct ZvdTurnTelemetry {
     bool cache_hit{false};
     bool verified_wave64{false};
     bool real_weights_loaded{false};
+    uint64_t ops_executed{0u};
     uint64_t arbiter_ns{0u};
     uint64_t total_ms{0u};
 };
@@ -313,7 +279,7 @@ public:
                                                    int32_t& out_kirchhoff) noexcept {
         PolarZero2Line120 pz2{};
         ZVD_BiCore120D bicore{};
-        zvd_bicore_init(&bicore, 1, 3);
+        zvd_bicore_init(&bicore, 1);
         uint8_t lock = 0u;
         out_kirchhoff = zvd_polar2_bicore_synthesis_120d(
             prompt, &bicore, pz2, lock, 0);
@@ -443,16 +409,8 @@ public:
         ZvdDispatchPlan plan{};
         plan.kirchhoff_balance = kirchhoff_bal;
 
-        const uint8_t* bytes = (prompt.empty() || prompt.data() == nullptr)
-            ? nullptr
-            : reinterpret_cast<const uint8_t*>(prompt.data());
-        const double ent = (bytes != nullptr)
-            ? ::zvd_shannon_entropy(bytes, prompt.size())
-            : 0.0;
-
-        const int8_t gl_inv = classify_gl_invariant(prompt, ent);
-        const double theatre_ent = (ent > 5.80) ? ent : 0.0;
-        const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, theatre_ent);
+        const int8_t gl_inv = classify_gl_invariant(prompt);
+        const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, 0.0);
 
         const uint64_t prompt_hash = ::ZvdTheatreMath::fast_hash64(prompt);
         const auto cap = ::zvd_cognitive_theatre_elect_captain_120d(
@@ -469,21 +427,21 @@ public:
             plan.max_tokens = 0u;
             plan.temperature = 0.0f;
             plan.active_captain_window = false;
-        } else if (arb.verdict > 0) {
-            plan.contour = AgentContour::FAST;
-            plan.max_tokens = cfg.tokens_fast;
-            plan.temperature = 0.2f;
-            plan.active_captain_window = cfg.use_captain_window;
         } else if (arb.routing_directive == "THEATRE_DEEP_COT_SEARCH") {
             plan.contour = AgentContour::SEARCH;
             plan.max_tokens = cfg.tokens_search;
             plan.temperature = 0.6f;
             plan.active_captain_window = false;
-        } else {
+        } else if (arb.routing_directive == "THEATRE_DEEP_COT") {
             plan.contour = AgentContour::DEEP;
             plan.max_tokens = cfg.tokens_deep;
             plan.temperature = 0.4f;
             plan.active_captain_window = false;
+        } else {
+            plan.contour = AgentContour::FAST;
+            plan.max_tokens = cfg.tokens_fast;
+            plan.temperature = 0.2f;
+            plan.active_captain_window = cfg.use_captain_window;
         }
 
         return plan;
@@ -557,10 +515,10 @@ private:
     // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : Zero-alloc multi-valued Godel-Lukasiewicz truth
-    //                    projection {-2, 0, +1} combining Q16 Shannon entropy
-    //                    and structural prompt invariants.
+    //                    projection {-2, 0, +1} based on structural prompt
+    //                    invariants without entropy tables or logarithms.
     // ------------------------------------------------------------------------
-    static int8_t classify_gl_invariant(std::string_view prompt, double entropy) noexcept {
+    static int8_t classify_gl_invariant(std::string_view prompt) noexcept {
         if (prompt.empty() || prompt.data() == nullptr) {
             return 0;
         }
@@ -576,9 +534,6 @@ private:
                 return -2;
             }
         }
-        if (entropy > 5.20) {
-            return -2;
-        }
         if (prompt.size() < 64u) {
             return 1;
         }
@@ -589,7 +544,7 @@ private:
 } // namespace zvd::agent
 // === END OF SECTION 2 ===
 // ============================================================================
-// SECTION 3: MODEL BRIDGE, POLAR ZERO MATRIX PASS & WAVE64 VERIFIER
+// SECTION 3.1: MODEL BRIDGE, POLAR ZERO WEIGHT PROJECTION & PASS
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // ============================================================================
@@ -822,216 +777,9 @@ public:
         out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
         return total_ops;
     }
-
-    bool query_local_llm(std::string_view prompt,
-                         std::string_view recent_ctx,
-                         const ZvdDispatchPlan& plan,
-                         const ZvdAgentConfig& cfg,
-                         std::string& out_response) {
-        out_response.clear();
-        if (plan.contour == AgentContour::VETO || cfg.llm_port == 0u) {
-            return false;
-        }
-
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            return false;
-        }
-
-        const int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) {
-            (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(cfg.llm_port);
-        if (::inet_pton(AF_INET, cfg.host_cstr(), &addr.sin_addr) != 1) {
-            ::close(fd);
-            return false;
-        }
-
-        const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-        if (rc < 0 && errno != EINPROGRESS) {
-            ::close(fd);
-            return false;
-        }
-
-        if (rc < 0) {
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(fd, &wfds);
-            timeval tv{};
-            tv.tv_sec = 0;
-            tv.tv_usec = 300000;
-            const int sel = ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
-            if (sel <= 0) {
-                ::close(fd);
-                return false;
-            }
-            int so_err = 0;
-            socklen_t len = sizeof(so_err);
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 || so_err != 0) {
-                ::close(fd);
-                return false;
-            }
-        }
-
-        if (flags >= 0) {
-            (void)::fcntl(fd, F_SETFL, flags);
-        }
-
-        timeval io_tv{};
-        io_tv.tv_sec = 3;
-        io_tv.tv_usec = 0;
-        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
-        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
-
-        std::array<char, kMaxPromptBytes> body{};
-        size_t bpos = 0u;
-        auto append_raw = [&](std::string_view s) noexcept -> bool {
-            if (bpos + s.size() >= body.size()) {
-                return false;
-            }
-            std::memcpy(body.data() + bpos, s.data(), s.size());
-            bpos += s.size();
-            return true;
-        };
-        auto append_json_escaped = [&](std::string_view s) noexcept -> bool {
-            for (unsigned char ch : s) {
-                if (ch == '"' || ch == '\\') {
-                    char esc[2] = {'\\', static_cast<char>(ch)};
-                    if (!append_raw(std::string_view(esc, 2u))) return false;
-                } else if (ch == '\n') {
-                    if (!append_raw("\\n")) return false;
-                } else if (ch == '\r') {
-                    if (!append_raw("\\r")) return false;
-                } else if (ch == '\t') {
-                    if (!append_raw("\\t")) return false;
-                } else if (ch < 0x20u) {
-                    char hex[7];
-                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(ch));
-                    if (!append_raw(hex)) return false;
-                } else {
-                    char c = static_cast<char>(ch);
-                    if (!append_raw(std::string_view(&c, 1u))) return false;
-                }
-            }
-            return true;
-        };
-
-        char meta[384];
-        std::snprintf(meta, sizeof(meta),
-                      "{\"model\":\"%s\",\"max_tokens\":%u,\"temperature\":%.2f,\"messages\":[",
-                      cfg.model_name_cstr(), plan.max_tokens, static_cast<double>(plan.temperature));
-        if (!append_raw(meta)) {
-            ::close(fd);
-            return false;
-        }
-        if (!recent_ctx.empty()) {
-            if (!append_raw("{\"role\":\"system\",\"content\":\"") ||
-                !append_json_escaped(recent_ctx) ||
-                !append_raw("\"},")) {
-                ::close(fd);
-                return false;
-            }
-        }
-        if (!append_raw("{\"role\":\"user\",\"content\":\"") ||
-            !append_json_escaped(prompt) ||
-            !append_raw("\"}]}")) {
-            ::close(fd);
-            return false;
-        }
-
-        char header[256];
-        const int hlen = std::snprintf(
-            header, sizeof(header),
-            "POST /v1/chat/completions HTTP/1.1\r\n"
-            "Host: %s:%u\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: %zu\r\n"
-            "Connection: close\r\n\r\n",
-            cfg.host_cstr(), static_cast<unsigned>(cfg.llm_port), bpos);
-        if (hlen <= 0) {
-            ::close(fd);
-            return false;
-        }
-
-        auto write_all = [&](const void* buf, size_t n) noexcept -> bool {
-            const uint8_t* p = static_cast<const uint8_t*>(buf);
-            size_t sent = 0u;
-            while (sent < n) {
-                const ssize_t w = ::send(fd, p + sent, n - sent, 0);
-                if (w <= 0) {
-                    return false;
-                }
-                sent += static_cast<size_t>(w);
-            }
-            return true;
-        };
-
-        if (!write_all(header, static_cast<size_t>(hlen)) || !write_all(body.data(), bpos)) {
-            ::close(fd);
-            return false;
-        }
-
-        std::array<char, kMaxResponseBytes> resp_buf{};
-        size_t rpos = 0u;
-        while (rpos + 1u < resp_buf.size()) {
-            const ssize_t r = ::recv(fd, resp_buf.data() + rpos, resp_buf.size() - 1u - rpos, 0);
-            if (r <= 0) {
-                break;
-            }
-            rpos += static_cast<size_t>(r);
-        }
-        ::close(fd);
-        resp_buf[rpos] = '\0';
-
-        const std::string_view resp_view(resp_buf.data(), rpos);
-        if (resp_view.find("HTTP/1.1 200") == std::string_view::npos &&
-            resp_view.find("HTTP/1.0 200") == std::string_view::npos) {
-            return false;
-        }
-
-        const size_t key_pos = resp_view.rfind("\"content\"");
-        if (key_pos == std::string_view::npos) {
-            return false;
-        }
-        const size_t colon_pos = resp_view.find(':', key_pos + 9u);
-        if (colon_pos == std::string_view::npos) {
-            return false;
-        }
-        const size_t val_start = resp_view.find('"', colon_pos + 1u);
-        if (val_start == std::string_view::npos) {
-            return false;
-        }
-
-        try {
-            out_response.clear();
-            bool escaped = false;
-            for (size_t i = val_start + 1u; i < resp_view.size(); ++i) {
-                const char c = resp_view[i];
-                if (escaped) {
-                    if (c == 'n') out_response.push_back('\n');
-                    else if (c == 'r') out_response.push_back('\r');
-                    else if (c == 't') out_response.push_back('\t');
-                    else out_response.push_back(c);
-                    escaped = false;
-                } else if (c == '\\') {
-                    escaped = true;
-                } else if (c == '"') {
-                    break;
-                } else {
-                    out_response.push_back(c);
-                }
-            }
-        } catch (...) {
-            out_response.clear();
-            return false;
-        }
-
-        return !out_response.empty();
-    }
+    // ============================================================================
+// SECTION 3.2: WAVE64 VERIFIER & MODEL BRIDGE STATE
+// ============================================================================
 
     static bool verify_response_wave64(std::string_view prompt,
                                        std::string_view response) noexcept {
@@ -1119,34 +867,27 @@ public:
             return false;
         }
 
-        std::array<char, 2048> ctx_buf{};
-        (void)history_.format_recent_context(ctx_buf.data(), ctx_buf.size());
-        const std::string_view recent_ctx(ctx_buf.data());
+        int32_t csum = 0;
+        const uint64_t ops = bridge_.run_polar_zero_pass(
+            prompt, plan, cfg_.active_threads, csum);
+        out_telem.ops_executed = ops;
 
-        const bool from_llm = bridge_.query_local_llm(
-            prompt, recent_ctx, plan, cfg_, out_reply);
-
-        if (!from_llm) {
-            int32_t csum = 0;
-            const uint64_t ops = bridge_.run_polar_zero_pass(
-                prompt, plan, cfg_.active_threads, csum);
-            const char* weights_tag =
-                bridge_.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
-            char fallback_buf[512];
-            const int n = std::snprintf(
-                fallback_buf, sizeof(fallback_buf),
-                "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u "
-                "window=%s threads=%u weights=%s ops=%llu csum=%d",
-                static_cast<int>(plan.directive.size()), plan.directive.data(),
-                static_cast<unsigned>(plan.target_sector),
-                static_cast<unsigned>(plan.captain_block),
-                plan.active_captain_window ? "50%%" : "100%%",
-                static_cast<unsigned>(cfg_.active_threads),
-                weights_tag,
-                static_cast<unsigned long long>(ops),
-                csum);
-            out_reply.assign(fallback_buf, (n > 0) ? static_cast<size_t>(n) : 0u);
-        }
+        const char* weights_tag =
+            bridge_.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
+        char reply_buf[512];
+        const int n = std::snprintf(
+            reply_buf, sizeof(reply_buf),
+            "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u "
+            "window=%s threads=%u weights=%s ops=%llu csum=%d",
+            static_cast<int>(plan.directive.size()), plan.directive.data(),
+            static_cast<unsigned>(plan.target_sector),
+            static_cast<unsigned>(plan.captain_block),
+            plan.active_captain_window ? "50%%" : "100%%",
+            static_cast<unsigned>(cfg_.active_threads),
+            weights_tag,
+            static_cast<unsigned long long>(ops),
+            csum);
+        out_reply.assign(reply_buf, (n > 0) ? static_cast<size_t>(n) : 0u);
 
         const bool ok = ZvdModelBridge::verify_response_wave64(prompt, out_reply);
         out_telem.verified_wave64 = ok;
@@ -1335,9 +1076,7 @@ int main(int argc, char** argv) {
 
     const std::string_view mode_sv(mode);
     if (mode_sv == "--api") {
-        std::printf("[ZVD-AGENT] --api mode reserved for gateway binding (port %u); "
-                    "running --selftest\n",
-                    static_cast<unsigned>(cfg.agent_api_port));
+        std::printf("[ZVD-AGENT] --api mode reserved for local gateway; running --selftest\n");
         return run_selftest(agent);
     }
     if (mode_sv == "--chat") {
