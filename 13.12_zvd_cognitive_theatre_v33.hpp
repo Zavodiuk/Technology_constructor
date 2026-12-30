@@ -862,13 +862,13 @@ inline bool evaluate_lomonosov_asil_gate(const FederatedLomonosovBranch& branch,
 //                       ALL RIGHTS RESERVED.
 // Description         : Exact Pythagorean 3:4:5 resonance angle (37 deg),
 //                       Brusentsov cube step (27 deg; 37 + 27 = 64 = Z_64),
-//                       and Kirchhoff-first complexity gates
-//                       (256 = FAST, 448 = DEEP).
+//                       and Kirchhoff-relative complexity gates
+//                       (224 = FAST, 352 = DEEP).
 // ----------------------------------------------------------------------------
 inline constexpr uint32_t kHuygensPythagoreanAngle37 = 37u;
 inline constexpr uint32_t kBrusentsovCubeAngle27     = 27u;
-inline constexpr uint32_t kComplexityGateFast256     = 256u;
-inline constexpr uint32_t kComplexityGateDeep448     = 448u;
+inline constexpr uint32_t kComplexityGateFast224     = 224u;
+inline constexpr uint32_t kComplexityGateDeep352     = 352u;
 
 // ----------------------------------------------------------------------------
 // Formula / Structure : mod40_zero_div_u32
@@ -964,8 +964,8 @@ inline int32_t normalize_token_signal_64(int32_t token_signal) noexcept {
 //                       ALL RIGHTS RESERVED.
 // Description         : 120D Cognitive Theatre class opening, Kirchhoff vacuum
 //                       veto gate, signed 81-branch Lomonosov hemisphere
-//                       routing, and Kirchhoff-first C_task cascade
-//                       arbitration with gates 256 / 448.
+//                       routing, and Kirchhoff-relative C_task cascade
+//                       arbitration with gates 224 / 352.
 // ----------------------------------------------------------------------------
 class ZvdCognitiveTheatre120D {
 private:
@@ -995,8 +995,9 @@ public:
     // Description         : Synthesizes PZ2 & Kirchhoff stats, enforces the
     //                       single vacuum VETO gate, routes valid prompts across
     //                       81 Lomonosov branches by sign(K), and selects
-    //                       1! / 2! / 3! directive via overflow-safe 64-bit
-    //                       Kirchhoff c_task with gates 256 / 448.
+    //                       1! / 2! / 3! directive via relative Kirchhoff
+    //                       charge imbalance abs_k, polar2_energy excess, and
+    //                       compressed length with gates 224 / 352.
     // ------------------------------------------------------------------------
     ArbitrationResult arbitrate(std::string_view prompt, int8_t gl_invariant, double entropy) noexcept {
         (void)entropy;
@@ -1059,18 +1060,14 @@ public:
             static_cast<uint32_t>(prompt.size()),
             512u
         );
-        const uint64_t abs_k64 = static_cast<uint64_t>(abs_k);
-        const uint64_t c_task64 = (static_cast<uint64_t>(stats.energy_345) >> 2u) +
-                                  (static_cast<uint64_t>(stats.polar2_energy) << 2u) +
-                                  ((abs_k64 * abs_k64) >> 2u) +
-                                  (static_cast<uint64_t>(prompt_len_cap) >> 4u);
-        const uint32_t c_task = static_cast<uint32_t>(
-            std::min<uint64_t>(c_task64, 0xFFFFFFFFULL)
-        );
+        const uint32_t excess_p2 = (stats.polar2_energy > 48u)
+            ? ((stats.polar2_energy - 48u) << 3u)
+            : 0u;
+        const uint32_t c_task = (abs_k << 4u) + excess_p2 + (prompt_len_cap >> 4u);
 
-        if (c_task < kComplexityGateFast256) {
+        if (c_task < kComplexityGateFast224) {
             res.routing_directive = "THEATRE_FAST_CONCISE";
-        } else if (c_task < kComplexityGateDeep448) {
+        } else if (c_task < kComplexityGateDeep352) {
             res.routing_directive = "THEATRE_DEEP_COT";
         } else {
             res.routing_directive = "THEATRE_DEEP_COT_SEARCH";
