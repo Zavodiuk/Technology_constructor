@@ -251,21 +251,44 @@ inline int32_t huygens_interference_q15(int deg_a, int deg_b) noexcept {
 
 inline constexpr int ZVD_DIM_120 = 120;
 // ==========
-// =====================================================================
-// 1.2 DOUBLE POLAR ZERO (PZ2), BICORE 120D & KIRCHHOFF VACUUM
-// =====================================================================
-
-#include <bit>
-
-// ----------------------------------------------------------------------------
-// Formula    : PolarZero2Line120
+// ============================================================================
+// SECTION 1.2: PENTARY POLAR-ZERO (+/-0, +/-00, 0) & PYTHAGOREAN 3:4:5 GATE
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Double Polar Zero (--0 / -0 / 0 / +0 / ++0) 120-lane contour
-//              packed into 64-bit lo and 56-bit hi words across four pairwise
-//              orthogonal masks (pos1, neg1, pos2, neg2) with shift-based
-//              Kirchhoff balance b1 + (b2 << 1).
+// ============================================================================
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+inline constexpr uint8_t  kResonanceVacuum62 = 62u;   // 0x3E: neutral triplet (0,0,0) in Base-5
+inline constexpr uint8_t  kResonanceMask63   = 63u;   // 2^6 - 1: Z_64 shift ring
+inline constexpr uint8_t  kPentaryVetoCode   = 125u;  // 5^3: ASIL-D veto threshold
+inline constexpr uint32_t kPowerLawCube27    = 27u;   // 3^3 = 27
+inline constexpr uint64_t kTheatreMask120Hi  = 0x00FFFFFFFFFFFFFFULL;
+
+// ----------------------------------------------------------------------------
+// Formula / Structure : quad_to_weight_lgz4
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Lukasiewicz-Godel-Zavodiuk LGZ-4 Zero-LUT projection
+//                       w(q) = q - 2 + (q >> 1) in {-2, -1, +1, +2}.
+// ----------------------------------------------------------------------------
+[[nodiscard]] constexpr int8_t quad_to_weight_lgz4(uint8_t q) noexcept {
+    const uint8_t q2 = q & 0x03u;
+    return static_cast<int8_t>(static_cast<int>(q2) - 2 + static_cast<int>(q2 >> 1u));
+}
+
+// ----------------------------------------------------------------------------
+// Formula / Structure : PolarZero2Line120
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : 120-lane pentary Double Polar Zero (--0 / -0 / 0 /
+//                       +0 / ++0) contour with 56-bit masked hi words,
+//                       active_count, energy_345, and Kirchhoff balance.
 // ----------------------------------------------------------------------------
 struct alignas(64) PolarZero2Line120 {
     uint64_t pos1_lo{0u};
@@ -276,19 +299,23 @@ struct alignas(64) PolarZero2Line120 {
     uint64_t pos2_hi{0u};
     uint64_t neg2_lo{0u};
     uint64_t neg2_hi{0u};
+    uint16_t active_count{0u};
+    uint16_t energy_345{0u};
 
     void clear() noexcept {
         pos1_lo = pos1_hi = 0u;
         neg1_lo = neg1_hi = 0u;
         pos2_lo = pos2_hi = 0u;
         neg2_lo = neg2_hi = 0u;
+        active_count = 0u;
+        energy_345 = 0u;
     }
 
     int32_t kirchhoff_balance() const noexcept {
-        const uint64_t p1_hi_m = pos1_hi & ZvdTheatreMath::kTheatreMask120Hi;
-        const uint64_t n1_hi_m = neg1_hi & ZvdTheatreMath::kTheatreMask120Hi;
-        const uint64_t p2_hi_m = pos2_hi & ZvdTheatreMath::kTheatreMask120Hi;
-        const uint64_t n2_hi_m = neg2_hi & ZvdTheatreMath::kTheatreMask120Hi;
+        const uint64_t p1_hi_m = pos1_hi & kTheatreMask120Hi;
+        const uint64_t n1_hi_m = neg1_hi & kTheatreMask120Hi;
+        const uint64_t p2_hi_m = pos2_hi & kTheatreMask120Hi;
+        const uint64_t n2_hi_m = neg2_hi & kTheatreMask120Hi;
 
         const int32_t b1 = static_cast<int32_t>(std::popcount(pos1_lo) + std::popcount(p1_hi_m)) -
                            static_cast<int32_t>(std::popcount(neg1_lo) + std::popcount(n1_hi_m));
@@ -298,37 +325,104 @@ struct alignas(64) PolarZero2Line120 {
     }
 };
 
+// ----------------------------------------------------------------------------
+// Formula / Structure : ZvdKirchhoffNodeStats
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Kirchhoff balance, 3^3 = 27 vacuum triplet count,
+//                       120-lane active/polar2 statistics, energy_345, and
+//                       Zero-DIV ASIL-D veto predicate.
+// ----------------------------------------------------------------------------
 struct ZvdKirchhoffNodeStats {
     int32_t k_balance{0};
     uint32_t vacuum_triplets{0u}; // out of 40 triplets (cube_code == 13u before zeroing)
     uint32_t active_lanes{0u};    // out of 120 lanes (masked hi words)
     uint32_t polar2_energy{0u};   // popcount(pos2) + popcount(neg2) (masked hi words)
+    uint16_t energy_345{0u};      // Pythagorean 3:4:5 energy: 9 * E_phase + 16 * E_amp
 
     bool is_noise_vacuum() const noexcept {
-        if (active_lanes == 0u || vacuum_triplets >= 36u) {
+        if (active_lanes < 4u || vacuum_triplets >= 36u) {
             return true;
         }
-        const uint32_t abs_k = (k_balance < 0)
-            ? static_cast<uint32_t>(0u - static_cast<uint32_t>(k_balance))
-            : static_cast<uint32_t>(k_balance);
-        return (active_lanes >= 112u) && (polar2_energy >= 58u) && (abs_k <= 6u);      
+        return (active_lanes >= 96u) && (energy_345 < static_cast<uint16_t>(kPentaryVetoCode));
     }
 };
 
 // ----------------------------------------------------------------------------
-// Formula    : lgz4_unpack_byte_to_4weights
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Unpacks 1 binary byte (8 bits = 4x2-bit quadrants) into 4
-//              symmetric Lukasiewicz pentary weights {-2, -1, +1, +2} in
-//              one register step via Zero-LUT LGZ-4 projection w=q-2+(q>>1).
+// Formula / Structure : compute_pythagorean_345_energy
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Egyptian Pythagorean cascade 3:4:5 energy
+//                       E_{3:4:5} = 9 * E_phase + 16 * E_amp over a toroidal
+//                       120-bit ring with Zero-DIV unsigned balance.
+// ----------------------------------------------------------------------------
+[[nodiscard]] inline uint16_t compute_pythagorean_345_energy(const PolarZero2Line120& pz2) noexcept {
+    const uint64_t p1_lo = pz2.pos1_lo;
+    const uint64_t p1_hi = pz2.pos1_hi & kTheatreMask120Hi;
+    const uint64_t n1_lo = pz2.neg1_lo;
+    const uint64_t n1_hi = pz2.neg1_hi & kTheatreMask120Hi;
+    const uint64_t p2_lo = pz2.pos2_lo;
+    const uint64_t p2_hi = pz2.pos2_hi & kTheatreMask120Hi;
+    const uint64_t n2_lo = pz2.neg2_lo;
+    const uint64_t n2_hi = pz2.neg2_hi & kTheatreMask120Hi;
+
+    const uint64_t p1_shift_lo = (p1_lo >> 1u) | ((p1_hi & 1ULL) << 63u);
+    const uint64_t p1_shift_hi = ((p1_hi >> 1u) | ((p1_lo & 1ULL) << 55u)) & kTheatreMask120Hi;
+
+    const uint64_t n1_shift_lo = (n1_lo >> 1u) | ((n1_hi & 1ULL) << 63u);
+    const uint64_t n1_shift_hi = ((n1_hi >> 1u) | ((n1_lo & 1ULL) << 55u)) & kTheatreMask120Hi;
+
+    const uint32_t e_phase =
+        popcnt120(p1_hi & p1_shift_hi, p1_lo & p1_shift_lo) +
+        popcnt120(n1_hi & n1_shift_hi, n1_lo & n1_shift_lo);
+
+    const uint32_t p1 = popcnt120(p1_hi, p1_lo);
+    const uint32_t n1 = popcnt120(n1_hi, n1_lo);
+    const uint32_t p2 = popcnt120(p2_hi, p2_lo);
+    const uint32_t n2 = popcnt120(n2_hi, n2_lo);
+
+    const uint32_t pos_charge = p1 + (p2 << 1u);
+    const uint32_t neg_charge = n1 + (n2 << 1u);
+    const uint32_t abs_k = (pos_charge >= neg_charge)
+        ? (pos_charge - neg_charge)
+        : (neg_charge - pos_charge);
+
+    const uint32_t e_amp = (p2 + n2) + abs_k;
+    const uint32_t e345 = ((e_phase << 3u) + e_phase) + (e_amp << 4u);
+    return static_cast<uint16_t>(e345 > 65535u ? 65535u : e345);
+}
+
+// ----------------------------------------------------------------------------
+// Formula / Structure : is_noise_vacuum
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : ASIL-D 5^3 = 125 Pythagorean veto gate over
+//                       PolarZero2Line120, rejecting degenerate empty
+//                       inputs and dense unstructured white-noise chaos.
+// ----------------------------------------------------------------------------
+[[nodiscard]] inline bool is_noise_vacuum(const PolarZero2Line120& pz2) noexcept {
+    if (pz2.active_count < 4u) {
+        return true;
+    }
+    return (pz2.active_count >= 96u) && (pz2.energy_345 < static_cast<uint16_t>(kPentaryVetoCode));
+}
+
+// ----------------------------------------------------------------------------
+// Formula / Structure : lgz4_unpack_byte_to_4weights
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Unpacks 1 byte (4 x 2-bit quadrants) into 4 LGZ-4
+//                       pentary weights without lookup tables.
 // ----------------------------------------------------------------------------
 inline void lgz4_unpack_byte_to_4weights(uint8_t byte_val, int8_t out_w[4]) noexcept {
-    out_w[0] = ZvdTheatreMath::lgz4_quad_to_weight(byte_val & 0x03u);
-    out_w[1] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 2u) & 0x03u);
-    out_w[2] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 4u) & 0x03u);
-    out_w[3] = ZvdTheatreMath::lgz4_quad_to_weight((byte_val >> 6u) & 0x03u);
+    out_w[0] = quad_to_weight_lgz4(byte_val & 0x03u);
+    out_w[1] = quad_to_weight_lgz4(static_cast<uint8_t>(byte_val >> 2u));
+    out_w[2] = quad_to_weight_lgz4(static_cast<uint8_t>(byte_val >> 4u));
+    out_w[3] = quad_to_weight_lgz4(static_cast<uint8_t>(byte_val >> 6u));
 }
 
 struct ZVD_BiCore120D {
@@ -380,13 +474,13 @@ inline constexpr uint8_t rotl8(uint8_t x, unsigned n) noexcept {
 } // namespace ZvdTheatreDetail
 
 // ----------------------------------------------------------------------------
-// Formula    : zvd_polar2_bicore_synthesis_120d
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: Zero-DIV, Zero-LUT 30-byte ring folding into 120 LGZ-4 lanes
-//              and Double Polar Zero (PZ2) contours with Brusentsov 3^3=27
-//              cubic vacuum suppression and Kirchhoff node diagnostics.
+// Formula / Structure : zvd_polar2_bicore_synthesis_120d
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Zero-DIV, Zero-LUT 30-byte ring folding into 120
+//                       LGZ-4 quadrants, Brusentsov 3^3 = 27 vacuum filter,
+//                       and toroidal 3:4:5 energy computation.
 // ----------------------------------------------------------------------------
 inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
                                                   const ZVD_BiCore120D* core,
@@ -408,14 +502,12 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         return 0;
     }
 
-    // Deterministic non-zero seed for ring30[30] (no LUT, no division)
     uint8_t ring30[30]{};
     for (int i = 0; i < 30; ++i) {
         const uint8_t seed = static_cast<uint8_t>(0x5Au ^ static_cast<uint8_t>(static_cast<unsigned>(i) * 17u));
         ring30[i] = ZvdTheatreDetail::rotl8(seed, static_cast<unsigned>(i) & 7u);
     }
 
-    // Fold entire prompt into ring30 without % or division
     int r_idx = 0;
     for (size_t pos = 0u; pos < len; ++pos) {
         const uint8_t b = bytes[pos];
@@ -432,7 +524,6 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         }
     }
 
-    // Single diffusion sweep across tail when 0 < len < 30
     if (len < 30u) {
         for (int i = 1; i < 30; ++i) {
             ring30[i] = static_cast<uint8_t>(ring30[i] ^ ZvdTheatreDetail::rotl8(ring30[i - 1], 3u));
@@ -446,7 +537,6 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
 
     int m_tail = 5;
 
-    // 30 bytes x 4 LGZ-4 quadrants = 120 symmetric pentary lanes
     for (int step = 0; step < 30; ++step) {
         const uint8_t raw_b = ring30[step];
         const uint8_t shifted_b = ZvdTheatreDetail::rotl8(raw_b, phase_rot);
@@ -478,7 +568,6 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         }
     }
 
-    // Brusentsov 3^3 = 27 cubic vacuum filter: center cell (1,1,1) => code 13 => 0
     int32_t res_acc = 0;
     uint32_t vacuum_cnt = 0u;
     for (int i = 0; i < ZVD_DIM_120; i += 3) {
@@ -517,21 +606,26 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         }
     }
 
-    constexpr uint64_t kHiMask = ZvdTheatreMath::kTheatreMask120Hi;
-    const uint64_t p1_hi_m = out_pz2.pos1_hi & kHiMask;
-    const uint64_t n1_hi_m = out_pz2.neg1_hi & kHiMask;
-    const uint64_t p2_hi_m = out_pz2.pos2_hi & kHiMask;
-    const uint64_t n2_hi_m = out_pz2.neg2_hi & kHiMask;
+    out_pz2.pos1_hi &= kTheatreMask120Hi;
+    out_pz2.neg1_hi &= kTheatreMask120Hi;
+    out_pz2.pos2_hi &= kTheatreMask120Hi;
+    out_pz2.neg2_hi &= kTheatreMask120Hi;
 
-    const uint64_t active_lo = out_pz2.pos1_lo | out_pz2.neg1_lo | out_pz2.pos2_lo | out_pz2.neg2_lo;
-    const uint64_t active_hi = p1_hi_m | n1_hi_m | p2_hi_m | n2_hi_m;
+    const uint32_t active_total =
+        popcnt120(out_pz2.pos1_hi, out_pz2.pos1_lo) +
+        popcnt120(out_pz2.neg1_hi, out_pz2.neg1_lo) +
+        popcnt120(out_pz2.pos2_hi, out_pz2.pos2_lo) +
+        popcnt120(out_pz2.neg2_hi, out_pz2.neg2_lo);
+
+    out_pz2.active_count = static_cast<uint16_t>(active_total > 65535u ? 65535u : active_total);
+    out_pz2.energy_345 = compute_pythagorean_345_energy(out_pz2);
 
     out_stats.vacuum_triplets = vacuum_cnt;
-    out_stats.active_lanes = static_cast<uint32_t>(std::popcount(active_lo) + std::popcount(active_hi));
-    out_stats.polar2_energy = static_cast<uint32_t>(
-        std::popcount(out_pz2.pos2_lo) + std::popcount(p2_hi_m) +
-        std::popcount(out_pz2.neg2_lo) + std::popcount(n2_hi_m)
-    );
+    out_stats.active_lanes = active_total;
+    out_stats.polar2_energy =
+        popcnt120(out_pz2.pos2_hi, out_pz2.pos2_lo) +
+        popcnt120(out_pz2.neg2_hi, out_pz2.neg2_lo);
+    out_stats.energy_345 = out_pz2.energy_345;
     out_stats.k_balance = out_pz2.kirchhoff_balance();
 
     const int locked = ZvdTheatreMath::round_to_5_lock(res_acc);
