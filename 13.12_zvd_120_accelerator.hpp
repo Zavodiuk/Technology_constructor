@@ -2803,7 +2803,7 @@ using quant::quantize_activations_dual_polar5_62_63_64;
 } // namespace zvd::accel120
 // === END OF SECTION 3.4 ===
 // ============================================================================
-// SECTION 4.1: TRI-MODE DISPATCHER & BARRIER-FREE BATCH DRIVERS
+// SECTION 4.1.1: TRI-MODE DESCRIPTOR & CORE BATCH DRIVERS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
@@ -2904,6 +2904,141 @@ inline bool eval_lgz4_batch(const ZvdLgz4Matrix& mat,
 }
 
 // ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero1x5_batch (Mode 2 Dual-Polar5 Driver)
+// Description: Barrier-free OpenMP row-range driver (aligned to kRowTile3)
+//              for ZvdPolarZero1Matrix over pre-quantized Q0/Q1 layers.
+// ----------------------------------------------------------------------------
+inline bool eval_polar_zero1x5_batch(const ZvdPolarZero1Matrix& mat,
+                                     const PolarZero2Quantum64* act_q0,
+                                     const PolarZero2Quantum64* act_q1,
+                                     std::size_t batch_size,
+                                     uint32_t x_ld,
+                                     float w_scale,
+                                     const float* act_scales_s0,
+                                     int32_t* out_y_i32,
+                                     uint32_t y_ld_i32,
+                                     float* dst_matrix_f32 = nullptr,
+                                     uint32_t dst_ld_f32 = 0u,
+                                     uint64_t* barrier_acc = nullptr) {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        act_q0 == nullptr || act_q1 == nullptr || batch_size == 0u ||
+        (x_ld % kQuantum64) != 0u || !verify_polar_zero1_kirchhoff(mat)) {
+        return false;
+    }
+
+    const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                  static_cast<uint32_t>(kQuantum64);
+
+#if defined(_OPENMP)
+#pragma omp parallel if(mat.rows >= 64u)
+#endif
+    {
+        uint32_t r_begin = 0u, r_end = mat.rows;
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+        const int nth = omp_get_num_threads();
+        const uint32_t raw_chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
+                                   static_cast<uint32_t>(nth);
+        const uint32_t chunk =
+            ((raw_chunk + (kernels::kRowTile3 - 1u)) / kernels::kRowTile3) * kernels::kRowTile3;
+        r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
+        r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
+#endif
+        for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
+            const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
+            const uint32_t agents = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+            const std::size_t q_off = static_cast<std::size_t>(b0) * qpr;
+            const float* s_ptr = (act_scales_s0 != nullptr) ? (act_scales_s0 + b0) : nullptr;
+            int32_t* y_ptr = (out_y_i32 != nullptr)
+                ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
+            float* f_ptr = (dst_matrix_f32 != nullptr)
+                ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
+            kernels::eval_polar_zero1x5_popcnt_3x8(
+                mat, r_begin, r_end,
+                act_q0 + q_off, act_q1 + q_off,
+                agents, x_ld, w_scale, s_ptr,
+                y_ptr, y_ld_i32, f_ptr, dst_ld_f32, barrier_acc);
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero2x5_batch (Mode 3 Dual-Polar5 Driver)
+// Description: Barrier-free OpenMP row-range driver (aligned to kRowTile3)
+//              for ZvdPolarZero2Matrix over pre-quantized Q0/Q1 layers.
+// ----------------------------------------------------------------------------
+inline bool eval_polar_zero2x5_batch(const ZvdPolarZero2Matrix& mat,
+                                     const PolarZero2Quantum64* act_q0,
+                                     const PolarZero2Quantum64* act_q1,
+                                     std::size_t batch_size,
+                                     uint32_t x_ld,
+                                     float w_scale,
+                                     const float* act_scales_s0,
+                                     int32_t* out_y_i32,
+                                     uint32_t y_ld_i32,
+                                     float* dst_matrix_f32 = nullptr,
+                                     uint32_t dst_ld_f32 = 0u,
+                                     uint64_t* barrier_acc = nullptr) {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        act_q0 == nullptr || act_q1 == nullptr || batch_size == 0u ||
+        (x_ld % kQuantum64) != 0u || !verify_polar_zero2_kirchhoff(mat)) {
+        return false;
+    }
+
+    const uint32_t batch_u32 = static_cast<uint32_t>(batch_size);
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t num_chunks = (batch_u32 + static_cast<uint32_t>(kQuantum64) - 1u) /
+                                  static_cast<uint32_t>(kQuantum64);
+
+#if defined(_OPENMP)
+#pragma omp parallel if(mat.rows >= 64u)
+#endif
+    {
+        uint32_t r_begin = 0u, r_end = mat.rows;
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+        const int nth = omp_get_num_threads();
+        const uint32_t raw_chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
+                                   static_cast<uint32_t>(nth);
+        const uint32_t chunk =
+            ((raw_chunk + (kernels::kRowTile3 - 1u)) / kernels::kRowTile3) * kernels::kRowTile3;
+        r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
+        r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
+#endif
+        for (uint32_t ch = 0u; ch < num_chunks; ++ch) {
+            const uint32_t b0 = ch * static_cast<uint32_t>(kQuantum64);
+            const uint32_t agents = std::min<uint32_t>(static_cast<uint32_t>(kQuantum64), batch_u32 - b0);
+            const std::size_t q_off = static_cast<std::size_t>(b0) * qpr;
+            const float* s_ptr = (act_scales_s0 != nullptr) ? (act_scales_s0 + b0) : nullptr;
+            int32_t* y_ptr = (out_y_i32 != nullptr)
+                ? (out_y_i32 + static_cast<std::size_t>(b0) * y_ld_i32) : nullptr;
+            float* f_ptr = (dst_matrix_f32 != nullptr)
+                ? (dst_matrix_f32 + static_cast<std::size_t>(b0) * dst_ld_f32) : nullptr;
+            kernels::eval_polar_zero2x5_popcnt_3x8(
+                mat, r_begin, r_end,
+                act_q0 + q_off, act_q1 + q_off,
+                agents, x_ld, w_scale, s_ptr,
+                y_ptr, y_ld_i32, f_ptr, dst_ld_f32, barrier_acc);
+        }
+    }
+    return true;
+}
+
+} // namespace zvd::accel120
+// === END OF SECTION 4.1.1 ===
+// ============================================================================
+// SECTION 4.1.2: COMPATIBLE BATCH DRIVERS & TRI-MODE DISPATCHERS
+// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::accel120 {
+
+// ----------------------------------------------------------------------------
 // Formula    : eval_polar_zero1_batch (Mode 2 Driver: TernaryPolarZero1)
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -2940,9 +3075,9 @@ inline bool eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat,
         const int tid = omp_get_thread_num();
         const int nth = omp_get_num_threads();
         const uint32_t raw_chunk = (mat.rows + static_cast<uint32_t>(nth) - 1u) /
-                       static_cast<uint32_t>(nth);
-        const uint32_t chunk = ((raw_chunk + 2u) / 3u) * 3u;
-        
+                                   static_cast<uint32_t>(nth);
+        const uint32_t chunk =
+            ((raw_chunk + (kernels::kRowTile3 - 1u)) / kernels::kRowTile3) * kernels::kRowTile3;
         r_begin = std::min<uint32_t>(mat.rows, static_cast<uint32_t>(tid) * chunk);
         r_end = std::min<uint32_t>(mat.rows, r_begin + chunk);
 #endif
@@ -3067,8 +3202,96 @@ inline bool dispatch_zvd_120d_tri_mode(const ZvdTriModeMatrixRef& ref,
     return false;
 }
 
+// ----------------------------------------------------------------------------
+// Formula    : dispatch_zvd_120d_tri_mode_polar5 (Overload 1: Pre-quantized)
+// Description: Direct tri-mode dispatcher over dual-polar5 quanta (Q0, Q1).
+// ----------------------------------------------------------------------------
+inline bool dispatch_zvd_120d_tri_mode_polar5(const ZvdTriModeMatrixRef& ref,
+                                              const PolarZero2Quantum64* act_q0,
+                                              const PolarZero2Quantum64* act_q1,
+                                              std::size_t batch_size,
+                                              uint32_t x_ld,
+                                              float w_scale,
+                                              const float* act_scales_s0,
+                                              int32_t* out_y_i32,
+                                              uint32_t y_ld_i32,
+                                              float* dst_matrix_f32 = nullptr,
+                                              uint32_t dst_ld_f32 = 0u,
+                                              uint64_t* barrier_acc = nullptr) {
+    if (ref.mode == ZvdAccelMode::TernaryPolarZero1) {
+        if (ref.polar1 == nullptr) return false;
+        return eval_polar_zero1x5_batch(
+            *ref.polar1, act_q0, act_q1, batch_size, x_ld, w_scale, act_scales_s0,
+            out_y_i32, y_ld_i32, dst_matrix_f32, dst_ld_f32, barrier_acc);
+    } else if (ref.mode == ZvdAccelMode::PentaryPolarZero2) {
+        if (ref.polar2 == nullptr) return false;
+        return eval_polar_zero2x5_batch(
+            *ref.polar2, act_q0, act_q1, batch_size, x_ld, w_scale, act_scales_s0,
+            out_y_i32, y_ld_i32, dst_matrix_f32, dst_ld_f32, barrier_acc);
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------------------
+// Formula    : dispatch_zvd_120d_tri_mode_polar5 (Overload 2: FP32 62-63-64)
+// Description: Quantizes FP32 activations into dual-polar5 layers via
+//              quantize_activations_dual_polar5_62_63_64 and dispatches to
+//              TernaryPolarZero1 or PentaryPolarZero2.
+// ----------------------------------------------------------------------------
+inline bool dispatch_zvd_120d_tri_mode_polar5(const ZvdTriModeMatrixRef& ref,
+                                              const float* x_f32,
+                                              std::size_t batch_size,
+                                              uint32_t cols,
+                                              float w_scale,
+                                              int32_t* out_y_i32,
+                                              uint32_t y_ld_i32,
+                                              float* dst_matrix_f32 = nullptr,
+                                              uint32_t dst_ld_f32 = 0u,
+                                              uint64_t* barrier_acc = nullptr) {
+    if (x_f32 == nullptr || batch_size == 0u || cols == 0u || (cols % kQuantum64) != 0u) {
+        return false;
+    }
+
+    uint32_t qpr = 0u;
+    if (ref.mode == ZvdAccelMode::TernaryPolarZero1) {
+        if (ref.polar1 == nullptr) return false;
+        qpr = ref.polar1->quanta_per_row;
+    } else if (ref.mode == ZvdAccelMode::PentaryPolarZero2) {
+        if (ref.polar2 == nullptr) return false;
+        qpr = ref.polar2->quanta_per_row;
+    } else {
+        return false;
+    }
+
+    const uint32_t cols_qpr = cols / kQuantum64;
+    if (qpr == 0u || qpr != cols_qpr) {
+        return false;
+    }
+
+    const std::size_t q_total = batch_size * static_cast<std::size_t>(qpr);
+    static thread_local std::vector<PolarZero2Quantum64> tl_q0;
+    static thread_local std::vector<PolarZero2Quantum64> tl_q1;
+    static thread_local std::vector<float> tl_scales_s0;
+
+    if (tl_q0.size() < q_total) tl_q0.resize(q_total);
+    if (tl_q1.size() < q_total) tl_q1.resize(q_total);
+    if (tl_scales_s0.size() < batch_size) tl_scales_s0.resize(batch_size);
+
+    quant::quantize_activations_dual_polar5_62_63_64(
+        x_f32,
+        static_cast<uint32_t>(batch_size),
+        cols,
+        tl_q0.data(),
+        tl_q1.data(),
+        tl_scales_s0.data());
+
+    return dispatch_zvd_120d_tri_mode_polar5(
+        ref, tl_q0.data(), tl_q1.data(), batch_size, cols, w_scale,
+        tl_scales_s0.data(), out_y_i32, y_ld_i32, dst_matrix_f32, dst_ld_f32, barrier_acc);
+}
+
 } // namespace zvd::accel120
-// === END OF SECTION 4.1 ===
+// === END OF SECTION 4.1.2 ===
 // ============================================================================
 // SECTION 4.2: GOLDEN EXACT VERIFIERS, BENCH CACHE & COMPATIBILITY SHIMS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
