@@ -521,7 +521,7 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
         auto* q_hi_row = ws.act_polar_hi.data() + static_cast<std::size_t>(b) * qpr;
         auto* q_lo_row = ws.act_polar_lo.data() + static_cast<std::size_t>(b) * qpr;
 
-        zvd::accel120::quant::quantize_activations_polar_zero1_z64(
+        zvd::accel120::kernels::quantize_activations_polar_zero1_z64(
             x_row, 1u, cols, q_hi_row, ws.act_scales_hi.data() + b);
 
         const float s_hi = ws.act_scales_hi[b];
@@ -537,7 +537,7 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
             }
         }
 
-        zvd::accel120::quant::quantize_activations_polar_zero1_z64(
+        zvd::accel120::kernels::quantize_activations_polar_zero1_z64(
             res_row, 1u, cols, q_lo_row, ws.act_scales_lo.data() + b);
         ws.act_scales_lo[b] *= 0.25f;
     }
