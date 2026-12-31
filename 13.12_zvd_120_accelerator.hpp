@@ -1559,7 +1559,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
 // === END OF SECTION 33A1 (PART ONE) ===
 // ============================================================================
-// SECTION 33A1 (PART TWO): ZERO-SPILL 28-ZMM POLAR-ZERO1 KERNEL (ACC[64][3])
+// SECTION 33A1 (PART TWO): ZERO-SPILL 28-ZMM POLAR-ZERO1 KERNEL (ACC[32][3])
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1571,8 +1571,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
             ((batch_size % kAgentChunk8) == 0u) && (dst_i32 == nullptr) && (dst_f32 == nullptr);
         const uint32_t qpr_quad = (qpr / 4u) * 4u;
 
-        alignas(64) __m512i acc_chunk[64][3];
-        alignas(64) int64_t row_sums[3][64];
+        alignas(64) __m512i acc_chunk[32][3];
+        alignas(64) int64_t row_sums[3][32];
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
@@ -1584,8 +1584,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
             }
 
-            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 64u) {
-                const uint32_t chunk_agents = std::min<uint32_t>(64u, batch_size - b_chunk);
+            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 32u) {
+                const uint32_t chunk_agents = std::min<uint32_t>(32u, batch_size - b_chunk);
                 const uint32_t num_quad_groups = (chunk_agents + 3u) / 4u;
 
                 for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
@@ -1764,7 +1764,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
 // === END OF SECTION 33A1 (PART TWO) ===
 // ============================================================================
-// SECTION 33A1 (PART THREE): AVX2 L1-BLOCKED (3x36) MADDUBS POLAR-ZERO1
+// SECTION 33A1 (PART THREE): ZERO-SPILL 15-YMM AVX2 POLAR-ZERO1 KERNEL
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1776,9 +1776,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         const __m256i v_one   = _mm256_set1_epi8(1);
         const __m256i ones_16 = _mm256_set1_epi16(1);
 
-        alignas(32) __m256i w_l1_lo[3][kL1Quanta36];
-        alignas(32) __m256i w_l1_hi[3][kL1Quanta36];
-        alignas(32) int64_t row_sums[3][64];
+        alignas(32) __m256i acc_chunk[32][3];
+        alignas(32) int64_t row_sums[3][32];
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
@@ -1790,68 +1789,150 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
             }
 
-            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 64u) {
-                const uint32_t chunk_agents = std::min<uint32_t>(64u, batch_size - b_chunk);
-                std::memset(row_sums, 0, sizeof(row_sums));
+            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 32u) {
+                const uint32_t chunk_agents = std::min<uint32_t>(32u, batch_size - b_chunk);
 
-                for (uint32_t q_blk = 0u; q_blk < qpr; q_blk += kL1Quanta36) {
-                    const uint32_t q_cnt = std::min<uint32_t>(kL1Quanta36, qpr - q_blk);
-                    uint64_t row_active[3] = {0u, 0u, 0u};
+                for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
+                    acc_chunk[b_loc][0] = _mm256_setzero_si256();
+                    acc_chunk[b_loc][1] = _mm256_setzero_si256();
+                    acc_chunk[b_loc][2] = _mm256_setzero_si256();
+                }
 
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
-                            const uint32_t q = q_blk + qi;
-                            if (q + kPolarPrefetchLead < qpr) {
-                                _mm_prefetch(reinterpret_cast<const char*>(&row_q[ri][q + kPolarPrefetchLead]), _MM_HINT_T0);
-                            }
-                            const PolarZeroQuantum64 pq = row_q[ri][q];
-                            if (pq.is_vacuum()) {
-                                w_l1_lo[ri][qi] = _mm256_setzero_si256();
-                                w_l1_hi[ri][qi] = _mm256_setzero_si256();
-                                continue;
-                            }
-                            row_active[ri] |= (1ULL << qi);
-                            w_l1_lo[ri][qi] = _mm256_sub_epi8(
-                                build_polar_zero1_half_ymm(static_cast<uint32_t>(pq.pos & 0xFFFFFFFFu), v_one),
-                                build_polar_zero1_half_ymm(static_cast<uint32_t>(pq.neg & 0xFFFFFFFFu), v_one));
-                            w_l1_hi[ri][qi] = _mm256_sub_epi8(
-                                build_polar_zero1_half_ymm(static_cast<uint32_t>(pq.pos >> 32), v_one),
-                                build_polar_zero1_half_ymm(static_cast<uint32_t>(pq.neg >> 32), v_one));
-                        }
+                for (uint32_t q = 0u; q < qpr; ++q) {
+                    if (q + kPolarPrefetchLead < qpr) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&row_q[0][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                        if (rows_this > 1u)
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[1][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                        if (rows_this > 2u)
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[2][q + kPolarPrefetchLead]), _MM_HINT_T0);
                     }
 
-                    for (uint32_t b0 = 0u; b0 < chunk_agents; b0 += kAgentChunk4) {
-                        const uint32_t agents_this = std::min<uint32_t>(kAgentChunk4, chunk_agents - b0);
-                        __m256i acc[3][4];
-                        for (uint32_t ri = 0u; ri < 3u; ++ri)
-                            for (uint32_t bi = 0u; bi < 4u; ++bi) acc[ri][bi] = _mm256_setzero_si256();
+                    const PolarZeroQuantum64 p0 = row_q[0][q];
+                    const PolarZeroQuantum64 p1 = (rows_this > 1u) ? row_q[1][q] : PolarZeroQuantum64{};
+                    const PolarZeroQuantum64 p2 = (rows_this > 2u) ? row_q[2][q] : PolarZeroQuantum64{};
 
-                        for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
-                            const uint64_t bit = 1ULL << qi;
-                            const std::size_t off = static_cast<std::size_t>(q_blk + qi) * kQuantum64;
-                            for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                                const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b_chunk + b0 + bi) * cols + off;
+                    const bool a0 = !p0.is_vacuum();
+                    const bool a1 = (rows_this > 1u) && !p1.is_vacuum();
+                    const bool a2 = (rows_this > 2u) && !p2.is_vacuum();
+                    if (!a0 && !a1 && !a2) continue;
+
+                    const __m256i w0_lo = a0 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p0.pos & 0xFFFFFFFFu), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p0.neg & 0xFFFFFFFFu), v_one))
+                                             : _mm256_setzero_si256();
+                    const __m256i w0_hi = a0 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p0.pos >> 32), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p0.neg >> 32), v_one))
+                                             : _mm256_setzero_si256();
+
+                    const __m256i w1_lo = a1 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p1.pos & 0xFFFFFFFFu), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p1.neg & 0xFFFFFFFFu), v_one))
+                                             : _mm256_setzero_si256();
+                    const __m256i w1_hi = a1 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p1.pos >> 32), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p1.neg >> 32), v_one))
+                                             : _mm256_setzero_si256();
+
+                    const __m256i w2_lo = a2 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p2.pos & 0xFFFFFFFFu), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p2.neg & 0xFFFFFFFFu), v_one))
+                                             : _mm256_setzero_si256();
+                    const __m256i w2_hi = a2 ? _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p2.pos >> 32), v_one),
+                        build_polar_zero1_half_ymm(static_cast<uint32_t>(p2.neg >> 32), v_one))
+                                             : _mm256_setzero_si256();
+
+                    const std::size_t off = static_cast<std::size_t>(q) * kQuantum64;
+                    const std::size_t pf_off = off + kActPrefetchOffset;
+
+                    for (uint32_t b_loc = 0u; b_loc < chunk_agents; b_loc += 2u) {
+                        const uint8_t* x0_row = x_u8 + static_cast<std::size_t>(b_chunk + b_loc) * cols + off;
+                        _mm_prefetch(reinterpret_cast<const char*>(x0_row - off + pf_off), _MM_HINT_T0);
+
+                        if (rows_this == 3u && (b_loc + 1u) < chunk_agents) {
+                            const uint8_t* x1_row = x_u8 + static_cast<std::size_t>(b_chunk + b_loc + 1u) * cols + off;
+                            _mm_prefetch(reinterpret_cast<const char*>(x1_row - off + pf_off), _MM_HINT_T0);
+
+                            __m256i a00 = acc_chunk[b_loc + 0u][0];
+                            __m256i a01 = acc_chunk[b_loc + 0u][1];
+                            __m256i a02 = acc_chunk[b_loc + 0u][2];
+                            __m256i a10 = acc_chunk[b_loc + 1u][0];
+                            __m256i a11 = acc_chunk[b_loc + 1u][1];
+                            __m256i a12 = acc_chunk[b_loc + 1u][2];
+
+                            __m256i x_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0_row));
+                            __m256i x_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0_row + 32u));
+                            if (a0) {
+                                a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w0_lo), ones_16));
+                                a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w0_hi), ones_16));
+                            }
+                            if (a1) {
+                                a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w1_lo), ones_16));
+                                a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w1_hi), ones_16));
+                            }
+                            if (a2) {
+                                a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w2_lo), ones_16));
+                                a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w2_hi), ones_16));
+                            }
+
+                            x_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1_row));
+                            x_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1_row + 32u));
+                            if (a0) {
+                                a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w0_lo), ones_16));
+                                a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w0_hi), ones_16));
+                            }
+                            if (a1) {
+                                a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w1_lo), ones_16));
+                                a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w1_hi), ones_16));
+                            }
+                            if (a2) {
+                                a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w2_lo), ones_16));
+                                a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w2_hi), ones_16));
+                            }
+
+                            acc_chunk[b_loc + 0u][0] = a00;
+                            acc_chunk[b_loc + 0u][1] = a01;
+                            acc_chunk[b_loc + 0u][2] = a02;
+                            acc_chunk[b_loc + 1u][0] = a10;
+                            acc_chunk[b_loc + 1u][1] = a11;
+                            acc_chunk[b_loc + 1u][2] = a12;
+                        } else {
+                            const uint32_t pair_agents = std::min<uint32_t>(2u, chunk_agents - b_loc);
+                            for (uint32_t bi = 0u; bi < pair_agents; ++bi) {
+                                const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b_chunk + b_loc + bi) * cols + off;
                                 const __m256i x_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_row));
                                 const __m256i x_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_row + 32u));
-                                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                    if ((row_active[ri] & bit) == 0u) continue;
-                                    const __m256i p_lo = _mm256_maddubs_epi16(x_lo, w_l1_lo[ri][qi]);
-                                    const __m256i p_hi = _mm256_maddubs_epi16(x_hi, w_l1_hi[ri][qi]);
-                                    acc[ri][bi] = _mm256_add_epi32(acc[ri][bi], _mm256_madd_epi16(p_lo, ones_16));
-                                    acc[ri][bi] = _mm256_add_epi32(acc[ri][bi], _mm256_madd_epi16(p_hi, ones_16));
+                                if (a0) {
+                                    acc_chunk[b_loc + bi][0] = _mm256_add_epi32(acc_chunk[b_loc + bi][0],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w0_lo), ones_16));
+                                    acc_chunk[b_loc + bi][0] = _mm256_add_epi32(acc_chunk[b_loc + bi][0],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w0_hi), ones_16));
+                                }
+                                if (a1) {
+                                    acc_chunk[b_loc + bi][1] = _mm256_add_epi32(acc_chunk[b_loc + bi][1],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w1_lo), ones_16));
+                                    acc_chunk[b_loc + bi][1] = _mm256_add_epi32(acc_chunk[b_loc + bi][1],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w1_hi), ones_16));
+                                }
+                                if (a2) {
+                                    acc_chunk[b_loc + bi][2] = _mm256_add_epi32(acc_chunk[b_loc + bi][2],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_lo, w2_lo), ones_16));
+                                    acc_chunk[b_loc + bi][2] = _mm256_add_epi32(acc_chunk[b_loc + bi][2],
+                                        _mm256_madd_epi16(_mm256_maddubs_epi16(x_hi, w2_hi), ones_16));
                                 }
                             }
                         }
+                    }
+                }
 
-                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                            for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                                alignas(32) int32_t lanes[8]{};
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc[ri][bi]);
-                                int64_t sum = 0;
-                                for (uint32_t k = 0u; k < 8u; ++k) sum += lanes[k];
-                                row_sums[ri][b0 + bi] += sum;
-                            }
-                        }
+                for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        alignas(32) int32_t lanes[8]{};
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc_chunk[b_loc][ri]);
+                        int64_t sum = 0;
+                        for (uint32_t k = 0u; k < 8u; ++k) sum += lanes[k];
+                        row_sums[ri][b_loc] = sum;
                     }
                 }
 
