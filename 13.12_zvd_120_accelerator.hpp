@@ -3,7 +3,7 @@
 #define ZVD_120_ACCELERATOR_HPP_INCLUDED
 
 // ============================================================================
-// SECTION 0: FILE HEADER, INCLUDES & COMPILER INTRINSICS
+// SECTION 00: FILE HEADER, INCLUDES & COMPILER INTRINSICS
 // ZVD-120D TRI-MODE POLAR ZERO & LGZ-4 UNIVERSAL ACCELERATOR
 // File:      13.12_zvd_120_accelerator.hpp
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
