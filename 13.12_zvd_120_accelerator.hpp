@@ -1391,11 +1391,12 @@ ZVD_ALWAYS_INLINE __m512i expand_polar_mask64_to_i8_zmm(uint64_t mask,
                                                         __m512i lane_byte_idx,
                                                         __m512i bit_test,
                                                         __m512i v_one) noexcept {
+    (void)v_one;
     if (mask == 0u) return _mm512_setzero_si512();
-    const __m512i m_bcast = _mm512_set1_epi64(static_cast<int64_t>(mask));
-    const __m512i picked  = _mm512_shuffle_epi8(m_bcast, lane_byte_idx);
-    const __m512i active  = _mm512_cmpeq_epi8(_mm512_and_si512(picked, bit_test), bit_test);
-    return _mm512_and_si512(active, v_one);
+    const __m512i m_bcast  = _mm512_set1_epi64(static_cast<int64_t>(mask));
+    const __m512i picked   = _mm512_shuffle_epi8(m_bcast, lane_byte_idx);
+    const __mmask64 m_nz   = _mm512_test_epi8_mask(picked, bit_test);
+    return _mm512_maskz_set1_epi8(m_nz, 1);
 }
 
 ZVD_ALWAYS_INLINE void pack_polar_zero1_quanta4_zero_lut_zmm(
@@ -1566,11 +1567,11 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 // ============================================================================
 
     if ((cols % kQuantum64) == 0u) {
-        const __m512i lane_byte_idx = _mm512_setr_epi8(
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
-            4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
-            6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7);
+        const __m512i lane_byte_idx = _mm512_set_epi64(
+            0x0707070707070707LL, 0x0606060606060606LL,
+            0x0505050505050505LL, 0x0404040404040404LL,
+            0x0303030303030303LL, 0x0202020202020202LL,
+            0x0101010101010101LL, 0x0000000000000000LL);
         const __m512i bit_test = _mm512_set4_epi32(
             static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u),
             static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u));
