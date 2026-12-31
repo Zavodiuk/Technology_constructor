@@ -1718,7 +1718,6 @@ inline void eval_polar_zero1x5_popcnt_3x8(
         return;
     }
 
-    constexpr uint32_t kCsaBlock15 = 15u;
     const uint32_t qpr = mat.quanta_per_row;
     const uint32_t end = std::min<uint32_t>(r_end, mat.rows);
     uint64_t local_barrier = 0u;
@@ -1734,6 +1733,7 @@ inline void eval_polar_zero1x5_popcnt_3x8(
             const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, batch_size - b0);
 
 #if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
+            constexpr uint32_t kCsaBlock15 = 15u;
             __m512i v_acc0[3] = {
                 _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()
             };
