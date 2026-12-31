@@ -1559,7 +1559,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
 // === END OF SECTION 33A1 (PART ONE) ===
 // ============================================================================
-// SECTION 33A1 (PART TWO): ZERO-SPILL 28-ZMM POLAR-ZERO1 KERNEL (ACC[32][3])
+// SECTION 33A1 (PART TWO): ZERO-SPILL 28-ZMM POLAR-ZERO1 KERNEL (ACC[16][3])
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1571,8 +1571,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
             ((batch_size % kAgentChunk8) == 0u) && (dst_i32 == nullptr) && (dst_f32 == nullptr);
         const uint32_t qpr_quad = (qpr / 4u) * 4u;
 
-        alignas(64) __m512i acc_chunk[32][3];
-        alignas(64) int64_t row_sums[3][32];
+        alignas(64) __m512i acc_chunk[16][3];
+        alignas(64) int64_t row_sums[3][16];
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
@@ -1584,8 +1584,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
             }
 
-            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 32u) {
-                const uint32_t chunk_agents = std::min<uint32_t>(32u, batch_size - b_chunk);
+            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 16u) {
+                const uint32_t chunk_agents = std::min<uint32_t>(16u, batch_size - b_chunk);
                 const uint32_t num_quad_groups = (chunk_agents + 3u) / 4u;
 
                 for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
@@ -1776,8 +1776,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         const __m256i v_one   = _mm256_set1_epi8(1);
         const __m256i ones_16 = _mm256_set1_epi16(1);
 
-        alignas(32) __m256i acc_chunk[32][3];
-        alignas(32) int64_t row_sums[3][32];
+        alignas(32) __m256i acc_chunk[16][3];
+        alignas(32) int64_t row_sums[3][16];
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
@@ -1789,8 +1789,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
             }
 
-            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 32u) {
-                const uint32_t chunk_agents = std::min<uint32_t>(32u, batch_size - b_chunk);
+            for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 16u) {
+                const uint32_t chunk_agents = std::min<uint32_t>(16u, batch_size - b_chunk);
 
                 for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
                     acc_chunk[b_loc][0] = _mm256_setzero_si256();
