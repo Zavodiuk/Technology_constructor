@@ -1755,7 +1755,7 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r
 
 } // namespace zvd::accel120::kernels
 // === END OF SECTION 33B ===
-// ===========================================================================
+// ============================================================================
 // SECTION 3.4: VECTORIZED CUBE-27 POLAR QUANTIZER, XOR-0x80 & 3-4-5 CASCADE
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
@@ -1966,6 +1966,166 @@ inline void quantize_activations_345_cascade(const float* x_f32,
     quantize_activations_cube27_polar(x_f32, batch_size, cols, out_x_q, out_scales);
 }
 
+// ----------------------------------------------------------------------------
+// Formula    : quantize_activations_dual_polar5_62_63_64
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Two-stage 5-polar quantization (Q0 + residual Q1 with s1 = s0/4)
+//              parameterized by the 62-63-64 vacuum threshold without mutating
+//              input FP32 activations or using int8/XOR-0x80 paths.
+// ----------------------------------------------------------------------------
+inline void quantize_activations_dual_polar5_62_63_64(
+    const float* x_f32,
+    uint32_t batch_size,
+    uint32_t cols,
+    PolarZero2Quantum64* out_q0,
+    PolarZero2Quantum64* out_q1,
+    float* out_scales_s0) noexcept {
+    if (x_f32 == nullptr || out_q0 == nullptr || out_q1 == nullptr ||
+        batch_size == 0u || cols == 0u) {
+        return;
+    }
+
+    const uint32_t quanta_per_row = cols / kQuantum64;
+    if (quanta_per_row == 0u) {
+        return;
+    }
+
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const float* row_in = x_f32 + static_cast<std::size_t>(b) * cols;
+        PolarZero2Quantum64* row_q0 = out_q0 + static_cast<std::size_t>(b) * quanta_per_row;
+        PolarZero2Quantum64* row_q1 = out_q1 + static_cast<std::size_t>(b) * quanta_per_row;
+
+        double sum_sq = 0.0;
+#if defined(__AVX512F__)
+        __m512 v_sum_sq = _mm512_setzero_ps();
+        uint32_t c = 0u;
+        for (; c + 16u <= cols; c += 16u) {
+            const __m512 v = _mm512_loadu_ps(row_in + c);
+            v_sum_sq = _mm512_fmadd_ps(v, v, v_sum_sq);
+        }
+        sum_sq = static_cast<double>(_mm512_reduce_add_ps(v_sum_sq));
+        for (; c < cols; ++c) {
+            const double v = static_cast<double>(row_in[c]);
+            sum_sq += v * v;
+        }
+#else
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const double v = static_cast<double>(row_in[c]);
+            sum_sq += v * v;
+        }
+#endif
+
+        const float rms  = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
+        const float tau0 = (62.0f / 96.0f) * rms;
+        const float mid0 = 2.0f * tau0;
+        const float s0   = std::max(1.35f * tau0, kPolarQuantMinScl);
+        const float s1   = 0.25f * s0;
+        const float tau1 = 0.5f * s1;
+        const float mid1 = 1.5f * s1;
+
+        if (out_scales_s0 != nullptr) {
+            out_scales_s0[b] = s0;
+        }
+
+        for (uint32_t q = 0u; q < quanta_per_row; ++q) {
+            const float* q_in = row_in + static_cast<std::size_t>(q) * kQuantum64;
+            PolarZero2Quantum64 dst0{};
+            PolarZero2Quantum64 dst1{};
+
+#if defined(__AVX512F__)
+            const __m512 v_tau0 = _mm512_set1_ps(tau0);
+            const __m512 v_mid0 = _mm512_set1_ps(mid0);
+            const __m512 v_s0   = _mm512_set1_ps(s0);
+            const __m512 v_s0_2 = _mm512_set1_ps(2.0f * s0);
+            const __m512 v_tau1 = _mm512_set1_ps(tau1);
+            const __m512 v_mid1 = _mm512_set1_ps(mid1);
+
+            uint64_t p1_0 = 0u, n1_0 = 0u, p2_0 = 0u, n2_0 = 0u;
+            uint64_t p1_1 = 0u, n1_1 = 0u, p2_1 = 0u, n2_1 = 0u;
+
+            for (uint32_t blk = 0u; blk < 4u; ++blk) {
+                const uint32_t shift = blk * 16u;
+                const __m512 v = _mm512_loadu_ps(q_in + shift);
+
+                const __mmask16 gt_tau0  = _mm512_cmp_ps_mask(v, v_tau0, _CMP_GT_OQ);
+                const __mmask16 lt_ntau0 = _mm512_cmp_ps_mask(v, _mm512_sub_ps(_mm512_setzero_ps(), v_tau0), _CMP_LT_OQ);
+                const __mmask16 gt_mid0  = _mm512_cmp_ps_mask(v, v_mid0, _CMP_GT_OQ);
+                const __mmask16 lt_nmid0 = _mm512_cmp_ps_mask(v, _mm512_sub_ps(_mm512_setzero_ps(), v_mid0), _CMP_LT_OQ);
+
+                const __mmask16 p2_m0 = gt_mid0;
+                const __mmask16 n2_m0 = lt_nmid0;
+                const __mmask16 p1_m0 = static_cast<__mmask16>(gt_tau0 & ~gt_mid0);
+                const __mmask16 n1_m0 = static_cast<__mmask16>(lt_ntau0 & ~lt_nmid0);
+
+                p1_0 |= static_cast<uint64_t>(p1_m0) << shift;
+                n1_0 |= static_cast<uint64_t>(n1_m0) << shift;
+                p2_0 |= static_cast<uint64_t>(p2_m0) << shift;
+                n2_0 |= static_cast<uint64_t>(n2_m0) << shift;
+
+                __m512 rec0 = _mm512_setzero_ps();
+                rec0 = _mm512_mask_add_ps(rec0, p1_m0, rec0, v_s0);
+                rec0 = _mm512_mask_sub_ps(rec0, n1_m0, rec0, v_s0);
+                rec0 = _mm512_mask_add_ps(rec0, p2_m0, rec0, v_s0_2);
+                rec0 = _mm512_mask_sub_ps(rec0, n2_m0, rec0, v_s0_2);
+
+                const __m512 r = _mm512_sub_ps(v, rec0);
+
+                const __mmask16 gt_tau1  = _mm512_cmp_ps_mask(r, v_tau1, _CMP_GT_OQ);
+                const __mmask16 lt_ntau1 = _mm512_cmp_ps_mask(r, _mm512_sub_ps(_mm512_setzero_ps(), v_tau1), _CMP_LT_OQ);
+                const __mmask16 gt_mid1  = _mm512_cmp_ps_mask(r, v_mid1, _CMP_GT_OQ);
+                const __mmask16 lt_nmid1 = _mm512_cmp_ps_mask(r, _mm512_sub_ps(_mm512_setzero_ps(), v_mid1), _CMP_LT_OQ);
+
+                p2_1 |= static_cast<uint64_t>(gt_mid1) << shift;
+                n2_1 |= static_cast<uint64_t>(lt_nmid1) << shift;
+                p1_1 |= static_cast<uint64_t>(gt_tau1 & ~gt_mid1) << shift;
+                n1_1 |= static_cast<uint64_t>(lt_ntau1 & ~lt_nmid1) << shift;
+            }
+
+            dst0.pos1 = p1_0; dst0.neg1 = n1_0; dst0.pos2 = p2_0; dst0.neg2 = n2_0;
+            dst1.pos1 = p1_1; dst1.neg1 = n1_1; dst1.pos2 = p2_1; dst1.neg2 = n2_1;
+#else
+            float res[kQuantum64]{};
+            for (uint32_t i = 0u; i < kQuantum64; ++i) {
+                const float v = q_in[i];
+                const uint64_t bit = 1ULL << i;
+                float rec = 0.0f;
+                if (v > mid0) {
+                    dst0.pos2 |= bit;
+                    rec = 2.0f * s0;
+                } else if (v < -mid0) {
+                    dst0.neg2 |= bit;
+                    rec = -2.0f * s0;
+                } else if (v > tau0) {
+                    dst0.pos1 |= bit;
+                    rec = s0;
+                } else if (v < -tau0) {
+                    dst0.neg1 |= bit;
+                    rec = -s0;
+                }
+                res[i] = v - rec;
+            }
+            for (uint32_t i = 0u; i < kQuantum64; ++i) {
+                const float r = res[i];
+                const uint64_t bit = 1ULL << i;
+                if (r > mid1) {
+                    dst1.pos2 |= bit;
+                } else if (r < -mid1) {
+                    dst1.neg2 |= bit;
+                } else if (r > tau1) {
+                    dst1.pos1 |= bit;
+                } else if (r < -tau1) {
+                    dst1.neg1 |= bit;
+                }
+            }
+#endif
+            row_q0[q] = dst0;
+            row_q1[q] = dst1;
+        }
+    }
+}
+
 } // namespace zvd::accel120::quant
 
 namespace zvd::accel120 {
@@ -1973,6 +2133,7 @@ namespace zvd::accel120 {
 using quant::prepare_polar_u8_xor80;
 using quant::quantize_activations_345_cascade;
 using quant::quantize_activations_cube27_polar;
+using quant::quantize_activations_dual_polar5_62_63_64;
 
 } // namespace zvd::accel120
 // === END OF SECTION 3.4 ===
