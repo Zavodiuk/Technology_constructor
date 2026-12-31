@@ -3293,6 +3293,7 @@ inline bool dispatch_zvd_120d_tri_mode_polar5(const ZvdTriModeMatrixRef& ref,
 } // namespace zvd::accel120
 // === END OF SECTION 4.1.2 ===
 // ============================================================================
+// ============================================================================
 // SECTION 4.2: GOLDEN EXACT VERIFIERS, BENCH CACHE & COMPATIBILITY SHIMS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -3547,6 +3548,11 @@ using zvd::accel120::verify_polar_zero2_kirchhoff;
 using zvd::accel120::verify_polar_zero_batch_exact;
 using zvd::accel120::zvd_accel_120d_eval_batch;
 using zvd::accel120::zvd_accel_120d_verify_batch_exact;
+using zvd::accel120::PolarZero2Quantum64;
+using zvd::accel120::dispatch_zvd_120d_tri_mode_polar5;
+using zvd::accel120::eval_polar_zero1x5_batch;
+using zvd::accel120::eval_polar_zero2x5_batch;
+using zvd::accel120::quant::quantize_activations_dual_polar5_62_63_64;
 } // namespace zvd::short_bench
 
 // === END OF SECTION 4.2 ===
