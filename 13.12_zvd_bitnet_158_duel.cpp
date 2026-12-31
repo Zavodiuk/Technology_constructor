@@ -466,8 +466,8 @@ struct DuelStepTiming {
 };
 
 struct alignas(64) ZvdSwarmWorkspace {
-    std::vector<zvd::accel120::PolarZero2Quantum64> act_q0;
-    std::vector<zvd::accel120::PolarZero2Quantum64> act_q1;
+    std::vector<int8_t> act_q_s8;
+    std::vector<uint8_t> act_u8;
     std::vector<float> act_scales;
     std::vector<int32_t> y_i32;
 
@@ -475,10 +475,9 @@ struct alignas(64) ZvdSwarmWorkspace {
         (void)rows;
         if (cols == 0u || (cols % kQuantum64) != 0u) return;
         const uint32_t cap_batch = std::max<uint32_t>(batch_size, kQuantum64);
-        const uint32_t qpr = cols / static_cast<uint32_t>(kQuantum64);
-        const std::size_t quanta_elems = static_cast<std::size_t>(cap_batch) * qpr;
-        act_q0.reserve(quanta_elems);
-        act_q1.reserve(quanta_elems);
+        const std::size_t elems = static_cast<std::size_t>(cap_batch) * cols;
+        act_q_s8.reserve(elems);
+        act_u8.reserve(elems);
         act_scales.reserve(cap_batch);
     }
 };
@@ -488,8 +487,8 @@ struct alignas(64) ZvdSwarmWorkspace {
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Quantizes swarm activations directly into dual-layer 5-polar
-//              quanta (Q0, Q1) via the 62-63-64 canonical quantizer in parallel.
+// Description: Quantizes swarm activations into PolarZero1 int8 [-63, +63]
+//              via cube27_polar and converts them to XOR-0x80 uint8 for VNNI.
 // ----------------------------------------------------------------------------
 inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size, uint32_t cols,
                                          ZvdSwarmWorkspace& ws, uint32_t threads) {
@@ -497,10 +496,9 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
         return false;
     }
 
-    const uint32_t qpr = cols / static_cast<uint32_t>(kQuantum64);
-    const std::size_t total_quanta = static_cast<std::size_t>(batch_size) * qpr;
-    if (ws.act_q0.size() < total_quanta) ws.act_q0.resize(total_quanta);
-    if (ws.act_q1.size() < total_quanta) ws.act_q1.resize(total_quanta);
+    const std::size_t total_elems = static_cast<std::size_t>(batch_size) * cols;
+    if (ws.act_q_s8.size() < total_elems) ws.act_q_s8.resize(total_elems);
+    if (ws.act_u8.size() < total_elems) ws.act_u8.resize(total_elems);
     if (ws.act_scales.size() < batch_size) ws.act_scales.resize(batch_size);
 
     const int num_threads = static_cast<int>(threads > 0u ? threads : 1u);
@@ -508,13 +506,13 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int64_t b_idx = 0; b_idx < static_cast<int64_t>(batch_size); ++b_idx) {
         const uint32_t b = static_cast<uint32_t>(b_idx);
-        zvd::accel120::quant::quantize_activations_dual_polar5_62_63_64(
-            x_f32 + static_cast<std::size_t>(b) * cols,
-            1u,
-            cols,
-            ws.act_q0.data() + static_cast<std::size_t>(b) * qpr,
-            ws.act_q1.data() + static_cast<std::size_t>(b) * qpr,
-            ws.act_scales.data() + b);
+        const std::size_t row_off = static_cast<std::size_t>(b) * cols;
+        int8_t* q_s8_row = ws.act_q_s8.data() + row_off;
+        uint8_t* u8_row = ws.act_u8.data() + row_off;
+
+        zvd::accel120::quant::quantize_activations_cube27_polar(
+            x_f32 + row_off, 1u, cols, q_s8_row, ws.act_scales.data() + b);
+        zvd::accel120::quant::prepare_polar_u8_xor80(q_s8_row, cols, u8_row);
     }
     return true;
 }
@@ -524,9 +522,9 @@ inline bool prepare_swarm_batch_accel120(const float* x_f32, uint32_t batch_size
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Executes a full 5-polar boolean swarm step across all BN15
-//              matrices in kQuantum64 chunks with 3-row tile partitioning and
-//              optional prep/gemm timing.
+// Description: Executes a full PolarZero1 boolean swarm step across all
+//              matrices in kQuantum64 chunks under a single OpenMP parallel
+//              region with 3-row tile partitioning and optional timing.
 // ----------------------------------------------------------------------------
 inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x_f32,
                                       uint32_t batch_size, ZvdSwarmWorkspace& ws,
@@ -540,14 +538,13 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
 
     for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
         const auto& pm = bank.polar_matrices[m];
-        if (pm.quanta.empty()) {
+        if (pm.quanta.empty() && pm.brusentsov_3x256_tiles.empty()) {
             return false;
         }
     }
 
     const uint32_t rows = bank.rows;
     const uint32_t cols = bank.cols;
-    const uint32_t qpr = cols / static_cast<uint32_t>(kQuantum64);
     const std::size_t mat_out_elems = static_cast<std::size_t>(batch_size) * rows;
     if (out_all_y != nullptr &&
         out_all_y_elems < static_cast<std::size_t>(bank.num_matrices) * mat_out_elems) {
@@ -575,25 +572,23 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
     const auto t_gemm0 = (timing != nullptr) ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
 
-    for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
-        const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
-        const zvd::accel120::PolarZero2Quantum64* q0_chunk =
-            ws.act_q0.data() + static_cast<std::size_t>(b_base) * qpr;
-        const zvd::accel120::PolarZero2Quantum64* q1_chunk =
-            ws.act_q1.data() + static_cast<std::size_t>(b_base) * qpr;
-        const float* scales_chunk = ws.act_scales.data() + b_base;
-        const std::size_t chunk_out_off = static_cast<std::size_t>(b_base) * rows;
+    #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
+    {
+        const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
+        const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
+        const uint32_t t_begin = (tid * total_tiles3) / nth;
+        const uint32_t t_end = ((tid + 1u) * total_tiles3) / nth;
+        const uint32_t r_begin = std::min<uint32_t>(rows, 3u * t_begin);
+        const uint32_t r_end = std::min<uint32_t>(rows, 3u * t_end);
 
-        #pragma omp parallel num_threads(num_threads) reduction(^:barrier_acc)
-        {
-            const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
-            const uint32_t nth = static_cast<uint32_t>(omp_get_num_threads());
-            const uint32_t t_begin = (tid * total_tiles3) / nth;
-            const uint32_t t_end = ((tid + 1u) * total_tiles3) / nth;
-            const uint32_t r_begin = std::min<uint32_t>(rows, 3u * t_begin);
-            const uint32_t r_end = std::min<uint32_t>(rows, 3u * t_end);
+        if (r_begin < r_end) {
+            for (uint32_t b_base = 0u; b_base < batch_size; b_base += kQuantum64) {
+                const uint32_t agents = std::min<uint32_t>(kQuantum64, batch_size - b_base);
+                const uint8_t* u8_chunk =
+                    ws.act_u8.data() + static_cast<std::size_t>(b_base) * cols;
+                const float* scales_chunk = ws.act_scales.data() + b_base;
+                const std::size_t chunk_out_off = static_cast<std::size_t>(b_base) * rows;
 
-            if (r_begin < r_end) {
                 for (uint32_t m = 0u; m < bank.num_matrices; ++m) {
                     const auto& polar_mat = bank.polar_matrices[m];
                     const float w_scale = (m < bank.scales.size()) ? bank.scales[m] : 1.0f;
@@ -601,8 +596,8 @@ inline bool run_zvd_bitnet_swarm_step(const BitnetDuelBank& bank, const float* x
                         ? (out_all_y + static_cast<std::size_t>(m) * mat_out_elems + chunk_out_off)
                         : nullptr;
 
-                    zvd::accel120::kernels::eval_polar_zero1x5_popcnt_3x8(
-                        polar_mat, r_begin, r_end, q0_chunk, q1_chunk, agents, cols,
+                    zvd::accel120::kernels::eval_polar_zero1_rows_3x8(
+                        polar_mat, r_begin, r_end, u8_chunk, agents, cols,
                         w_scale, scales_chunk, nullptr, rows, dst_m, rows, &barrier_acc);
                 }
             }
