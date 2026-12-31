@@ -2859,8 +2859,8 @@ inline void quantize_activations_345_cascade(const float* x_f32,
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description: Dual-layer 5-polar quantization (Q0 + 0.25*Q1) over Z_64
-//              quanta with 62-63-64 vacuum canon, 3*RMS spike bound, and
-//              vectorized AVX-512F / AVX2 / scalar paths.
+//              quanta with 62-63-64 vacuum canon, 3:4:5 Egyptian RMS bound
+//              (64/12 * RMS), and Zero-LUT AVX-512F / AVX2 / scalar paths.
 // ----------------------------------------------------------------------------
 inline void quantize_activations_dual_polar5_62_63_64(
     const float* x_f32,
@@ -2878,6 +2878,11 @@ inline void quantize_activations_dual_polar5_62_63_64(
     if (quanta_per_row == 0u) {
         return;
     }
+
+    constexpr float kEgyptPeakFactor = 64.0f / 12.0f; // 16/3 = 4^2 / 3 over Z_64
+    constexpr float kCanon63Over64   = 63.0f / 64.0f;
+    constexpr float kEgypt4Over3     = 4.0f / 3.0f;
+    constexpr float kResonance62_63  = 62.0f / 63.0f;
 
     for (uint32_t b = 0u; b < batch_size; ++b) {
         const float* row_in = x_f32 + static_cast<std::size_t>(b) * cols;
@@ -2939,14 +2944,17 @@ inline void quantize_activations_dual_polar5_62_63_64(
         }
 #endif
 
-        const float rms        = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
-        const float rms_tau0   = (62.0f / 96.0f) * rms;
-        const float peak_bound = std::min(max_abs, 3.0f * rms);
-        const float s0         = std::max({1.35f * rms_tau0, peak_bound * 0.4f, kPolarQuantMinScl});
-        const float tau0       = std::min(0.5f * s0, rms_tau0);
+        const float rms_345    = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
+        const float peak_bound = std::min(max_abs, kEgyptPeakFactor * rms_345);
+        const float s0         = std::max({
+            0.4f * peak_bound,
+            kCanon63Over64 * kEgypt4Over3 * rms_345,
+            kPolarQuantMinScl
+        });
+        const float tau0       = 0.5f * s0;
         const float mid0       = 1.5f * s0;
         const float s1         = 0.25f * s0;
-        const float tau1       = 0.5f * s1;
+        const float tau1       = (0.5f * kResonance62_63) * s1;
         const float mid1       = 1.5f * s1;
 
         if (out_scales_s0 != nullptr) {
