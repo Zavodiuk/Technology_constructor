@@ -1559,7 +1559,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
 // === END OF SECTION 33A1 (PART ONE) ===
 // ============================================================================
-// SECTION 33A1 (PART TWO): AVX-512 L1-BLOCKED (3x36) POLAR-ZERO1 KERNEL
+// SECTION 33A1 (PART TWO): ZERO-SPILL 28-ZMM POLAR-ZERO1 KERNEL (ACC[64][3])
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1567,19 +1567,11 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 // ============================================================================
 
     if ((cols % kQuantum64) == 0u) {
-        const __m512i lane_byte_idx = _mm512_set_epi64(
-            0x0707070707070707LL, 0x0606060606060606LL,
-            0x0505050505050505LL, 0x0404040404040404LL,
-            0x0303030303030303LL, 0x0202020202020202LL,
-            0x0101010101010101LL, 0x0000000000000000LL);
-        const __m512i bit_test = _mm512_set4_epi32(
-            static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u),
-            static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u));
-        const __m512i v_one = _mm512_set1_epi8(1);
         const bool barrier_only =
             ((batch_size % kAgentChunk8) == 0u) && (dst_i32 == nullptr) && (dst_f32 == nullptr);
+        const uint32_t qpr_quad = (qpr / 4u) * 4u;
 
-        alignas(64) __m512i w_l1[3][kL1Quanta36];
+        alignas(64) __m512i acc_chunk[64][3];
         alignas(64) int64_t row_sums[3][64];
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
@@ -1594,148 +1586,153 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 
             for (uint32_t b_chunk = 0u; b_chunk < batch_size; b_chunk += 64u) {
                 const uint32_t chunk_agents = std::min<uint32_t>(64u, batch_size - b_chunk);
-                std::memset(row_sums, 0, sizeof(row_sums));
+                const uint32_t num_quad_groups = (chunk_agents + 3u) / 4u;
 
-                for (uint32_t q_blk = 0u; q_blk < qpr; q_blk += kL1Quanta36) {
-                    const uint32_t q_cnt = std::min<uint32_t>(kL1Quanta36, qpr - q_blk);
-                    uint64_t row_active[3] = {0u, 0u, 0u};
+                for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
+                    acc_chunk[b_loc][0] = _mm512_setzero_si512();
+                    acc_chunk[b_loc][1] = _mm512_setzero_si512();
+                    acc_chunk[b_loc][2] = _mm512_setzero_si512();
+                }
 
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
-                            const uint32_t q = q_blk + qi;
-                            if (q + kPolarPrefetchLead < qpr) {
-                                _mm_prefetch(reinterpret_cast<const char*>(&row_q[ri][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                for (uint32_t q = 0u; q < qpr_quad; q += 4u) {
+                    if (q + 16u < qpr) {
+                        _mm_prefetch(reinterpret_cast<const char*>(&row_q[0][q + 16u]), _MM_HINT_T0);
+                        if (rows_this > 1u)
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[1][q + 16u]), _MM_HINT_T0);
+                        if (rows_this > 2u)
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[2][q + 16u]), _MM_HINT_T0);
+                    }
+
+                    uint8_t act0 = 0u, act1 = 0u, act2 = 0u;
+                    __m512i w0[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+                    __m512i w1[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+                    __m512i w2[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+
+                    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                        const PolarZeroQuantum64 p0 = row_q[0][q + qi];
+                        if (!p0.is_vacuum()) {
+                            act0 |= static_cast<uint8_t>(1u << qi);
+                            w0[qi] = _mm512_sub_epi8(_mm512_movm_epi8(p0.neg), _mm512_movm_epi8(p0.pos));
+                        }
+                        if (rows_this > 1u) {
+                            const PolarZeroQuantum64 p1 = row_q[1][q + qi];
+                            if (!p1.is_vacuum()) {
+                                act1 |= static_cast<uint8_t>(1u << qi);
+                                w1[qi] = _mm512_sub_epi8(_mm512_movm_epi8(p1.neg), _mm512_movm_epi8(p1.pos));
                             }
-                            const PolarZeroQuantum64 pq = row_q[ri][q];
-                            if (pq.is_vacuum()) {
-                                w_l1[ri][qi] = _mm512_setzero_si512();
-                                continue;
+                        }
+                        if (rows_this > 2u) {
+                            const PolarZeroQuantum64 p2 = row_q[2][q + qi];
+                            if (!p2.is_vacuum()) {
+                                act2 |= static_cast<uint8_t>(1u << qi);
+                                w2[qi] = _mm512_sub_epi8(_mm512_movm_epi8(p2.neg), _mm512_movm_epi8(p2.pos));
                             }
-                            row_active[ri] |= (1ULL << qi);
-                            const __m512i b_pos = expand_polar_mask64_to_i8_zmm(pq.pos, lane_byte_idx, bit_test, v_one);
-                            const __m512i b_neg = expand_polar_mask64_to_i8_zmm(pq.neg, lane_byte_idx, bit_test, v_one);
-                            w_l1[ri][qi] = _mm512_sub_epi8(b_pos, b_neg);
                         }
                     }
 
-                    for (uint32_t b0 = 0u; b0 < chunk_agents; b0 += kAgentChunk8) {
-                        const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, chunk_agents - b0);
-                        const uint8_t* xp0 = x_u8 + static_cast<std::size_t>(b_chunk + b0 + 0u) * cols;
-                        const uint8_t* xp1 = (agents_this > 1u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 1u) * cols : xp0;
-                        const uint8_t* xp2 = (agents_this > 2u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 2u) * cols : xp0;
-                        const uint8_t* xp3 = (agents_this > 3u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 3u) * cols : xp0;
-                        const uint8_t* xp4 = (agents_this > 4u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 4u) * cols : xp0;
-                        const uint8_t* xp5 = (agents_this > 5u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 5u) * cols : xp0;
-                        const uint8_t* xp6 = (agents_this > 6u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 6u) * cols : xp0;
-                        const uint8_t* xp7 = (agents_this > 7u) ? x_u8 + static_cast<std::size_t>(b_chunk + b0 + 7u) * cols : xp0;
+                    const uint8_t any_qi = static_cast<uint8_t>(act0 | act1 | act2);
+                    if (any_qi == 0u) continue;
 
-                        if (rows_this == 3u && agents_this == 8u) {
-                            __m512i z00 = _mm512_setzero_si512(), z01 = _mm512_setzero_si512(), z02 = _mm512_setzero_si512(), z03 = _mm512_setzero_si512();
-                            __m512i z04 = _mm512_setzero_si512(), z05 = _mm512_setzero_si512(), z06 = _mm512_setzero_si512(), z07 = _mm512_setzero_si512();
-                            __m512i z10 = _mm512_setzero_si512(), z11 = _mm512_setzero_si512(), z12 = _mm512_setzero_si512(), z13 = _mm512_setzero_si512();
-                            __m512i z14 = _mm512_setzero_si512(), z15 = _mm512_setzero_si512(), z16 = _mm512_setzero_si512(), z17 = _mm512_setzero_si512();
-                            __m512i z20 = _mm512_setzero_si512(), z21 = _mm512_setzero_si512(), z22 = _mm512_setzero_si512(), z23 = _mm512_setzero_si512();
-                            __m512i z24 = _mm512_setzero_si512(), z25 = _mm512_setzero_si512(), z26 = _mm512_setzero_si512(), z27 = _mm512_setzero_si512();
+                    const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                    const std::size_t pf_off = col_off + kActPrefetchOffset;
 
-                            for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
-                                const uint64_t bit = 1ULL << qi;
-                                const bool a0 = (row_active[0] & bit) != 0u;
-                                const bool a1 = (row_active[1] & bit) != 0u;
-                                const bool a2 = (row_active[2] & bit) != 0u;
-                                if (!a0 && !a1 && !a2) continue;
+                    for (uint32_t g = 0u; g < num_quad_groups; ++g) {
+                        const uint32_t b_loc = g * 4u;
+                        const uint32_t g_agents = std::min<uint32_t>(4u, chunk_agents - b_loc);
+                        const uint8_t* xp0 = x_u8 + static_cast<std::size_t>(b_chunk + b_loc + 0u) * cols;
+                        const uint8_t* xp1 = (g_agents > 1u) ? x_u8 + static_cast<std::size_t>(b_chunk + b_loc + 1u) * cols : xp0;
+                        const uint8_t* xp2 = (g_agents > 2u) ? x_u8 + static_cast<std::size_t>(b_chunk + b_loc + 2u) * cols : xp0;
+                        const uint8_t* xp3 = (g_agents > 3u) ? x_u8 + static_cast<std::size_t>(b_chunk + b_loc + 3u) * cols : xp0;
 
-                                const std::size_t off = static_cast<std::size_t>(q_blk + qi) * kQuantum64;
-                                const std::size_t pf_off = off + kActPrefetchOffset;
-                                _mm_prefetch(reinterpret_cast<const char*>(xp0 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp1 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp2 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp3 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp4 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp5 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp6 + pf_off), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(xp7 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp0 + pf_off), _MM_HINT_T0);
+                        if (g_agents > 1u) _mm_prefetch(reinterpret_cast<const char*>(xp1 + pf_off), _MM_HINT_T0);
+                        if (g_agents > 2u) _mm_prefetch(reinterpret_cast<const char*>(xp2 + pf_off), _MM_HINT_T0);
+                        if (g_agents > 3u) _mm_prefetch(reinterpret_cast<const char*>(xp3 + pf_off), _MM_HINT_T0);
 
-                                const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp0 + off));
-                                const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp1 + off));
-                                const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp2 + off));
-                                const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp3 + off));
-                                const __m512i x4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp4 + off));
-                                const __m512i x5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp5 + off));
-                                const __m512i x6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp6 + off));
-                                const __m512i x7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp7 + off));
+                        if (rows_this == 3u && g_agents == 4u) {
+                            __m512i z00 = acc_chunk[b_loc + 0u][0], z01 = acc_chunk[b_loc + 0u][1], z02 = acc_chunk[b_loc + 0u][2];
+                            __m512i z10 = acc_chunk[b_loc + 1u][0], z11 = acc_chunk[b_loc + 1u][1], z12 = acc_chunk[b_loc + 1u][2];
+                            __m512i z20 = acc_chunk[b_loc + 2u][0], z21 = acc_chunk[b_loc + 2u][1], z22 = acc_chunk[b_loc + 2u][2];
+                            __m512i z30 = acc_chunk[b_loc + 3u][0], z31 = acc_chunk[b_loc + 3u][1], z32 = acc_chunk[b_loc + 3u][2];
 
-                                if (a0) {
-                                    const __m512i w = w_l1[0][qi];
-                                    z00 = _mm512_dpbusd_epi32(z00, x0, w); z01 = _mm512_dpbusd_epi32(z01, x1, w);
-                                    z02 = _mm512_dpbusd_epi32(z02, x2, w); z03 = _mm512_dpbusd_epi32(z03, x3, w);
-                                    z04 = _mm512_dpbusd_epi32(z04, x4, w); z05 = _mm512_dpbusd_epi32(z05, x5, w);
-                                    z06 = _mm512_dpbusd_epi32(z06, x6, w); z07 = _mm512_dpbusd_epi32(z07, x7, w);
+                            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                const uint8_t qbit = static_cast<uint8_t>(1u << qi);
+                                if ((any_qi & qbit) == 0u) continue;
+                                const std::size_t q_off = col_off + static_cast<std::size_t>(qi) * kQuantum64;
+                                const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp0 + q_off));
+                                const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp1 + q_off));
+                                const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp2 + q_off));
+                                const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp3 + q_off));
+
+                                if ((act0 & qbit) != 0u) {
+                                    const __m512i w = w0[qi];
+                                    z00 = _mm512_dpbusd_epi32(z00, x0, w);
+                                    z10 = _mm512_dpbusd_epi32(z10, x1, w);
+                                    z20 = _mm512_dpbusd_epi32(z20, x2, w);
+                                    z30 = _mm512_dpbusd_epi32(z30, x3, w);
                                 }
-                                if (a1) {
-                                    const __m512i w = w_l1[1][qi];
-                                    z10 = _mm512_dpbusd_epi32(z10, x0, w); z11 = _mm512_dpbusd_epi32(z11, x1, w);
-                                    z12 = _mm512_dpbusd_epi32(z12, x2, w); z13 = _mm512_dpbusd_epi32(z13, x3, w);
-                                    z14 = _mm512_dpbusd_epi32(z14, x4, w); z15 = _mm512_dpbusd_epi32(z15, x5, w);
-                                    z16 = _mm512_dpbusd_epi32(z16, x6, w); z17 = _mm512_dpbusd_epi32(z17, x7, w);
+                                if ((act1 & qbit) != 0u) {
+                                    const __m512i w = w1[qi];
+                                    z01 = _mm512_dpbusd_epi32(z01, x0, w);
+                                    z11 = _mm512_dpbusd_epi32(z11, x1, w);
+                                    z21 = _mm512_dpbusd_epi32(z21, x2, w);
+                                    z31 = _mm512_dpbusd_epi32(z31, x3, w);
                                 }
-                                if (a2) {
-                                    const __m512i w = w_l1[2][qi];
-                                    z20 = _mm512_dpbusd_epi32(z20, x0, w); z21 = _mm512_dpbusd_epi32(z21, x1, w);
-                                    z22 = _mm512_dpbusd_epi32(z22, x2, w); z23 = _mm512_dpbusd_epi32(z23, x3, w);
-                                    z24 = _mm512_dpbusd_epi32(z24, x4, w); z25 = _mm512_dpbusd_epi32(z25, x5, w);
-                                    z26 = _mm512_dpbusd_epi32(z26, x6, w); z27 = _mm512_dpbusd_epi32(z27, x7, w);
+                                if ((act2 & qbit) != 0u) {
+                                    const __m512i w = w2[qi];
+                                    z02 = _mm512_dpbusd_epi32(z02, x0, w);
+                                    z12 = _mm512_dpbusd_epi32(z12, x1, w);
+                                    z22 = _mm512_dpbusd_epi32(z22, x2, w);
+                                    z32 = _mm512_dpbusd_epi32(z32, x3, w);
                                 }
                             }
 
-                            row_sums[0][b0 + 0u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z00));
-                            row_sums[0][b0 + 1u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z01));
-                            row_sums[0][b0 + 2u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z02));
-                            row_sums[0][b0 + 3u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z03));
-                            row_sums[0][b0 + 4u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z04));
-                            row_sums[0][b0 + 5u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z05));
-                            row_sums[0][b0 + 6u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z06));
-                            row_sums[0][b0 + 7u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z07));
-
-                            row_sums[1][b0 + 0u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z10));
-                            row_sums[1][b0 + 1u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z11));
-                            row_sums[1][b0 + 2u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z12));
-                            row_sums[1][b0 + 3u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z13));
-                            row_sums[1][b0 + 4u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z14));
-                            row_sums[1][b0 + 5u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z15));
-                            row_sums[1][b0 + 6u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z16));
-                            row_sums[1][b0 + 7u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z17));
-
-                            row_sums[2][b0 + 0u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z20));
-                            row_sums[2][b0 + 1u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z21));
-                            row_sums[2][b0 + 2u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z22));
-                            row_sums[2][b0 + 3u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z23));
-                            row_sums[2][b0 + 4u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z24));
-                            row_sums[2][b0 + 5u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z25));
-                            row_sums[2][b0 + 6u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z26));
-                            row_sums[2][b0 + 7u] += static_cast<int64_t>(_mm512_reduce_add_epi32(z27));
+                            acc_chunk[b_loc + 0u][0] = z00; acc_chunk[b_loc + 0u][1] = z01; acc_chunk[b_loc + 0u][2] = z02;
+                            acc_chunk[b_loc + 1u][0] = z10; acc_chunk[b_loc + 1u][1] = z11; acc_chunk[b_loc + 1u][2] = z12;
+                            acc_chunk[b_loc + 2u][0] = z20; acc_chunk[b_loc + 2u][1] = z21; acc_chunk[b_loc + 2u][2] = z22;
+                            acc_chunk[b_loc + 3u][0] = z30; acc_chunk[b_loc + 3u][1] = z31; acc_chunk[b_loc + 3u][2] = z32;
                         } else {
-                            __m512i z_acc[3][8];
-                            for (uint32_t ri = 0u; ri < 3u; ++ri)
-                                for (uint32_t bi = 0u; bi < 8u; ++bi) z_acc[ri][bi] = _mm512_setzero_si512();
-
-                            for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
-                                const uint64_t bit = 1ULL << qi;
-                                const std::size_t off = static_cast<std::size_t>(q_blk + qi) * kQuantum64;
-                                for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                                    const uint8_t* xp = x_u8 + static_cast<std::size_t>(b_chunk + b0 + bi) * cols + off;
+                            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                const uint8_t qbit = static_cast<uint8_t>(1u << qi);
+                                if ((any_qi & qbit) == 0u) continue;
+                                const std::size_t q_off = col_off + static_cast<std::size_t>(qi) * kQuantum64;
+                                for (uint32_t bi = 0u; bi < g_agents; ++bi) {
+                                    const uint8_t* xp = x_u8 + static_cast<std::size_t>(b_chunk + b_loc + bi) * cols + q_off;
                                     const __m512i x_vec = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp));
-                                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                        if ((row_active[ri] & bit) != 0u) {
-                                            z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x_vec, w_l1[ri][qi]);
-                                        }
+                                    if ((act0 & qbit) != 0u) {
+                                        acc_chunk[b_loc + bi][0] = _mm512_dpbusd_epi32(acc_chunk[b_loc + bi][0], x_vec, w0[qi]);
+                                    }
+                                    if (rows_this > 1u && (act1 & qbit) != 0u) {
+                                        acc_chunk[b_loc + bi][1] = _mm512_dpbusd_epi32(acc_chunk[b_loc + bi][1], x_vec, w1[qi]);
+                                    }
+                                    if (rows_this > 2u && (act2 & qbit) != 0u) {
+                                        acc_chunk[b_loc + bi][2] = _mm512_dpbusd_epi32(acc_chunk[b_loc + bi][2], x_vec, w2[qi]);
                                     }
                                 }
                             }
-                            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                                    row_sums[ri][b0 + bi] += static_cast<int64_t>(_mm512_reduce_add_epi32(z_acc[ri][bi]));
-                                }
-                            }
+                        }
+                    }
+                }
+
+                for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        row_sums[ri][b_loc] = static_cast<int64_t>(_mm512_reduce_add_epi32(acc_chunk[b_loc][ri]));
+                    }
+                }
+
+                for (uint32_t q = qpr_quad; q < qpr; ++q) {
+                    const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        const PolarZeroQuantum64 pq = row_q[ri][q];
+                        if (pq.is_vacuum()) continue;
+                        for (uint32_t b_loc = 0u; b_loc < chunk_agents; ++b_loc) {
+                            const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b_chunk + b_loc) * cols;
+                            int64_t tail_sum = 0;
+                            for (uint64_t pm = pq.pos; pm != 0u; pm &= (pm - 1u))
+                                tail_sum += static_cast<int8_t>(x_row[col_off + std::countr_zero(pm)] ^ 0x80u);
+                            for (uint64_t nm = pq.neg; nm != 0u; nm &= (nm - 1u))
+                                tail_sum -= static_cast<int8_t>(x_row[col_off + std::countr_zero(nm)] ^ 0x80u);
+                            row_sums[ri][b_loc] += tail_sum;
                         }
                     }
                 }
