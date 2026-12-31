@@ -1629,7 +1629,7 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
 }
 // === END OF SECTION 33A1 ===
 // ============================================================================
-// SECTION 33A2 (PART ONE): CSA BIT-PLANE STRUCTS & AVX-512 VPOPCNTDQ KERNEL
+// SECTION 33A2 PART 1: CSA BIT-PLANE STRUCTS & AVX-512 VPOPCNTDQ KERNEL
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1751,9 +1751,9 @@ inline __m256i csa6_reduce_popcnt_ymm(const Csa6PlanesYmm& acc) noexcept {
 //                    ALL RIGHTS RESERVED.
 // Description: End-to-end 5-polar boolean GEMM kernel multiplying ternary
 //              PolarZero1 weights {pos, neg} by dual-layer 5-polar activations
-//              (Q0 + 0.125*Q1) using CSA plane blocks, AVX-512 VPOPCNTDQ or
-//              AVX2 YMM (4x64, 31-quantum CSA6) fast paths, and scalar
-//              fallback without int8/XOR-0x80.
+//              (Q0 + 0.25*Q1) using CSA plane blocks, AVX-512 VPOPCNTDQ or
+//              spill-free AVX2 YMM (4x64, 31-quantum CSA6) fast paths, and
+//              scalar fallback without int8/XOR-0x80.
 // ----------------------------------------------------------------------------
 inline void eval_polar_zero1x5_popcnt_3x8(
     const ZvdPolarZero1Matrix& mat,
@@ -1912,7 +1912,7 @@ inline void eval_polar_zero1x5_popcnt_3x8(
 
             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                 const uint32_t r = r0 + ri;
-                const __m512i v_tot = _mm512_add_epi64(_mm512_slli_epi64(v_acc0[ri], 3), v_acc1[ri]);
+                const __m512i v_tot = _mm512_add_epi64(_mm512_slli_epi64(v_acc0[ri], 2), v_acc1[ri]);
                 alignas(64) int64_t lane_tot[8]{};
                 _mm512_store_si512(reinterpret_cast<__m512i*>(lane_tot), v_tot);
                 for (uint32_t bi = 0u; bi < agents_this; ++bi) {
@@ -1924,15 +1924,15 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                     if (dst_f32 != nullptr) {
                         const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
                         dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
-                            static_cast<float>(yi) * (w_scale * (s0 * 0.125f));
+                            static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
                     } else {
                         local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
                     }
                 }
             }
-// === END OF SECTION 33A2 PART ONE ===
+// === END OF SECTION 33A2 PART 1 ===
 // ============================================================================
-// SECTION 33A2 (PART TWO): AVX2 CSA6 YMM PATH, SCALAR FALLBACK & EPILOGUE
+// SECTION 33A2 PART 2: AVX2 CSA6 YMM PATH, SCALAR FALLBACK & EPILOGUE
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1944,7 +1944,6 @@ inline void eval_polar_zero1x5_popcnt_3x8(
 
             for (uint32_t grp = 0u; grp < agents_this; grp += kAgentChunk4) {
                 const uint32_t grp_agents = std::min<uint32_t>(kAgentChunk4, agents_this - grp);
-
                 __m256i v_acc0[3] = {
                     _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()
                 };
@@ -1955,110 +1954,112 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                 for (uint32_t q_base = 0u; q_base < qpr; q_base += kCsaBlock31) {
                     const uint32_t q_end = std::min<uint32_t>(q_base + kCsaBlock31, qpr);
 
-                    detail::Csa6PlanesYmm p0_csa[3]{};
-                    detail::Csa6PlanesYmm n0_csa[3]{};
-                    detail::Csa6PlanesYmm p1_csa[3]{};
-                    detail::Csa6PlanesYmm n1_csa[3]{};
-                    for (uint32_t ri = 0u; ri < 3u; ++ri) {
+                    // Layer Q0: process one weight row at a time (12 YMM <= 16 YMM).
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                         const __m256i z = _mm256_setzero_si256();
-                        p0_csa[ri] = {z, z, z, z, z, z};
-                        n0_csa[ri] = {z, z, z, z, z, z};
-                        p1_csa[ri] = {z, z, z, z, z, z};
-                        n1_csa[ri] = {z, z, z, z, z, z};
-                    }
+                        detail::Csa6PlanesYmm p_csa{z, z, z, z, z, z};
+                        detail::Csa6PlanesYmm n_csa{z, z, z, z, z, z};
 
-                    for (uint32_t q = q_base; q < q_end; ++q) {
-                        uint64_t w_any = 0u;
-                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        for (uint32_t q = q_base; q < q_end; ++q) {
                             if (q + kPrefetchAhead < qpr) {
                                 _mm_prefetch(
                                     reinterpret_cast<const char*>(&row_w[ri][q + kPrefetchAhead]),
                                     _MM_HINT_T0);
                             }
-                            w_any |= (row_w[ri][q].pos | row_w[ri][q].neg);
-                        }
-                        if (w_any == 0u) {
-                            continue;
-                        }
-
-                        alignas(32) uint64_t xp1_0[4]{}, xn1_0[4]{}, xp2_0[4]{}, xn2_0[4]{};
-                        alignas(32) uint64_t xp1_1[4]{}, xn1_1[4]{}, xp2_1[4]{}, xn2_1[4]{};
-                        uint64_t x_any = 0u;
-
-                        for (uint32_t gi = 0u; gi < grp_agents; ++gi) {
-                            const std::size_t idx = static_cast<std::size_t>(b0 + grp + gi) * qpr + q;
-                            const auto& q0_v = act_q0[idx];
-                            const auto& q1_v = act_q1[idx];
-
-                            xp1_0[gi] = q0_v.pos1;
-                            xn1_0[gi] = q0_v.neg1;
-                            xp2_0[gi] = q0_v.pos2;
-                            xn2_0[gi] = q0_v.neg2;
-
-                            xp1_1[gi] = q1_v.pos1;
-                            xn1_1[gi] = q1_v.neg1;
-                            xp2_1[gi] = q1_v.pos2;
-                            xn2_1[gi] = q1_v.neg2;
-
-                            x_any |= (q0_v.pos1 | q0_v.neg1 | q0_v.pos2 | q0_v.neg2 |
-                                      q1_v.pos1 | q1_v.neg1 | q1_v.pos2 | q1_v.neg2);
-                        }
-                        if (x_any == 0u) {
-                            continue;
-                        }
-
-                        const __m256i vp1_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp1_0));
-                        const __m256i vn1_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn1_0));
-                        const __m256i vp2_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp2_0));
-                        const __m256i vn2_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn2_0));
-
-                        const __m256i vp1_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp1_1));
-                        const __m256i vn1_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn1_1));
-                        const __m256i vp2_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp2_1));
-                        const __m256i vn2_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn2_1));
-
-                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                             const PolarZeroQuantum64 pw = row_w[ri][q];
                             if (pw.is_vacuum()) {
                                 continue;
                             }
+
+                            alignas(32) uint64_t xp1[4]{}, xn1[4]{}, xp2[4]{}, xn2[4]{};
+                            uint64_t x_any = 0u;
+                            for (uint32_t gi = 0u; gi < grp_agents; ++gi) {
+                                const auto& qv = act_q0[static_cast<std::size_t>(b0 + grp + gi) * qpr + q];
+                                xp1[gi] = qv.pos1;
+                                xn1[gi] = qv.neg1;
+                                xp2[gi] = qv.pos2;
+                                xn2[gi] = qv.neg2;
+                                x_any |= (qv.pos1 | qv.neg1 | qv.pos2 | qv.neg2);
+                            }
+                            if (x_any == 0u) {
+                                continue;
+                            }
+
+                            const __m256i vp1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp1));
+                            const __m256i vn1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn1));
+                            const __m256i vp2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp2));
+                            const __m256i vn2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn2));
                             const __m256i wp = _mm256_set1_epi64x(static_cast<long long>(pw.pos));
                             const __m256i wn = _mm256_set1_epi64x(static_cast<long long>(pw.neg));
 
-                            const __m256i p0_w1 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vp1_0), _mm256_and_si256(wn, vn1_0));
-                            const __m256i p0_w2 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vp2_0), _mm256_and_si256(wn, vn2_0));
-                            detail::csa6_add_p1_p2_ymm(p0_csa[ri], p0_w1, p0_w2);
+                            const __m256i pw1 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vp1), _mm256_and_si256(wn, vn1));
+                            const __m256i pw2 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vp2), _mm256_and_si256(wn, vn2));
+                            detail::csa6_add_p1_p2_ymm(p_csa, pw1, pw2);
 
-                            const __m256i n0_w1 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vn1_0), _mm256_and_si256(wn, vp1_0));
-                            const __m256i n0_w2 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vn2_0), _mm256_and_si256(wn, vp2_0));
-                            detail::csa6_add_p1_p2_ymm(n0_csa[ri], n0_w1, n0_w2);
-
-                            const __m256i p1_w1 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vp1_1), _mm256_and_si256(wn, vn1_1));
-                            const __m256i p1_w2 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vp2_1), _mm256_and_si256(wn, vn2_1));
-                            detail::csa6_add_p1_p2_ymm(p1_csa[ri], p1_w1, p1_w2);
-
-                            const __m256i n1_w1 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vn1_1), _mm256_and_si256(wn, vp1_1));
-                            const __m256i n1_w2 = _mm256_or_si256(
-                                _mm256_and_si256(wp, vn2_1), _mm256_and_si256(wn, vp2_1));
-                            detail::csa6_add_p1_p2_ymm(n1_csa[ri], n1_w1, n1_w2);
+                            const __m256i nw1 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vn1), _mm256_and_si256(wn, vp1));
+                            const __m256i nw2 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vn2), _mm256_and_si256(wn, vp2));
+                            detail::csa6_add_p1_p2_ymm(n_csa, nw1, nw2);
                         }
+
+                        const __m256i d0 = _mm256_sub_epi64(
+                            detail::csa6_reduce_popcnt_ymm(p_csa),
+                            detail::csa6_reduce_popcnt_ymm(n_csa));
+                        v_acc0[ri] = _mm256_add_epi64(v_acc0[ri], d0);
                     }
 
+                    // Layer Q1: process one weight row at a time (12 YMM <= 16 YMM).
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        const __m256i d0 = _mm256_sub_epi64(
-                            detail::csa6_reduce_popcnt_ymm(p0_csa[ri]),
-                            detail::csa6_reduce_popcnt_ymm(n0_csa[ri]));
+                        const __m256i z = _mm256_setzero_si256();
+                        detail::Csa6PlanesYmm p_csa{z, z, z, z, z, z};
+                        detail::Csa6PlanesYmm n_csa{z, z, z, z, z, z};
+
+                        for (uint32_t q = q_base; q < q_end; ++q) {
+                            const PolarZeroQuantum64 pw = row_w[ri][q];
+                            if (pw.is_vacuum()) {
+                                continue;
+                            }
+
+                            alignas(32) uint64_t xp1[4]{}, xn1[4]{}, xp2[4]{}, xn2[4]{};
+                            uint64_t x_any = 0u;
+                            for (uint32_t gi = 0u; gi < grp_agents; ++gi) {
+                                const auto& qv = act_q1[static_cast<std::size_t>(b0 + grp + gi) * qpr + q];
+                                xp1[gi] = qv.pos1;
+                                xn1[gi] = qv.neg1;
+                                xp2[gi] = qv.pos2;
+                                xn2[gi] = qv.neg2;
+                                x_any |= (qv.pos1 | qv.neg1 | qv.pos2 | qv.neg2);
+                            }
+                            if (x_any == 0u) {
+                                continue;
+                            }
+
+                            const __m256i vp1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp1));
+                            const __m256i vn1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn1));
+                            const __m256i vp2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xp2));
+                            const __m256i vn2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xn2));
+                            const __m256i wp = _mm256_set1_epi64x(static_cast<long long>(pw.pos));
+                            const __m256i wn = _mm256_set1_epi64x(static_cast<long long>(pw.neg));
+
+                            const __m256i pw1 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vp1), _mm256_and_si256(wn, vn1));
+                            const __m256i pw2 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vp2), _mm256_and_si256(wn, vn2));
+                            detail::csa6_add_p1_p2_ymm(p_csa, pw1, pw2);
+
+                            const __m256i nw1 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vn1), _mm256_and_si256(wn, vp1));
+                            const __m256i nw2 = _mm256_or_si256(
+                                _mm256_and_si256(wp, vn2), _mm256_and_si256(wn, vp2));
+                            detail::csa6_add_p1_p2_ymm(n_csa, nw1, nw2);
+                        }
+
                         const __m256i d1 = _mm256_sub_epi64(
-                            detail::csa6_reduce_popcnt_ymm(p1_csa[ri]),
-                            detail::csa6_reduce_popcnt_ymm(n1_csa[ri]));
-                        v_acc0[ri] = _mm256_add_epi64(v_acc0[ri], d0);
+                            detail::csa6_reduce_popcnt_ymm(p_csa),
+                            detail::csa6_reduce_popcnt_ymm(n_csa));
                         v_acc1[ri] = _mm256_add_epi64(v_acc1[ri], d1);
                     }
                 }
@@ -2066,7 +2067,7 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                 for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                     const uint32_t r = r0 + ri;
                     const __m256i v_tot = _mm256_add_epi64(
-                        _mm256_slli_epi64(v_acc0[ri], 3), v_acc1[ri]);
+                        _mm256_slli_epi64(v_acc0[ri], 2), v_acc1[ri]);
                     alignas(32) int64_t lane_tot[4]{};
                     _mm256_store_si256(reinterpret_cast<__m256i*>(lane_tot), v_tot);
                     for (uint32_t gi = 0u; gi < grp_agents; ++gi) {
@@ -2078,7 +2079,7 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                         if (dst_f32 != nullptr) {
                             const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
                             dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
-                                static_cast<float>(yi) * (w_scale * (s0 * 0.125f));
+                                static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
                         } else {
                             local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
                         }
@@ -2117,14 +2118,14 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                         sum_q0 += eval_layer(q0_v);
                         sum_q1 += eval_layer(q1_v);
                     }
-                    const int32_t yi = static_cast<int32_t>((sum_q0 << 3) + sum_q1);
+                    const int32_t yi = static_cast<int32_t>((sum_q0 << 2) + sum_q1);
                     if (dst_i32 != nullptr) {
                         dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
                     }
                     if (dst_f32 != nullptr) {
                         const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
                         dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
-                            static_cast<float>(yi) * (w_scale * (s0 * 0.125f));
+                            static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
                     } else {
                         local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
                     }
@@ -2140,7 +2141,7 @@ inline void eval_polar_zero1x5_popcnt_3x8(
 }
 
 } // namespace zvd::accel120::kernels
-// === END OF SECTION 33A2 ===
+// === END OF SECTION 33A2 PART 2 ===
 // ============================================================================
 // SECTION 33B1: REGISTER-RESIDENT 3x8=24 ZMM POLAR ZERO2 KERNEL
 // File             : 13.12_zvd_120_accelerator.hpp
@@ -2634,7 +2635,7 @@ inline void eval_polar_zero2x5_popcnt_3x8(
 } // namespace zvd::accel120::kernels
 // === END OF SECTION 33B2 ===
 // ============================================================================
-// SECTION 3.4: VECTORIZED CUBE-27 POLAR QUANTIZER, XOR-0x80 & 3-4-5 CASCADE
+// SECTION 3.4 (PART ONE): CUBE-27 POLAR QUANTIZER, XOR-0x80 & 3-4-5 CASCADE
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -2843,16 +2844,23 @@ inline void quantize_activations_345_cascade(const float* x_f32,
     }
     quantize_activations_cube27_polar(x_f32, batch_size, cols, out_x_q, out_scales);
 }
+// === END OF SECTION 3.4 PART ONE (341) ===
+// ============================================================================
+// SECTION 3.4 (PART TWO): DUAL POLAR-5 QUANTIZER (AVX-512 / AVX2) & EXPORTS
+// File             : 13.12_zvd_120_accelerator.hpp
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// ============================================================================
 
 // ----------------------------------------------------------------------------
 // Formula    : quantize_activations_dual_polar5_62_63_64
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Zero-clip dual-layer 5-polar quantization (Q0 + 0.125*Q1)
-//              parameterized by single-pass RMS + max_abs peak bound and
-//              Kirchhoff-centered thresholds (0.5*s, 1.5*s) without mutating
-//              input FP32 activations or using int8/XOR-0x80 paths.
+// Description: Dual-layer 5-polar quantization (Q0 + 0.25*Q1) over Z_64
+//              quanta with 62-63-64 vacuum canon, 3*RMS spike bound, and
+//              vectorized AVX-512F / AVX2 / scalar paths.
 // ----------------------------------------------------------------------------
 inline void quantize_activations_dual_polar5_62_63_64(
     const float* x_f32,
@@ -2897,6 +2905,31 @@ inline void quantize_activations_dual_polar5_62_63_64(
             if (a > max_abs) max_abs = a;
             sum_sq += static_cast<double>(v) * static_cast<double>(v);
         }
+#elif defined(__AVX2__)
+        const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        __m256 v_max_abs = _mm256_setzero_ps();
+        __m256 v_sum_sq  = _mm256_setzero_ps();
+        uint32_t c = 0u;
+        for (; c + 8u <= cols; c += 8u) {
+            const __m256 v = _mm256_loadu_ps(row_in + c);
+            const __m256 a = _mm256_and_ps(v, sign_mask);
+            v_max_abs = _mm256_max_ps(v_max_abs, a);
+            v_sum_sq  = _mm256_fmadd_ps(v, v, v_sum_sq);
+        }
+        alignas(32) float max_lanes[8]{};
+        alignas(32) float sq_lanes[8]{};
+        _mm256_store_ps(max_lanes, v_max_abs);
+        _mm256_store_ps(sq_lanes, v_sum_sq);
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            if (max_lanes[k] > max_abs) max_abs = max_lanes[k];
+            sum_sq += static_cast<double>(sq_lanes[k]);
+        }
+        for (; c < cols; ++c) {
+            const float v = row_in[c];
+            const float a = std::fabs(v);
+            if (a > max_abs) max_abs = a;
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        }
 #else
         for (uint32_t c = 0u; c < cols; ++c) {
             const float v = row_in[c];
@@ -2906,14 +2939,15 @@ inline void quantize_activations_dual_polar5_62_63_64(
         }
 #endif
 
-        const float rms      = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
-        const float rms_tau0 = (62.0f / 96.0f) * rms;
-        const float s0       = std::max({1.35f * rms_tau0, max_abs * 0.4f, kPolarQuantMinScl});
-        const float tau0     = std::min(0.5f * s0, rms_tau0);
-        const float mid0     = 1.5f * s0;
-        const float s1       = 0.125f * s0;
-        const float tau1     = 0.5f * s1;
-        const float mid1     = 1.5f * s1;
+        const float rms        = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
+        const float rms_tau0   = (62.0f / 96.0f) * rms;
+        const float peak_bound = std::min(max_abs, 3.0f * rms);
+        const float s0         = std::max({1.35f * rms_tau0, peak_bound * 0.4f, kPolarQuantMinScl});
+        const float tau0       = std::min(0.5f * s0, rms_tau0);
+        const float mid0       = 1.5f * s0;
+        const float s1         = 0.25f * s0;
+        const float tau1       = 0.5f * s1;
+        const float mid1       = 1.5f * s1;
 
         if (out_scales_s0 != nullptr) {
             out_scales_s0[b] = s0;
@@ -2985,6 +3019,79 @@ inline void quantize_activations_dual_polar5_62_63_64(
 
             dst0.pos1 = p1_0; dst0.neg1 = n1_0; dst0.pos2 = p2_0; dst0.neg2 = n2_0;
             dst1.pos1 = p1_1; dst1.neg1 = n1_1; dst1.pos2 = p2_1; dst1.neg2 = n2_1;
+#elif defined(__AVX2__)
+            const __m256 v_zero   = _mm256_setzero_ps();
+            const __m256 v_tau0   = _mm256_set1_ps(tau0);
+            const __m256 v_ntau0  = _mm256_sub_ps(v_zero, v_tau0);
+            const __m256 v_mid0   = _mm256_set1_ps(mid0);
+            const __m256 v_nmid0  = _mm256_sub_ps(v_zero, v_mid0);
+            const __m256 v_s0     = _mm256_set1_ps(s0);
+            const __m256 v_ns0    = _mm256_sub_ps(v_zero, v_s0);
+            const __m256 v_s0_2   = _mm256_set1_ps(2.0f * s0);
+            const __m256 v_ns0_2  = _mm256_sub_ps(v_zero, v_s0_2);
+            const __m256 v_tau1   = _mm256_set1_ps(tau1);
+            const __m256 v_ntau1  = _mm256_sub_ps(v_zero, v_tau1);
+            const __m256 v_mid1   = _mm256_set1_ps(mid1);
+            const __m256 v_nmid1  = _mm256_sub_ps(v_zero, v_mid1);
+
+            uint64_t p1_0 = 0u, n1_0 = 0u, p2_0 = 0u, n2_0 = 0u;
+            uint64_t p1_1 = 0u, n1_1 = 0u, p2_1 = 0u, n2_1 = 0u;
+
+            for (uint32_t blk = 0u; blk < 8u; ++blk) {
+                const uint32_t shift = blk * 8u;
+                const __m256 v = _mm256_loadu_ps(q_in + shift);
+
+                const __m256 cmp_gt_tau0  = _mm256_cmp_ps(v, v_tau0,  _CMP_GT_OQ);
+                const __m256 cmp_lt_ntau0 = _mm256_cmp_ps(v, v_ntau0, _CMP_LT_OQ);
+                const __m256 cmp_gt_mid0  = _mm256_cmp_ps(v, v_mid0,  _CMP_GT_OQ);
+                const __m256 cmp_lt_nmid0 = _mm256_cmp_ps(v, v_nmid0, _CMP_LT_OQ);
+
+                const uint32_t gt_tau0  = static_cast<uint32_t>(_mm256_movemask_ps(cmp_gt_tau0));
+                const uint32_t lt_ntau0 = static_cast<uint32_t>(_mm256_movemask_ps(cmp_lt_ntau0));
+                const uint32_t gt_mid0  = static_cast<uint32_t>(_mm256_movemask_ps(cmp_gt_mid0));
+                const uint32_t lt_nmid0 = static_cast<uint32_t>(_mm256_movemask_ps(cmp_lt_nmid0));
+
+                const uint32_t p2_m0 = gt_mid0;
+                const uint32_t n2_m0 = lt_nmid0;
+                const uint32_t p1_m0 = gt_tau0 & ~gt_mid0;
+                const uint32_t n1_m0 = lt_ntau0 & ~lt_nmid0;
+
+                p1_0 |= static_cast<uint64_t>(p1_m0) << shift;
+                n1_0 |= static_cast<uint64_t>(n1_m0) << shift;
+                p2_0 |= static_cast<uint64_t>(p2_m0) << shift;
+                n2_0 |= static_cast<uint64_t>(n2_m0) << shift;
+
+                __m256 rec0 = v_zero;
+                rec0 = _mm256_blendv_ps(rec0, v_s0,   _mm256_andnot_ps(cmp_gt_mid0, cmp_gt_tau0));
+                rec0 = _mm256_blendv_ps(rec0, v_ns0,  _mm256_andnot_ps(cmp_lt_nmid0, cmp_lt_ntau0));
+                rec0 = _mm256_blendv_ps(rec0, v_s0_2, cmp_gt_mid0);
+                rec0 = _mm256_blendv_ps(rec0, v_ns0_2, cmp_lt_nmid0);
+
+                const __m256 r = _mm256_sub_ps(v, rec0);
+
+                const __m256 cmp_gt_tau1  = _mm256_cmp_ps(r, v_tau1,  _CMP_GT_OQ);
+                const __m256 cmp_lt_ntau1 = _mm256_cmp_ps(r, v_ntau1, _CMP_LT_OQ);
+                const __m256 cmp_gt_mid1  = _mm256_cmp_ps(r, v_mid1,  _CMP_GT_OQ);
+                const __m256 cmp_lt_nmid1 = _mm256_cmp_ps(r, v_nmid1, _CMP_LT_OQ);
+
+                const uint32_t gt_tau1  = static_cast<uint32_t>(_mm256_movemask_ps(cmp_gt_tau1));
+                const uint32_t lt_ntau1 = static_cast<uint32_t>(_mm256_movemask_ps(cmp_lt_ntau1));
+                const uint32_t gt_mid1  = static_cast<uint32_t>(_mm256_movemask_ps(cmp_gt_mid1));
+                const uint32_t lt_nmid1 = static_cast<uint32_t>(_mm256_movemask_ps(cmp_lt_nmid1));
+
+                const uint32_t p2_m1 = gt_mid1;
+                const uint32_t n2_m1 = lt_nmid1;
+                const uint32_t p1_m1 = gt_tau1 & ~gt_mid1;
+                const uint32_t n1_m1 = lt_ntau1 & ~lt_nmid1;
+
+                p2_1 |= static_cast<uint64_t>(p2_m1) << shift;
+                n2_1 |= static_cast<uint64_t>(n2_m1) << shift;
+                p1_1 |= static_cast<uint64_t>(p1_m1) << shift;
+                n1_1 |= static_cast<uint64_t>(n1_m1) << shift;
+            }
+
+            dst0.pos1 = p1_0; dst0.neg1 = n1_0; dst0.pos2 = p2_0; dst0.neg2 = n2_0;
+            dst1.pos1 = p1_1; dst1.neg1 = n1_1; dst1.pos2 = p2_1; dst1.neg2 = n2_1;
 #else
             float res[kQuantum64]{};
             for (uint32_t i = 0u; i < kQuantum64; ++i) {
@@ -3036,7 +3143,7 @@ using quant::quantize_activations_cube27_polar;
 using quant::quantize_activations_dual_polar5_62_63_64;
 
 } // namespace zvd::accel120
-// === END OF SECTION 3.4 ===
+// === END OF SECTION 3.4 PART TWO (342) ===
 // ============================================================================
 // SECTION 4.1.1: TRI-MODE DESCRIPTOR & CORE BATCH DRIVERS
 // Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
