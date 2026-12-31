@@ -2218,15 +2218,6 @@ inline void eval_polar_zero1x5_popcnt_3x8(
                     }
                 }
             }
-#endif
-        }
-    }
-
-    if (barrier_acc != nullptr) {
-        __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
-    }
-}
-} // namespace zvd::accel120::kernels
 // === END OF SECTION 33A2 PART 1 ===
 // ============================================================================
 // SECTION 33A2 PART 2: AVX2 CSA6 YMM PATH, SCALAR FALLBACK & EPILOGUE
