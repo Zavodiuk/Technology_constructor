@@ -2540,7 +2540,6 @@ inline void quantize_activations_polar_zero1_shift4_t8(
     for (uint32_t g = 0u; g < num_groups8; ++g) {
         const uint32_t b0 = g * 8u;
         const uint32_t grp_agents = std::min<uint32_t>(8u, batch_size - b0);
-        float s0_grp[8]{};
         float tau_grp[4][8]{};
         float step_grp[4][8]{};
 
