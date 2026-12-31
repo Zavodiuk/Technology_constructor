@@ -2636,8 +2636,9 @@ inline void quantize_activations_345_cascade(const float* x_f32,
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
-// Description: Two-stage 5-polar quantization (Q0 + residual Q1 with s1 = s0/4)
-//              parameterized by the 62-63-64 vacuum threshold without mutating
+// Description: Zero-clip dual-layer 5-polar quantization (Q0 + 0.25*Q1)
+//              parameterized by single-pass RMS + max_abs peak bound and
+//              Kirchhoff-centered thresholds (0.5*s, 1.5*s) without mutating
 //              input FP32 activations or using int8/XOR-0x80 paths.
 // ----------------------------------------------------------------------------
 inline void quantize_activations_dual_polar5_62_63_64(
@@ -2663,32 +2664,43 @@ inline void quantize_activations_dual_polar5_62_63_64(
         PolarZero2Quantum64* row_q1 = out_q1 + static_cast<std::size_t>(b) * quanta_per_row;
 
         double sum_sq = 0.0;
+        float max_abs = 0.0f;
 #if defined(__AVX512F__)
-        __m512 v_sum_sq = _mm512_setzero_ps();
+        const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+        __m512 v_max_abs = _mm512_setzero_ps();
+        __m512 v_sum_sq  = _mm512_setzero_ps();
         uint32_t c = 0u;
         for (; c + 16u <= cols; c += 16u) {
             const __m512 v = _mm512_loadu_ps(row_in + c);
-            v_sum_sq = _mm512_fmadd_ps(v, v, v_sum_sq);
+            const __m512 a = _mm512_and_ps(v, sign_mask);
+            v_max_abs = _mm512_max_ps(v_max_abs, a);
+            v_sum_sq  = _mm512_fmadd_ps(v, v, v_sum_sq);
         }
-        sum_sq = static_cast<double>(_mm512_reduce_add_ps(v_sum_sq));
+        max_abs = _mm512_reduce_max_ps(v_max_abs);
+        sum_sq  = static_cast<double>(_mm512_reduce_add_ps(v_sum_sq));
         for (; c < cols; ++c) {
-            const double v = static_cast<double>(row_in[c]);
-            sum_sq += v * v;
+            const float v = row_in[c];
+            const float a = std::fabs(v);
+            if (a > max_abs) max_abs = a;
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
         }
 #else
         for (uint32_t c = 0u; c < cols; ++c) {
-            const double v = static_cast<double>(row_in[c]);
-            sum_sq += v * v;
+            const float v = row_in[c];
+            const float a = std::fabs(v);
+            if (a > max_abs) max_abs = a;
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
         }
 #endif
 
-        const float rms  = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
-        const float tau0 = (62.0f / 96.0f) * rms;
-        const float mid0 = 2.0f * tau0;
-        const float s0   = std::max(1.35f * tau0, kPolarQuantMinScl);
-        const float s1   = 0.25f * s0;
-        const float tau1 = 0.5f * s1;
-        const float mid1 = 1.5f * s1;
+        const float rms      = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
+        const float rms_tau0 = (62.0f / 96.0f) * rms;
+        const float s0       = std::max({1.35f * rms_tau0, max_abs * 0.4f, kPolarQuantMinScl});
+        const float tau0     = std::min(0.5f * s0, rms_tau0);
+        const float mid0     = 1.5f * s0;
+        const float s1       = 0.25f * s0;
+        const float tau1     = 0.5f * s1;
+        const float mid1     = 1.5f * s1;
 
         if (out_scales_s0 != nullptr) {
             out_scales_s0[b] = s0;
@@ -2700,12 +2712,19 @@ inline void quantize_activations_dual_polar5_62_63_64(
             PolarZero2Quantum64 dst1{};
 
 #if defined(__AVX512F__)
-            const __m512 v_tau0 = _mm512_set1_ps(tau0);
-            const __m512 v_mid0 = _mm512_set1_ps(mid0);
-            const __m512 v_s0   = _mm512_set1_ps(s0);
-            const __m512 v_s0_2 = _mm512_set1_ps(2.0f * s0);
-            const __m512 v_tau1 = _mm512_set1_ps(tau1);
-            const __m512 v_mid1 = _mm512_set1_ps(mid1);
+            const __m512 v_zero   = _mm512_setzero_ps();
+            const __m512 v_tau0   = _mm512_set1_ps(tau0);
+            const __m512 v_ntau0  = _mm512_sub_ps(v_zero, v_tau0);
+            const __m512 v_mid0   = _mm512_set1_ps(mid0);
+            const __m512 v_nmid0  = _mm512_sub_ps(v_zero, v_mid0);
+            const __m512 v_s0     = _mm512_set1_ps(s0);
+            const __m512 v_s0_2   = _mm512_set1_ps(2.0f * s0);
+            const __m512 v_tau1   = _mm512_set1_ps(tau1);
+            const __m512 v_ntau1  = _mm512_sub_ps(v_zero, v_tau1);
+            const __m512 v_mid1   = _mm512_set1_ps(mid1);
+            const __m512 v_nmid1  = _mm512_sub_ps(v_zero, v_mid1);
+            const __m512 v_s1     = _mm512_set1_ps(s1);
+            const __m512 v_s1_2   = _mm512_set1_ps(2.0f * s1);
 
             uint64_t p1_0 = 0u, n1_0 = 0u, p2_0 = 0u, n2_0 = 0u;
             uint64_t p1_1 = 0u, n1_1 = 0u, p2_1 = 0u, n2_1 = 0u;
@@ -2714,10 +2733,10 @@ inline void quantize_activations_dual_polar5_62_63_64(
                 const uint32_t shift = blk * 16u;
                 const __m512 v = _mm512_loadu_ps(q_in + shift);
 
-                const __mmask16 gt_tau0  = _mm512_cmp_ps_mask(v, v_tau0, _CMP_GT_OQ);
-                const __mmask16 lt_ntau0 = _mm512_cmp_ps_mask(v, _mm512_sub_ps(_mm512_setzero_ps(), v_tau0), _CMP_LT_OQ);
-                const __mmask16 gt_mid0  = _mm512_cmp_ps_mask(v, v_mid0, _CMP_GT_OQ);
-                const __mmask16 lt_nmid0 = _mm512_cmp_ps_mask(v, _mm512_sub_ps(_mm512_setzero_ps(), v_mid0), _CMP_LT_OQ);
+                const __mmask16 gt_tau0  = _mm512_cmp_ps_mask(v, v_tau0,  _CMP_GT_OQ);
+                const __mmask16 lt_ntau0 = _mm512_cmp_ps_mask(v, v_ntau0, _CMP_LT_OQ);
+                const __mmask16 gt_mid0  = _mm512_cmp_ps_mask(v, v_mid0,  _CMP_GT_OQ);
+                const __mmask16 lt_nmid0 = _mm512_cmp_ps_mask(v, v_nmid0, _CMP_LT_OQ);
 
                 const __mmask16 p2_m0 = gt_mid0;
                 const __mmask16 n2_m0 = lt_nmid0;
@@ -2729,7 +2748,7 @@ inline void quantize_activations_dual_polar5_62_63_64(
                 p2_0 |= static_cast<uint64_t>(p2_m0) << shift;
                 n2_0 |= static_cast<uint64_t>(n2_m0) << shift;
 
-                __m512 rec0 = _mm512_setzero_ps();
+                __m512 rec0 = v_zero;
                 rec0 = _mm512_mask_add_ps(rec0, p1_m0, rec0, v_s0);
                 rec0 = _mm512_mask_sub_ps(rec0, n1_m0, rec0, v_s0);
                 rec0 = _mm512_mask_add_ps(rec0, p2_m0, rec0, v_s0_2);
@@ -2737,15 +2756,23 @@ inline void quantize_activations_dual_polar5_62_63_64(
 
                 const __m512 r = _mm512_sub_ps(v, rec0);
 
-                const __mmask16 gt_tau1  = _mm512_cmp_ps_mask(r, v_tau1, _CMP_GT_OQ);
-                const __mmask16 lt_ntau1 = _mm512_cmp_ps_mask(r, _mm512_sub_ps(_mm512_setzero_ps(), v_tau1), _CMP_LT_OQ);
-                const __mmask16 gt_mid1  = _mm512_cmp_ps_mask(r, v_mid1, _CMP_GT_OQ);
-                const __mmask16 lt_nmid1 = _mm512_cmp_ps_mask(r, _mm512_sub_ps(_mm512_setzero_ps(), v_mid1), _CMP_LT_OQ);
+                const __mmask16 gt_tau1  = _mm512_cmp_ps_mask(r, v_tau1,  _CMP_GT_OQ);
+                const __mmask16 lt_ntau1 = _mm512_cmp_ps_mask(r, v_ntau1, _CMP_LT_OQ);
+                const __mmask16 gt_mid1  = _mm512_cmp_ps_mask(r, v_mid1,  _CMP_GT_OQ);
+                const __mmask16 lt_nmid1 = _mm512_cmp_ps_mask(r, v_nmid1, _CMP_LT_OQ);
 
-                p2_1 |= static_cast<uint64_t>(gt_mid1) << shift;
-                n2_1 |= static_cast<uint64_t>(lt_nmid1) << shift;
-                p1_1 |= static_cast<uint64_t>(gt_tau1 & ~gt_mid1) << shift;
-                n1_1 |= static_cast<uint64_t>(lt_ntau1 & ~lt_nmid1) << shift;
+                const __mmask16 p2_m1 = gt_mid1;
+                const __mmask16 n2_m1 = lt_nmid1;
+                const __mmask16 p1_m1 = static_cast<__mmask16>(gt_tau1 & ~gt_mid1);
+                const __mmask16 n1_m1 = static_cast<__mmask16>(lt_ntau1 & ~lt_nmid1);
+
+                p2_1 |= static_cast<uint64_t>(p2_m1) << shift;
+                n2_1 |= static_cast<uint64_t>(n2_m1) << shift;
+                p1_1 |= static_cast<uint64_t>(p1_m1) << shift;
+                n1_1 |= static_cast<uint64_t>(n1_m1) << shift;
+
+                (void)v_s1;
+                (void)v_s1_2;
             }
 
             dst0.pos1 = p1_0; dst0.neg1 = n1_0; dst0.pos2 = p2_0; dst0.neg2 = n2_0;
