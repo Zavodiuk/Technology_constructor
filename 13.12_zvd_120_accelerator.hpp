@@ -2567,7 +2567,6 @@ inline void quantize_activations_polar_zero1_shift4_t8(
 #endif
             const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
             const float s0 = std::max(kShift4ScaleCoeff * rms, kMinScale);
-            s0_grp[bi] = s0;
             if (out_scales_s0 != nullptr) {
                 out_scales_s0[b] = s0;
             }
@@ -2831,6 +2830,8 @@ inline void eval_polar_zero1x4_shift_popcnt_8x16(
                 }
             }
 #else
+            (void)has_g1;
+            (void)grp1;
             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                 const uint32_t r = r0 + ri;
                 for (uint32_t bi = 0u; bi < agents_this; ++bi) {
