@@ -1578,7 +1578,274 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
 // === END OF SECTION 33A1 PART A1.1 ===
 // ============================================================================
-// SECTION 33A1 (PART A1.2): Z_64 VNNI PATH, AVX2 FALLBACK & FORWARDING
+// SECTION 33A1 (PART A1.1): ZERO-LUT BRUSENTSOV HELPERS & 3x256 VNNI STRIP
+// File             : 13.12_zvd_120_accelerator.hpp
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// ============================================================================
+
+#ifndef ZVD_ALWAYS_INLINE
+#if defined(_MSC_VER)
+#define ZVD_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define ZVD_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define ZVD_ALWAYS_INLINE inline
+#endif
+#endif
+
+namespace zvd::accel120::kernels {
+
+inline constexpr uint32_t kRowTile3            = 3u;   // 3 weight rows per VNNI tile
+inline constexpr uint32_t kAgentChunk8         = 8u;   // 8 agents => 3*8 = 24 ZMM
+inline constexpr uint32_t kBrusentsovBlockCols = 256u; // 27 * 256 = 6912 (3^3 * 4^4)
+inline constexpr uint32_t kBrusentsovTileBytes = 192u; // 3 rows * 64B = 3 L1d lines
+inline constexpr uint32_t kPrefetchAhead       = 4u;   // L1d prefetch lead in quanta
+inline constexpr uint32_t kPolarPrefetchLead   = 8u;   // L1d prefetch lead in Z_64 quanta
+inline constexpr uint32_t kActPrefetchOffset   = 512u; // 2x 256B blocks ahead in L1d
+
+// ----------------------------------------------------------------------------
+// Formula    : unpack_brusentsov_256_zero_lut_zmm
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Unpacks 2-bit signed Brusentsov weights (00=0, 01=+1, 11=-1)
+//              via w_k = u_k - ((u_k & 2) << 1) across all ALU ports (zero LUT).
+// ----------------------------------------------------------------------------
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+ZVD_ALWAYS_INLINE void unpack_brusentsov_256_zero_lut_zmm(__m512i packed_w,
+                                                          __m512i m_03,
+                                                          __m512i m_02,
+                                                          __m512i out_w[4]) noexcept {
+    const __m512i u0 = _mm512_and_si512(packed_w, m_03);
+    const __m512i u1 = _mm512_and_si512(_mm512_srli_epi16(packed_w, 2), m_03);
+    const __m512i u2 = _mm512_and_si512(_mm512_srli_epi16(packed_w, 4), m_03);
+    const __m512i u3 = _mm512_and_si512(_mm512_srli_epi16(packed_w, 6), m_03);
+
+    auto decode_lane = [&](__m512i u) noexcept -> __m512i {
+        const __m512i s2 = _mm512_and_si512(u, m_02);
+        const __m512i s4 = _mm512_add_epi8(s2, s2);
+        return _mm512_sub_epi8(u, s4);
+    };
+
+    out_w[0] = decode_lane(u0);
+    out_w[1] = decode_lane(u1);
+    out_w[2] = decode_lane(u2);
+    out_w[3] = decode_lane(u3);
+}
+
+ZVD_ALWAYS_INLINE __m512i expand_polar_mask64_to_i8_zmm(uint64_t mask,
+                                                        __m512i lane_byte_sel,
+                                                        __m512i bit_test,
+                                                        __m512i v_one) noexcept {
+    if (mask == 0u) return _mm512_setzero_si512();
+    const __m512i m_bcast = _mm512_set1_epi64(static_cast<int64_t>(mask));
+    const __m512i picked  = _mm512_shuffle_epi8(m_bcast, lane_byte_sel);
+    const __m512i active  = _mm512_cmpeq_epi8(_mm512_and_si512(picked, bit_test), bit_test);
+    return _mm512_and_si512(active, v_one);
+}
+
+ZVD_ALWAYS_INLINE void pack_polar_zero1_quanta4_zero_lut_zmm(
+    const PolarZeroQuantum64* q_ptr,
+    __m512i lane_byte_sel,
+    __m512i bit_test,
+    __m512i v_one,
+    __m512i out_w[4],
+    uint8_t& active_mask4) noexcept {
+    active_mask4 = 0u;
+    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+        const PolarZeroQuantum64 pq = q_ptr[qi];
+        if (pq.is_vacuum()) {
+            out_w[qi] = _mm512_setzero_si512();
+            continue;
+        }
+        active_mask4 |= static_cast<uint8_t>(1u << qi);
+        const __m512i b_pos = expand_polar_mask64_to_i8_zmm(pq.pos, lane_byte_sel, bit_test, v_one);
+        const __m512i b_neg = expand_polar_mask64_to_i8_zmm(pq.neg, lane_byte_sel, bit_test, v_one);
+        out_w[qi] = _mm512_sub_epi8(b_pos, b_neg);
+    }
+}
+#endif
+
+#if defined(__AVX2__)
+ZVD_ALWAYS_INLINE __m256i build_polar_zero1_half_ymm(uint32_t mask32,
+                                                     __m256i v_neg1) noexcept {
+    const __m256i byte_idx = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bit_test = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m256i m_bcast = _mm256_broadcastsi128_si256(
+        _mm_set1_epi32(static_cast<int32_t>(mask32)));
+    const __m256i picked = _mm256_shuffle_epi8(m_bcast, byte_idx);
+    const __m256i active = _mm256_cmpeq_epi8(_mm256_and_si256(picked, bit_test), bit_test);
+    return _mm256_and_si256(active, v_neg1);
+}
+#endif
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero1_rows_3x8 (3x8=24 ZMM Brusentsov 3^3 * 4^4 VNNI)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: Single-pass 3x8 = 24 ZMM register-resident VNNI pipeline over
+//              192-byte contiguous 3x256 Brusentsov tiles or Port-5-free
+//              Zero-LUT Z_64 PolarZero1 quanta with explicit 3x8 unroll.
+// ----------------------------------------------------------------------------
+inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r_begin, uint32_t r_end,
+                                      const uint8_t* x_u8, uint32_t batch_size, uint32_t cols,
+                                      float w_scale, const float* act_scales, int32_t* dst_i32,
+                                      uint32_t dst_stride_i32, float* dst_f32, uint32_t dst_stride_f32,
+                                      uint64_t* barrier_acc) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        x_u8 == nullptr || batch_size == 0u || r_begin >= r_end) return;
+
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t end = std::min<uint32_t>(r_end, mat.rows);
+    uint64_t local_barrier = 0u;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const bool use_brusentsov_strip =
+        ((cols % kBrusentsovBlockCols) == 0u) && ((r_begin % kRowTile3) == 0u) &&
+        !mat.brusentsov_3x256_tiles.empty();
+
+    if (use_brusentsov_strip) {
+        const __m512i m_03 = _mm512_set1_epi8(0x03);
+        const __m512i m_02 = _mm512_set1_epi8(0x02);
+        const __m512i z_vec = _mm512_setzero_si512();
+        const uint32_t num_col_blocks = cols / kBrusentsovBlockCols;
+        const bool barrier_only =
+            ((batch_size % kAgentChunk8) == 0u) && (dst_i32 == nullptr) && (dst_f32 == nullptr);
+
+        for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
+            const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
+            const uint32_t rt = r0 / kRowTile3;
+            const uint8_t* tile_row_base = mat.brusentsov_3x256_tiles.data() +
+                static_cast<std::size_t>(rt) * num_col_blocks * kBrusentsovTileBytes;
+
+            int64_t k_corr[3] = {0, 0, 0};
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                const uint32_t r = r0 + ri;
+                if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
+            }
+
+            for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentChunk8) {
+                const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, batch_size - b0);
+                const uint8_t* x_base[8] = {};
+                for (uint32_t bi = 0u; bi < agents_this; ++bi)
+                    x_base[bi] = x_u8 + static_cast<std::size_t>(b0 + bi) * cols;
+
+                __m512i z_acc[3][8];
+                for (uint32_t ri = 0u; ri < 3u; ++ri)
+                    for (uint32_t bi = 0u; bi < 8u; ++bi) z_acc[ri][bi] = _mm512_setzero_si512();
+
+                if (barrier_only) {
+                    for (uint32_t cb = 0u; cb < num_col_blocks; ++cb) {
+                        const uint8_t* t_ptr = tile_row_base + static_cast<std::size_t>(cb) * kBrusentsovTileBytes;
+                        if (cb + 2u < num_col_blocks) {
+                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes + 64u), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(t_ptr + 2u * kBrusentsovTileBytes + 128u), _MM_HINT_T0);
+                        }
+                        __m512i w_r0[4] = {z_vec, z_vec, z_vec, z_vec};
+                        __m512i w_r1[4] = {z_vec, z_vec, z_vec, z_vec};
+                        __m512i w_r2[4] = {z_vec, z_vec, z_vec, z_vec};
+                        unpack_brusentsov_256_zero_lut_zmm(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr +   0u)), m_03, m_02, w_r0);
+                        if (rows_this > 1u)
+                            unpack_brusentsov_256_zero_lut_zmm(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr +  64u)), m_03, m_02, w_r1);
+                        if (rows_this > 2u)
+                            unpack_brusentsov_256_zero_lut_zmm(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr + 128u)), m_03, m_02, w_r2);
+
+                        const std::size_t col_off = static_cast<std::size_t>(cb) * kBrusentsovBlockCols;
+                        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                            const uint8_t* xp = x_base[bi] + col_off;
+                            _mm_prefetch(reinterpret_cast<const char*>(xp + kActPrefetchOffset), _MM_HINT_T0);
+                            const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +   0u));
+                            const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +  64u));
+                            const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 128u));
+                            const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 192u));
+
+                            z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x0, w_r0[0]);
+                            z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x0, w_r1[0]);
+                            z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x0, w_r2[0]);
+
+                            z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x1, w_r0[1]);
+                            z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x1, w_r1[1]);
+                            z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x1, w_r2[1]);
+
+                            z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x2, w_r0[2]);
+                            z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x2, w_r1[2]);
+                            z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x2, w_r2[2]);
+
+                            z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x3, w_r0[3]);
+                            z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x3, w_r1[3]);
+                            z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x3, w_r2[3]);
+                        }
+                    }
+                } else {
+                    for (uint32_t cb = 0u; cb < num_col_blocks; ++cb) {
+                        const uint8_t* t_ptr = tile_row_base + static_cast<std::size_t>(cb) * kBrusentsovTileBytes;
+                        __m512i w_rows[3][4] = {
+                            {z_vec, z_vec, z_vec, z_vec},
+                            {z_vec, z_vec, z_vec, z_vec},
+                            {z_vec, z_vec, z_vec, z_vec}
+                        };
+                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                            unpack_brusentsov_256_zero_lut_zmm(
+                                _mm512_loadu_si512(reinterpret_cast<const __m512i*>(t_ptr + ri * 64u)),
+                                m_03, m_02, w_rows[ri]);
+                        }
+
+                        const std::size_t col_off = static_cast<std::size_t>(cb) * kBrusentsovBlockCols;
+                        for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                            const uint8_t* xp = x_base[bi] + col_off;
+                            _mm_prefetch(reinterpret_cast<const char*>(xp + kActPrefetchOffset), _MM_HINT_T0);
+                            const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +   0u));
+                            const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +  64u));
+                            const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 128u));
+                            const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 192u));
+
+                            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                                z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x0, w_rows[ri][0]);
+                                z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x1, w_rows[ri][1]);
+                                z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x2, w_rows[ri][2]);
+                                z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x3, w_rows[ri][3]);
+                            }
+                        }
+                    }
+                }
+
+                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                    const uint32_t r = r0 + ri;
+                    const int64_t kc = k_corr[ri];
+                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                        const int32_t yi = static_cast<int32_t>(
+                            static_cast<int64_t>(_mm512_reduce_add_epi32(z_acc[ri][bi])) - kc);
+                        if (barrier_only) {
+                            local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                        } else {
+                            const uint32_t b = b0 + bi;
+                            if (dst_i32 != nullptr) dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
+                            if (dst_f32 != nullptr) {
+                                const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
+                                dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
+                                    static_cast<float>(yi) * (w_scale * a_s);
+                            } else {
+                                local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (barrier_acc != nullptr) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
+        return;
+    }
+// === END OF SECTION 33A1 PART A1.1 ===
+// ============================================================================
+// SECTION 33A1 (PART A1.2): EXPLICIT 3x8 ZMM POLAR-ZERO1 PATH & FALLBACKS
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1586,8 +1853,18 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 // ============================================================================
 
     if ((cols % kQuantum64) == 0u) {
-        const __m512i m_03 = _mm512_set1_epi8(0x03);
-        const __m512i m_02 = _mm512_set1_epi8(0x02);
+        const __m512i lane_byte_sel = _mm512_set4_epi32(
+            0x07070707, 0x06060606, 0x05050505, 0x04040404);
+        const __m512i lane_byte_idx = _mm512_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+            4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+            6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7);
+        (void)lane_byte_sel;
+        const __m512i bit_test = _mm512_set4_epi32(
+            static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u),
+            static_cast<int32_t>(0x80402010u), static_cast<int32_t>(0x08040201u));
+        const __m512i v_one = _mm512_set1_epi8(1);
         const bool barrier_only =
             ((batch_size % kAgentChunk8) == 0u) && (dst_i32 == nullptr) && (dst_f32 == nullptr);
         const uint32_t qpr_quad = (qpr / 4u) * 4u;
@@ -1601,45 +1878,169 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                 row_q[ri] = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
                 if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
             }
+
             for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentChunk8) {
                 const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, batch_size - b0);
+                const uint8_t* xp0 = x_u8 + static_cast<std::size_t>(b0 + 0u) * cols;
+                const uint8_t* xp1 = (agents_this > 1u) ? x_u8 + static_cast<std::size_t>(b0 + 1u) * cols : xp0;
+                const uint8_t* xp2 = (agents_this > 2u) ? x_u8 + static_cast<std::size_t>(b0 + 2u) * cols : xp0;
+                const uint8_t* xp3 = (agents_this > 3u) ? x_u8 + static_cast<std::size_t>(b0 + 3u) * cols : xp0;
+                const uint8_t* xp4 = (agents_this > 4u) ? x_u8 + static_cast<std::size_t>(b0 + 4u) * cols : xp0;
+                const uint8_t* xp5 = (agents_this > 5u) ? x_u8 + static_cast<std::size_t>(b0 + 5u) * cols : xp0;
+                const uint8_t* xp6 = (agents_this > 6u) ? x_u8 + static_cast<std::size_t>(b0 + 6u) * cols : xp0;
+                const uint8_t* xp7 = (agents_this > 7u) ? x_u8 + static_cast<std::size_t>(b0 + 7u) * cols : xp0;
+
+                if (rows_this == 3u && agents_this == 8u) {
+                    __m512i z00 = _mm512_setzero_si512(), z01 = _mm512_setzero_si512(), z02 = _mm512_setzero_si512(), z03 = _mm512_setzero_si512();
+                    __m512i z04 = _mm512_setzero_si512(), z05 = _mm512_setzero_si512(), z06 = _mm512_setzero_si512(), z07 = _mm512_setzero_si512();
+                    __m512i z10 = _mm512_setzero_si512(), z11 = _mm512_setzero_si512(), z12 = _mm512_setzero_si512(), z13 = _mm512_setzero_si512();
+                    __m512i z14 = _mm512_setzero_si512(), z15 = _mm512_setzero_si512(), z16 = _mm512_setzero_si512(), z17 = _mm512_setzero_si512();
+                    __m512i z20 = _mm512_setzero_si512(), z21 = _mm512_setzero_si512(), z22 = _mm512_setzero_si512(), z23 = _mm512_setzero_si512();
+                    __m512i z24 = _mm512_setzero_si512(), z25 = _mm512_setzero_si512(), z26 = _mm512_setzero_si512(), z27 = _mm512_setzero_si512();
+
+                    for (uint32_t q = 0u; q < qpr_quad; q += 4u) {
+                        if (q + kPolarPrefetchLead < qpr) {
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[0][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[1][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(&row_q[2][q + kPolarPrefetchLead]), _MM_HINT_T0);
+                        }
+
+                        uint8_t act0 = 0u, act1 = 0u, act2 = 0u;
+                        __m512i w0[4], w1[4], w2[4];
+                        pack_polar_zero1_quanta4_zero_lut_zmm(row_q[0] + q, lane_byte_idx, bit_test, v_one, w0, act0);
+                        pack_polar_zero1_quanta4_zero_lut_zmm(row_q[1] + q, lane_byte_idx, bit_test, v_one, w1, act1);
+                        pack_polar_zero1_quanta4_zero_lut_zmm(row_q[2] + q, lane_byte_idx, bit_test, v_one, w2, act2);
+
+                        const uint8_t any_qi = static_cast<uint8_t>(act0 | act1 | act2);
+                        if (any_qi == 0u) continue;
+
+                        const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                        const std::size_t pf_off = col_off + kActPrefetchOffset;
+                        _mm_prefetch(reinterpret_cast<const char*>(xp0 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp1 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp2 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp3 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp4 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp5 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp6 + pf_off), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp7 + pf_off), _MM_HINT_T0);
+
+                        for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                            if ((any_qi & (1u << qi)) == 0u) continue;
+                            const std::size_t q_off = col_off + static_cast<std::size_t>(qi) * kQuantum64;
+                            const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp0 + q_off));
+                            const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp1 + q_off));
+                            const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp2 + q_off));
+                            const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp3 + q_off));
+                            const __m512i x4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp4 + q_off));
+                            const __m512i x5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp5 + q_off));
+                            const __m512i x6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp6 + q_off));
+                            const __m512i x7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp7 + q_off));
+
+                            if ((act0 & (1u << qi)) != 0u) {
+                                const __m512i w = w0[qi];
+                                z00 = _mm512_dpbusd_epi32(z00, x0, w); z01 = _mm512_dpbusd_epi32(z01, x1, w);
+                                z02 = _mm512_dpbusd_epi32(z02, x2, w); z03 = _mm512_dpbusd_epi32(z03, x3, w);
+                                z04 = _mm512_dpbusd_epi32(z04, x4, w); z05 = _mm512_dpbusd_epi32(z05, x5, w);
+                                z06 = _mm512_dpbusd_epi32(z06, x6, w); z07 = _mm512_dpbusd_epi32(z07, x7, w);
+                            }
+                            if ((act1 & (1u << qi)) != 0u) {
+                                const __m512i w = w1[qi];
+                                z10 = _mm512_dpbusd_epi32(z10, x0, w); z11 = _mm512_dpbusd_epi32(z11, x1, w);
+                                z12 = _mm512_dpbusd_epi32(z12, x2, w); z13 = _mm512_dpbusd_epi32(z13, x3, w);
+                                z14 = _mm512_dpbusd_epi32(z14, x4, w); z15 = _mm512_dpbusd_epi32(z15, x5, w);
+                                z16 = _mm512_dpbusd_epi32(z16, x6, w); z17 = _mm512_dpbusd_epi32(z17, x7, w);
+                            }
+                            if ((act2 & (1u << qi)) != 0u) {
+                                const __m512i w = w2[qi];
+                                z20 = _mm512_dpbusd_epi32(z20, x0, w); z21 = _mm512_dpbusd_epi32(z21, x1, w);
+                                z22 = _mm512_dpbusd_epi32(z22, x2, w); z23 = _mm512_dpbusd_epi32(z23, x3, w);
+                                z24 = _mm512_dpbusd_epi32(z24, x4, w); z25 = _mm512_dpbusd_epi32(z25, x5, w);
+                                z26 = _mm512_dpbusd_epi32(z26, x6, w); z27 = _mm512_dpbusd_epi32(z27, x7, w);
+                            }
+                        }
+                    }
+
+                    __m512i z_acc[3][8] = {
+                        {z00, z01, z02, z03, z04, z05, z06, z07},
+                        {z10, z11, z12, z13, z14, z15, z16, z17},
+                        {z20, z21, z22, z23, z24, z25, z26, z27}
+                    };
+
+                    for (uint32_t q = qpr_quad; q < qpr; ++q) {
+                        const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
+                        for (uint32_t ri = 0u; ri < 3u; ++ri) {
+                            const PolarZeroQuantum64 pq = row_q[ri][q];
+                            if (pq.is_vacuum()) continue;
+                            for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                                const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b0 + bi) * cols;
+                                int64_t tail_sum = 0;
+                                for (uint64_t pm = pq.pos; pm != 0u; pm &= (pm - 1u))
+                                    tail_sum += static_cast<int8_t>(x_row[col_off + std::countr_zero(pm)] ^ 0x80u);
+                                for (uint64_t nm = pq.neg; nm != 0u; nm &= (nm - 1u))
+                                    tail_sum -= static_cast<int8_t>(x_row[col_off + std::countr_zero(nm)] ^ 0x80u);
+                                z_acc[ri][bi] = _mm512_add_epi32(
+                                    z_acc[ri][bi], _mm512_set1_epi32(static_cast<int32_t>(tail_sum)));
+                            }
+                        }
+                    }
+
+                    for (uint32_t ri = 0u; ri < 3u; ++ri) {
+                        const uint32_t r = r0 + ri;
+                        const int64_t kc = k_corr[ri];
+                        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                            const int32_t yi = static_cast<int32_t>(
+                                static_cast<int64_t>(_mm512_reduce_add_epi32(z_acc[ri][bi])) - kc);
+                            if (barrier_only) {
+                                local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                            } else {
+                                const uint32_t b = b0 + bi;
+                                if (dst_i32 != nullptr) dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
+                                if (dst_f32 != nullptr) {
+                                    const float a_s = (act_scales != nullptr) ? act_scales[b] : 1.0f;
+                                    dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
+                                        static_cast<float>(yi) * (w_scale * a_s);
+                                } else {
+                                    local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 __m512i z_acc[3][8];
                 for (uint32_t ri = 0u; ri < 3u; ++ri)
                     for (uint32_t bi = 0u; bi < 8u; ++bi) z_acc[ri][bi] = _mm512_setzero_si512();
 
                 for (uint32_t q = 0u; q < qpr_quad; q += 4u) {
-                    bool any_active = false;
+                    uint8_t act_rows[3] = {0u, 0u, 0u};
+                    __m512i w_rows[3][4];
                     for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                         if (q + kPolarPrefetchLead < qpr) {
                             _mm_prefetch(
                                 reinterpret_cast<const char*>(&row_q[ri][q + kPolarPrefetchLead]),
                                 _MM_HINT_T0);
                         }
-                        for (uint32_t qi = 0u; qi < 4u; ++qi) {
-                            if (!row_q[ri][q + qi].is_vacuum()) any_active = true;
-                        }
+                        pack_polar_zero1_quanta4_zero_lut_zmm(
+                            row_q[ri] + q, lane_byte_idx, bit_test, v_one, w_rows[ri], act_rows[ri]);
                     }
-                    if (!any_active) continue;
-
-                    __m512i w_rows[3][4];
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        pack_polar_zero1_quanta4_brusentsov_zmm(row_q[ri] + q, m_03, m_02, w_rows[ri]);
-                    }
+                    const uint8_t any_qi = static_cast<uint8_t>(act_rows[0] | act_rows[1] | act_rows[2]);
+                    if (any_qi == 0u) continue;
 
                     const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
-                    const uint32_t agent_loop = barrier_only ? 8u : agents_this;
-                    for (uint32_t bi = 0u; bi < agent_loop; ++bi) {
+                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
                         const uint8_t* xp = x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off;
-                        const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +   0u));
-                        const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +  64u));
-                        const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 128u));
-                        const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 192u));
-
-                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                            z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x0, w_rows[ri][0]);
-                            z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x1, w_rows[ri][1]);
-                            z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x2, w_rows[ri][2]);
-                            z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x3, w_rows[ri][3]);
+                        _mm_prefetch(reinterpret_cast<const char*>(xp + kActPrefetchOffset), _MM_HINT_T0);
+                        for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                            if ((any_qi & (1u << qi)) == 0u) continue;
+                            const __m512i x_vec = _mm512_loadu_si512(
+                                reinterpret_cast<const __m512i*>(xp + static_cast<std::size_t>(qi) * kQuantum64));
+                            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                                if ((act_rows[ri] & (1u << qi)) != 0u) {
+                                    z_acc[ri][bi] = _mm512_dpbusd_epi32(z_acc[ri][bi], x_vec, w_rows[ri][qi]);
+                                }
+                            }
                         }
                     }
                 }
@@ -1715,12 +2116,13 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                     const uint32_t n_lo_m = static_cast<uint32_t>(pq.neg & 0xFFFFFFFFu);
                     const uint32_t n_hi_m = static_cast<uint32_t>(pq.neg >> 32);
 
-                    const __m256i w_lo = _mm256_or_si256(
-                        build_polar_zero1_half_ymm(p_lo_m, v_one, v_one),
-                        build_polar_zero1_half_ymm(n_lo_m, v_neg1, v_neg1));
-                    const __m256i w_hi = _mm256_or_si256(
-                        build_polar_zero1_half_ymm(p_hi_m, v_one, v_one),
-                        build_polar_zero1_half_ymm(n_hi_m, v_neg1, v_neg1));
+                    const __m256i w_lo = _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(p_lo_m, v_one),
+                        build_polar_zero1_half_ymm(n_lo_m, v_one));
+                    const __m256i w_hi = _mm256_sub_epi8(
+                        build_polar_zero1_half_ymm(p_hi_m, v_one),
+                        build_polar_zero1_half_ymm(n_hi_m, v_one));
+                    (void)v_neg1;
 
                     const std::size_t col_off = static_cast<std::size_t>(q) * kQuantum64;
                     const __m256i x_lo = _mm256_xor_si256(
@@ -1808,309 +2210,6 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
                               dst_f32, dst_stride_f32, barrier_acc);
 }
 // === END OF SECTION 33A1 PART A1.2 ===
-// ============================================================================
-// SECTION 33A2 PART 1: CSA BIT-PLANE STRUCTS & AVX-512 VPOPCNTDQ KERNEL
-// File             : 13.12_zvd_120_accelerator.hpp
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// ============================================================================
-
-namespace detail {
-
-#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
-struct Csa5PlanesZmm {
-    __m512i b0;
-    __m512i b1;
-    __m512i b2;
-    __m512i b3;
-    __m512i b4;
-};
-
-ZVD_ALWAYS_INLINE void csa5_add_p1_p2_zmm(Csa5PlanesZmm& acc,
-                                          __m512i in_w1,
-                                          __m512i in_w2) noexcept {
-    // Weight 2^0 half-adder on b0 (ports 0/1/5).
-    const __m512i s0 = _mm512_xor_si512(acc.b0, in_w1);
-    const __m512i c0 = _mm512_and_si512(acc.b0, in_w1);
-    acc.b0 = s0;
-
-    // Weight 2^1 CSA over (acc.b1, in_w2, c0) using VPTERNLOGQ (0x96 XOR3, 0xE8 MAJ3).
-    const __m512i s1 = _mm512_ternarylogic_epi64(acc.b1, in_w2, c0, 0x96);
-    const __m512i c1 = _mm512_ternarylogic_epi64(acc.b1, in_w2, c0, 0xE8);
-    acc.b1 = s1;
-
-    // Propagate carries up to b4.
-    const __m512i s2 = _mm512_xor_si512(acc.b2, c1);
-    const __m512i c2 = _mm512_and_si512(acc.b2, c1);
-    acc.b2 = s2;
-
-    const __m512i s3 = _mm512_xor_si512(acc.b3, c2);
-    const __m512i c3 = _mm512_and_si512(acc.b3, c2);
-    acc.b3 = s3;
-
-    acc.b4 = _mm512_xor_si512(acc.b4, c3);
-}
-
-inline __m512i csa5_reduce_popcnt_zmm(const Csa5PlanesZmm& acc) noexcept {
-    const __m512i p0 = _mm512_popcnt_epi64(acc.b0);
-    const __m512i p1 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b1), 1);
-    const __m512i p2 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b2), 2);
-    const __m512i p3 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b3), 3);
-    const __m512i p4 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b4), 4);
-    return _mm512_add_epi64(
-        _mm512_add_epi64(_mm512_add_epi64(p0, p1), _mm512_add_epi64(p2, p3)),
-        p4);
-}
-#elif defined(__AVX2__)
-struct Csa6PlanesYmm {
-    __m256i b0;
-    __m256i b1;
-    __m256i b2;
-    __m256i b3;
-    __m256i b4;
-    __m256i b5;
-};
-
-ZVD_ALWAYS_INLINE void csa6_add_p1_p2_ymm(Csa6PlanesYmm& acc,
-                                          __m256i in_w1,
-                                          __m256i in_w2) noexcept {
-    const __m256i s0 = _mm256_xor_si256(acc.b0, in_w1);
-    const __m256i c0 = _mm256_and_si256(acc.b0, in_w1);
-    acc.b0 = s0;
-
-    // Full-adder on weight 2^1 over (acc.b1, in_w2, c0) using pure XOR/AND/OR.
-    const __m256i x1 = _mm256_xor_si256(acc.b1, in_w2);
-    const __m256i s1 = _mm256_xor_si256(x1, c0);
-    const __m256i c1 = _mm256_or_si256(_mm256_and_si256(acc.b1, in_w2),
-                                      _mm256_and_si256(x1, c0));
-    acc.b1 = s1;
-
-    const __m256i s2 = _mm256_xor_si256(acc.b2, c1);
-    const __m256i c2 = _mm256_and_si256(acc.b2, c1);
-    acc.b2 = s2;
-
-    const __m256i s3 = _mm256_xor_si256(acc.b3, c2);
-    const __m256i c3 = _mm256_and_si256(acc.b3, c2);
-    acc.b3 = s3;
-
-    const __m256i s4 = _mm256_xor_si256(acc.b4, c3);
-    const __m256i c4 = _mm256_and_si256(acc.b4, c3);
-    acc.b4 = s4;
-
-    acc.b5 = _mm256_xor_si256(acc.b5, c4);
-}
-
-inline __m256i csa6_reduce_popcnt_ymm(const Csa6PlanesYmm& acc) noexcept {
-    alignas(32) uint64_t l0[4]{}, l1[4]{}, l2[4]{}, l3[4]{}, l4[4]{}, l5[4]{};
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l0), acc.b0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l1), acc.b1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l2), acc.b2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l3), acc.b3);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l4), acc.b4);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(l5), acc.b5);
-    alignas(32) int64_t out[4]{};
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        out[k] = static_cast<int64_t>(std::popcount(l0[k])) +
-                 (static_cast<int64_t>(std::popcount(l1[k])) << 1) +
-                 (static_cast<int64_t>(std::popcount(l2[k])) << 2) +
-                 (static_cast<int64_t>(std::popcount(l3[k])) << 3) +
-                 (static_cast<int64_t>(std::popcount(l4[k])) << 4) +
-                 (static_cast<int64_t>(std::popcount(l5[k])) << 5);
-    }
-    return _mm256_load_si256(reinterpret_cast<const __m256i*>(out));
-}
-#endif
-
-} // namespace detail
-
-// ----------------------------------------------------------------------------
-// Formula    : eval_polar_zero1x5_popcnt_3x8 (3x8 CSA Bit-Plane 1x5 Kernel)
-// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
-//                    ALL RIGHTS RESERVED.
-// Description: End-to-end 5-polar boolean GEMM kernel multiplying ternary
-//              PolarZero1 weights {pos, neg} by dual-layer 5-polar activations
-//              (Q0 + 0.25*Q1) using CSA plane blocks, AVX-512 VPOPCNTDQ or
-//              spill-free AVX2 YMM (4x64, 31-quantum CSA6) fast paths, and
-//              scalar fallback without int8/XOR-0x80.
-// ----------------------------------------------------------------------------
-inline void eval_polar_zero1x5_popcnt_3x8(
-    const ZvdPolarZero1Matrix& mat,
-    uint32_t r_begin,
-    uint32_t r_end,
-    const PolarZero2Quantum64* act_q0,
-    const PolarZero2Quantum64* act_q1,
-    uint32_t batch_size,
-    uint32_t cols,
-    float w_scale,
-    const float* act_scales_s0,
-    int32_t* dst_i32,
-    uint32_t dst_stride_i32,
-    float* dst_f32,
-    uint32_t dst_stride_f32,
-    uint64_t* barrier_acc) noexcept {
-    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
-        act_q0 == nullptr || act_q1 == nullptr || batch_size == 0u ||
-        (cols % kQuantum64) != 0u || r_begin >= r_end) {
-        return;
-    }
-
-    const uint32_t qpr = mat.quanta_per_row;
-    const uint32_t end = std::min<uint32_t>(r_end, mat.rows);
-    uint64_t local_barrier = 0u;
-
-    for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
-        const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
-        const PolarZeroQuantum64* row_w[3] = {nullptr, nullptr, nullptr};
-        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-            row_w[ri] = mat.quanta.data() + static_cast<std::size_t>(r0 + ri) * qpr;
-        }
-
-        for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentChunk8) {
-            const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, batch_size - b0);
-
-#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
-            constexpr uint32_t kCsaBlock15 = 15u;
-            __m512i v_acc0[3] = {
-                _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()
-            };
-            __m512i v_acc1[3] = {
-                _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()
-            };
-
-            for (uint32_t q_base = 0u; q_base < qpr; q_base += kCsaBlock15) {
-                const uint32_t q_end = std::min<uint32_t>(q_base + kCsaBlock15, qpr);
-
-                detail::Csa5PlanesZmm p0_csa[3]{};
-                detail::Csa5PlanesZmm n0_csa[3]{};
-                detail::Csa5PlanesZmm p1_csa[3]{};
-                detail::Csa5PlanesZmm n1_csa[3]{};
-                for (uint32_t ri = 0u; ri < 3u; ++ri) {
-                    const __m512i z = _mm512_setzero_si512();
-                    p0_csa[ri] = {z, z, z, z, z};
-                    n0_csa[ri] = {z, z, z, z, z};
-                    p1_csa[ri] = {z, z, z, z, z};
-                    n1_csa[ri] = {z, z, z, z, z};
-                }
-
-                for (uint32_t q = q_base; q < q_end; ++q) {
-                    uint64_t w_any = 0u;
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        if (q + kPrefetchAhead < qpr) {
-                            _mm_prefetch(
-                                reinterpret_cast<const char*>(&row_w[ri][q + kPrefetchAhead]),
-                                _MM_HINT_T0);
-                        }
-                        w_any |= (row_w[ri][q].pos | row_w[ri][q].neg);
-                    }
-                    if (w_any == 0u) {
-                        continue;
-                    }
-
-                    alignas(64) uint64_t xp1_0[8]{}, xn1_0[8]{}, xp2_0[8]{}, xn2_0[8]{};
-                    alignas(64) uint64_t xp1_1[8]{}, xn1_1[8]{}, xp2_1[8]{}, xn2_1[8]{};
-                    uint64_t x_any = 0u;
-
-                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                        const std::size_t idx = static_cast<std::size_t>(b0 + bi) * qpr + q;
-                        const auto& q0_v = act_q0[idx];
-                        const auto& q1_v = act_q1[idx];
-
-                        xp1_0[bi] = q0_v.pos1;
-                        xn1_0[bi] = q0_v.neg1;
-                        xp2_0[bi] = q0_v.pos2;
-                        xn2_0[bi] = q0_v.neg2;
-
-                        xp1_1[bi] = q1_v.pos1;
-                        xn1_1[bi] = q1_v.neg1;
-                        xp2_1[bi] = q1_v.pos2;
-                        xn2_1[bi] = q1_v.neg2;
-
-                        x_any |= (q0_v.pos1 | q0_v.neg1 | q0_v.pos2 | q0_v.neg2 |
-                                  q1_v.pos1 | q1_v.neg1 | q1_v.pos2 | q1_v.neg2);
-                    }
-                    if (x_any == 0u) {
-                        continue;
-                    }
-
-                    const __m512i vp1_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp1_0));
-                    const __m512i vn1_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn1_0));
-                    const __m512i vp2_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp2_0));
-                    const __m512i vn2_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn2_0));
-
-                    const __m512i vp1_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp1_1));
-                    const __m512i vn1_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn1_1));
-                    const __m512i vp2_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp2_1));
-                    const __m512i vn2_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn2_1));
-
-                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                        const PolarZeroQuantum64 pw = row_w[ri][q];
-                        if (pw.is_vacuum()) {
-                            continue;
-                        }
-                        const __m512i wp = _mm512_set1_epi64(static_cast<long long>(pw.pos));
-                        const __m512i wn = _mm512_set1_epi64(static_cast<long long>(pw.neg));
-
-                        const __m512i p0_w1 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vp1_0), _mm512_and_si512(wn, vn1_0));
-                        const __m512i p0_w2 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vp2_0), _mm512_and_si512(wn, vn2_0));
-                        detail::csa5_add_p1_p2_zmm(p0_csa[ri], p0_w1, p0_w2);
-
-                        const __m512i n0_w1 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vn1_0), _mm512_and_si512(wn, vp1_0));
-                        const __m512i n0_w2 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vn2_0), _mm512_and_si512(wn, vp2_0));
-                        detail::csa5_add_p1_p2_zmm(n0_csa[ri], n0_w1, n0_w2);
-
-                        const __m512i p1_w1 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vp1_1), _mm512_and_si512(wn, vn1_1));
-                        const __m512i p1_w2 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vp2_1), _mm512_and_si512(wn, vn2_1));
-                        detail::csa5_add_p1_p2_zmm(p1_csa[ri], p1_w1, p1_w2);
-
-                        const __m512i n1_w1 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vn1_1), _mm512_and_si512(wn, vp1_1));
-                        const __m512i n1_w2 = _mm512_or_si512(
-                            _mm512_and_si512(wp, vn2_1), _mm512_and_si512(wn, vp2_1));
-                        detail::csa5_add_p1_p2_zmm(n1_csa[ri], n1_w1, n1_w2);
-                    }
-                }
-
-                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                    const __m512i d0 = _mm512_sub_epi64(
-                        detail::csa5_reduce_popcnt_zmm(p0_csa[ri]),
-                        detail::csa5_reduce_popcnt_zmm(n0_csa[ri]));
-                    const __m512i d1 = _mm512_sub_epi64(
-                        detail::csa5_reduce_popcnt_zmm(p1_csa[ri]),
-                        detail::csa5_reduce_popcnt_zmm(n1_csa[ri]));
-                    v_acc0[ri] = _mm512_add_epi64(v_acc0[ri], d0);
-                    v_acc1[ri] = _mm512_add_epi64(v_acc1[ri], d1);
-                }
-            }
-
-            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                const uint32_t r = r0 + ri;
-                const __m512i v_tot = _mm512_add_epi64(_mm512_slli_epi64(v_acc0[ri], 2), v_acc1[ri]);
-                alignas(64) int64_t lane_tot[8]{};
-                _mm512_store_si512(reinterpret_cast<__m512i*>(lane_tot), v_tot);
-                for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                    const uint32_t b = b0 + bi;
-                    const int32_t yi = static_cast<int32_t>(lane_tot[bi]);
-                    if (dst_i32 != nullptr) {
-                        dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
-                    }
-                    if (dst_f32 != nullptr) {
-                        const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
-                        dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
-                            static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
-                    } else {
-                        local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
-                    }
-                }
-            }
-// === END OF SECTION 33A2 PART 1 ===
 // ============================================================================
 // SECTION 33A2 PART 2: AVX2 CSA6 YMM PATH, SCALAR FALLBACK & EPILOGUE
 // File             : 13.12_zvd_120_accelerator.hpp
