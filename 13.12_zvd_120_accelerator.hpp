@@ -1328,7 +1328,7 @@ inline void eval_lgz4_tile_batch64(const ZvdLgz4Matrix& mat,
 } // namespace zvd::accel120
 // === END OF SECTION 3.2 ===
 // ============================================================================
-// SECTION 33A: REGISTER-RESIDENT 3x8=24 ZMM BRUSENTSOV ZERO-LUT KERNEL (ZERO1)
+// SECTION 33A1: REGISTER-RESIDENT 3x8=24 ZMM BRUSENTSOV ZERO-LUT KERNEL (ZERO1)
 // File             : 13.12_zvd_120_accelerator.hpp
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
 // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
@@ -1627,9 +1627,307 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
                               w_scale, act_scales, dst_i32, dst_stride_i32,
                               dst_f32, dst_stride_f32, barrier_acc);
 }
+// === END OF SECTION 33A1 ===
+// ============================================================================
+// SECTION 33A2: BIT-PLANE 1x5 BOOLEAN GEMM KERNEL (CSA + VPOPCNTDQ)
+// File             : 13.12_zvd_120_accelerator.hpp
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace detail {
+
+#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
+struct Csa5PlanesZmm {
+    __m512i b0;
+    __m512i b1;
+    __m512i b2;
+    __m512i b3;
+    __m512i b4;
+};
+
+ZVD_ALWAYS_INLINE void csa5_add_p1_p2_zmm(Csa5PlanesZmm& acc,
+                                          __m512i in_w1,
+                                          __m512i in_w2) noexcept {
+    // Weight 2^0 half-adder on b0 (ports 0/1/5).
+    const __m512i s0 = _mm512_xor_si512(acc.b0, in_w1);
+    const __m512i c0 = _mm512_and_si512(acc.b0, in_w1);
+    acc.b0 = s0;
+
+    // Weight 2^1 CSA over (acc.b1, in_w2, c0) using VPTERNLOGQ (0x96 XOR3, 0xE8 MAJ3).
+    const __m512i s1 = _mm512_ternarylogic_epi64(acc.b1, in_w2, c0, 0x96);
+    const __m512i c1 = _mm512_ternarylogic_epi64(acc.b1, in_w2, c0, 0xE8);
+    acc.b1 = s1;
+
+    // Propagate carries up to b4.
+    const __m512i s2 = _mm512_xor_si512(acc.b2, c1);
+    const __m512i c2 = _mm512_and_si512(acc.b2, c1);
+    acc.b2 = s2;
+
+    const __m512i s3 = _mm512_xor_si512(acc.b3, c2);
+    const __m512i c3 = _mm512_and_si512(acc.b3, c2);
+    acc.b3 = s3;
+
+    acc.b4 = _mm512_xor_si512(acc.b4, c3);
+}
+
+inline __m512i csa5_reduce_popcnt_zmm(const Csa5PlanesZmm& acc) noexcept {
+    const __m512i p0 = _mm512_popcnt_epi64(acc.b0);
+    const __m512i p1 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b1), 1);
+    const __m512i p2 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b2), 2);
+    const __m512i p3 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b3), 3);
+    const __m512i p4 = _mm512_slli_epi64(_mm512_popcnt_epi64(acc.b4), 4);
+    return _mm512_add_epi64(
+        _mm512_add_epi64(_mm512_add_epi64(p0, p1), _mm512_add_epi64(p2, p3)),
+        p4);
+}
+#endif
+
+} // namespace detail
+
+// ----------------------------------------------------------------------------
+// Formula    : eval_polar_zero1x5_popcnt_3x8 (3x8 CSA Bit-Plane 1x5 Kernel)
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// Description: End-to-end 5-polar boolean GEMM kernel multiplying ternary
+//              PolarZero1 weights {pos, neg} by dual-layer 5-polar activations
+//              (Q0 + 0.25*Q1) using 15-quantum CSA plane blocks (zero-overflow
+//              per bit lane), single-pass 2^0/2^1 injection, and
+//              AVX-512 VPOPCNTDQ reduction without int8/XOR-0x80.
+// ----------------------------------------------------------------------------
+inline void eval_polar_zero1x5_popcnt_3x8(
+    const ZvdPolarZero1Matrix& mat,
+    uint32_t r_begin,
+    uint32_t r_end,
+    const PolarZero2Quantum64* act_q0,
+    const PolarZero2Quantum64* act_q1,
+    uint32_t batch_size,
+    uint32_t cols,
+    float w_scale,
+    const float* act_scales_s0,
+    int32_t* dst_i32,
+    uint32_t dst_stride_i32,
+    float* dst_f32,
+    uint32_t dst_stride_f32,
+    uint64_t* barrier_acc) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        act_q0 == nullptr || act_q1 == nullptr || batch_size == 0u ||
+        (cols % kQuantum64) != 0u || r_begin >= r_end) {
+        return;
+    }
+
+    constexpr uint32_t kCsaBlock15 = 15u;
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t end = std::min<uint32_t>(r_end, mat.rows);
+    uint64_t local_barrier = 0u;
+
+    for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
+        const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
+        const PolarZeroQuantum64* row_w[3] = {nullptr, nullptr, nullptr};
+        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+            row_w[ri] = mat.quanta.data() + static_cast<std::size_t>(r0 + ri) * qpr;
+        }
+
+        for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentChunk8) {
+            const uint32_t agents_this = std::min<uint32_t>(kAgentChunk8, batch_size - b0);
+
+#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
+            __m512i v_acc0[3] = {
+                _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()
+            };
+            __m512i v_acc1[3] = {
+                _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()
+            };
+
+            for (uint32_t q_base = 0u; q_base < qpr; q_base += kCsaBlock15) {
+                const uint32_t q_end = std::min<uint32_t>(q_base + kCsaBlock15, qpr);
+
+                detail::Csa5PlanesZmm p0_csa[3]{};
+                detail::Csa5PlanesZmm n0_csa[3]{};
+                detail::Csa5PlanesZmm p1_csa[3]{};
+                detail::Csa5PlanesZmm n1_csa[3]{};
+                for (uint32_t ri = 0u; ri < 3u; ++ri) {
+                    const __m512i z = _mm512_setzero_si512();
+                    p0_csa[ri] = {z, z, z, z, z};
+                    n0_csa[ri] = {z, z, z, z, z};
+                    p1_csa[ri] = {z, z, z, z, z};
+                    n1_csa[ri] = {z, z, z, z, z};
+                }
+
+                for (uint32_t q = q_base; q < q_end; ++q) {
+                    uint64_t w_any = 0u;
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        if (q + kPrefetchAhead < qpr) {
+                            _mm_prefetch(
+                                reinterpret_cast<const char*>(&row_w[ri][q + kPrefetchAhead]),
+                                _MM_HINT_T0);
+                        }
+                        w_any |= (row_w[ri][q].pos | row_w[ri][q].neg);
+                    }
+                    if (w_any == 0u) {
+                        continue;
+                    }
+
+                    alignas(64) uint64_t xp1_0[8]{}, xn1_0[8]{}, xp2_0[8]{}, xn2_0[8]{};
+                    alignas(64) uint64_t xp1_1[8]{}, xn1_1[8]{}, xp2_1[8]{}, xn2_1[8]{};
+                    uint64_t x_any = 0u;
+
+                    for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                        const std::size_t idx = static_cast<std::size_t>(b0 + bi) * qpr + q;
+                        const auto& q0_v = act_q0[idx];
+                        const auto& q1_v = act_q1[idx];
+
+                        xp1_0[bi] = q0_v.pos1;
+                        xn1_0[bi] = q0_v.neg1;
+                        xp2_0[bi] = q0_v.pos2;
+                        xn2_0[bi] = q0_v.neg2;
+
+                        xp1_1[bi] = q1_v.pos1;
+                        xn1_1[bi] = q1_v.neg1;
+                        xp2_1[bi] = q1_v.pos2;
+                        xn2_1[bi] = q1_v.neg2;
+
+                        x_any |= (q0_v.pos1 | q0_v.neg1 | q0_v.pos2 | q0_v.neg2 |
+                                  q1_v.pos1 | q1_v.neg1 | q1_v.pos2 | q1_v.neg2);
+                    }
+                    if (x_any == 0u) {
+                        continue;
+                    }
+
+                    const __m512i vp1_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp1_0));
+                    const __m512i vn1_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn1_0));
+                    const __m512i vp2_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp2_0));
+                    const __m512i vn2_0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn2_0));
+
+                    const __m512i vp1_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp1_1));
+                    const __m512i vn1_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn1_1));
+                    const __m512i vp2_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xp2_1));
+                    const __m512i vn2_1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(xn2_1));
+
+                    for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                        const PolarZeroQuantum64 pw = row_w[ri][q];
+                        if (pw.is_vacuum()) {
+                            continue;
+                        }
+                        const __m512i wp = _mm512_set1_epi64(static_cast<long long>(pw.pos));
+                        const __m512i wn = _mm512_set1_epi64(static_cast<long long>(pw.neg));
+
+                        const __m512i p0_w1 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vp1_0), _mm512_and_si512(wn, vn1_0));
+                        const __m512i p0_w2 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vp2_0), _mm512_and_si512(wn, vn2_0));
+                        detail::csa5_add_p1_p2_zmm(p0_csa[ri], p0_w1, p0_w2);
+
+                        const __m512i n0_w1 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vn1_0), _mm512_and_si512(wn, vp1_0));
+                        const __m512i n0_w2 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vn2_0), _mm512_and_si512(wn, vp2_0));
+                        detail::csa5_add_p1_p2_zmm(n0_csa[ri], n0_w1, n0_w2);
+
+                        const __m512i p1_w1 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vp1_1), _mm512_and_si512(wn, vn1_1));
+                        const __m512i p1_w2 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vp2_1), _mm512_and_si512(wn, vn2_1));
+                        detail::csa5_add_p1_p2_zmm(p1_csa[ri], p1_w1, p1_w2);
+
+                        const __m512i n1_w1 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vn1_1), _mm512_and_si512(wn, vp1_1));
+                        const __m512i n1_w2 = _mm512_or_si512(
+                            _mm512_and_si512(wp, vn2_1), _mm512_and_si512(wn, vp2_1));
+                        detail::csa5_add_p1_p2_zmm(n1_csa[ri], n1_w1, n1_w2);
+                    }
+                }
+
+                for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                    const __m512i d0 = _mm512_sub_epi64(
+                        detail::csa5_reduce_popcnt_zmm(p0_csa[ri]),
+                        detail::csa5_reduce_popcnt_zmm(n0_csa[ri]));
+                    const __m512i d1 = _mm512_sub_epi64(
+                        detail::csa5_reduce_popcnt_zmm(p1_csa[ri]),
+                        detail::csa5_reduce_popcnt_zmm(n1_csa[ri]));
+                    v_acc0[ri] = _mm512_add_epi64(v_acc0[ri], d0);
+                    v_acc1[ri] = _mm512_add_epi64(v_acc1[ri], d1);
+                }
+            }
+
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                const uint32_t r = r0 + ri;
+                const __m512i v_tot = _mm512_add_epi64(_mm512_slli_epi64(v_acc0[ri], 2), v_acc1[ri]);
+                alignas(64) int64_t lane_tot[8]{};
+                _mm512_store_si512(reinterpret_cast<__m512i*>(lane_tot), v_tot);
+                for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                    const uint32_t b = b0 + bi;
+                    const int32_t yi = static_cast<int32_t>(lane_tot[bi]);
+                    if (dst_i32 != nullptr) {
+                        dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
+                    }
+                    if (dst_f32 != nullptr) {
+                        const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
+                        dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
+                            static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
+                    } else {
+                        local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                    }
+                }
+            }
+#else
+            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                const uint32_t r = r0 + ri;
+                for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                    const uint32_t b = b0 + bi;
+                    int64_t sum_q0 = 0;
+                    int64_t sum_q1 = 0;
+                    for (uint32_t q = 0u; q < qpr; ++q) {
+                        const PolarZeroQuantum64 pw = row_w[ri][q];
+                        if (pw.is_vacuum()) {
+                            continue;
+                        }
+                        const std::size_t idx = static_cast<std::size_t>(b) * qpr + q;
+                        const auto& q0_v = act_q0[idx];
+                        const auto& q1_v = act_q1[idx];
+
+                        auto eval_layer = [&](const PolarZero2Quantum64& qv) noexcept -> int64_t {
+                            const int64_t p =
+                                static_cast<int64_t>(std::popcount(pw.pos & qv.pos1)) +
+                                static_cast<int64_t>(std::popcount(pw.neg & qv.neg1)) +
+                                2 * static_cast<int64_t>(std::popcount(pw.pos & qv.pos2)) +
+                                2 * static_cast<int64_t>(std::popcount(pw.neg & qv.neg2));
+                            const int64_t n =
+                                static_cast<int64_t>(std::popcount(pw.pos & qv.neg1)) +
+                                static_cast<int64_t>(std::popcount(pw.neg & qv.pos1)) +
+                                2 * static_cast<int64_t>(std::popcount(pw.pos & qv.neg2)) +
+                                2 * static_cast<int64_t>(std::popcount(pw.neg & qv.pos2));
+                            return p - n;
+                        };
+                        sum_q0 += eval_layer(q0_v);
+                        sum_q1 += eval_layer(q1_v);
+                    }
+                    const int32_t yi = static_cast<int32_t>((sum_q0 << 2) + sum_q1);
+                    if (dst_i32 != nullptr) {
+                        dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
+                    }
+                    if (dst_f32 != nullptr) {
+                        const float s0 = (act_scales_s0 != nullptr) ? act_scales_s0[b] : 1.0f;
+                        dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
+                            static_cast<float>(yi) * (w_scale * (s0 * 0.25f));
+                    } else {
+                        local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+                    }
+                }
+            }
+#endif
+        }
+    }
+
+    if (barrier_acc != nullptr) {
+        __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
+    }
+}
 
 } // namespace zvd::accel120::kernels
-// === END OF SECTION 33A ===
+// === END OF SECTION 33A2 ===
 // ============================================================================
 // SECTION 33B: REGISTER-RESIDENT 3x8=24 ZMM POLAR ZERO2 KERNEL
 // File             : 13.12_zvd_120_accelerator.hpp
