@@ -1182,7 +1182,7 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
                               dst_f32, dst_stride_f32, barrier_acc);
 }
 // ============================================================================
-// STAGE 3 (PART 3/3 - AVX-512 VNNI MODE 3 FORMULA #8, LGZ4, OPENMP & DISPATCH)
+// STAGE 3 (PART 3/3.1 - AVX-512 VPOPCNTDQ): MODE 3 4-PLANE DECOMPOSITION
 // ============================================================================
 
 inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r_begin, uint32_t r_end,
@@ -1199,6 +1199,184 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r
     const bool has_bs = (mat.block_scales.size() == static_cast<std::size_t>(mat.rows) * qpr);
     uint64_t local_barrier = 0u;
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VPOPCNTDQ__)
+    if (((cols % kQuantum64) == 0u) && !has_bs) {
+        const __m512i v_xor80 = _mm512_set1_epi8(static_cast<int8_t>(0x80u));
+        const __m512i v_28    = _mm512_set1_epi8(28);
+        const __m512i v_m28   = _mm512_set1_epi8(-28);
+        const __m512i v_42    = _mm512_set1_epi8(42);
+        const __m512i v_10    = _mm512_set1_epi8(10);
+        const __m512i v_m10   = _mm512_set1_epi8(-10);
+        const __m512i v_14    = _mm512_set1_epi8(14);
+        const __m512i v_3     = _mm512_set1_epi8(3);
+        const __m512i v_m3    = _mm512_set1_epi8(-3);
+        const __m512i v_5     = _mm512_set1_epi8(5);
+        const __m512i v_1     = _mm512_set1_epi8(1);
+        const __m512i v_m1    = _mm512_set1_epi8(-1);
+
+        auto decompose_q8 = [&](const uint8_t* x_row, uint32_t q_base,
+                                __m512i xp[4], __m512i xn[4]) noexcept {
+            alignas(64) uint64_t p_lanes[4][8]{};
+            alignas(64) uint64_t n_lanes[4][8]{};
+            for (uint32_t l = 0u; l < 8u; ++l) {
+                const uint32_t q = q_base + l;
+                if (q >= qpr) break;
+                const uint8_t* ptr = x_row + static_cast<std::size_t>(q) * kQuantum64;
+                const __m512i xs = _mm512_xor_si512(
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr)), v_xor80);
+
+                const __mmask64 mp3 = _mm512_cmp_epi8_mask(xs, v_28, _MM_CMPINT_NLT);
+                const __mmask64 mn3 = _mm512_cmp_epi8_mask(xs, v_m28, _MM_CMPINT_LE);
+                const __m512i s3    = _mm512_mask_sub_epi8(xs, mp3, xs, v_42);
+                const __m512i r1    = _mm512_mask_add_epi8(s3, mn3, s3, v_42);
+
+                const __mmask64 mp2 = _mm512_cmp_epi8_mask(r1, v_10, _MM_CMPINT_NLT);
+                const __mmask64 mn2 = _mm512_cmp_epi8_mask(r1, v_m10, _MM_CMPINT_LE);
+                const __m512i s2    = _mm512_mask_sub_epi8(r1, mp2, r1, v_14);
+                const __m512i r2    = _mm512_mask_add_epi8(s2, mn2, s2, v_14);
+
+                const __mmask64 mp1 = _mm512_cmp_epi8_mask(r2, v_3, _MM_CMPINT_NLT);
+                const __mmask64 mn1 = _mm512_cmp_epi8_mask(r2, v_m3, _MM_CMPINT_LE);
+                const __m512i s1    = _mm512_mask_sub_epi8(r2, mp1, r2, v_5);
+                const __m512i r3    = _mm512_mask_add_epi8(s1, mn1, s1, v_5);
+
+                const __mmask64 mp0 = _mm512_cmp_epi8_mask(r3, v_1, _MM_CMPINT_NLT);
+                const __mmask64 mn0 = _mm512_cmp_epi8_mask(r3, v_m1, _MM_CMPINT_LE);
+
+                p_lanes[3][l] = static_cast<uint64_t>(mp3); n_lanes[3][l] = static_cast<uint64_t>(mn3);
+                p_lanes[2][l] = static_cast<uint64_t>(mp2); n_lanes[2][l] = static_cast<uint64_t>(mn2);
+                p_lanes[1][l] = static_cast<uint64_t>(mp1); n_lanes[1][l] = static_cast<uint64_t>(mn1);
+                p_lanes[0][l] = static_cast<uint64_t>(mp0); n_lanes[0][l] = static_cast<uint64_t>(mn0);
+            }
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                xp[k] = _mm512_load_si512(reinterpret_cast<const __m512i*>(p_lanes[k]));
+                xn[k] = _mm512_load_si512(reinterpret_cast<const __m512i*>(n_lanes[k]));
+            }
+        };
+
+        const uint32_t q_chunks8 = qpr / 8u;
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
+            const float a_s = act_scales ? act_scales[b] : 1.0f;
+
+            for (uint32_t r = r_begin; r < end; ++r) {
+                const PolarZero2Quantum64* row_q = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
+                __m512i acc[4] = {
+                    _mm512_setzero_si512(), _mm512_setzero_si512(),
+                    _mm512_setzero_si512(), _mm512_setzero_si512()
+                };
+
+                for (uint32_t qc = 0u; qc < q_chunks8; ++qc) {
+                    const uint32_t q_base = qc * 8u;
+                    __m512i xp[4], xn[4];
+                    decompose_q8(x_row, q_base, xp, xn);
+
+                    const __m512i wp1 = _mm512_set_epi64(
+                        static_cast<int64_t>(row_q[q_base + 7u].pos1), static_cast<int64_t>(row_q[q_base + 6u].pos1),
+                        static_cast<int64_t>(row_q[q_base + 5u].pos1), static_cast<int64_t>(row_q[q_base + 4u].pos1),
+                        static_cast<int64_t>(row_q[q_base + 3u].pos1), static_cast<int64_t>(row_q[q_base + 2u].pos1),
+                        static_cast<int64_t>(row_q[q_base + 1u].pos1), static_cast<int64_t>(row_q[q_base + 0u].pos1));
+                    const __m512i wn1 = _mm512_set_epi64(
+                        static_cast<int64_t>(row_q[q_base + 7u].neg1), static_cast<int64_t>(row_q[q_base + 6u].neg1),
+                        static_cast<int64_t>(row_q[q_base + 5u].neg1), static_cast<int64_t>(row_q[q_base + 4u].neg1),
+                        static_cast<int64_t>(row_q[q_base + 3u].neg1), static_cast<int64_t>(row_q[q_base + 2u].neg1),
+                        static_cast<int64_t>(row_q[q_base + 1u].neg1), static_cast<int64_t>(row_q[q_base + 0u].neg1));
+                    const __m512i wp2 = _mm512_set_epi64(
+                        static_cast<int64_t>(row_q[q_base + 7u].pos2), static_cast<int64_t>(row_q[q_base + 6u].pos2),
+                        static_cast<int64_t>(row_q[q_base + 5u].pos2), static_cast<int64_t>(row_q[q_base + 4u].pos2),
+                        static_cast<int64_t>(row_q[q_base + 3u].pos2), static_cast<int64_t>(row_q[q_base + 2u].pos2),
+                        static_cast<int64_t>(row_q[q_base + 1u].pos2), static_cast<int64_t>(row_q[q_base + 0u].pos2));
+                    const __m512i wn2 = _mm512_set_epi64(
+                        static_cast<int64_t>(row_q[q_base + 7u].neg2), static_cast<int64_t>(row_q[q_base + 6u].neg2),
+                        static_cast<int64_t>(row_q[q_base + 5u].neg2), static_cast<int64_t>(row_q[q_base + 4u].neg2),
+                        static_cast<int64_t>(row_q[q_base + 3u].neg2), static_cast<int64_t>(row_q[q_base + 2u].neg2),
+                        static_cast<int64_t>(row_q[q_base + 1u].neg2), static_cast<int64_t>(row_q[q_base + 0u].neg2));
+
+                    const __m512i w2_any = _mm512_or_si512(wp2, wn2);
+                    const bool has_l2 = (_mm512_test_epi64_mask(w2_any, w2_any) != 0u);
+
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const __m512i s1 = _mm512_or_si512(
+                            _mm512_and_si512(wp1, xp[k]), _mm512_and_si512(wn1, xn[k]));
+                        const __m512i d1 = _mm512_or_si512(
+                            _mm512_and_si512(wp1, xn[k]), _mm512_and_si512(wn1, xp[k]));
+                        __m512i c = _mm512_sub_epi64(_mm512_popcnt_epi64(s1), _mm512_popcnt_epi64(d1));
+
+                        if (has_l2) {
+                            const __m512i s2 = _mm512_or_si512(
+                                _mm512_and_si512(wp2, xp[k]), _mm512_and_si512(wn2, xn[k]));
+                            const __m512i d2 = _mm512_or_si512(
+                                _mm512_and_si512(wp2, xn[k]), _mm512_and_si512(wn2, xp[k]));
+                            const __m512i c2 = _mm512_sub_epi64(_mm512_popcnt_epi64(s2), _mm512_popcnt_epi64(d2));
+                            c = _mm512_add_epi64(c, _mm512_slli_epi64(c2, 1));
+                        }
+                        acc[k] = _mm512_add_epi64(acc[k], c);
+                    }
+                }
+
+                int64_t a3 = _mm512_reduce_add_epi64(acc[3]);
+                int64_t a2 = _mm512_reduce_add_epi64(acc[2]);
+                int64_t a1 = _mm512_reduce_add_epi64(acc[1]);
+                int64_t a0 = _mm512_reduce_add_epi64(acc[0]);
+
+                for (uint32_t q = q_chunks8 * 8u; q < qpr; ++q) {
+                    const PolarZero2Quantum64 pq = row_q[q];
+                    const uint8_t* ptr = x_row + static_cast<std::size_t>(q) * kQuantum64;
+                    const __m512i xs = _mm512_xor_si512(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr)), v_xor80);
+
+                    const __mmask64 mp3 = _mm512_cmp_epi8_mask(xs, v_28, _MM_CMPINT_NLT);
+                    const __mmask64 mn3 = _mm512_cmp_epi8_mask(xs, v_m28, _MM_CMPINT_LE);
+                    const __m512i s3    = _mm512_mask_sub_epi8(xs, mp3, xs, v_42);
+                    const __m512i r1    = _mm512_mask_add_epi8(s3, mn3, s3, v_42);
+
+                    const __mmask64 mp2 = _mm512_cmp_epi8_mask(r1, v_10, _MM_CMPINT_NLT);
+                    const __mmask64 mn2 = _mm512_cmp_epi8_mask(r1, v_m10, _MM_CMPINT_LE);
+                    const __m512i s2    = _mm512_mask_sub_epi8(r1, mp2, r1, v_14);
+                    const __m512i r2    = _mm512_mask_add_epi8(s2, mn2, s2, v_14);
+
+                    const __mmask64 mp1 = _mm512_cmp_epi8_mask(r2, v_3, _MM_CMPINT_NLT);
+                    const __mmask64 mn1 = _mm512_cmp_epi8_mask(r2, v_m3, _MM_CMPINT_LE);
+                    const __m512i s1    = _mm512_mask_sub_epi8(r2, mp1, r2, v_5);
+                    const __m512i r3    = _mm512_mask_add_epi8(s1, mn1, s1, v_5);
+
+                    const __mmask64 mp0 = _mm512_cmp_epi8_mask(r3, v_1, _MM_CMPINT_NLT);
+                    const __mmask64 mn0 = _mm512_cmp_epi8_mask(r3, v_m1, _MM_CMPINT_LE);
+
+                    auto dot_mask = [&](uint64_t ap, uint64_t an) noexcept -> int64_t {
+                        const int64_t s = static_cast<int64_t>(
+                            std::popcount(pq.pos1 & ap) + std::popcount(pq.neg1 & an) +
+                            ((std::popcount(pq.pos2 & ap) + std::popcount(pq.neg2 & an)) << 1));
+                        const int64_t d = static_cast<int64_t>(
+                            std::popcount(pq.pos1 & an) + std::popcount(pq.neg1 & ap) +
+                            ((std::popcount(pq.pos2 & an) + std::popcount(pq.neg2 & ap)) << 1));
+                        return s - d;
+                    };
+                    a3 += dot_mask(static_cast<uint64_t>(mp3), static_cast<uint64_t>(mn3));
+                    a2 += dot_mask(static_cast<uint64_t>(mp2), static_cast<uint64_t>(mn2));
+                    a1 += dot_mask(static_cast<uint64_t>(mp1), static_cast<uint64_t>(mn1));
+                    a0 += dot_mask(static_cast<uint64_t>(mp0), static_cast<uint64_t>(mn0));
+                }
+
+                const int64_t t32 = (a3 << 1) + a3 + a2;
+                const int64_t t14 = (t32 << 3) + (t32 << 2) + (t32 << 1);
+                const int64_t t5  = (a1 << 2) + a1;
+                const int32_t yi  = static_cast<int32_t>(t14 + t5 + a0);
+
+                if (dst_i32) dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
+                if (dst_f32) dst_f32[static_cast<std::size_t>(b) * dst_stride_f32 + r] =
+                    static_cast<float>(yi) * (w_scale * a_s);
+                else local_barrier ^= static_cast<uint64_t>(static_cast<uint32_t>(yi));
+            }
+        }
+        if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
+        return;
+    }
+#endif
+ // ============================================================================
+// STAGE 3 (PART 3/3.2 - VNNI, FALLBACK, LGZ4, OPENMP & DISPATCH)
+// ============================================================================
+
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     if (((cols % kQuantum64) == 0u) && !has_bs) {
         const bool barrier_only = ((batch_size % kAgentChunk8) == 0u) && !dst_i32 && !dst_f32;
@@ -1207,7 +1385,6 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r
         };
 
         auto build_pz2_zmm = [](const PolarZero2Quantum64& pq) noexcept -> __m512i {
-            // Formula #8 (Zero-LUT): w1 = neg1 - pos1, w2_unit = neg2 - pos2, w = w1 + (w2_unit << 1).
             const __m512i w1 = _mm512_sub_epi8(
                 _mm512_movm_epi8(static_cast<__mmask64>(pq.neg1)),
                 _mm512_movm_epi8(static_cast<__mmask64>(pq.pos1)));
@@ -1509,4 +1686,3 @@ inline BenchResult run_kernel_bench(uint64_t ops_per_iter, uint32_t iters, Fn&& 
 } // namespace zvd::short_bench
 
 #endif // ZVD_120_ACCELERATOR_HPP_INCLUDED
-
