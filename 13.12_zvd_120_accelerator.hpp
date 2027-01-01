@@ -715,7 +715,15 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     uint64_t local_barrier = 0u;
     
 // ============================================================================
-// STAGE 3 (PART 1.2 - AVX-512 VNNI): 192B BRUSENTSOV TILES + QUANTA FALLBACK
+// SECTION 7: AVX-512 VNNI 192B BRUSENTSOV TILE KERNEL
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #12] 3x256 Brusentsov Tile VNNI Pipelining:
+//     Double-buffered LUT unpacking of 192-byte tiles into 4x ZMM weights
+//     per row with _mm512_dpbusd_epi32 and Kirchhoff bias restoration.
 // ============================================================================
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
@@ -850,6 +858,17 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
         return;
     }
+   // ============================================================================
+// SECTION 8: AVX-512 VNNI 64-ELEMENT QUANTA FALLBACK
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #13] Direct Quantum-64 Polar Zero-1 VNNI Fallback:
+//     3x8 tiled accumulation over PolarZeroQuantum64 descriptors when
+//     columns are 64-aligned without 3x256 tile tables.
+// ============================================================================
 
     if ((cols % kQuantum64) == 0u) {
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
@@ -901,8 +920,20 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
         return;
     }
-// ============================================================================
-// STAGE 3 (PART 2/3 - AVX2 ZERO-LUT & SCALAR): 12-YMM KERNEL + FALLBACK
+#endif
+       // ============================================================================
+// SECTION 9: AVX2 ZERO-LUT 12-YMM KERNEL & SCALAR POLAR ZERO-1 FALLBACK
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #14] Branchless AVX2 Quad-to-Signed Decoding:
+//     decode_u8(u) = u - 2 * (u & 0x02) over 2-bit interleaved Brusentsov
+//     quadrants, paired with _mm256_maddubs_epi16 and Kirchhoff restoration.
+//   [Authorial Formula #15] Popcount-Driven Scalar Polar Zero-1 Fallback:
+//     Bit-scan accumulation over orthogonal (pos, neg) masks with XOR-0x80
+//     activation shift and exact K_row bias correction.
 // ============================================================================
 #elif defined(__AVX2__)
     if (((cols % kBrusentsovBlockCols) == 0u) && ((r_begin % kRowTile3) == 0u) &&
@@ -1066,7 +1097,19 @@ inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uin
                               dst_f32, dst_stride_f32, barrier_acc);
 }
 // ============================================================================
-// STAGE 3 (PART 3/3.1 - AVX-512 VPOPCNTDQ): MODE 3 4-PLANE DECOMPOSITION
+// SECTION 10: AVX-512 VPOPCNTDQ KERNEL — MODE 3 4-PLANE DECOMPOSITION
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #16] 4-Plane Base-5/Remainder Cascade Decomposition:
+//     Thresholds (+-28/42, +-10/14, +-3/5, +-1) split signed activations into
+//     4 orthogonal bit-planes and reconstruct exact accumulations via
+//     shift-add Horner cascades without hardware division.
+//   [Authorial Formula #17] VPOPCNTDQ Dual-Layer Polar Zero-2 Accumulation:
+//     8-quantum ZMM packing with _mm512_popcnt_epi64 over (pos1, neg1) and
+//     2x-weighted (pos2, neg2) planes plus scalar tail handling.
 // ============================================================================
 
 inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r_begin, uint32_t r_end,
@@ -1257,8 +1300,21 @@ inline void eval_polar_zero2_rows_3x8(const ZvdPolarZero2Matrix& mat, uint32_t r
         return;
     }
 #endif
- // ============================================================================
-// STAGE 3 (PART 3/3.2 - VNNI, FALLBACK, LGZ4, OPENMP & DISPATCH)
+        // ============================================================================
+// SECTION 11: VNNI POLAR ZERO-2, LGZ4 FALLBACK, OPENMP & TRI-MODE DISPATCH
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #18] Polar Zero-2 VNNI Fast Path & Block-Scale Fallback:
+//     3x8 tiled _mm512_dpbusd_epi32 over dual-layer (pos1, neg1, pos2, neg2)
+//     weights when block scales are absent; exact per-quantum scaling and
+//     Kirchhoff bias restoration in scalar/fallback paths.
+//   [Authorial Formula #19] Tile-Aligned OpenMP Partitioning & Tri-Mode Dispatch:
+//     3-row tile partitioning across threads (mat.rows >= 64) with atomic
+//     barrier XOR reduction and unified dispatch across LGZ4, Polar Zero-1,
+//     and Polar Zero-2.
 // ============================================================================
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
