@@ -3,7 +3,7 @@
 #define ZVD_120_ACCELERATOR_HPP_INCLUDED
 
 // ============================================================================
-// SECTION  0: ARCHITECTURAL & INTELLECTUAL PROPERTY PASSPORT (ZVD-120D ENGINE)
+// SECTION  00: ARCHITECTURAL & INTELLECTUAL PROPERTY PASSPORT (ZVD-120D ENGINE)
 // ============================================================================
 // File:         13.12_zvd_120_accelerator.hpp
 // Architecture: ZVD-120D Tri-Stage Polar Zero Accelerator
