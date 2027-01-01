@@ -628,61 +628,68 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VPOPCNTDQ__)
     if ((cols % kQuantum64) == 0u) {
         const std::size_t total_q = static_cast<std::size_t>(batch_size) * qpr;
-        std::vector<PolarZeroQuantum64> act_fac[4];
+        thread_local std::vector<PolarZeroQuantum64> tls_act_fac[4];
         bool fac_ok = true;
         for (uint32_t k = 0u; k < 4u; ++k) {
-            act_fac[k].resize(total_q);
-            if (act_fac[k].size() != total_q) {
+            if (tls_act_fac[k].size() < total_q) tls_act_fac[k].resize(total_q);
+            if (tls_act_fac[k].size() < total_q) {
                 fac_ok = false;
                 break;
             }
         }
 
         if (fac_ok) {
-            // One-time Horner-Zavodyuk 4-plane decomposition (42, 14, 5, 1 = 62) per batch quantum.
+            const __m512i v_xor80 = _mm512_set1_epi8(static_cast<int8_t>(0x80u));
+            const __m512i v_28    = _mm512_set1_epi8(28);
+            const __m512i v_m28   = _mm512_set1_epi8(-28);
+            const __m512i v_42    = _mm512_set1_epi8(42);
+            const __m512i v_10    = _mm512_set1_epi8(10);
+            const __m512i v_m10   = _mm512_set1_epi8(-10);
+            const __m512i v_14    = _mm512_set1_epi8(14);
+            const __m512i v_m14   = _mm512_set1_epi8(-14);
+            const __m512i v_3     = _mm512_set1_epi8(3);
+            const __m512i v_m3    = _mm512_set1_epi8(-3);
+            const __m512i v_5     = _mm512_set1_epi8(5);
+            const __m512i v_m5    = _mm512_set1_epi8(-5);
+            const __m512i v_1     = _mm512_set1_epi8(1);
+            const __m512i v_m1    = _mm512_set1_epi8(-1);
+
+            // One-time SIMD Horner-Zavodyuk 4-plane decomposition (42, 14, 5, 1 = 62) per batch quantum.
             for (uint32_t b = 0u; b < batch_size; ++b) {
                 const uint8_t* x_row = x_u8 + static_cast<std::size_t>(b) * cols;
                 for (uint32_t q = 0u; q < qpr; ++q) {
                     const uint8_t* xp = x_row + static_cast<std::size_t>(q) * kQuantum64;
-                    uint64_t p3 = 0u, n3 = 0u;
-                    uint64_t p2 = 0u, n2 = 0u;
-                    uint64_t p1 = 0u, n1 = 0u;
-                    uint64_t p0 = 0u, n0 = 0u;
-                    for (uint32_t i = 0u; i < kQuantum64; ++i) {
-                        int32_t v = static_cast<int8_t>(xp[i] ^ 0x80u);
-                        const uint64_t bit = (1ULL << i);
-                        if (v >= 28) {
-                            p3 |= bit;
-                            v -= 42;
-                        } else if (v <= -28) {
-                            n3 |= bit;
-                            v += 42;
-                        }
-                        if (v >= 10) {
-                            p2 |= bit;
-                            v -= 14;
-                        } else if (v <= -10) {
-                            n2 |= bit;
-                            v += 14;
-                        }
-                        if (v >= 3) {
-                            p1 |= bit;
-                            v -= 5;
-                        } else if (v <= -3) {
-                            n1 |= bit;
-                            v += 5;
-                        }
-                        if (v >= 1) {
-                            p0 |= bit;
-                        } else if (v <= -1) {
-                            n0 |= bit;
-                        }
-                    }
+                    const __m512i xs = _mm512_xor_si512(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp)), v_xor80);
+
+                    const __mmask64 mp3 = _mm512_cmp_epi8_mask(xs, v_28, _MM_CMPINT_NLT);
+                    const __mmask64 mn3 = _mm512_cmp_epi8_mask(xs, v_m28, _MM_CMPINT_LE);
+                    const __m512i r1 = _mm512_mask_add_epi8(
+                        _mm512_mask_sub_epi8(xs, mp3, xs, v_42), mn3,
+                        _mm512_mask_sub_epi8(xs, mp3, xs, v_42), v_42);
+
+                    const __mmask64 mp2 = _mm512_cmp_epi8_mask(r1, v_10, _MM_CMPINT_NLT);
+                    const __mmask64 mn2 = _mm512_cmp_epi8_mask(r1, v_m10, _MM_CMPINT_LE);
+                    const __m512i r2 = _mm512_mask_add_epi8(
+                        _mm512_mask_sub_epi8(r1, mp2, r1, v_14), mn2,
+                        _mm512_mask_sub_epi8(r1, mp2, r1, v_14), v_14);
+
+                    const __mmask64 mp1 = _mm512_cmp_epi8_mask(r2, v_3, _MM_CMPINT_NLT);
+                    const __mmask64 mn1 = _mm512_cmp_epi8_mask(r2, v_m3, _MM_CMPINT_LE);
+                    const __m512i r3 = _mm512_mask_add_epi8(
+                        _mm512_mask_sub_epi8(r2, mp1, r2, v_5), mn1,
+                        _mm512_mask_sub_epi8(r2, mp1, r2, v_5), v_5);
+
+                    const __mmask64 mp0 = _mm512_cmp_epi8_mask(r3, v_1, _MM_CMPINT_NLT);
+                    const __mmask64 mn0 = _mm512_cmp_epi8_mask(r3, v_m1, _MM_CMPINT_LE);
+
                     const std::size_t idx = static_cast<std::size_t>(b) * qpr + q;
-                    act_fac[3][idx] = PolarZeroQuantum64{p3, n3};
-                    act_fac[2][idx] = PolarZeroQuantum64{p2, n2};
-                    act_fac[1][idx] = PolarZeroQuantum64{p1, n1};
-                    act_fac[0][idx] = PolarZeroQuantum64{p0, n0};
+                    tls_act_fac[3][idx] = PolarZeroQuantum64{static_cast<uint64_t>(mp3), static_cast<uint64_t>(mn3)};
+                    tls_act_fac[2][idx] = PolarZeroQuantum64{static_cast<uint64_t>(mp2), static_cast<uint64_t>(mn2)};
+                    tls_act_fac[1][idx] = PolarZeroQuantum64{static_cast<uint64_t>(mp1), static_cast<uint64_t>(mn1)};
+                    tls_act_fac[0][idx] = PolarZeroQuantum64{static_cast<uint64_t>(mp0), static_cast<uint64_t>(mn0)};
+                    (void)v_m5;
+                    (void)v_m14;
                 }
             }
 
@@ -690,57 +697,29 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
             uint64_t v_barrier_xor = 0u;
             const uint32_t q_chunks8 = qpr / 8u;
 
-            auto pack_w8 = [](const PolarZeroQuantum64* rq, uint32_t q_base,
-                              __m512i& out_pos, __m512i& out_neg) noexcept {
-                out_pos = _mm512_set_epi64(
-                    static_cast<int64_t>(rq[q_base + 7u].pos),
-                    static_cast<int64_t>(rq[q_base + 6u].pos),
-                    static_cast<int64_t>(rq[q_base + 5u].pos),
-                    static_cast<int64_t>(rq[q_base + 4u].pos),
-                    static_cast<int64_t>(rq[q_base + 3u].pos),
-                    static_cast<int64_t>(rq[q_base + 2u].pos),
-                    static_cast<int64_t>(rq[q_base + 1u].pos),
-                    static_cast<int64_t>(rq[q_base + 0u].pos));
-                out_neg = _mm512_set_epi64(
-                    static_cast<int64_t>(rq[q_base + 7u].neg),
-                    static_cast<int64_t>(rq[q_base + 6u].neg),
-                    static_cast<int64_t>(rq[q_base + 5u].neg),
-                    static_cast<int64_t>(rq[q_base + 4u].neg),
-                    static_cast<int64_t>(rq[q_base + 3u].neg),
-                    static_cast<int64_t>(rq[q_base + 2u].neg),
-                    static_cast<int64_t>(rq[q_base + 1u].neg),
-                    static_cast<int64_t>(rq[q_base + 0u].neg));
+            const __m512i idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            const __m512i idx_odd  = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+
+            auto unpack_q8 = [&](const PolarZeroQuantum64* p, __m512i& out_pos, __m512i& out_neg) noexcept {
+                const __m512i z0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p));
+                const __m512i z1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(p + 4u));
+                out_pos = _mm512_permutex2var_epi64(z0, idx_even, z1);
+                out_neg = _mm512_permutex2var_epi64(z0, idx_odd,  z1);
+            };
+
+            auto pack_w8 = [&](const PolarZeroQuantum64* rq, uint32_t q_base,
+                               __m512i& out_pos, __m512i& out_neg) noexcept {
+                unpack_q8(rq + q_base, out_pos, out_neg);
             };
 
             auto pack_x8 = [&](uint32_t k_plane, uint32_t b_idx, uint32_t q_base,
                                __m512i& out_pos, __m512i& out_neg) noexcept {
-                const PolarZeroQuantum64* aq = act_fac[k_plane].data() + static_cast<std::size_t>(b_idx) * qpr;
-                out_pos = _mm512_set_epi64(
-                    static_cast<int64_t>(aq[q_base + 7u].pos),
-                    static_cast<int64_t>(aq[q_base + 6u].pos),
-                    static_cast<int64_t>(aq[q_base + 5u].pos),
-                    static_cast<int64_t>(aq[q_base + 4u].pos),
-                    static_cast<int64_t>(aq[q_base + 3u].pos),
-                    static_cast<int64_t>(aq[q_base + 2u].pos),
-                    static_cast<int64_t>(aq[q_base + 1u].pos),
-                    static_cast<int64_t>(aq[q_base + 0u].pos));
-                out_neg = _mm512_set_epi64(
-                    static_cast<int64_t>(aq[q_base + 7u].neg),
-                    static_cast<int64_t>(aq[q_base + 6u].neg),
-                    static_cast<int64_t>(aq[q_base + 5u].neg),
-                    static_cast<int64_t>(aq[q_base + 4u].neg),
-                    static_cast<int64_t>(aq[q_base + 3u].neg),
-                    static_cast<int64_t>(aq[q_base + 2u].neg),
-                    static_cast<int64_t>(aq[q_base + 1u].neg),
-                    static_cast<int64_t>(aq[q_base + 0u].neg));
+                const PolarZeroQuantum64* aq = tls_act_fac[k_plane].data() + static_cast<std::size_t>(b_idx) * qpr;
+                unpack_q8(aq + q_base, out_pos, out_neg);
             };
 
             auto hsum_epi64_zmm = [](__m512i v) noexcept -> int64_t {
-                alignas(64) int64_t lanes[8]{};
-                _mm512_store_si512(reinterpret_cast<__m512i*>(lanes), v);
-                int64_t s = 0;
-                for (int i = 0; i < 8; ++i) s += lanes[i];
-                return s;
+                return _mm512_reduce_add_epi64(v);
             };
 
             for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
@@ -806,11 +785,10 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                             int64_t a0 = hsum_epi64_zmm(acc_plane[ri][0][bi]);
 
                             const uint32_t b = b0 + bi;
-                            const PolarZeroQuantum64* aq_base = act_fac[0].data() + static_cast<std::size_t>(b) * qpr;
                             for (uint32_t q = q_chunks8 * 8u; q < qpr; ++q) {
                                 const PolarZeroQuantum64 pq = row_q[ri][q];
                                 for (uint32_t k = 0u; k < 4u; ++k) {
-                                    const PolarZeroQuantum64 aq = (act_fac[k].data() + static_cast<std::size_t>(b) * qpr)[q];
+                                    const PolarZeroQuantum64 aq = (tls_act_fac[k].data() + static_cast<std::size_t>(b) * qpr)[q];
                                     const int64_t same_c = static_cast<int64_t>(
                                         std::popcount(pq.pos & aq.pos) + std::popcount(pq.neg & aq.neg));
                                     const int64_t diff_c = static_cast<int64_t>(
@@ -821,7 +799,6 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                                     else if (k == 1u) a1 += d;
                                     else a0 += d;
                                 }
-                                (void)aq_base;
                             }
 
                             // 42 = 3 * 14, 14 = 2 * 7, 5 = 4 + 1 -> total = 14 * (3 * a3 + a2) + 5 * a1 + a0
