@@ -165,12 +165,12 @@ jobs:
 
               for layer_idx in range(30):
                   for proj in ("gate_proj", "up_proj", "down_proj"):
-          w_candidates = [
-             f"model.layers.{layer_idx}.mlp.{proj}.weight",
-             f"layers.{layer_idx}.mlp.{proj}.weight",
-          ]
-          w_key = next((k for k in w_candidates if k in key_set), None)
-          if w_key is None:
+                      w_candidates = [
+                      f"model.layers.{layer_idx}.mlp.{proj}.weight",
+                      f"layers.{layer_idx}.mlp.{proj}.weight",
+                      ]
+                      w_key = next((k for k in w_candidates if k in key_set), None)
+                      if w_key is None:
                           print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
                           continue
 
