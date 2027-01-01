@@ -417,6 +417,7 @@ inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t 
     const __m256 smask256     = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
     const __m256i v_zero256   = _mm256_setzero_si256();
     const __m256i bias_ymm    = _mm256_set1_epi8(static_cast<int8_t>(0x80u));
+    const __m256i perm_idx    = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
 
     for (; col + 32u <= cols; col += 32u) {
         if (col + 160u <= cols) {
@@ -453,9 +454,9 @@ inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t 
         const __m256i i2 = quant8(v2, m2);
         const __m256i i3 = quant8(v3, m3);
 
-        const __m256i p16_0 = _mm256_packs_epi32(i0, i1);
-        const __m256i p16_1 = _mm256_packs_epi32(i2, i3);
-        const __m256i q_perm = _mm256_permute4x64_epi64(_mm256_packs_epi16(p16_0, p16_1), 0xD8);
+        const __m256i p16_0  = _mm256_packs_epi32(i0, i1);
+        const __m256i p16_1  = _mm256_packs_epi32(i2, i3);
+        const __m256i q_perm = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16_0, p16_1), perm_idx);
 
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_out_q + col), q_perm);
         if (write_u8) {
