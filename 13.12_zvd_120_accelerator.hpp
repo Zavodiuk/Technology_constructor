@@ -857,6 +857,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         }
         if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
         return;
+    }
 // ============================================================================
 // SECTION 8: AVX-512 VNNI 64-ELEMENT QUANTA FALLBACK
 // Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
