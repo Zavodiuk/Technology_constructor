@@ -656,6 +656,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     if (((cols % kBrusentsovBlockCols) == 0u) && ((r_begin % kRowTile3) == 0u) &&
         !mat.brusentsov_3x256_tiles.empty()) {
         const __m256i m_02     = _mm256_set1_epi8(0x02);
+        const __m256i m_03     = _mm256_set1_epi8(0x03);
         const __m256i v_ones16 = _mm256_set1_epi16(1);
         const uint32_t num_col_blocks = cols / kBrusentsovBlockCols;
 
@@ -675,12 +676,14 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 
         auto unpack_half = [&](const uint8_t* w32p, __m256i w[4]) noexcept {
             const __m256i w32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w32p));
-            const __m256i lo  = _mm256_and_si256(w32, _mm256_set1_epi8(0x0f));
-            const __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(w32, 4), _mm256_set1_epi8(0x0f));
-            w[0] = decode_u8(lo);
-            w[1] = decode_u8(_mm256_srli_epi16(lo, 2));
-            w[2] = decode_u8(hi);
-            w[3] = decode_u8(_mm256_srli_epi16(hi, 2));
+            const __m256i q0 = _mm256_and_si256(w32, m_03);
+            const __m256i q1 = _mm256_and_si256(_mm256_srli_epi16(w32, 2), m_03);
+            const __m256i q2 = _mm256_and_si256(_mm256_srli_epi16(w32, 4), m_03);
+            const __m256i q3 = _mm256_and_si256(_mm256_srli_epi16(w32, 6), m_03);
+            w[0] = decode_u8(q0);
+            w[1] = decode_u8(q1);
+            w[2] = decode_u8(q2);
+            w[3] = decode_u8(q3);
         };
 
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
