@@ -66,7 +66,22 @@
 namespace zvd::accel120 {
 
 // ============================================================================
-// STAGE 1A: CANON 62-63-64 CONSTANTS & QUANTUM STRUCTURES
+// SECTION 1: DISCRETE RING CANON 62-63-64 & POLAR ZERO QUANTUM STRUCTURES
+//               [INTAKE: Sections 1-3] -> [BOOST: Sections 4-5] -> [CORE: Sections 6-8]
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #1] Discrete Phase Ring Canon 62-63-64:
+//     Vacuum Center = 62 (0x3E), Z_64 Ring Mask = 63 (2^6 - 1),
+//     L1d Quantum = 64 elements, ASIL-D Veto = 125 (5^3),
+//     Cube-27 = 3^3, Byte-256 = 4^4.
+//   [Authorial Formula #2] Polar Zero Orthogonal Algebra {-0, 0, +0} &
+//     Kirchhoff Conservation Law:
+//     Orthogonality invariant (pos & neg) == 0;
+//     Row Kirchhoff sum K_row = popcount(pos) - popcount(neg);
+//     exact bias restoration Y = Y_u8 - 128 * K_row.
 // ============================================================================
 
 inline constexpr uint8_t     kResonanceVacuum62  = 62u;  // 0x3E: neutral center in Base-5
@@ -136,9 +151,22 @@ struct ZvdLgz4Matrix {
     uint64_t total_packed_bytes{0u};
     double ratio_vs_int8{1.0};
 };
-
 // ============================================================================
-// STAGE 1B: CANON HELPERS & POLAR ZERO-1 / BRUSENTSOV PACKING
+// SECTION 2: LGZ-345 CASCADE, POLAR ZERO-1 & BRUSENTSOV STRIP PACKING
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #3] LGZ-345 Power-Law Cascade (Triads 3^3 = 27 ->
+//     Quadrants 4^4 = 256 -> Pentads 5^5 = 3125) & Shift-Div5:
+//     Division-free Base-5 decomposition: q = (u * 205) >> 10,
+//     r = u - ((q << 2) + q);
+//     Trit-to-quadrant isomorphic mapping:
+//     trit_to_quad(d) = (d - ((d + 1) >> 2)) & 0x03.
+//   [Authorial Formula #4] 192-Byte Stride-64 Brusentsov Ternary Strip Packing:
+//     3 rows x 256 cols packed with stride-64 bit interleaving into 192 bytes
+//     (4.00x compression vs int8) + Row Kirchhoff verification.
 // ============================================================================
 
 namespace canon {
@@ -243,9 +271,20 @@ inline bool verify_polar_zero1_kirchhoff(const ZvdPolarZero1Matrix& mat) noexcep
     }
     return true;
 }
-
 // ============================================================================
-// STAGE 1C: POLAR ZERO-2 PACKING & KIRCHHOFF VERIFICATION
+// SECTION 3: PENTARY POLAR ZERO-2 PACKING & KIRCHHOFF VERIFICATION
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #5] Dual-Layer Pentary Polar Zero-2 Decomposition:
+//     {-2, -1, 0, +1, +2} -> Layer 1 {pos1, neg1} (weight 1) +
+//     Layer 2 {pos2, neg2} (weight 2), orthogonality invariant
+//     ((pos1 & neg1) | (pos2 & neg2) | ((pos1 | neg1) & (pos2 | neg2))) == 0.
+//   [Authorial Formula #6] Pentary Kirchhoff Conservation & Block Scaling:
+//     K_row = sum_q [ (popcount(pos1) - popcount(neg1)) +
+//     2 * (popcount(pos2) - popcount(neg2)) ] with optional block_scales.
 // ============================================================================
 
 inline bool pack_matrix_polar_zero2(const int8_t* weights, uint32_t rows, uint32_t cols,
