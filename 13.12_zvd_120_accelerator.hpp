@@ -674,8 +674,7 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
             return _mm256_sub_epi8(u, _mm256_add_epi8(b2, b2));
         };
 
-        auto unpack_half = [&](const uint8_t* w32p, __m256i w[4]) noexcept {
-            const __m256i w32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w32p));
+        auto unpack_half_from_zmm = [&](__m256i w32, __m256i w[4]) noexcept {
             const __m256i q0 = _mm256_and_si256(w32, m_03);
             const __m256i q1 = _mm256_and_si256(_mm256_srli_epi16(w32, 2), m_03);
             const __m256i q2 = _mm256_and_si256(_mm256_srli_epi16(w32, 4), m_03);
@@ -707,11 +706,33 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                     const uint8_t* tp = tile_row_base + static_cast<std::size_t>(cb) * kBrusentsovTileBytes;
                     const std::size_t col_off = static_cast<std::size_t>(cb) * kBrusentsovBlockCols;
 
+                    if (cb + 2u < num_col_blocks) {
+                        const uint8_t* pf = tp + 2u * kBrusentsovTileBytes;
+                        _mm_prefetch(reinterpret_cast<const char*>(pf +   0u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(pf +  64u), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
+                        for (uint32_t bi = 0u; bi < agents_this; ++bi) {
+                            _mm_prefetch(reinterpret_cast<const char*>(
+                                x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off + 512u), _MM_HINT_T0);
+                        }
+                    }
+
                     for (uint32_t sub = 0u; sub < 2u; ++sub) {
                         const uint32_t sub_off = sub * 32u;
+                        __m256i w32[3] = {
+                            _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()
+                        };
+                        __m256i w_any = _mm256_setzero_si256();
+                        for (uint32_t ri = 0u; ri < rows_this; ++ri) {
+                            w32[ri] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                                tp + static_cast<std::size_t>(ri) * 64u + sub_off));
+                            w_any = _mm256_or_si256(w_any, w32[ri]);
+                        }
+                        if (_mm256_testz_si256(w_any, w_any)) continue;
+
                         __m256i wh[3][4];
                         for (uint32_t ri = 0u; ri < rows_this; ++ri)
-                            unpack_half(tp + static_cast<std::size_t>(ri) * 64u + sub_off, wh[ri]);
+                            unpack_half_from_zmm(w32[ri], wh[ri]);
 
                         for (uint32_t bi = 0u; bi < agents_this; ++bi) {
                             const uint8_t* xp = x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off + sub_off;
@@ -720,13 +741,16 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                             const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 128u));
                             const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 192u));
                             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(x0, wh[ri][0]), v_ones16);
-                                const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(x1, wh[ri][1]), v_ones16);
-                                const __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(x2, wh[ri][2]), v_ones16);
-                                const __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(x3, wh[ri][3]), v_ones16);
-                                y_acc[ri][bi] = _mm256_add_epi32(
-                                    y_acc[ri][bi],
-                                    _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)));
+                                const __m256i p01 = _mm256_add_epi16(
+                                    _mm256_maddubs_epi16(x0, wh[ri][0]),
+                                    _mm256_maddubs_epi16(x1, wh[ri][1]));
+                                const __m256i p23 = _mm256_add_epi16(
+                                    _mm256_maddubs_epi16(x2, wh[ri][2]),
+                                    _mm256_maddubs_epi16(x3, wh[ri][3]));
+                                const __m256i d0123 = _mm256_add_epi32(
+                                    _mm256_madd_epi16(p01, v_ones16),
+                                    _mm256_madd_epi16(p23, v_ones16));
+                                y_acc[ri][bi] = _mm256_add_epi32(y_acc[ri][bi], d0123);
                             }
                         }
                     }
