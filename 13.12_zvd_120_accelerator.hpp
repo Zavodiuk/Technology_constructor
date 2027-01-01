@@ -650,14 +650,25 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         return;
     }
 // ============================================================================
-// STAGE 3 (PART 2/3 - AVX2 ZERO-LUT & SCALAR): 12-YMM KERNEL + FALLBACK
+// STAGE 3 (PART 2/3 - AVX2 ZERO-LUT & SCALAR): HORNER-ZAVODYUK 16*P1 + 3*P2
 // ============================================================================
 #elif defined(__AVX2__)
     if (((cols % kBrusentsovBlockCols) == 0u) && ((r_begin % kRowTile3) == 0u) &&
         !mat.brusentsov_3x256_tiles.empty()) {
-        const __m256i m_02     = _mm256_set1_epi8(0x02);
-        const __m256i m_03     = _mm256_set1_epi8(0x03);
-        const __m256i v_ones16 = _mm256_set1_epi16(1);
+        const __m256i m_02       = _mm256_set1_epi8(0x02);
+        const __m256i m_03       = _mm256_set1_epi8(0x03);
+        const __m256i m_f0       = _mm256_set1_epi8(static_cast<char>(0xF0u));
+        const __m256i v_ones8    = _mm256_set1_epi8(1);
+        const __m256i v_ones16   = _mm256_set1_epi16(1);
+        const __m256i v_xor80    = _mm256_set1_epi8(static_cast<char>(0x80u));
+        const __m256i v_gt24_thr = _mm256_set1_epi8(24);
+        const __m256i v_gt8_thr  = _mm256_set1_epi8(8);
+        const __m256i v_lt24_thr = _mm256_set1_epi8(-24);
+        const __m256i v_lt8_thr  = _mm256_set1_epi8(-8);
+        const __m256i v_gt4_thr  = _mm256_set1_epi8(4);
+        const __m256i v_gt1_thr  = _mm256_set1_epi8(1);
+        const __m256i v_lt4_thr  = _mm256_set1_epi8(-4);
+        const __m256i v_lt1_thr  = _mm256_set1_epi8(-1);
         const uint32_t num_col_blocks = cols / kBrusentsovBlockCols;
 
         auto hsum8_epi32 = [](__m256i v) noexcept -> int32_t {
@@ -685,16 +696,36 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
             w[3] = decode_u8(q3);
         };
 
+        auto pentad_p1 = [&](__m256i s8) noexcept -> __m256i {
+            const __m256i pos = _mm256_add_epi8(
+                _mm256_and_si256(_mm256_cmpgt_epi8(s8, v_gt24_thr), v_ones8),
+                _mm256_and_si256(_mm256_cmpgt_epi8(s8, v_gt8_thr), v_ones8));
+            const __m256i neg = _mm256_add_epi8(
+                _mm256_and_si256(_mm256_cmpgt_epi8(v_lt24_thr, s8), v_ones8),
+                _mm256_and_si256(_mm256_cmpgt_epi8(v_lt8_thr, s8), v_ones8));
+            return _mm256_sub_epi8(pos, neg);
+        };
+
+        auto pentad_p2 = [&](__m256i rem) noexcept -> __m256i {
+            const __m256i pos = _mm256_add_epi8(
+                _mm256_and_si256(_mm256_cmpgt_epi8(rem, v_gt4_thr), v_ones8),
+                _mm256_and_si256(_mm256_cmpgt_epi8(rem, v_gt1_thr), v_ones8));
+            const __m256i neg = _mm256_add_epi8(
+                _mm256_and_si256(_mm256_cmpgt_epi8(v_lt4_thr, rem), v_ones8),
+                _mm256_and_si256(_mm256_cmpgt_epi8(v_lt1_thr, rem), v_ones8));
+            return _mm256_sub_epi8(pos, neg);
+        };
+
+        auto dot_pentad_w = [&](__m256i p, __m256i w) noexcept -> __m256i {
+            const __m256i abs_p = _mm256_abs_epi8(p);
+            const __m256i s_w   = _mm256_sign_epi8(w, p);
+            return _mm256_madd_epi16(_mm256_maddubs_epi16(abs_p, s_w), v_ones16);
+        };
+
         for (uint32_t r0 = r_begin; r0 < end; r0 += kRowTile3) {
             const uint32_t rows_this = std::min<uint32_t>(kRowTile3, end - r0);
             const uint8_t* tile_row_base = mat.brusentsov_3x256_tiles.data() +
                 static_cast<std::size_t>(r0 / kRowTile3) * num_col_blocks * kBrusentsovTileBytes;
-
-            int64_t k_corr[3] = {0, 0, 0};
-            for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                const uint32_t r = r0 + ri;
-                if (r < mat.row_kirchhoff_sums.size()) k_corr[ri] = 128LL * mat.row_kirchhoff_sums[r];
-            }
 
             for (uint32_t b0 = 0u; b0 < batch_size; b0 += kAgentChunk4) {
                 const uint32_t agents_this = std::min<uint32_t>(kAgentChunk4, batch_size - b0);
@@ -736,21 +767,45 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 
                         for (uint32_t bi = 0u; bi < agents_this; ++bi) {
                             const uint8_t* xp = x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off + sub_off;
-                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +   0u));
-                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +  64u));
-                            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 128u));
-                            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 192u));
+                            const __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +   0u)), v_xor80);
+                            const __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +  64u)), v_xor80);
+                            const __m256i x2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 128u)), v_xor80);
+                            const __m256i x3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 192u)), v_xor80);
+
+                            const __m256i p1_0 = pentad_p1(x0);
+                            const __m256i p1_1 = pentad_p1(x1);
+                            const __m256i p1_2 = pentad_p1(x2);
+                            const __m256i p1_3 = pentad_p1(x3);
+
+                            const __m256i r0_v = _mm256_sub_epi8(x0, _mm256_and_si256(_mm256_slli_epi16(p1_0, 4), m_f0));
+                            const __m256i r1_v = _mm256_sub_epi8(x1, _mm256_and_si256(_mm256_slli_epi16(p1_1, 4), m_f0));
+                            const __m256i r2_v = _mm256_sub_epi8(x2, _mm256_and_si256(_mm256_slli_epi16(p1_2, 4), m_f0));
+                            const __m256i r3_v = _mm256_sub_epi8(x3, _mm256_and_si256(_mm256_slli_epi16(p1_3, 4), m_f0));
+
+                            const __m256i p2_0 = pentad_p2(r0_v);
+                            const __m256i p2_1 = pentad_p2(r1_v);
+                            const __m256i p2_2 = pentad_p2(r2_v);
+                            const __m256i p2_3 = pentad_p2(r3_v);
+
+                            const __m256i p2_any = _mm256_or_si256(
+                                _mm256_or_si256(p2_0, p2_1),
+                                _mm256_or_si256(p2_2, p2_3));
+                            const bool has_p2 = (_mm256_testz_si256(p2_any, p2_any) == 0);
+
                             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                const __m256i p01 = _mm256_add_epi16(
-                                    _mm256_maddubs_epi16(x0, wh[ri][0]),
-                                    _mm256_maddubs_epi16(x1, wh[ri][1]));
-                                const __m256i p23 = _mm256_add_epi16(
-                                    _mm256_maddubs_epi16(x2, wh[ri][2]),
-                                    _mm256_maddubs_epi16(x3, wh[ri][3]));
-                                const __m256i d0123 = _mm256_add_epi32(
-                                    _mm256_madd_epi16(p01, v_ones16),
-                                    _mm256_madd_epi16(p23, v_ones16));
-                                y_acc[ri][bi] = _mm256_add_epi32(y_acc[ri][bi], d0123);
+                                const __m256i s_p1 = _mm256_add_epi32(
+                                    _mm256_add_epi32(dot_pentad_w(p1_0, wh[ri][0]), dot_pentad_w(p1_1, wh[ri][1])),
+                                    _mm256_add_epi32(dot_pentad_w(p1_2, wh[ri][2]), dot_pentad_w(p1_3, wh[ri][3])));
+                                __m256i total_d = _mm256_slli_epi32(s_p1, 4);
+
+                                if (has_p2) {
+                                    const __m256i s_p2 = _mm256_add_epi32(
+                                        _mm256_add_epi32(dot_pentad_w(p2_0, wh[ri][0]), dot_pentad_w(p2_1, wh[ri][1])),
+                                        _mm256_add_epi32(dot_pentad_w(p2_2, wh[ri][2]), dot_pentad_w(p2_3, wh[ri][3])));
+                                    const __m256i term3 = _mm256_add_epi32(_mm256_slli_epi32(s_p2, 1), s_p2);
+                                    total_d = _mm256_add_epi32(total_d, term3);
+                                }
+                                y_acc[ri][bi] = _mm256_add_epi32(y_acc[ri][bi], total_d);
                             }
                         }
                     }
@@ -758,9 +813,8 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
 
                 for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                     const uint32_t r = r0 + ri;
-                    const int64_t kc = k_corr[ri];
                     for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                        const int32_t yi = static_cast<int32_t>(static_cast<int64_t>(hsum8_epi32(y_acc[ri][bi])) - kc);
+                        const int32_t yi = hsum8_epi32(y_acc[ri][bi]);
                         const uint32_t b = b0 + bi;
                         if (dst_i32) dst_i32[static_cast<std::size_t>(b) * dst_stride_i32 + r] = yi;
                         if (dst_f32) {
