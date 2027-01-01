@@ -292,6 +292,7 @@ inline bool verify_polar_zero2_kirchhoff(const ZvdPolarZero2Matrix& mat) noexcep
 namespace detail {
 
 inline void compute_row_polar_params(const float* ZVD_RESTRICT row_in, uint32_t cols,
+                                     float inv_cols,
                                      float& out_tau, float& out_scale_x, float& out_inv_scale) noexcept {
     float max_abs = 0.0f;
     double sum_sq = 0.0;
@@ -328,10 +329,24 @@ inline void compute_row_polar_params(const float* ZVD_RESTRICT row_in, uint32_t 
         if (a > max_abs) max_abs = a;
         sum_sq += static_cast<double>(v) * static_cast<double>(v);
     }
-    const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
-    out_tau       = 0.05f * rms;
-    out_scale_x   = std::max(max_abs / 63.0f, 1e-8f);
-    out_inv_scale = 1.0f / out_scale_x;
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+    const float rms = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(static_cast<float>(sum_sq) * inv_cols)));
+#else
+    const float rms = std::sqrt(static_cast<float>(sum_sq) * inv_cols);
+#endif
+    out_tau = 0.05f * rms;
+
+    const float safe_max = std::max(max_abs, 1e-8f);
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+    const __m128 vm = _mm_set_ss(safe_max);
+    __m128 rcp = _mm_rcp_ss(vm);
+    rcp = _mm_sub_ss(_mm_add_ss(rcp, rcp), _mm_mul_ss(vm, _mm_mul_ss(rcp, rcp)));
+    const float inv_max = _mm_cvtss_f32(rcp);
+#else
+    const float inv_max = 1.0f / safe_max;
+#endif
+    out_scale_x   = safe_max * (1.0f / 63.0f);
+    out_inv_scale = 63.0f * inv_max;
 }
 
 inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t cols,
@@ -351,6 +366,9 @@ inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t 
     const __m512i bias_zmm = _mm512_set1_epi8(static_cast<int8_t>(0x80u));
 
     for (; col + 64u <= cols; col += 64u) {
+        if (col + 128u <= cols) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_in + col + 128u), _MM_HINT_T0);
+        }
         const __m512 v0 = _mm512_loadu_ps(row_in + col +  0u);
         const __m512 v1 = _mm512_loadu_ps(row_in + col + 16u);
         const __m512 v2 = _mm512_loadu_ps(row_in + col + 32u);
@@ -401,6 +419,9 @@ inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t 
     const __m256i bias_ymm    = _mm256_set1_epi8(static_cast<int8_t>(0x80u));
 
     for (; col + 32u <= cols; col += 32u) {
+        if (col + 160u <= cols) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_in + col + 160u), _MM_HINT_T0);
+        }
         const __m256 v0 = _mm256_loadu_ps(row_in + col +  0u);
         const __m256 v1 = _mm256_loadu_ps(row_in + col +  8u);
         const __m256 v2 = _mm256_loadu_ps(row_in + col + 16u);
@@ -464,11 +485,12 @@ inline void quantize_activations_cube27_polar(const float* ZVD_RESTRICT x_f32,
                                               int8_t* ZVD_RESTRICT out_x_q,
                                               float* ZVD_RESTRICT out_scales) noexcept {
     if (!x_f32 || !out_x_q || batch_size == 0u || cols == 0u) return;
+    const float inv_cols = 1.0f / static_cast<float>(cols);
     for (uint32_t b = 0u; b < batch_size; ++b) {
         const float* ZVD_RESTRICT row_in  = x_f32 + static_cast<std::size_t>(b) * cols;
         int8_t* ZVD_RESTRICT row_out_q    = out_x_q + static_cast<std::size_t>(b) * cols;
         float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
-        detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
+        detail::compute_row_polar_params(row_in, cols, inv_cols, tau, scale_x, inv_scale);
         if (out_scales) out_scales[b] = scale_x;
         detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, row_out_q, nullptr);
     }
@@ -482,12 +504,18 @@ inline void prepare_polar_u8_xor80(const int8_t* ZVD_RESTRICT x_q,
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     const __m512i bias = _mm512_set1_epi8(static_cast<int8_t>(0x80u));
     for (; i + 64u <= count; i += 64u) {
+        if (i + 576u <= count) {
+            _mm_prefetch(reinterpret_cast<const char*>(x_q + i + 576u), _MM_HINT_T0);
+        }
         _mm512_storeu_si512(reinterpret_cast<__m512i*>(out_x_u8 + i),
             _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(x_q + i)), bias));
     }
 #elif defined(__AVX2__)
     const __m256i bias256 = _mm256_set1_epi8(static_cast<int8_t>(0x80u));
     for (; i + 32u <= count; i += 32u) {
+        if (i + 544u <= count) {
+            _mm_prefetch(reinterpret_cast<const char*>(x_q + i + 544u), _MM_HINT_T0);
+        }
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_x_u8 + i),
             _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + i)), bias256));
     }
@@ -504,13 +532,14 @@ inline void boost_activations_polar_xor80(const float* ZVD_RESTRICT x_f32,
                                           uint8_t* ZVD_RESTRICT out_x_u8,
                                           float* ZVD_RESTRICT out_scales) noexcept {
     if (!x_f32 || batch_size == 0u || cols == 0u) return;
+    const float inv_cols = 1.0f / static_cast<float>(cols);
     if (!out_x_q) {
         std::vector<int8_t> tmp_q(static_cast<std::size_t>(cols));
         for (uint32_t b = 0u; b < batch_size; ++b) {
             const float* ZVD_RESTRICT row_in = x_f32 + static_cast<std::size_t>(b) * cols;
             uint8_t* ZVD_RESTRICT row_u8     = out_x_u8 ? (out_x_u8 + static_cast<std::size_t>(b) * cols) : nullptr;
             float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
-            detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
+            detail::compute_row_polar_params(row_in, cols, inv_cols, tau, scale_x, inv_scale);
             if (out_scales) out_scales[b] = scale_x;
             detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, tmp_q.data(), row_u8);
         }
@@ -522,7 +551,7 @@ inline void boost_activations_polar_xor80(const float* ZVD_RESTRICT x_f32,
         int8_t* ZVD_RESTRICT row_out_q    = out_x_q + static_cast<std::size_t>(b) * cols;
         uint8_t* ZVD_RESTRICT row_out_u8  = out_x_u8 ? (out_x_u8 + static_cast<std::size_t>(b) * cols) : nullptr;
         float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
-        detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
+        detail::compute_row_polar_params(row_in, cols, inv_cols, tau, scale_x, inv_scale);
         if (out_scales) out_scales[b] = scale_x;
         detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, row_out_q, row_out_u8);
     }
