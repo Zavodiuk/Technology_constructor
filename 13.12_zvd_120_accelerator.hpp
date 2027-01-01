@@ -339,7 +339,21 @@ inline bool verify_polar_zero2_kirchhoff(const ZvdPolarZero2Matrix& mat) noexcep
     return true;
 }
 // ============================================================================
-// STAGE 2: BOOST (FULL-SIMD CUBE-27 POLAR QUANTIZER + FUSED XOR-0x80 SHIFT)
+// SECTION 4: ZERO-DIV EGYPTIAN 3:4:5 SCALING & SIMD CUBE-27 QUANTIZER
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #7] Zero-DIV Egyptian 3:4:5 Scaling Cascade:
+//     Eliminates 100% of hardware division instructions via Newton-Raphson
+//     reciprocal refinement (_mm_rcp_ss) and single-cycle hardware
+//     _mm_sqrt_ss, scaling directly into the Z_64 boundary mask 63
+//     (0.05 * rms vacuum threshold).
+//   [Authorial Formula #8] Cube-27 (3^3 = 27) Vacuum-Skip & Register-Fused
+//     XOR-0x80:
+//     Single-instruction ZMM/YMM zero-block bypass + in-register 0x80
+//     Kirchhoff shift.
 // ============================================================================
 
 namespace detail {
@@ -533,6 +547,18 @@ inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t 
 }
 
 } // namespace detail
+// ============================================================================
+// SECTION 5: PUBLIC POLAR BOOST INTERFACE & FUSED XOR-0x80 PIPELINE
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #9] Single-Pass Fused Polar Boost (Cube-27 + XOR-0x80):
+//     Eliminates intermediate memory read/write traffic by fusing row
+//     parameter extraction, Cube-27 vacuum thresholding, and Kirchhoff 0x80
+//     phase shift in a single cache pass.
+// ============================================================================
 
 inline void quantize_activations_cube27_polar(const float* ZVD_RESTRICT x_f32,
                                               uint32_t batch_size, uint32_t cols,
