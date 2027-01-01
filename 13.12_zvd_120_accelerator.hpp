@@ -289,80 +289,188 @@ inline bool verify_polar_zero2_kirchhoff(const ZvdPolarZero2Matrix& mat) noexcep
 // STAGE 2: BOOST (FULL-SIMD CUBE-27 POLAR QUANTIZER + FUSED XOR-0x80 SHIFT)
 // ============================================================================
 
+namespace detail {
+
+inline void compute_row_polar_params(const float* ZVD_RESTRICT row_in, uint32_t cols,
+                                     float& out_tau, float& out_scale_x, float& out_inv_scale) noexcept {
+    float max_abs = 0.0f;
+    double sum_sq = 0.0;
+    uint32_t c = 0u;
+#if defined(__AVX512F__)
+    const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    __m512 v_max = _mm512_setzero_ps(), v_sq = _mm512_setzero_ps();
+    for (; c + 16u <= cols; c += 16u) {
+        const __m512 v = _mm512_loadu_ps(row_in + c);
+        v_max = _mm512_max_ps(v_max, _mm512_and_ps(v, sign_mask));
+        v_sq  = _mm512_fmadd_ps(v, v, v_sq);
+    }
+    max_abs = _mm512_reduce_max_ps(v_max);
+    sum_sq  = static_cast<double>(_mm512_reduce_add_ps(v_sq));
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 sign_mask256 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 v_max = _mm256_setzero_ps(), v_sq = _mm256_setzero_ps();
+    for (; c + 8u <= cols; c += 8u) {
+        const __m256 v = _mm256_loadu_ps(row_in + c);
+        v_max = _mm256_max_ps(v_max, _mm256_and_ps(v, sign_mask256));
+        v_sq  = _mm256_fmadd_ps(v, v, v_sq);
+    }
+    alignas(32) float tmp_max[8], tmp_sq[8];
+    _mm256_store_ps(tmp_max, v_max);
+    _mm256_store_ps(tmp_sq, v_sq);
+    for (int i = 0; i < 8; ++i) {
+        if (tmp_max[i] > max_abs) max_abs = tmp_max[i];
+        sum_sq += static_cast<double>(tmp_sq[i]);
+    }
+#endif
+    for (; c < cols; ++c) {
+        const float v = row_in[c];
+        const float a = std::fabs(v);
+        if (a > max_abs) max_abs = a;
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
+    out_tau       = 0.05f * rms;
+    out_scale_x   = std::max(max_abs / 63.0f, 1e-8f);
+    out_inv_scale = 1.0f / out_scale_x;
+}
+
+inline void quantize_row_fused_xor80(const float* ZVD_RESTRICT row_in, uint32_t cols,
+                                     float tau, float inv_scale,
+                                     int8_t* ZVD_RESTRICT row_out_q,
+                                     uint8_t* ZVD_RESTRICT row_out_u8) noexcept {
+    const bool write_u8 = (row_out_u8 != nullptr);
+    uint32_t col = 0u;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512 v_tau     = _mm512_set1_ps(tau);
+    const __m512 v_inv     = _mm512_set1_ps(inv_scale);
+    const __m512 v_minq    = _mm512_set1_ps(-63.0f);
+    const __m512 v_maxq    = _mm512_set1_ps(63.0f);
+    const __m512 smask     = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512i v_zero   = _mm512_setzero_si512();
+    const __m512i bias_zmm = _mm512_set1_epi8(static_cast<int8_t>(0x80u));
+
+    for (; col + 64u <= cols; col += 64u) {
+        const __m512 v0 = _mm512_loadu_ps(row_in + col +  0u);
+        const __m512 v1 = _mm512_loadu_ps(row_in + col + 16u);
+        const __m512 v2 = _mm512_loadu_ps(row_in + col + 32u);
+        const __m512 v3 = _mm512_loadu_ps(row_in + col + 48u);
+
+        const __mmask16 m0 = _mm512_cmp_ps_mask(_mm512_and_ps(v0, smask), v_tau, _CMP_GT_OQ);
+        const __mmask16 m1 = _mm512_cmp_ps_mask(_mm512_and_ps(v1, smask), v_tau, _CMP_GT_OQ);
+        const __mmask16 m2 = _mm512_cmp_ps_mask(_mm512_and_ps(v2, smask), v_tau, _CMP_GT_OQ);
+        const __mmask16 m3 = _mm512_cmp_ps_mask(_mm512_and_ps(v3, smask), v_tau, _CMP_GT_OQ);
+
+        if ((m0 | m1 | m2 | m3) == 0u) {
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(row_out_q + col), v_zero);
+            if (write_u8) {
+                _mm512_storeu_si512(reinterpret_cast<__m512i*>(row_out_u8 + col), bias_zmm);
+            }
+            continue;
+        }
+
+        auto quant16 = [&](__m512 v, __mmask16 m) noexcept -> __m128i {
+            const __m512 s = _mm512_min_ps(_mm512_max_ps(_mm512_maskz_mul_ps(m, v, v_inv), v_minq), v_maxq);
+            return _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(s));
+        };
+
+        const __m128i q0 = quant16(v0, m0);
+        const __m128i q1 = quant16(v1, m1);
+        const __m128i q2 = quant16(v2, m2);
+        const __m128i q3 = quant16(v3, m3);
+
+        const __m512i q_all = _mm512_inserti32x4(
+            _mm512_inserti32x4(
+                _mm512_inserti32x4(_mm512_castsi128_si512(q0), q1, 1),
+                q2, 2),
+            q3, 3);
+
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(row_out_q + col), q_all);
+        if (write_u8) {
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(row_out_u8 + col),
+                                 _mm512_xor_si512(q_all, bias_zmm));
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256 v_tau256     = _mm256_set1_ps(tau);
+    const __m256 v_inv256     = _mm256_set1_ps(inv_scale);
+    const __m256 v_minq256    = _mm256_set1_ps(-63.0f);
+    const __m256 v_maxq256    = _mm256_set1_ps(63.0f);
+    const __m256 smask256     = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i v_zero256   = _mm256_setzero_si256();
+    const __m256i bias_ymm    = _mm256_set1_epi8(static_cast<int8_t>(0x80u));
+
+    for (; col + 32u <= cols; col += 32u) {
+        const __m256 v0 = _mm256_loadu_ps(row_in + col +  0u);
+        const __m256 v1 = _mm256_loadu_ps(row_in + col +  8u);
+        const __m256 v2 = _mm256_loadu_ps(row_in + col + 16u);
+        const __m256 v3 = _mm256_loadu_ps(row_in + col + 24u);
+
+        const __m256 m0 = _mm256_cmp_ps(_mm256_and_ps(v0, smask256), v_tau256, _CMP_GT_OQ);
+        const __m256 m1 = _mm256_cmp_ps(_mm256_and_ps(v1, smask256), v_tau256, _CMP_GT_OQ);
+        const __m256 m2 = _mm256_cmp_ps(_mm256_and_ps(v2, smask256), v_tau256, _CMP_GT_OQ);
+        const __m256 m3 = _mm256_cmp_ps(_mm256_and_ps(v3, smask256), v_tau256, _CMP_GT_OQ);
+
+        const __m256 m_any = _mm256_or_ps(_mm256_or_ps(m0, m1), _mm256_or_ps(m2, m3));
+        if (_mm256_testz_ps(m_any, m_any)) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_out_q + col), v_zero256);
+            if (write_u8) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_out_u8 + col), bias_ymm);
+            }
+            continue;
+        }
+
+        auto quant8 = [&](__m256 v, __m256 m) noexcept -> __m256i {
+            const __m256 s = _mm256_min_ps(
+                _mm256_max_ps(_mm256_mul_ps(_mm256_and_ps(v, m), v_inv256), v_minq256),
+                v_maxq256);
+            return _mm256_cvtps_epi32(s);
+        };
+
+        const __m256i i0 = quant8(v0, m0);
+        const __m256i i1 = quant8(v1, m1);
+        const __m256i i2 = quant8(v2, m2);
+        const __m256i i3 = quant8(v3, m3);
+
+        const __m256i p16_0 = _mm256_packs_epi32(i0, i1);
+        const __m256i p16_1 = _mm256_packs_epi32(i2, i3);
+        const __m256i q_perm = _mm256_permute4x64_epi64(_mm256_packs_epi16(p16_0, p16_1), 0xD8);
+
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_out_q + col), q_perm);
+        if (write_u8) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_out_u8 + col),
+                                 _mm256_xor_si256(q_perm, bias_ymm));
+        }
+    }
+#endif
+
+    for (; col < cols; ++col) {
+        const float v = row_in[col];
+        int8_t qv = 0;
+        if (std::fabs(v) > tau) {
+            qv = static_cast<int8_t>(std::clamp(std::nearbyint(v * inv_scale), -63.0f, 63.0f));
+        }
+        row_out_q[col] = qv;
+        if (write_u8) {
+            row_out_u8[col] = static_cast<uint8_t>(static_cast<uint8_t>(qv) ^ 0x80u);
+        }
+    }
+}
+
+} // namespace detail
+
 inline void quantize_activations_cube27_polar(const float* ZVD_RESTRICT x_f32,
                                               uint32_t batch_size, uint32_t cols,
                                               int8_t* ZVD_RESTRICT out_x_q,
                                               float* ZVD_RESTRICT out_scales) noexcept {
     if (!x_f32 || !out_x_q || batch_size == 0u || cols == 0u) return;
     for (uint32_t b = 0u; b < batch_size; ++b) {
-        const float* ZVD_RESTRICT row_in = x_f32 + static_cast<std::size_t>(b) * cols;
-        int8_t* ZVD_RESTRICT row_out = out_x_q + static_cast<std::size_t>(b) * cols;
-        float max_abs = 0.0f;
-        double sum_sq = 0.0;
-        uint32_t c = 0u;
-#if defined(__AVX512F__)
-        const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
-        __m512 v_max = _mm512_setzero_ps(), v_sq = _mm512_setzero_ps();
-        for (; c + 16u <= cols; c += 16u) {
-            const __m512 v = _mm512_loadu_ps(row_in + c);
-            v_max = _mm512_max_ps(v_max, _mm512_and_ps(v, sign_mask));
-            v_sq  = _mm512_fmadd_ps(v, v, v_sq);
-        }
-        max_abs = _mm512_reduce_max_ps(v_max);
-        sum_sq  = static_cast<double>(_mm512_reduce_add_ps(v_sq));
-#elif defined(__AVX2__) && defined(__FMA__)
-        const __m256 sign_mask256 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-        __m256 v_max = _mm256_setzero_ps(), v_sq = _mm256_setzero_ps();
-        for (; c + 8u <= cols; c += 8u) {
-            const __m256 v = _mm256_loadu_ps(row_in + c);
-            v_max = _mm256_max_ps(v_max, _mm256_and_ps(v, sign_mask256));
-            v_sq  = _mm256_fmadd_ps(v, v, v_sq);
-        }
-        alignas(32) float tmp_max[8], tmp_sq[8];
-        _mm256_store_ps(tmp_max, v_max);
-        _mm256_store_ps(tmp_sq, v_sq);
-        for (int i = 0; i < 8; ++i) {
-            if (tmp_max[i] > max_abs) max_abs = tmp_max[i];
-            sum_sq += static_cast<double>(tmp_sq[i]);
-        }
-#endif
-        for (; c < cols; ++c) {
-            const float v = row_in[c];
-            const float a = std::fabs(v);
-            if (a > max_abs) max_abs = a;
-            sum_sq += static_cast<double>(v) * static_cast<double>(v);
-        }
-        const float rms       = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(cols)));
-        const float tau       = 0.05f * rms;
-        const float scale_x   = std::max(max_abs / 63.0f, 1e-8f);
-        const float inv_scale = 1.0f / scale_x;
+        const float* ZVD_RESTRICT row_in  = x_f32 + static_cast<std::size_t>(b) * cols;
+        int8_t* ZVD_RESTRICT row_out_q    = out_x_q + static_cast<std::size_t>(b) * cols;
+        float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
+        detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
         if (out_scales) out_scales[b] = scale_x;
-
-        uint32_t col = 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-        const __m512 v_tau  = _mm512_set1_ps(tau);
-        const __m512 v_inv  = _mm512_set1_ps(inv_scale);
-        const __m512 v_minq = _mm512_set1_ps(-63.0f);
-        const __m512 v_maxq = _mm512_set1_ps(63.0f);
-        const __m512 smask  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
-        for (; col + 64u <= cols; col += 64u) {
-            auto quant16 = [&](uint32_t off) noexcept -> __m128i {
-                const __m512 v  = _mm512_loadu_ps(row_in + col + off);
-                const __mmask16 m = _mm512_cmp_ps_mask(_mm512_and_ps(v, smask), v_tau, _CMP_GT_OQ);
-                const __m512 s  = _mm512_min_ps(_mm512_max_ps(_mm512_maskz_mul_ps(m, v, v_inv), v_minq), v_maxq);
-                return _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(s));
-            };
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + col +  0u), quant16( 0u));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + col + 16u), quant16(16u));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + col + 32u), quant16(32u));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row_out + col + 48u), quant16(48u));
-        }
-#endif
-        for (; col < cols; ++col) {
-            const float v = row_in[col];
-            if (std::fabs(v) <= tau) row_out[col] = 0;
-            else row_out[col] = static_cast<int8_t>(std::clamp(std::nearbyint(v * inv_scale), -63.0f, 63.0f));
-        }
+        detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, row_out_q, nullptr);
     }
 }
 
@@ -395,8 +503,29 @@ inline void boost_activations_polar_xor80(const float* ZVD_RESTRICT x_f32,
                                           int8_t* ZVD_RESTRICT out_x_q,
                                           uint8_t* ZVD_RESTRICT out_x_u8,
                                           float* ZVD_RESTRICT out_scales) noexcept {
-    quantize_activations_cube27_polar(x_f32, batch_size, cols, out_x_q, out_scales);
-    prepare_polar_u8_xor80(out_x_q, static_cast<std::size_t>(batch_size) * cols, out_x_u8);
+    if (!x_f32 || batch_size == 0u || cols == 0u) return;
+    if (!out_x_q) {
+        std::vector<int8_t> tmp_q(static_cast<std::size_t>(cols));
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            const float* ZVD_RESTRICT row_in = x_f32 + static_cast<std::size_t>(b) * cols;
+            uint8_t* ZVD_RESTRICT row_u8     = out_x_u8 ? (out_x_u8 + static_cast<std::size_t>(b) * cols) : nullptr;
+            float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
+            detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
+            if (out_scales) out_scales[b] = scale_x;
+            detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, tmp_q.data(), row_u8);
+        }
+        return;
+    }
+
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const float* ZVD_RESTRICT row_in  = x_f32 + static_cast<std::size_t>(b) * cols;
+        int8_t* ZVD_RESTRICT row_out_q    = out_x_q + static_cast<std::size_t>(b) * cols;
+        uint8_t* ZVD_RESTRICT row_out_u8  = out_x_u8 ? (out_x_u8 + static_cast<std::size_t>(b) * cols) : nullptr;
+        float tau = 0.0f, scale_x = 1e-8f, inv_scale = 1.0f / 1e-8f;
+        detail::compute_row_polar_params(row_in, cols, tau, scale_x, inv_scale);
+        if (out_scales) out_scales[b] = scale_x;
+        detail::quantize_row_fused_xor80(row_in, cols, tau, inv_scale, row_out_q, row_out_u8);
+    }
 }
 
 inline void quantize_activations_345_cascade(const float* x_f32, uint32_t batch_size, uint32_t cols,
