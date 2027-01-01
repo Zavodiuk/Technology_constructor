@@ -707,17 +707,18 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                     const uint8_t* tp = tile_row_base + static_cast<std::size_t>(cb) * kBrusentsovTileBytes;
                     const std::size_t col_off = static_cast<std::size_t>(cb) * kBrusentsovBlockCols;
 
-                    for (uint32_t half = 0u; half < 2u; ++half) {
+                    for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                        const uint32_t sub_off = sub * 32u;
                         __m256i wh[3][4];
                         for (uint32_t ri = 0u; ri < rows_this; ++ri)
-                            unpack_half(tp + static_cast<std::size_t>(ri) * 64u + half * 32u, wh[ri]);
+                            unpack_half(tp + static_cast<std::size_t>(ri) * 64u + sub_off, wh[ri]);
 
                         for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                            const uint8_t* xp = x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off + half * 128u;
-                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +  0u));
-                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 32u));
-                            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 64u));
-                            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 96u));
+                            const uint8_t* xp = x_u8 + static_cast<std::size_t>(b0 + bi) * cols + col_off + sub_off;
+                            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +   0u));
+                            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp +  64u));
+                            const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 128u));
+                            const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 192u));
                             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
                                 const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(x0, wh[ri][0]), v_ones16);
                                 const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(x1, wh[ri][1]), v_ones16);
