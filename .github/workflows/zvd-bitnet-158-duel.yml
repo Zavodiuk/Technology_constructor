@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/BitNet
-          key: ms-bitnet-static-x64-v6-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
+          key: ms-bitnet-static-x64-v7-${{ runner.os }}-${{ steps.cpu_topo.outputs.isa }}
 
       - name: Build official Microsoft BitNet static libraries
         if: steps.bitnet_cache.outputs.cache-hit != 'true'
@@ -104,7 +104,10 @@ jobs:
             -DGGML_NATIVE=ON \
             -DGGML_OPENMP=ON \
             -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_BITNET_X86_TL2=ON
+            -DGGML_BITNET_X86_TL2=ON \
+            -DGGML_AMX_TILE=OFF \
+            -DGGML_AMX_INT8=OFF \
+            -DGGML_AMX_BF16=OFF
 
           cmake --build third_party/BitNet/build -j"$(nproc)"
 
@@ -165,9 +168,8 @@ jobs:
                       w_candidates = [
                           f"model.layers.{layer_idx}.mlp.{proj}.weight",
                           f"layers.{layer_idx}.mlp.{proj}.weight",
-                      ]
-                      w_key = next((k for k in w_candidates if k in key_set), None)
-                      if w_key is None:
+          ]
+                                if w_key is None:
                           print(f"[SKIP] Missing weight for layer={layer_idx} proj={proj}")
                           continue
 
@@ -269,7 +271,7 @@ jobs:
           OBJ_COUNT=0
           for src in ${BITNET_SRCS}; do
             obj="build_duel_objs/$(basename "${src%.cpp}").o"
-            g++ -O3 -march=native -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
+            g++ -O3 -march=native -mno-amx-tile -mno-amx-int8 -mno-amx-bf16 -fopenmp -std=c++20 -w -DGGML_BITNET_X86_TL2 \
               "${SYS_INCS[@]}" -c "$src" -o "$obj"
             BITNET_OBJS+=("$obj")
             OBJ_COUNT=$((OBJ_COUNT + 1))
