@@ -642,6 +642,79 @@ inline void quantize_activations_345_cascade(const float* x_f32, uint32_t batch_
     quantize_activations_cube27_polar(x_f32, batch_size, cols, out_x_q, out_scales);
 }
 // ============================================================================
+// SECTION 6: AVX-512 VNNI KERNEL CORE — 192B BRUSENTSOV TILES & ORTHO ZMM
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #10] Orthogonal Polar Zero-1 VNNI Construction:
+//     w_s8 = movm_epi8(neg) - movm_epi8(pos) (zero-LUT sign encoding for
+//     _mm512_dpbusd_epi32 with XOR-0x80 shifted unsigned activations).
+//   [Authorial Formula #11] 8-Agent ZMM Horizontal Reduction Tree:
+//     Dual 256-bit folding + 3-stage hadd_epi32 + lane permutation into
+//     a single YMM vector of 8 int32 row sums.
+// ============================================================================
+
+namespace kernels {
+
+inline constexpr uint32_t kRowTile3            = 3u;
+inline constexpr uint32_t kAgentChunk8         = 8u;
+inline constexpr uint32_t kAgentChunk4         = 4u;
+inline constexpr uint32_t kBrusentsovBlockCols = 256u;
+inline constexpr uint32_t kBrusentsovTileBytes = 192u;
+inline constexpr uint32_t kPrefetchAhead       = 4u;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+ZVD_ALWAYS_INLINE void unpack_brusentsov_256_zmm(__m512i packed_w,
+                                                 __m512i lut_lo,
+                                                 __m512i lut_hi,
+                                                 __m512i out_w[4]) noexcept {
+    const __m512i m_0f = _mm512_set1_epi8(0x0f);
+    const __m512i lo = _mm512_and_si512(packed_w, m_0f);
+    const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(packed_w, 4), m_0f);
+    out_w[0] = _mm512_shuffle_epi8(lut_lo, lo);
+    out_w[1] = _mm512_shuffle_epi8(lut_hi, lo);
+    out_w[2] = _mm512_shuffle_epi8(lut_lo, hi);
+    out_w[3] = _mm512_shuffle_epi8(lut_hi, hi);
+}
+
+ZVD_ALWAYS_INLINE __m512i build_polar_zero1_ortho_zmm(const PolarZeroQuantum64& pq) noexcept {
+    const __m512i neg_v = _mm512_movm_epi8(static_cast<__mmask64>(pq.neg));
+    const __m512i pos_v = _mm512_movm_epi8(static_cast<__mmask64>(pq.pos));
+    return _mm512_sub_epi8(neg_v, pos_v);
+}
+
+ZVD_ALWAYS_INLINE __m256i hsum8_zmm_to_ymm(const __m512i z[8]) noexcept {
+    auto fold = [](__m512i v) noexcept -> __m256i {
+        return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+    };
+    const __m256i s01   = _mm256_hadd_epi32(fold(z[0]), fold(z[1]));
+    const __m256i s23   = _mm256_hadd_epi32(fold(z[2]), fold(z[3]));
+    const __m256i s45   = _mm256_hadd_epi32(fold(z[4]), fold(z[5]));
+    const __m256i s67   = _mm256_hadd_epi32(fold(z[6]), fold(z[7]));
+    const __m256i q0123 = _mm256_hadd_epi32(s01, s23);
+    const __m256i q4567 = _mm256_hadd_epi32(s45, s67);
+    return _mm256_add_epi32(
+        _mm256_permute2x128_si256(q0123, q4567, 0x20),
+        _mm256_permute2x128_si256(q0123, q4567, 0x31));
+}
+#endif
+
+inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r_begin, uint32_t r_end,
+                                      const uint8_t* ZVD_RESTRICT x_u8, uint32_t batch_size, uint32_t cols,
+                                      float w_scale, const float* ZVD_RESTRICT act_scales,
+                                      int32_t* ZVD_RESTRICT dst_i32, uint32_t dst_stride_i32,
+                                      float* ZVD_RESTRICT dst_f32, uint32_t dst_stride_f32,
+                                      uint64_t* barrier_acc) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u ||
+        !x_u8 || batch_size == 0u || r_begin >= r_end) return;
+
+    const uint32_t qpr = mat.quanta_per_row;
+    const uint32_t end = std::min<uint32_t>(r_end, mat.rows);
+    uint64_t local_barrier = 0u;
+    
+// ============================================================================
 // STAGE 3 (PART 1/3 - AVX-512 VNNI): 192B BRUSENTSOV TILES + QUANTA FALLBACK
 // ============================================================================
 
