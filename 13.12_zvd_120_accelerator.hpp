@@ -719,10 +719,13 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                             const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 64u));
                             const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + 96u));
                             for (uint32_t ri = 0u; ri < rows_this; ++ri) {
-                                const __m256i s16 = _mm256_add_epi16(
-                                    _mm256_add_epi16(_mm256_maddubs_epi16(x0, wh[ri][0]), _mm256_maddubs_epi16(x1, wh[ri][1])),
-                                    _mm256_add_epi16(_mm256_maddubs_epi16(x2, wh[ri][2]), _mm256_maddubs_epi16(x3, wh[ri][3])));
-                                y_acc[ri][bi] = _mm256_add_epi32(y_acc[ri][bi], _mm256_madd_epi16(s16, v_ones16));
+                                const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(x0, wh[ri][0]), v_ones16);
+                                const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(x1, wh[ri][1]), v_ones16);
+                                const __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(x2, wh[ri][2]), v_ones16);
+                                const __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(x3, wh[ri][3]), v_ones16);
+                                y_acc[ri][bi] = _mm256_add_epi32(
+                                    y_acc[ri][bi],
+                                    _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)));
                             }
                         }
                     }
