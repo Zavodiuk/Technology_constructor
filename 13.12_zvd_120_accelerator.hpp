@@ -3,10 +3,24 @@
 #define ZVD_120_ACCELERATOR_HPP_INCLUDED
 
 // ============================================================================
-// ZVD-120D POLAR ZERO ACCELERATOR: INTAKE -> BOOST -> CORE ARCHITECTURE
-// File:      13.12_zvd_120_accelerator.hpp
-// Author:    Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright: (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria). ALL RIGHTS RESERVED.
+// SECTION 0: ARCHITECTURAL & INTELLECTUAL PROPERTY PASSPORT (ZVD-120D ENGINE)
+// ============================================================================
+// File:         13.12_zvd_120_accelerator.hpp
+// Architecture: ZVD-120D Tri-Stage Polar Zero Accelerator
+//               [INTAKE: Sections 1-3] -> [BOOST: Sections 4-5] -> [CORE: Sections 6-8]
+// Author:       Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright:    (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//               ALL RIGHTS RESERVED.
+//
+// REGISTERED AUTHORIAL FORMULAS & ALGORITHMIC INVARIANTS IN THIS MODULE:
+//   [Formula #1] Discrete Ring Canon 62-63-64 (Section 1)
+//   [Formula #2] Polar Zero Orthogonal Algebra {-0, 0, +0} & Kirchhoff Law (Sections 1, 3)
+//   [Formula #3] LGZ-345 Power-Law Cascade 3^3 -> 4^4 -> 5^5 & Shift-Div5 (Section 2)
+//   [Formula #4] 192-Byte Stride-64 Brusentsov Ternary Strip Packing (Section 2)
+//   [Formula #5] Zero-DIV Egyptian 3:4:5 Scaling Cascade (Section 4)
+//   [Formula #6] Cube-27 (3^3 = 27) Vacuum-Skip Quantizer & Fused XOR-0x80 (Section 5)
+//   [Formula #7] Multiplier-Free Ternary Polar Convolution: AVX-512 VNNI & AVX2 (Sections 6, 7)
+//   [Formula #8] Horner-Zavodyuk Polar Factorial Decomposition 42+14+5+1=62 (Section 8)
 // ============================================================================
 
 #include <algorithm>
