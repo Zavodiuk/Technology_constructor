@@ -404,7 +404,7 @@ inline void quantize_activations_345_cascade(const float* x_f32, uint32_t batch_
     quantize_activations_cube27_polar(x_f32, batch_size, cols, out_x_q, out_scales);
 }
 // ============================================================================
-// STAGE 3 (PART 1/3 - AVX-512 VNNI): 192B BRUSENTSOV TILES + DECOUPLED DPBUSD
+// STAGE 3 (PART 1/3 - AVX-512 VNNI): 192B BRUSENTSOV TILES + FUSED AGENT LOOP
 // ============================================================================
 
 namespace kernels {
@@ -527,34 +527,25 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
                             unpack_tile(tile_row_base + static_cast<std::size_t>(cb + 1u) * kBrusentsovTileBytes, nw0, nw1, nw2);
                         }
 
-                        // Pass 0: x0 (xp + 0u) across all agents
                         for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                            const __m512i x0 = _mm512_loadu_si512(
-                                reinterpret_cast<const __m512i*>(x_base[bi] + col_off + 0u));
+                            const uint8_t* xp = x_base[bi] + col_off;
+                            const __m512i x0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +   0u));
+                            const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp +  64u));
+                            const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 128u));
+                            const __m512i x3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xp + 192u));
+
                             z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x0, w0[0]);
                             z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x0, w1[0]);
                             z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x0, w2[0]);
-                        }
-                        // Pass 1: x1 (xp + 64u) across all agents
-                        for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                            const __m512i x1 = _mm512_loadu_si512(
-                                reinterpret_cast<const __m512i*>(x_base[bi] + col_off + 64u));
+
                             z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x1, w0[1]);
                             z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x1, w1[1]);
                             z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x1, w2[1]);
-                        }
-                        // Pass 2: x2 (xp + 128u) across all agents
-                        for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                            const __m512i x2 = _mm512_loadu_si512(
-                                reinterpret_cast<const __m512i*>(x_base[bi] + col_off + 128u));
+
                             z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x2, w0[2]);
                             z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x2, w1[2]);
                             z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x2, w2[2]);
-                        }
-                        // Pass 3: x3 (xp + 192u) across all agents
-                        for (uint32_t bi = 0u; bi < agents_this; ++bi) {
-                            const __m512i x3 = _mm512_loadu_si512(
-                                reinterpret_cast<const __m512i*>(x_base[bi] + col_off + 192u));
+
                             z_acc[0][bi] = _mm512_dpbusd_epi32(z_acc[0][bi], x3, w0[3]);
                             z_acc[1][bi] = _mm512_dpbusd_epi32(z_acc[1][bi], x3, w1[3]);
                             z_acc[2][bi] = _mm512_dpbusd_epi32(z_acc[2][bi], x3, w2[3]);
