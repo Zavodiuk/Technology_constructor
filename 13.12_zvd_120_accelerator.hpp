@@ -1575,8 +1575,12 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         if (barrier_only) {
             const __m512i v_all = _mm512_xor_si512(
                 v_barrier[0], _mm512_xor_si512(v_barrier[1], v_barrier[2]));
-            local_barrier ^= static_cast<uint64_t>(_mm512_reduce_xor_epi32(v_all));
-        }
+            alignas(64) uint64_t lanes[8];
+            _mm512_store_si512(reinterpret_cast<__m512i*>(lanes), v_all);
+            local_barrier ^= (lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3] ^
+                              lanes[4] ^ lanes[5] ^ lanes[6] ^ lanes[7]);
+                }
+        
         if (barrier_acc != nullptr) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
         return;
     }
