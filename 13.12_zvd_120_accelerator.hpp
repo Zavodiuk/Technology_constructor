@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,10 +32,10 @@
 #endif
 
 #ifndef ZVD_ALWAYS_INLINE
-#if defined(__GNUC__) || defined(__clang__)
-#define ZVD_ALWAYS_INLINE __attribute__((always_inline)) inline
-#elif defined(_MSC_VER)
+#if defined(_MSC_VER)
 #define ZVD_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define ZVD_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
 #define ZVD_ALWAYS_INLINE inline
 #endif
@@ -49,6 +50,7 @@
 #endif
 
 namespace zvd::accel120 {
+
 // ============================================================================
 // STAGE 1A: CANON 62-63-64 CONSTANTS & QUANTUM STRUCTURES
 // ============================================================================
@@ -120,6 +122,7 @@ struct ZvdLgz4Matrix {
     uint64_t total_packed_bytes{0u};
     double ratio_vs_int8{1.0};
 };
+
 // ============================================================================
 // STAGE 1B: CANON HELPERS & POLAR ZERO-1 / BRUSENTSOV PACKING
 // ============================================================================
@@ -226,6 +229,7 @@ inline bool verify_polar_zero1_kirchhoff(const ZvdPolarZero1Matrix& mat) noexcep
     }
     return true;
 }
+
 // ============================================================================
 // STAGE 1C: POLAR ZERO-2 PACKING & KIRCHHOFF VERIFICATION
 // ============================================================================
@@ -645,9 +649,6 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
         return;
     }
-    // ============================================================================
-// STAGE 3 (PART 2B/3 - AVX2 & SCALAR): 12-YMM BRUSENTSOV + SCALAR FALLBACK
-// ============================================================================
 #elif defined(__AVX2__)
     if (((cols % kBrusentsovBlockCols) == 0u) && ((r_begin % kRowTile3) == 0u) &&
         !mat.brusentsov_3x256_tiles.empty()) {
@@ -731,7 +732,6 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
         return;
     }
 #endif
-
     for (uint32_t r = r_begin; r < end; ++r) {
         const PolarZeroQuantum64* row_q = mat.quanta.data() + static_cast<std::size_t>(r) * qpr;
         const int64_t k_corr = (r < mat.row_kirchhoff_sums.size()) ? (128LL * mat.row_kirchhoff_sums[r]) : 0;
@@ -756,9 +756,6 @@ inline void eval_polar_zero1_rows_3x8(const ZvdPolarZero1Matrix& mat, uint32_t r
     }
     if (barrier_acc) __atomic_fetch_xor(barrier_acc, local_barrier, __ATOMIC_RELAXED);
 }
-// ============================================================================
-// STAGE 3 (PART 2C/3): POLAR-ZERO-2, LGZ4, DISPATCHER & SHORT_BENCH
-// ============================================================================
 
 inline void eval_polar_zero1_rows_3x8_qmajor(const ZvdPolarZero1Matrix& mat, uint32_t r_begin, uint32_t r_end,
                                              const uint8_t* x_u8, uint32_t batch_size, uint32_t cols,
@@ -869,9 +866,28 @@ inline void eval_polar_zero1_batch(const ZvdPolarZero1Matrix& mat, const uint8_t
                                    const float* act_scales, int32_t* dst_i32, uint32_t dst_stride_i32,
                                    float* dst_f32, uint32_t dst_stride_f32,
                                    uint64_t* barrier_acc = nullptr) noexcept {
+    if (mat.rows == 0u || mat.cols == 0u || mat.quanta_per_row == 0u || !x_u8 || batch_size == 0u) return;
+#if defined(_OPENMP)
+    #pragma omp parallel if(mat.rows >= 64u)
+    {
+        const uint32_t tid = static_cast<uint32_t>(omp_get_thread_num());
+        const uint32_t nthreads = static_cast<uint32_t>(omp_get_num_threads());
+        const uint32_t total_tiles = (mat.rows + 2u) / 3u;
+        const uint32_t t_begin = (total_tiles * tid) / nthreads;
+        const uint32_t t_end   = (total_tiles * (tid + 1u)) / nthreads;
+        const uint32_t r_begin = t_begin * 3u;
+        const uint32_t r_end   = std::min<uint32_t>(t_end * 3u, mat.rows);
+        if (r_begin < r_end) {
+            kernels::eval_polar_zero1_rows_3x8(mat, r_begin, r_end, x_u8, batch_size, cols,
+                                               w_scale, act_scales, dst_i32, dst_stride_i32,
+                                               dst_f32, dst_stride_f32, barrier_acc);
+        }
+    }
+#else
     kernels::eval_polar_zero1_rows_3x8(mat, 0u, mat.rows, x_u8, batch_size, cols,
                                        w_scale, act_scales, dst_i32, dst_stride_i32,
                                        dst_f32, dst_stride_f32, barrier_acc);
+#endif
 }
 
 inline void eval_polar_zero2_batch(const ZvdPolarZero2Matrix& mat, const uint8_t* x_u8,
@@ -893,6 +909,13 @@ inline void eval_lgz4_batch(const ZvdLgz4Matrix& mat, const uint8_t* x_u8,
                                 w_scale, act_scales, dst_i32, dst_stride_i32,
                                 dst_f32, dst_stride_f32, barrier_acc);
 }
+
+struct ZvdTriModeMatrixRef {
+    ZvdAccelMode mode{ZvdAccelMode::TernaryPolarZero1};
+    const ZvdLgz4Matrix* lg_mat{nullptr};
+    const ZvdPolarZero1Matrix* pz1_mat{nullptr};
+    const ZvdPolarZero2Matrix* pz2_mat{nullptr};
+};
 
 inline void dispatch_zvd_120d_tri_mode(ZvdAccelMode mode,
                                        const ZvdLgz4Matrix* lg_mat,
@@ -917,6 +940,17 @@ inline void dispatch_zvd_120d_tri_mode(ZvdAccelMode mode,
                                                 dst_i32, dst_stride_i32, dst_f32, dst_stride_f32, barrier_acc);
             break;
     }
+}
+
+inline void dispatch_zvd_120d_tri_mode(const ZvdTriModeMatrixRef& ref,
+                                       const uint8_t* x_u8, uint32_t batch_size, uint32_t cols,
+                                       float w_scale, const float* act_scales,
+                                       int32_t* dst_i32, uint32_t dst_stride_i32,
+                                       float* dst_f32, uint32_t dst_stride_f32,
+                                       uint64_t* barrier_acc = nullptr) noexcept {
+    dispatch_zvd_120d_tri_mode(ref.mode, ref.lg_mat, ref.pz1_mat, ref.pz2_mat,
+                               x_u8, batch_size, cols, w_scale, act_scales,
+                               dst_i32, dst_stride_i32, dst_f32, dst_stride_f32, barrier_acc);
 }
 
 } // namespace zvd::accel120
@@ -946,6 +980,3 @@ inline BenchResult run_kernel_bench(uint64_t ops_per_iter, uint32_t iters, Fn&& 
 } // namespace zvd::short_bench
 
 #endif // ZVD_120_ACCELERATOR_HPP_INCLUDED
-
-
-    
