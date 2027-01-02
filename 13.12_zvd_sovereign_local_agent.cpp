@@ -790,9 +790,7 @@ public:
         if (response.empty()) {
             return false;
         }
-        const std::string_view anchor =
-            response.substr(0u, (response.size() < 24u) ? response.size() : 24u);
-        return ::zvd_ai_module_verify_response(anchor, response);
+         return ::zvd_ai_module_evaluate(response, 0, 0.0) >= 0;
     }
 
 private:
