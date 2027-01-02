@@ -215,39 +215,37 @@ struct ZvdConversationRing {
         }
     }
 
-    size_t format_recent_context(char* dst, size_t cap) const noexcept {
-        if (dst == nullptr || cap == 0u) {
-            return 0u;
-        }
+    size_t format_recent_context(char* dst, size_t cap,
+                                 uint32_t* out_turns_written = nullptr) const noexcept {
+        if (out_turns_written != nullptr) *out_turns_written = 0u;
+        if (dst == nullptr || cap == 0u) return 0u;
         dst[0] = '\0';
-        if (count == 0u) {
-            return 0u;
-        }
+        if (count == 0u) return 0u;
 
         constexpr uint32_t kMask = kHistoryRing8 - 1u;
         const uint32_t n = (count < 3u) ? count : 3u;
         size_t pos = 0u;
+        uint32_t written_turns = 0u;
 
         for (uint32_t i = 0u; i < n; ++i) {
             const uint32_t idx = (head + kHistoryRing8 - n + i) & kMask;
             const Turn& t = turns[idx];
-            if (!t.valid) {
-                continue;
-            }
+            if (!t.valid) continue;
             const int written = std::snprintf(
                 dst + pos, cap - pos,
                 "User: %s\nAssistant: %s\n",
                 t.user.data(), t.assistant.data());
-            if (written <= 0) {
-                break;
-            }
+            if (written <= 0) break;
             const size_t w = static_cast<size_t>(written);
             if (pos + w >= cap) {
                 pos = cap - 1u;
+                ++written_turns;
                 break;
             }
             pos += w;
+            ++written_turns;
         }
+        if (out_turns_written != nullptr) *out_turns_written = written_turns;
         return pos;
     }
 };
@@ -775,20 +773,7 @@ public:
 
         out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
         return total_ops;
-    }
 
-private:
-    zvd::accel120::ZvdPolarZero1Matrix core_mat_{};
-    std::vector<float> x_f32_{};
-    std::vector<int8_t> x_q_{};
-    std::vector<uint8_t> x_u8_{};
-    std::vector<float> act_scales_{};
-    std::vector<float> y_out_{};
-    bool polar_ready_{false};
-    bool real_weights_loaded_{false};
-};
-
-} // namespace zvd::agent
 // === END OF SECTION 3 ===
 // ============================================================================
 // SECTION 4: WAVE64 VERIFIER & MODEL BRIDGE STATE
