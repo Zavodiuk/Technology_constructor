@@ -16,6 +16,7 @@ on:
       - ".github/workflows/zvd-cognitive-duel.yml"
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_sovereign_local_agent.cpp"      
       - "13.12_zvd_cognitive_duel.cpp"
   pull_request:
     branches: [main]
@@ -23,6 +24,7 @@ on:
       - ".github/workflows/zvd-cognitive-duel.yml"
       - "13.12_zvd_120_accelerator.hpp"
       - "13.12_zvd_cognitive_theatre_v33.hpp"
+      - "13.12_zvd_sovereign_local_agent.cpp"     
       - "13.12_zvd_cognitive_duel.cpp"
 
 concurrency:
