@@ -1767,7 +1767,7 @@ int main() {
         std::snprintf(agent_cfg.model_path.data(), agent_cfg.model_path.size(),
                       "%s", "bitnet158_bank.bin");
 
-        zvd::agent::ZvdSovereignAgent sovereign_agent{};
+        static zvd::agent::ZvdSovereignAgent sovereign_agent{};   
         if (sovereign_agent.init(agent_cfg) && sovereign_agent.has_real_weights()) {
             std::string r0{}, r0_cached{}, r1{}, r_veto{};
             zvd::agent::ZvdTurnTelemetry t0{}, t0_cached{}, t1{}, t_veto{};
