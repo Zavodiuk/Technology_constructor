@@ -345,15 +345,11 @@ struct ZvdKirchhoffNodeStats {
         if (active_lanes < 4u || vacuum_triplets >= 36u) {
             return true;
         }
-        if (active_lanes >= 96u) {
-            if (energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
-                return true;
-            }
-            if ((static_cast<uint32_t>(phase_energy) << 2u) < active_lanes) {
-                return true;
-            }
+        if (active_lanes >= 96u &&
+            energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
+            return true;
         }
-        return false;
+        return (active_lanes >= 114u) && (phase_energy <= 2u);
     }
 };
 
@@ -435,18 +431,14 @@ struct ZvdKirchhoffNodeStats {
     if (pz2.active_count < 4u) {
         return true;
     }
-    if (pz2.active_count >= 96u) {
-        if (pz2.energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
-            return true;
-        }
-        const uint16_t phase_e = (pz2.phase_energy != 0u)
-            ? pz2.phase_energy
-            : compute_toroidal_phase_energy(pz2);
-        if ((static_cast<uint32_t>(phase_e) << 2u) < pz2.active_count) {
-            return true;
-        }
+    if (pz2.active_count >= 96u &&
+        pz2.energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
+        return true;
     }
-    return false;
+    const uint16_t phase_e = (pz2.phase_energy != 0u)
+        ? pz2.phase_energy
+        : compute_toroidal_phase_energy(pz2);
+    return (pz2.active_count >= 114u) && (phase_e <= 2u);
 }
 // ============================================================================
 // SECTION 1.2B: LGZ-4 UNPACK, BICORE-120D & POLAR2 SYNTHESIS
