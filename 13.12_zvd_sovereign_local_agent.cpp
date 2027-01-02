@@ -773,7 +773,7 @@ public:
 
         out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
         return total_ops;
-
+       }
 // === END OF SECTION 3 ===
 // ============================================================================
 // SECTION 4: WAVE64 VERIFIER & MODEL BRIDGE STATE
