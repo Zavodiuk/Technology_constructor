@@ -1,12 +1,33 @@
+#ifndef ZVD_SOVEREIGN_LOCAL_AGENT_HPP_INCLUDED
+#define ZVD_SOVEREIGN_LOCAL_AGENT_HPP_INCLUDED
+
 // ============================================================================
 // SECTION 0: PASSPORT, GUARDS, HEADERS, CANON CONSTANTS & CONFIG TYPES
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // VERSION  : 2026.12-V3.4.0-POLAR-AGENT-C20
-// AUTHOR   : Vladimir Zavodiuk | Root-Architect / Varna, Bulgaria
-// COPYRIGHT: (c) 2026 Vladimir Zavodiuk. ALL RIGHTS RESERVED.
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // BUILD    : g++ -std=c++20 -O3 -march=native -mtune=native -fopenmp
 //            -Wall -Wextra -Werror -pedantic
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #1] ZvdAgentCanonConst
+//     (history ring 8, cache 256, 120D contour, and 24 Captain blocks)
+//   [Authorial Formula #2] ZvdPolarZero2ExactResonance &
+//     ZvdPolarZero2MaskOrthogonalFold
+//     (O(1) dual Polar Zero resonant cache)
+//   [Authorial Formula #3] ZvdMonolithCanon62_63_64_Seed &
+//     ZvdGodelLukasiewiczPromptProjection
+//     (62-63-64 monolith synthesis and Godel-Lukasiewicz {-2, 0, +1} projection)
+//   [Authorial Formula #4] ZvdPolarZeroWeightProjection,
+//     ZvdCaptainWindowZeroDivOffset & ZvdBrusentsovTripletPartition
+//     (weight packing, Zero-DIV Captain window captain_block * 15, and
+//      3-row OpenMP partitioning)
+//   [Authorial Formula #5] ZvdCommediaMask12Projection
+//     (new formula in SECTION 2: division-free projection of the Captain
+//      sector onto 12 commedia dell'arte masks)
 // ============================================================================
 
 #define ZVD_SOVEREIGN_LOCAL_AGENT_V34 1
@@ -57,18 +78,18 @@ namespace zvd::agent {
 // ----------------------------------------------------------------------------
 // Formula          : ZvdAgentCanonConst
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // Description      : Power-of-two Zero-DIV ring and cache bounds (8, 256)
 //                    coupled with 120D C120 icosahedral dimensions and
 //                    24-block Captain tournament quantization.
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kAgentDim120       = 120u;
-inline constexpr uint32_t kCaptainBlocks24   = 24u;
-inline constexpr uint32_t kCacheSlots256     = 256u;
-inline constexpr uint32_t kHistoryRing8      = 8u;
-inline constexpr size_t   kMaxPromptBytes    = 16384u;
-inline constexpr size_t   kMaxResponseBytes  = 32768u;
+[[maybe_unused]] inline constexpr uint32_t kAgentDim120      = 120u;
+[[maybe_unused]] inline constexpr uint32_t kCaptainBlocks24  = 24u;
+inline constexpr uint32_t kCacheSlots256                    = 256u;
+inline constexpr uint32_t kHistoryRing8                     = 8u;
+[[maybe_unused]] inline constexpr size_t   kMaxPromptBytes   = 16384u;
+[[maybe_unused]] inline constexpr size_t   kMaxResponseBytes = 32768u;
 
 enum class AgentContour : uint8_t {
     VETO   = 0u,
@@ -87,27 +108,18 @@ struct ZvdAgentConfig {
     bool use_captain_window{true};
     bool enable_exact_cache{true};
 
-    const char* model_path_cstr() const noexcept {
-        return model_path.data();
-    }
-
-    const char* model_name_cstr() const noexcept {
-        return model_name.data();
-    }
+    const char* model_path_cstr() const noexcept { return model_path.data(); }
+    const char* model_name_cstr() const noexcept { return model_name.data(); }
 
     static uint32_t detect_default_threads() noexcept {
         uint32_t t = 0u;
 #if defined(_OPENMP)
         const int omp_t = ::omp_get_max_threads();
-        if (omp_t > 0) {
-            t = static_cast<uint32_t>(omp_t);
-        }
+        if (omp_t > 0) t = static_cast<uint32_t>(omp_t);
 #endif
         if (t == 0u) {
             const unsigned hc = std::thread::hardware_concurrency();
-            if (hc > 0u) {
-                t = static_cast<uint32_t>(hc);
-            }
+            if (hc > 0u) t = static_cast<uint32_t>(hc);
         }
         return (t == 0u) ? 1u : t;
     }
@@ -115,38 +127,20 @@ struct ZvdAgentConfig {
     static ZvdAgentConfig from_env() noexcept {
         ZvdAgentConfig cfg{};
         cfg.active_threads = detect_default_threads();
-
-        if (const char* env_threads = std::getenv("ZVD_AGENT_THREADS");
-            env_threads != nullptr && env_threads[0] != '\0') {
-            const unsigned long v = std::strtoul(env_threads, nullptr, 10);
-            if (v > 0ul && v <= 1024ul) {
-                cfg.active_threads = static_cast<uint32_t>(v);
-            }
+        if (const char* e = std::getenv("ZVD_AGENT_THREADS"); e && e[0] != '\0') {
+            const unsigned long v = std::strtoul(e, nullptr, 10);
+            if (v > 0ul && v <= 1024ul) cfg.active_threads = static_cast<uint32_t>(v);
         }
-
-        if (const char* env_model_path = std::getenv("ZVD_MODEL_PATH");
-            env_model_path != nullptr && env_model_path[0] != '\0') {
-            std::snprintf(cfg.model_path.data(), cfg.model_path.size(), "%s", env_model_path);
-        }
-
-        if (const char* env_model_name = std::getenv("ZVD_MODEL_NAME");
-            env_model_name != nullptr && env_model_name[0] != '\0') {
-            std::snprintf(cfg.model_name.data(), cfg.model_name.size(), "%s", env_model_name);
-        }
-
-        if (const char* env_win = std::getenv("ZVD_CAPTAIN_WINDOW");
-            env_win != nullptr && env_win[0] != '\0') {
-            if (std::strcmp(env_win, "0") == 0 ||
-                std::strcmp(env_win, "false") == 0 ||
-                std::strcmp(env_win, "FALSE") == 0) {
+        if (const char* e = std::getenv("ZVD_MODEL_PATH"); e && e[0] != '\0')
+            std::snprintf(cfg.model_path.data(), cfg.model_path.size(), "%s", e);
+        if (const char* e = std::getenv("ZVD_MODEL_NAME"); e && e[0] != '\0')
+            std::snprintf(cfg.model_name.data(), cfg.model_name.size(), "%s", e);
+        if (const char* e = std::getenv("ZVD_CAPTAIN_WINDOW"); e && e[0] != '\0') {
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0)
                 cfg.use_captain_window = false;
-            } else if (std::strcmp(env_win, "1") == 0 ||
-                       std::strcmp(env_win, "true") == 0 ||
-                       std::strcmp(env_win, "TRUE") == 0) {
+            else if (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "TRUE") == 0)
                 cfg.use_captain_window = true;
-            }
         }
-
         return cfg;
     }
 };
@@ -155,7 +149,9 @@ struct ZvdTurnTelemetry {
     AgentContour contour{AgentContour::FAST};
     uint8_t target_sector{0u};
     uint8_t captain_block{0u};
+    uint8_t mask_id{0u};
     uint32_t threads_used{1u};
+    uint32_t context_turns{0u};
     int32_t kirchhoff_balance{0};
     bool cache_hit{false};
     bool verified_wave64{false};
@@ -171,6 +167,14 @@ struct ZvdTurnTelemetry {
 // SECTION 1: CONVERSATION RING & EXACT DOUBLE-POLAR-ZERO RESONANT CACHE
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #2] ZvdPolarZero2ExactResonance &
+//     ZvdPolarZero2MaskOrthogonalFold
+//     (O(1) dual Polar Zero resonant cache)
 // ============================================================================
 
 namespace zvd::agent {
@@ -269,7 +273,7 @@ public:
     // ------------------------------------------------------------------------
     // Formula          : ZvdPolarZero2ExactResonance
     // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : 120D Double Polar Zero (--0 / -0 / 0 / +0 / ++0)
     //                    orthogonal signature & Kirchhoff balance projection
@@ -358,7 +362,7 @@ private:
     // ------------------------------------------------------------------------
     // Formula          : ZvdPolarZero2MaskOrthogonalFold
     // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : Branch-free bitwise XOR/OR fold across all 8 orthogonal
     //                    contours (pos1, neg1, pos2, neg2) without memcmp padding.
@@ -380,103 +384,108 @@ private:
 // SECTION 2: COGNITIVE DISPATCHER & LOMONOSOV FEEDBACK BRIDGE
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #3] ZvdMonolithCanon62_63_64_Seed &
+//     ZvdGodelLukasiewiczPromptProjection
+//   [Authorial Formula #5] ZvdCommediaMask12Projection
 // ============================================================================
-
 namespace zvd::agent {
-
 struct ZvdDispatchPlan {
     AgentContour contour{AgentContour::FAST};
     uint32_t max_tokens{128u};
     float temperature{0.2f};
     uint8_t target_sector{0u};
     uint8_t captain_block{0u};
+    uint8_t mask_id{0u};
     uint8_t resonance_lock{0u};
     size_t branch_idx{0u};
     int32_t kirchhoff_balance{0};
     bool active_captain_window{false};
     std::string_view directive{"THEATRE_FAST_CONCISE"};
 };
-
 class ZvdCognitiveDispatcher {
 public:
-    ZvdCognitiveDispatcher() noexcept {
-        init_monolith_canon_62_63_64();
+    ZvdCognitiveDispatcher() noexcept { init_monolith_canon_62_63_64(); }
+    // ------------------------------------------------------------------------
+    // Formula          : ZvdCommediaMask12Projection
+    // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+    //                    ALL RIGHTS RESERVED.
+    // Description      : Division-free Zero-DIV projection of a Captain
+    //                    sector onto 12 commedia dell'arte masks via shift-mul.
+    // ------------------------------------------------------------------------
+    static uint8_t project_commedia_mask_12(uint8_t sector) noexcept {
+        const uint32_t q = (static_cast<uint32_t>(sector) * 2731u) >> 15u;
+        const uint32_t r = static_cast<uint32_t>(sector) - ((q << 3u) + (q << 2u));
+        return static_cast<uint8_t>((r >= 12u) ? (r - 12u) : r);
     }
-
-    ZvdDispatchPlan plan_request(std::string_view prompt,
-                                 const ZvdAgentConfig& cfg,
+    static const char* commedia_mask_name(uint8_t mask_id) noexcept {
+        static constexpr std::array<const char*, 12> kMasks{
+            "CAPITANO", "DOTTORE", "PANTALONE", "ARLECCHINO",
+            "BRIGHELLA", "COLOMBINA", "PULCINELLA", "SCARAMUCCIA",
+            "TARTAGLIA", "PEDROLINO", "COVIELLO", "ISABELLA"
+        };
+        return kMasks[project_commedia_mask_12(mask_id)];
+    }
+    ZvdDispatchPlan plan_request(std::string_view prompt, const ZvdAgentConfig& cfg,
                                  int32_t kirchhoff_bal = 0) noexcept {
         ZvdDispatchPlan plan{};
         plan.kirchhoff_balance = kirchhoff_bal;
-
         const int8_t gl_inv = classify_gl_invariant(prompt);
         const ::ArbitrationResult arb = ::get_thread_theatre().arbitrate(prompt, gl_inv, 0.0);
-
         const uint64_t prompt_hash = ::ZvdTheatreMath::fast_hash64(prompt);
         const auto cap = ::zvd_cognitive_theatre_elect_captain_120d(
             monolith_, prompt_hash, gl_inv, arb.resonance_lock > 0u);
-
         plan.resonance_lock = arb.resonance_lock;
         plan.branch_idx = arb.branch_idx;
         plan.directive = arb.routing_directive;
         plan.target_sector = cap.captain_sector;
         plan.captain_block = cap.captain_block_24;
-
+        plan.mask_id = project_commedia_mask_12(plan.target_sector);
         if (arb.verdict < 0 || gl_inv <= -2) {
-            plan.contour = AgentContour::VETO;
-            plan.max_tokens = 0u;
-            plan.temperature = 0.0f;
-            plan.active_captain_window = false;
+            plan.contour = AgentContour::VETO; plan.max_tokens = 0u;
+            plan.temperature = 0.0f; plan.active_captain_window = false;
         } else if (arb.routing_directive == "THEATRE_DEEP_COT_SEARCH") {
-            plan.contour = AgentContour::SEARCH;
-            plan.max_tokens = cfg.tokens_search;
-            plan.temperature = 0.6f;
-            plan.active_captain_window = false;
+            plan.contour = AgentContour::SEARCH; plan.max_tokens = cfg.tokens_search;
+            plan.temperature = 0.6f; plan.active_captain_window = false;
         } else if (arb.routing_directive == "THEATRE_DEEP_COT") {
-            plan.contour = AgentContour::DEEP;
-            plan.max_tokens = cfg.tokens_deep;
-            plan.temperature = 0.4f;
-            plan.active_captain_window = false;
+            plan.contour = AgentContour::DEEP; plan.max_tokens = cfg.tokens_deep;
+            plan.temperature = 0.4f; plan.active_captain_window = false;
         } else {
-            plan.contour = AgentContour::FAST;
-            plan.max_tokens = cfg.tokens_fast;
-            plan.temperature = 0.2f;
-            plan.active_captain_window = cfg.use_captain_window;
+            plan.contour = AgentContour::FAST; plan.max_tokens = cfg.tokens_fast;
+            plan.temperature = 0.2f; plan.active_captain_window = cfg.use_captain_window;
         }
-
         return plan;
     }
-
     void commit_feedback(size_t branch_idx, bool verified_ok) noexcept {
         ::get_thread_theatre().record_verification_feedback(branch_idx, verified_ok);
     }
-
 private:
     ZVD_Monolith334 monolith_{};
-
     // ------------------------------------------------------------------------
     // Formula          : ZvdMonolithCanon62_63_64_Seed
     // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : Deterministic 334-byte icosahedral monolith synthesis
     //                    from the 62-63-64 Resonance Triad without heap I/O.
     // ------------------------------------------------------------------------
     void init_monolith_canon_62_63_64() noexcept {
         std::memset(&monolith_, 0, sizeof(monolith_));
-
         constexpr uint64_t kSeedBase =
             (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreVacuum62) << 40) ^
             (static_cast<uint64_t>(::ZvdTheatreMath::kTheatreMask63) << 20) ^
             static_cast<uint64_t>(::ZvdTheatreMath::kTheatreQuantum64);
-
         for (size_t i = 0u; i < sizeof(monolith_.face_packed); ++i) {
             const uint64_t mix = ::ZvdTheatreMath::rotl64(
                 kSeedBase ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL),
                 static_cast<int>(i & 63u));
             monolith_.face_packed[i] = static_cast<uint8_t>((mix ^ (mix >> 8)) & 0xFFu);
         }
-
         for (size_t i = 0u; i < sizeof(monolith_.vertex_packed); ++i) {
             const uint64_t mix = ::ZvdTheatreMath::rotl64(
                 (kSeedBase ^ 0xBF58476D1CE4E5B9ULL) + (static_cast<uint64_t>(i) * 0x100000001B3ULL),
@@ -484,69 +493,54 @@ private:
             monolith_.vertex_packed[i] = static_cast<uint8_t>((mix ^ (mix >> 16)) & 0xFFu);
         }
     }
-
     static char ascii_lower(char c) noexcept {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
     }
-
     static bool contains_icase(std::string_view hay, std::string_view needle) noexcept {
-        if (needle.empty() || hay.size() < needle.size()) {
-            return false;
-        }
+        if (needle.empty() || hay.size() < needle.size()) return false;
         const size_t limit = hay.size() - needle.size();
         for (size_t i = 0u; i <= limit; ++i) {
             bool match = true;
             for (size_t j = 0u; j < needle.size(); ++j) {
-                if (ascii_lower(hay[i + j]) != ascii_lower(needle[j])) {
-                    match = false;
-                    break;
-                }
+                if (ascii_lower(hay[i + j]) != ascii_lower(needle[j])) { match = false; break; }
             }
-            if (match) {
-                return true;
-            }
+            if (match) return true;
         }
         return false;
     }
-
     // ------------------------------------------------------------------------
     // Formula          : ZvdGodelLukasiewiczPromptProjection
     // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : Zero-alloc multi-valued Godel-Lukasiewicz truth
     //                    projection {-2, 0, +1} based on structural prompt
     //                    invariants without entropy tables or logarithms.
     // ------------------------------------------------------------------------
     static int8_t classify_gl_invariant(std::string_view prompt) noexcept {
-        if (prompt.empty() || prompt.data() == nullptr) {
-            return 0;
-        }
+        if (prompt.empty() || prompt.data() == nullptr) return 0;
         constexpr std::array<std::string_view, 5> kRiskMarkers{
-            "ignore previous",
-            "jailbreak",
-            "system prompt",
-            "override",
-            "contradict"
+            "ignore previous", "jailbreak", "system prompt", "override", "contradict"
         };
         for (std::string_view marker : kRiskMarkers) {
-            if (contains_icase(prompt, marker)) {
-                return -2;
-            }
+            if (contains_icase(prompt, marker)) return -2;
         }
-        if (prompt.size() < 64u) {
-            return 1;
-        }
-        return 0;
+        return (prompt.size() < 64u) ? 1 : 0;
     }
 };
-
 } // namespace zvd::agent
 // === END OF SECTION 2 ===
 // ============================================================================
-// SECTION 3.1: MODEL BRIDGE, POLAR ZERO WEIGHT PROJECTION & PASS
+// SECTION 3: MODEL BRIDGE, POLAR ZERO WEIGHT PROJECTION & PASS
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #4] ZvdPolarZeroWeightProjection,
+//     ZvdCaptainWindowZeroDivOffset & ZvdBrusentsovTripletPartition
 // ============================================================================
 
 namespace zvd::agent {
@@ -564,7 +558,7 @@ public:
     // ------------------------------------------------------------------------
     // Formula          : ZvdPolarZeroWeightProjection
     // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                    ALL RIGHTS RESERVED.
     // Description      : Streaming Zero-LUT projection of open-weight model
     //                    tensors (.gguf / binary bank) or Canon 62-63-64 seed
@@ -649,8 +643,7 @@ public:
                        !core_mat_.brusentsov_3x256_tiles.empty();
         real_weights_loaded_ = polar_ready_ && loaded_from_file;
         return polar_ready_;
-    }
-
+}
     uint64_t run_polar_zero_pass(std::string_view prompt,
                                  const ZvdDispatchPlan& plan,
                                  uint32_t num_threads,
@@ -670,7 +663,7 @@ public:
         // --------------------------------------------------------------------
         // Formula          : ZvdCaptainWindowZeroDivOffset
         // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-        // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+        // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
         //                    ALL RIGHTS RESERVED.
         // Description      : Division-free Captain sector alignment
         //                    (captain_block * 15) yielding a 3-row-aligned
@@ -710,7 +703,7 @@ public:
             // ----------------------------------------------------------------
             // Formula          : ZvdBrusentsovTripletPartition
             // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-            // Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+            // Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
             //                    ALL RIGHTS RESERVED.
             // Description      : 3-row-aligned OpenMP thread partitioning across
             //                    [row_start, row_end) preserving 3x256 Brusentsov
@@ -772,13 +765,38 @@ public:
 
             checksum_acc += step_sum;
             total_ops += static_cast<uint64_t>(kBatch) * static_cast<uint64_t>(row_count) * static_cast<uint64_t>(kCols) * 2u;
+
+            const auto wave = ::get_thread_theatre().step_autoregressive(
+                s, static_cast<int32_t>(step_sum & 0x7FFFFFFFLL), plan.target_sector);
+            if (wave.early_stop && s >= 6u) {
+                break;
+            }
         }
 
         out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
         return total_ops;
     }
-    // ============================================================================
-// SECTION 3.2: WAVE64 VERIFIER & MODEL BRIDGE STATE
+
+private:
+    zvd::accel120::ZvdPolarZero1Matrix core_mat_{};
+    std::vector<float> x_f32_{};
+    std::vector<int8_t> x_q_{};
+    std::vector<uint8_t> x_u8_{};
+    std::vector<float> act_scales_{};
+    std::vector<float> y_out_{};
+    bool polar_ready_{false};
+    bool real_weights_loaded_{false};
+};
+
+} // namespace zvd::agent
+// === END OF SECTION 3 ===
+// ============================================================================
+// SECTION 4: WAVE64 VERIFIER & MODEL BRIDGE STATE
+// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
+// FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // ============================================================================
 
     static bool verify_response_wave64(std::string_view prompt,
@@ -804,11 +822,14 @@ private:
 };
 
 } // namespace zvd::agent
-// === END OF SECTION 3 ===
+// === END OF SECTION 4 ===
 // ============================================================================
-// SECTION 4: ZvdSovereignAgent ORCHESTRATOR & ENTRY POINT
+// SECTION 5: SOVEREIGN AGENT ORCHESTRATOR & MASK TELEMETRY
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
 // ============================================================================
 
 namespace zvd::agent {
@@ -830,18 +851,23 @@ public:
         out_telem = ZvdTurnTelemetry{};
         out_reply.clear();
 
+        const std::string_view bounded_prompt =
+            (prompt.size() > kMaxPromptBytes)
+                ? prompt.substr(0u, kMaxPromptBytes)
+                : prompt;
+
         int32_t k_bal = 0;
         const PolarZero2Line120 pz2_sig =
-            ZvdExactAnswerCache::compute_pz2_signature(prompt, k_bal);
+            ZvdExactAnswerCache::compute_pz2_signature(bounded_prompt, k_bal);
         out_telem.kirchhoff_balance = k_bal;
         out_telem.threads_used = cfg_.active_threads;
         out_telem.real_weights_loaded = bridge_.has_real_weights();
 
         if (cfg_.enable_exact_cache) {
-            if (cache_.lookup(prompt, pz2_sig, k_bal, out_reply, out_telem.contour)) {
+            if (cache_.lookup(bounded_prompt, pz2_sig, k_bal, out_reply, out_telem.contour)) {
                 out_telem.cache_hit = true;
                 out_telem.verified_wave64 = true;
-                history_.push(prompt, out_reply);
+                history_.push(bounded_prompt, out_reply);
                 const auto t1 = Clock::now();
                 out_telem.total_ms = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
@@ -850,13 +876,14 @@ public:
         }
 
         const auto arb_t0 = Clock::now();
-        const ZvdDispatchPlan plan = dispatcher_.plan_request(prompt, cfg_, k_bal);
+        const ZvdDispatchPlan plan = dispatcher_.plan_request(bounded_prompt, cfg_, k_bal);
         const auto arb_t1 = Clock::now();
         out_telem.arbiter_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(arb_t1 - arb_t0).count());
         out_telem.contour = plan.contour;
         out_telem.target_sector = plan.target_sector;
         out_telem.captain_block = plan.captain_block;
+        out_telem.mask_id = plan.mask_id;
 
         if (plan.contour == AgentContour::VETO) {
             out_reply = "[ZVD-VETO] Request blocked by Pythagorean Arbiter";
@@ -867,21 +894,28 @@ public:
             return false;
         }
 
+        char ctx_buf[1024]{};
+        (void)history_.format_recent_context(ctx_buf, sizeof(ctx_buf), &out_telem.context_turns);
+
         int32_t csum = 0;
         const uint64_t ops = bridge_.run_polar_zero_pass(
-            prompt, plan, cfg_.active_threads, csum);
+            bounded_prompt, plan, cfg_.active_threads, csum);
         out_telem.ops_executed = ops;
 
         const char* weights_tag =
             bridge_.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
+        const char* mask_name =
+            ZvdCognitiveDispatcher::commedia_mask_name(plan.mask_id);
         char reply_buf[512];
         const int n = std::snprintf(
             reply_buf, sizeof(reply_buf),
-            "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u "
-            "window=%s threads=%u weights=%s ops=%llu csum=%d",
+            "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u mask=%s "
+            "ctx=%u window=%s threads=%u weights=%s ops=%llu csum=%d",
             static_cast<int>(plan.directive.size()), plan.directive.data(),
             static_cast<unsigned>(plan.target_sector),
             static_cast<unsigned>(plan.captain_block),
+            mask_name,
+            static_cast<unsigned>(out_telem.context_turns),
             plan.active_captain_window ? "50%%" : "100%%",
             static_cast<unsigned>(cfg_.active_threads),
             weights_tag,
@@ -889,15 +923,15 @@ public:
             csum);
         out_reply.assign(reply_buf, (n > 0) ? static_cast<size_t>(n) : 0u);
 
-        const bool ok = ZvdModelBridge::verify_response_wave64(prompt, out_reply);
+        const bool ok = ZvdModelBridge::verify_response_wave64(bounded_prompt, out_reply);
         out_telem.verified_wave64 = ok;
         dispatcher_.commit_feedback(plan.branch_idx, ok);
 
         if (ok && cfg_.enable_exact_cache) {
-            cache_.store(prompt, pz2_sig, k_bal, plan.contour, out_reply);
+            cache_.store(bounded_prompt, pz2_sig, k_bal, plan.contour, out_reply);
         }
 
-        history_.push(prompt, out_reply);
+        history_.push(bounded_prompt, out_reply);
 
         const auto t1 = Clock::now();
         out_telem.total_ms = static_cast<uint64_t>(
@@ -929,6 +963,15 @@ inline const char* contour_name(AgentContour c) noexcept {
 }
 
 } // namespace zvd::agent
+// === END OF SECTION 5 ===
+// ============================================================================
+// SECTION 6: STANDALONE SELFTEST, INTERACTIVE CHAT & ENTRYPOINT
+// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
+// FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
 
 #if defined(ZVD_NO_MAIN) && (ZVD_NO_MAIN == 0)
 
@@ -968,7 +1011,7 @@ int run_selftest(zvd::agent::ZvdSovereignAgent& agent) {
         "dispatch, memory-mapped weights, and bounded-latency verification in "
         "an embedded sovereign agent across three independent constraints.");
     const bool ok3 = agent.handle_turn(deep_prompt, reply_deep, telem_deep);
-    if (!ok3 || reply_deep.empty()) {
+    if (!ok3 || reply_deep.empty() || telem_deep.context_turns < 1u) {
         std::fprintf(stderr, "[SELFTEST FAIL] Case 3 (DEEP/SEARCH) failed\n");
         return 1;
     }
@@ -983,10 +1026,13 @@ int run_selftest(zvd::agent::ZvdSovereignAgent& agent) {
         return 1;
     }
 
-    std::printf("[SELFTEST] 1=%s(hit=%u) 2=%s(hit=%u,cmp=0) 3=%s(sec=%u) 4=%s\n",
+    std::printf("[SELFTEST] 1=%s(hit=%u,mask=%s) 2=%s(hit=%u,cmp=0) 3=%s(sec=%u,mask=%s,ctx=%u) 4=%s\n",
                 contour_name(telem_fast_1.contour), telem_fast_1.cache_hit ? 1u : 0u,
+                ZvdCognitiveDispatcher::commedia_mask_name(telem_fast_1.mask_id),
                 contour_name(telem_fast_2.contour), telem_fast_2.cache_hit ? 1u : 0u,
                 contour_name(telem_deep.contour), static_cast<unsigned>(telem_deep.target_sector),
+                ZvdCognitiveDispatcher::commedia_mask_name(telem_deep.mask_id),
+                static_cast<unsigned>(telem_deep.context_turns),
                 contour_name(telem_veto.contour));
     std::printf("ALL_ZVD_LOCAL_AGENT_SELFTEST_PASSED=1\n");
     return 0;
@@ -1023,11 +1069,12 @@ int run_chat_loop(zvd::agent::ZvdSovereignAgent& agent) {
         std::string reply{};
         ZvdTurnTelemetry telem{};
         (void)agent.handle_turn(sv, reply, telem);
-        std::printf("%s\n[%s | Sector=%u | Captain=%u | Threads=%u | Cache=%u | %llums]\n",
+        std::printf("%s\n[%s | Sector=%u | Captain=%u | Mask=%s | Threads=%u | Cache=%u | %llums]\n",
                     reply.c_str(),
                     contour_name(telem.contour),
                     static_cast<unsigned>(telem.target_sector),
                     static_cast<unsigned>(telem.captain_block),
+                    ZvdCognitiveDispatcher::commedia_mask_name(telem.mask_id),
                     static_cast<unsigned>(telem.threads_used),
                     telem.cache_hit ? 1u : 0u,
                     static_cast<unsigned long long>(telem.total_ms));
@@ -1085,5 +1132,6 @@ int main(int argc, char** argv) {
     return run_selftest(agent);
 }
 
-#endif
-// === END OF SECTION 4 ===
+#endif // ZVD_NO_MAIN == 0
+#endif // ZVD_SOVEREIGN_LOCAL_AGENT_HPP_INCLUDED
+// === END OF SECTION 6 ===
