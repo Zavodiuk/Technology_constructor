@@ -251,9 +251,9 @@ inline int32_t huygens_interference_q15(int deg_a, int deg_b) noexcept {
 
 inline constexpr int ZVD_DIM_120 = 120;
 // ============================================================================
-// SECTION 1.2: PENTARY POLAR-ZERO (+/-0, +/-00, 0) & PYTHAGOREAN 3:4:5 GATE
+// SECTION 1.2A: PENTARY POLAR-ZERO (+/-0, +/-00, 0) & PYTHAGOREAN 3:4:5 GATE
 // Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright        : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                    ALL RIGHTS RESERVED.
 // ============================================================================
 
@@ -266,7 +266,7 @@ inline constexpr int ZVD_DIM_120 = 120;
 // ----------------------------------------------------------------------------
 // Formula / Structure : quad_to_weight_lgz4
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : Lukasiewicz-Godel-Zavodiuk LGZ-4 Zero-LUT projection
 //                       w(q) = q - 2 + (q >> 1) in {-2, -1, +1, +2}.
@@ -279,11 +279,12 @@ inline constexpr int ZVD_DIM_120 = 120;
 // ----------------------------------------------------------------------------
 // Formula / Structure : PolarZero2Line120
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : 120-lane pentary Double Polar Zero (--0 / -0 / 0 /
 //                       +0 / ++0) contour with 56-bit masked hi words,
-//                       active_count, energy_345, and Kirchhoff balance.
+//                       active_count, energy_345, phase_energy, and Kirchhoff
+//                       balance.
 // ----------------------------------------------------------------------------
 struct alignas(64) PolarZero2Line120 {
     uint64_t pos1_lo{0u};
@@ -296,6 +297,7 @@ struct alignas(64) PolarZero2Line120 {
     uint64_t neg2_hi{0u};
     uint16_t active_count{0u};
     uint16_t energy_345{0u};
+    uint16_t phase_energy{0u};
 
     void clear() noexcept {
         pos1_lo = pos1_hi = 0u;
@@ -304,6 +306,7 @@ struct alignas(64) PolarZero2Line120 {
         neg2_lo = neg2_hi = 0u;
         active_count = 0u;
         energy_345 = 0u;
+        phase_energy = 0u;
     }
 
     int32_t kirchhoff_balance() const noexcept {
@@ -324,11 +327,11 @@ struct alignas(64) PolarZero2Line120 {
 // ----------------------------------------------------------------------------
 // Formula / Structure : ZvdKirchhoffNodeStats
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : Kirchhoff balance, 3^3 = 27 vacuum triplet count,
-//                       120-lane active/polar2 statistics, energy_345, and
-//                       Zero-DIV ASIL-D veto predicate.
+//                       120-lane active/polar2 statistics, energy_345,
+//                       phase_energy, and Zero-DIV ASIL-D veto predicate.
 // ----------------------------------------------------------------------------
 struct ZvdKirchhoffNodeStats {
     int32_t k_balance{0};
@@ -336,20 +339,55 @@ struct ZvdKirchhoffNodeStats {
     uint32_t active_lanes{0u};    // out of 120 lanes (masked hi words)
     uint32_t polar2_energy{0u};   // popcount(pos2) + popcount(neg2) (masked hi words)
     uint16_t energy_345{0u};      // Pythagorean 3:4:5 energy: 9 * E_phase + 16 * E_amp
+    uint16_t phase_energy{0u};    // toroidal phase coherence count over 120-bit ring
 
     bool is_noise_vacuum() const noexcept {
         if (active_lanes < 4u || vacuum_triplets >= 36u) {
             return true;
         }
-        return (active_lanes >= 96u) &&
-               (energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125));
+        if (active_lanes >= 96u) {
+            if (energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
+                return true;
+            }
+            if ((static_cast<uint32_t>(phase_energy) << 2u) < active_lanes) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
 // ----------------------------------------------------------------------------
+// Formula / Structure : compute_toroidal_phase_energy
+// Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//                       ALL RIGHTS RESERVED.
+// Description         : Toroidal 120-bit phase coherence energy over adjacent
+//                       pos1/neg1 lanes with Zero-DIV masking.
+// ----------------------------------------------------------------------------
+[[nodiscard]] inline uint16_t compute_toroidal_phase_energy(const PolarZero2Line120& pz2) noexcept {
+    constexpr uint64_t kHiMask = ZvdTheatreMath::kTheatreMask120Hi;
+    const uint64_t p1_lo = pz2.pos1_lo;
+    const uint64_t p1_hi = pz2.pos1_hi & kHiMask;
+    const uint64_t n1_lo = pz2.neg1_lo;
+    const uint64_t n1_hi = pz2.neg1_hi & kHiMask;
+
+    const uint64_t p1_shift_lo = (p1_lo >> 1u) | ((p1_hi & 1ULL) << 63u);
+    const uint64_t p1_shift_hi = ((p1_hi >> 1u) | ((p1_lo & 1ULL) << 55u)) & kHiMask;
+
+    const uint64_t n1_shift_lo = (n1_lo >> 1u) | ((n1_hi & 1ULL) << 63u);
+    const uint64_t n1_shift_hi = ((n1_hi >> 1u) | ((n1_lo & 1ULL) << 55u)) & kHiMask;
+
+    const uint32_t e_phase =
+        popcnt120(p1_hi & p1_shift_hi, p1_lo & p1_shift_lo) +
+        popcnt120(n1_hi & n1_shift_hi, n1_lo & n1_shift_lo);
+    return static_cast<uint16_t>(e_phase > 65535u ? 65535u : e_phase);
+}
+
+// ----------------------------------------------------------------------------
 // Formula / Structure : compute_pythagorean_345_energy
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : Egyptian Pythagorean cascade 3:4:5 energy
 //                       E_{3:4:5} = 9 * E_phase + 16 * E_amp over a toroidal
@@ -366,15 +404,7 @@ struct ZvdKirchhoffNodeStats {
     const uint64_t n2_lo = pz2.neg2_lo;
     const uint64_t n2_hi = pz2.neg2_hi & kHiMask;
 
-    const uint64_t p1_shift_lo = (p1_lo >> 1u) | ((p1_hi & 1ULL) << 63u);
-    const uint64_t p1_shift_hi = ((p1_hi >> 1u) | ((p1_lo & 1ULL) << 55u)) & kHiMask;
-
-    const uint64_t n1_shift_lo = (n1_lo >> 1u) | ((n1_hi & 1ULL) << 63u);
-    const uint64_t n1_shift_hi = ((n1_hi >> 1u) | ((n1_lo & 1ULL) << 55u)) & kHiMask;
-
-    const uint32_t e_phase =
-        popcnt120(p1_hi & p1_shift_hi, p1_lo & p1_shift_lo) +
-        popcnt120(n1_hi & n1_shift_hi, n1_lo & n1_shift_lo);
+    const uint32_t e_phase = compute_toroidal_phase_energy(pz2);
 
     const uint32_t p1 = popcnt120(p1_hi, p1_lo);
     const uint32_t n1 = popcnt120(n1_hi, n1_lo);
@@ -395,7 +425,7 @@ struct ZvdKirchhoffNodeStats {
 // ----------------------------------------------------------------------------
 // Formula / Structure : is_noise_vacuum
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : ASIL-D 5^3 = 125 Pythagorean veto gate over
 //                       PolarZero2Line120, rejecting degenerate empty
@@ -405,14 +435,30 @@ struct ZvdKirchhoffNodeStats {
     if (pz2.active_count < 4u) {
         return true;
     }
-    return (pz2.active_count >= 96u) &&
-           (pz2.energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125));
+    if (pz2.active_count >= 96u) {
+        if (pz2.energy_345 < static_cast<uint16_t>(ZvdTheatreMath::kTheatreVeto125)) {
+            return true;
+        }
+        const uint16_t phase_e = (pz2.phase_energy != 0u)
+            ? pz2.phase_energy
+            : compute_toroidal_phase_energy(pz2);
+        if ((static_cast<uint32_t>(phase_e) << 2u) < pz2.active_count) {
+            return true;
+        }
+    }
+    return false;
 }
+// ============================================================================
+// SECTION 1.2B: LGZ-4 UNPACK, BICORE-120D & POLAR2 SYNTHESIS
+// Author & Inventor: Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
+// Copyright        : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//                    ALL RIGHTS RESERVED.
+// ============================================================================
 
 // ----------------------------------------------------------------------------
 // Formula / Structure : lgz4_unpack_byte_to_4weights
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : Unpacks 1 byte (4 x 2-bit quadrants) into 4 LGZ-4
 //                       pentary weights without lookup tables.
@@ -472,7 +518,7 @@ inline constexpr uint8_t rotl8(uint8_t x, unsigned n) noexcept {
 // ----------------------------------------------------------------------------
 // Formula / Structure : zvd_polar2_bicore_synthesis_120d
 // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-// Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+// Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //                       ALL RIGHTS RESERVED.
 // Description         : Zero-DIV, Zero-LUT 30-byte ring folding into 120
 //                       LGZ-4 quadrants, Brusentsov 3^3 = 27 vacuum filter,
@@ -561,7 +607,7 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
             const int m_sum = static_cast<int>(core->matrix_a[m_idx]) +
                               static_cast<int>(core->matrix_b[m_idx]) +
                               static_cast<int>(gl_invariant);
-            const int fused = static_cast<int>(w4[k]) + (m_sum / 2);            
+            const int fused = static_cast<int>(w4[k]) + (m_sum / 2);
             lanes[idx] = zvd_lukasiewicz_clamp(fused);
         }
     }
@@ -618,6 +664,7 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
         popcnt120(out_pz2.neg2_hi, out_pz2.neg2_lo);
 
     out_pz2.active_count = static_cast<uint16_t>(active_total > 65535u ? 65535u : active_total);
+    out_pz2.phase_energy = compute_toroidal_phase_energy(out_pz2);
     out_pz2.energy_345 = compute_pythagorean_345_energy(out_pz2);
 
     out_stats.vacuum_triplets = vacuum_cnt;
@@ -625,6 +672,7 @@ inline int32_t zvd_polar2_bicore_synthesis_120d(std::string_view prompt,
     out_stats.polar2_energy =
         popcnt120(out_pz2.pos2_hi, out_pz2.pos2_lo) +
         popcnt120(out_pz2.neg2_hi, out_pz2.neg2_lo);
+    out_stats.phase_energy = out_pz2.phase_energy;
     out_stats.energy_345 = out_pz2.energy_345;
     out_stats.k_balance = out_pz2.kirchhoff_balance();
 
@@ -1086,7 +1134,7 @@ public:
     // ------------------------------------------------------------------------
     // Formula / Structure : arbitrate_triad_coop
     // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                       ALL RIGHTS RESERVED.
     // Description         : Cooperative triad budget redistribution (1! -> 2! -> 3!)
     //                       with Variant A base cap (12) and monotonic Huygens
@@ -1154,12 +1202,12 @@ public:
     // ------------------------------------------------------------------------
     // Formula / Structure : step_autoregressive
     // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                       ALL RIGHTS RESERVED.
-    // Description         : Overflow-safe int64_t Huygens phase interference
-    //                       over phi_1 and phi_2 = phi_1 + 37 + step*27 with
-    //                       mutually exclusive escalate_deep and positive-wave
-    //                       early_stop convergence gating.
+    // Description         : Overflow-safe int64_t Huygens half-wave resonant
+    //                       interference over phi_1 and phi_2 = wrap_360(phi_1 +
+    //                       delta_phi) with zero-DIV saturation at 180 deg and
+    //                       mutually exclusive escalate_deep / early_stop gates.
     // ------------------------------------------------------------------------
     AutoregressiveStepVerdict step_autoregressive(uint32_t step_idx,
                                                   int32_t token_signal,
@@ -1184,18 +1232,22 @@ public:
 
         ++monolith_.total_cycles;
 
+        const uint32_t abs_delta = (out.kirchhoff_delta < 0)
+            ? static_cast<uint32_t>(0u - static_cast<uint32_t>(out.kirchhoff_delta))
+            : static_cast<uint32_t>(out.kirchhoff_delta);
+        const uint32_t clamped_delta = (abs_delta > 64u) ? 64u : abs_delta;
+
         const int64_t base_deg = static_cast<int64_t>(s120) * 3LL +
                                 static_cast<int64_t>(bicore_.angle_deg_a) +
-                                static_cast<int64_t>(token_signal & 0x3F);
-        const int64_t step_37 = static_cast<int64_t>(step_idx) * static_cast<int64_t>(kHuygensPythagoreanAngle37);
-        const int64_t step_27 = static_cast<int64_t>(step_idx) * static_cast<int64_t>(kBrusentsovCubeAngle27);
+                                static_cast<int64_t>(step_idx) * static_cast<int64_t>(kHuygensPythagoreanAngle37);
+        const int phi_1 = ZvdTheatreMath::wrap_deg_360(static_cast<int>(base_deg));
 
-        const int phi_1 = ZvdTheatreMath::wrap_deg_360(static_cast<int>(base_deg + step_37));
-        const int phi_2 = ZvdTheatreMath::wrap_deg_360(
-            static_cast<int>(static_cast<int64_t>(phi_1) +
-                             static_cast<int64_t>(kHuygensPythagoreanAngle37) +
-                             step_27)
+        const int64_t k_term = (static_cast<int64_t>(64 - cur_k_balance) * 3LL) >> 1;
+        const int64_t delta_phi_raw = k_term + static_cast<int64_t>(clamped_delta << 1u);
+        const int delta_phi = static_cast<int>(
+            (delta_phi_raw < 0LL) ? 0LL : ((delta_phi_raw > 180LL) ? 180LL : delta_phi_raw)
         );
+        const int phi_2 = ZvdTheatreMath::wrap_deg_360(phi_1 + delta_phi);
 
         const int32_t wave_q15 = ZvdTheatreMath::huygens_interference_q15(phi_1, phi_2);
         out.huygens_resonance_q15 = wave_q15;
@@ -1212,9 +1264,6 @@ public:
             );
         }
 
-        const uint32_t abs_delta = (out.kirchhoff_delta < 0)
-            ? static_cast<uint32_t>(0u - static_cast<uint32_t>(out.kirchhoff_delta))
-            : static_cast<uint32_t>(out.kirchhoff_delta);
         const uint32_t abs_wave = (wave_q15 < 0)
             ? static_cast<uint32_t>(0 - static_cast<int64_t>(wave_q15))
             : static_cast<uint32_t>(wave_q15);
@@ -1242,7 +1291,7 @@ public:
     // ------------------------------------------------------------------------
     // Formula / Structure : record_verification_feedback
     // Author & Inventor   : Vladimir Zavodiuk, Root-Architect / Varna, Bulgaria
-    // Copyright           : (c) 2026 Vladimir Zavodiuk (Varna, Bulgaria).
+    // Copyright           : (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
     //                       ALL RIGHTS RESERVED.
     // Description         : Updates Lomonosov branch trust and Monolith face/
     //                       vertex feedback over the 60-sector ring.
