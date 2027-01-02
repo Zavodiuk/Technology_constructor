@@ -52,6 +52,19 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <fcntl.h>
+#endif
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -103,6 +116,12 @@ struct ZvdAgentConfig {
     uint32_t tokens_deep{512u};
     uint32_t tokens_search{2048u};
     uint32_t active_threads{1u};
+    uint16_t listen_port{8080u};
+    std::array<char, 256> backend_host{"127.0.0.1"};
+    uint16_t backend_port{8081u};
+    std::array<char, 128> backend_path{"/v1/chat/completions"};
+    std::array<char, 256> api_key{};
+    uint32_t net_timeout_ms{15000u};
     std::array<char, 256> model_path{};
     std::array<char, 64> model_name{"bitnet-b1.58-2b"};
     bool use_captain_window{true};
@@ -110,6 +129,9 @@ struct ZvdAgentConfig {
 
     const char* model_path_cstr() const noexcept { return model_path.data(); }
     const char* model_name_cstr() const noexcept { return model_name.data(); }
+    const char* backend_host_cstr() const noexcept { return backend_host.data(); }
+    const char* backend_path_cstr() const noexcept { return backend_path.data(); }
+    const char* api_key_cstr() const noexcept { return api_key.data(); }
 
     static uint32_t detect_default_threads() noexcept {
         uint32_t t = 0u;
@@ -130,6 +152,24 @@ struct ZvdAgentConfig {
         if (const char* e = std::getenv("ZVD_AGENT_THREADS"); e && e[0] != '\0') {
             const unsigned long v = std::strtoul(e, nullptr, 10);
             if (v > 0ul && v <= 1024ul) cfg.active_threads = static_cast<uint32_t>(v);
+        }
+        if (const char* e = std::getenv("ZVD_AGENT_PORT"); e && e[0] != '\0') {
+            const unsigned long v = std::strtoul(e, nullptr, 10);
+            if (v > 0ul && v <= 65535ul) cfg.listen_port = static_cast<uint16_t>(v);
+        }
+        if (const char* e = std::getenv("ZVD_BACKEND_HOST"); e && e[0] != '\0')
+            std::snprintf(cfg.backend_host.data(), cfg.backend_host.size(), "%s", e);
+        if (const char* e = std::getenv("ZVD_BACKEND_PORT"); e && e[0] != '\0') {
+            const unsigned long v = std::strtoul(e, nullptr, 10);
+            if (v > 0ul && v <= 65535ul) cfg.backend_port = static_cast<uint16_t>(v);
+        }
+        if (const char* e = std::getenv("ZVD_BACKEND_PATH"); e && e[0] != '\0')
+            std::snprintf(cfg.backend_path.data(), cfg.backend_path.size(), "%s", e);
+        if (const char* e = std::getenv("ZVD_API_KEY"); e && e[0] != '\0')
+            std::snprintf(cfg.api_key.data(), cfg.api_key.size(), "%s", e);
+        if (const char* e = std::getenv("ZVD_NET_TIMEOUT_MS"); e && e[0] != '\0') {
+            const unsigned long v = std::strtoul(e, nullptr, 10);
+            if (v > 0ul && v <= 3600000ul) cfg.net_timeout_ms = static_cast<uint32_t>(v);
         }
         if (const char* e = std::getenv("ZVD_MODEL_PATH"); e && e[0] != '\0')
             std::snprintf(cfg.model_path.data(), cfg.model_path.size(), "%s", e);
@@ -156,6 +196,7 @@ struct ZvdTurnTelemetry {
     bool cache_hit{false};
     bool verified_wave64{false};
     bool real_weights_loaded{false};
+    bool llm_net_used{false};
     uint64_t ops_executed{0u};
     uint64_t arbiter_ns{0u};
     uint64_t total_ms{0u};
@@ -404,6 +445,9 @@ struct ZvdDispatchPlan {
     int32_t kirchhoff_balance{0};
     bool active_captain_window{false};
     std::string_view directive{"THEATRE_FAST_CONCISE"};
+    const char* system_prompt{
+        "Respond decisively, concisely, and action-first without filler."
+    };
 };
 class ZvdCognitiveDispatcher {
 public:
@@ -429,6 +473,23 @@ public:
         };
         return kMasks[project_commedia_mask_12(mask_id)];
     }
+    static const char* commedia_mask_system_prompt(uint8_t mask_id) noexcept {
+        static constexpr std::array<const char*, 12> kPrompts{
+            "Respond decisively, concisely, and action-first without filler.",
+            "Respond with rigorous analytical precision, clear definitions, and structured logic.",
+            "Focus on cost, resource efficiency, constraints, and practical trade-offs.",
+            "Give agile, creative, and concise solutions with clear examples.",
+            "Provide step-by-step tactical execution plans and concrete verification checks.",
+            "Explain clearly in everyday language, keeping sentences short and focused.",
+            "Challenge assumptions critically, expose edge cases, and keep answers sharp.",
+            "Stress-test failure modes, race conditions, and adversarial inputs directly.",
+            "Deconstruct problems step by step, verifying invariants before concluding.",
+            "Verify every claim cautiously, flag uncertainties, and avoid speculation.",
+            "Synthesize components into a coherent system architecture with clear interfaces.",
+            "Balance clarity, restraint, and nuance while answering the core question directly."
+        };
+        return kPrompts[project_commedia_mask_12(mask_id)];
+    }
     ZvdDispatchPlan plan_request(std::string_view prompt, const ZvdAgentConfig& cfg,
                                  int32_t kirchhoff_bal = 0) noexcept {
         ZvdDispatchPlan plan{};
@@ -444,6 +505,7 @@ public:
         plan.target_sector = cap.captain_sector;
         plan.captain_block = cap.captain_block_24;
         plan.mask_id = project_commedia_mask_12(plan.target_sector);
+        plan.system_prompt = commedia_mask_system_prompt(plan.mask_id);
         if (arb.verdict < 0 || gl_inv <= -2) {
             plan.contour = AgentContour::VETO; plan.max_tokens = 0u;
             plan.temperature = 0.0f; plan.active_captain_window = false;
@@ -529,7 +591,7 @@ private:
 } // namespace zvd::agent
 // === END OF SECTION 2 ===
 // ============================================================================
-// SECTION 3: MODEL BRIDGE, POLAR ZERO WEIGHT PROJECTION & PASS
+// SECTION 3.1: MODEL BRIDGE — POLAR ZERO WEIGHT PROJECTION & PASS
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
@@ -641,7 +703,8 @@ public:
                        !core_mat_.brusentsov_3x256_tiles.empty();
         real_weights_loaded_ = polar_ready_ && loaded_from_file;
         return polar_ready_;
-}
+    }
+
     uint64_t run_polar_zero_pass(std::string_view prompt,
                                  const ZvdDispatchPlan& plan,
                                  uint32_t num_threads,
@@ -773,24 +836,239 @@ public:
 
         out_checksum = static_cast<int32_t>(checksum_acc & 0x7FFFFFFFLL);
         return total_ops;
-       }
-// === END OF SECTION 3 ===
+    }
+// === END OF SECTION 3.1 ===
 // ============================================================================
-// SECTION 4: WAVE64 VERIFIER & MODEL BRIDGE STATE
+// SECTION 3.2: MODEL BRIDGE — ZERO-DEP HTTP/JSON LLM NETWORK CLIENT
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
 // Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
 //            ALL RIGHTS RESERVED.
+// ----------------------------------------------------------------------------
+// Authorial Formulas (Vladimir Zavodiuk):
+//   [Authorial Formula #4] ZvdPolarZeroWeightProjection,
+//     ZvdCaptainWindowZeroDivOffset & ZvdBrusentsovTripletPartition
 // ============================================================================
 
-    static bool verify_response_wave64(std::string_view prompt,
-                                       std::string_view response) noexcept {
-        (void)prompt;
-        if (response.empty()) {
+    bool query_llm_network(const ZvdAgentConfig& cfg,
+                           const ZvdDispatchPlan& plan,
+                           std::string_view recent_context,
+                           std::string_view user_prompt,
+                           std::string& out_text) const {
+        out_text.clear();
+        if (plan.contour == AgentContour::VETO || plan.max_tokens == 0u) {
             return false;
         }
-         return ::zvd_ai_module_evaluate(response, 0, 0.0) >= 0;
+
+        const char* host = cfg.backend_host_cstr();
+        const char* path = cfg.backend_path_cstr();
+        if (host == nullptr || host[0] == '\0' || path == nullptr || path[0] == '\0') {
+            return false;
+        }
+
+        std::string body;
+        try {
+            body.reserve(512u + recent_context.size() + user_prompt.size());
+            body += "{\"model\":\"";
+            append_json_escaped(body, cfg.model_name_cstr());
+            body += "\",\"messages\":[";
+
+            const char* sys_p = (plan.system_prompt != nullptr) ? plan.system_prompt : "";
+            body += "{\"role\":\"system\",\"content\":\"";
+            append_json_escaped(body, sys_p);
+            body += "\"}";
+
+            if (!recent_context.empty()) {
+                body += ",{\"role\":\"assistant\",\"content\":\"";
+                append_json_escaped(body, recent_context);
+                body += "\"}";
+            }
+
+            body += ",{\"role\":\"user\",\"content\":\"";
+            append_json_escaped(body, user_prompt);
+            body += "\"}";
+
+            char tail[160]{};
+            const int tail_n = std::snprintf(
+                tail, sizeof(tail),
+                "],\"max_tokens\":%u,\"temperature\":%.2f}",
+                static_cast<unsigned>(plan.max_tokens),
+                static_cast<double>(plan.temperature));
+            if (tail_n <= 0 || static_cast<size_t>(tail_n) >= sizeof(tail)) {
+                return false;
+            }
+            body.append(tail, static_cast<size_t>(tail_n));
+        } catch (...) {
+            return false;
+        }
+
+#if defined(_WIN32)
+        WSADATA wsa_data{};
+        if (::WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+            return false;
+        }
+        using socket_t = SOCKET;
+        constexpr socket_t kInvalidSock = INVALID_SOCKET;
+#else
+        using socket_t = int;
+        constexpr socket_t kInvalidSock = -1;
+#endif
+
+        auto close_sock = [](socket_t s) noexcept {
+            if (s != kInvalidSock) {
+#if defined(_WIN32)
+                ::closesocket(s);
+#else
+                ::close(s);
+#endif
+            }
+        };
+
+        char port_buf[16]{};
+        std::snprintf(port_buf, sizeof(port_buf), "%u", static_cast<unsigned>(cfg.backend_port));
+
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+
+        addrinfo* res = nullptr;
+        if (::getaddrinfo(host, port_buf, &hints, &res) != 0 || res == nullptr) {
+#if defined(_WIN32)
+            ::WSACleanup();
+#endif
+            return false;
+        }
+
+        socket_t sock = kInvalidSock;
+        for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+            sock = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (sock == kInvalidSock) {
+                continue;
+            }
+
+            const uint32_t timeout_ms = (cfg.net_timeout_ms == 0u) ? 1000u : cfg.net_timeout_ms;
+#if defined(_WIN32)
+            const DWORD tv_ms = static_cast<DWORD>(timeout_ms);
+            ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                         reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+            ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+                         reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+            timeval tv{};
+            tv.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+            tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000u) * 1000u);
+            ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#if defined(__APPLE__)
+            const int nosig = 1;
+            ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+#endif
+
+            if (::connect(sock, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) == 0) {
+                break;
+            }
+            close_sock(sock);
+            sock = kInvalidSock;
+        }
+        ::freeaddrinfo(res);
+
+        if (sock == kInvalidSock) {
+#if defined(_WIN32)
+            ::WSACleanup();
+#endif
+            return false;
+        }
+
+        std::string req;
+        try {
+            req.reserve(256u + body.size());
+            req += "POST ";
+            req += path;
+            req += " HTTP/1.1\r\nHost: ";
+            req += host;
+            char hdr_buf[128]{};
+            std::snprintf(hdr_buf, sizeof(hdr_buf),
+                          ":%u\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n",
+                          static_cast<unsigned>(cfg.backend_port), body.size());
+            req += hdr_buf;
+            if (cfg.api_key[0] != '\0') {
+                req += "Authorization: Bearer ";
+                req += cfg.api_key_cstr();
+                req += "\r\n";
+            }
+            req += "\r\n";
+            req += body;
+        } catch (...) {
+            close_sock(sock);
+#if defined(_WIN32)
+            ::WSACleanup();
+#endif
+            return false;
+        }
+
+        size_t sent_total = 0u;
+        while (sent_total < req.size()) {
+            int flags = 0;
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+            flags |= MSG_NOSIGNAL;
+#endif
+#if defined(_WIN32)
+            const int n = ::send(sock, req.data() + sent_total,
+                                 static_cast<int>(req.size() - sent_total), flags);
+#else
+            const ssize_t n = ::send(sock, req.data() + sent_total,
+                                     req.size() - sent_total, flags);
+#endif
+            if (n <= 0) {
+                close_sock(sock);
+#if defined(_WIN32)
+                ::WSACleanup();
+#endif
+                return false;
+            }
+            sent_total += static_cast<size_t>(n);
+        }
+
+        std::string raw_resp;
+        char io_buf[4096]{};
+        try {
+            for (;;) {
+#if defined(_WIN32)
+                const int n = ::recv(sock, io_buf, static_cast<int>(sizeof(io_buf)), 0);
+#else
+                const ssize_t n = ::recv(sock, io_buf, sizeof(io_buf), 0);
+#endif
+                if (n <= 0) break;
+                raw_resp.append(io_buf, static_cast<size_t>(n));
+                if (raw_resp.size() > kMaxResponseBytes * 2u) break;
+            }
+        } catch (...) {
+            close_sock(sock);
+#if defined(_WIN32)
+            ::WSACleanup();
+#endif
+            return false;
+        }
+
+        close_sock(sock);
+#if defined(_WIN32)
+        ::WSACleanup();
+#endif
+
+        const size_t hdr_end = raw_resp.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) {
+            return false;
+        }
+        const std::string_view headers(raw_resp.data(), hdr_end);
+        if (headers.find(" 200 ") == std::string_view::npos) {
+            return false;
+        }
+
+        const std::string_view resp_body(raw_resp.data() + hdr_end + 4u,
+                                         raw_resp.size() - (hdr_end + 4u));
+        return extract_json_content_field(resp_body, out_text);
     }
 
 private:
@@ -802,12 +1080,100 @@ private:
     std::vector<float> y_out_{};
     bool polar_ready_{false};
     bool real_weights_loaded_{false};
+
+    static void append_json_escaped(std::string& dst, std::string_view src) {
+        for (char c : src) {
+            switch (c) {
+                case '\"': dst += "\\\""; break;
+                case '\\': dst += "\\\\"; break;
+                case '\n': dst += "\\n"; break;
+                case '\r': dst += "\\r"; break;
+                case '\t': dst += "\\t"; break;
+                default:
+                    if (static_cast<unsigned char>(c) >= 0x20u) {
+                        dst.push_back(c);
+                    }
+                    break;
+            }
+        }
+    }
+
+    static bool extract_json_content_field(std::string_view json, std::string& out) {
+        constexpr std::string_view kKey = "\"content\"";
+        size_t pos = json.find(kKey);
+        if (pos == std::string_view::npos) {
+            return false;
+        }
+        pos += kKey.size();
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+               json[pos] == '\r' || json[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] != ':') {
+            return false;
+        }
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+               json[pos] == '\r' || json[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] != '\"') {
+            return false;
+        }
+        ++pos;
+
+        out.clear();
+        while (pos < json.size()) {
+            const char c = json[pos++];
+            if (c == '\"') {
+                return !out.empty();
+            }
+            if (c == '\\') {
+                if (pos >= json.size()) return false;
+                const char esc = json[pos++];
+                switch (esc) {
+                    case '\"': out.push_back('\"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    default:   out.push_back(esc); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
 };
+
+} // namespace zvd::agent
+// === END OF SECTION 3.2 ===
+// ============================================================================
+// SECTION 4: WAVE64 RESPONSE VERIFIER
+// PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
+// FILENAME : 13.12_zvd_sovereign_local_agent.cpp
+// Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
+// Copyright: (c) 2026-2027 Vladimir Zavodiuk (Varna, Bulgaria).
+//            ALL RIGHTS RESERVED.
+// ============================================================================
+
+namespace zvd::agent {
+
+inline bool verify_response_wave64(std::string_view prompt,
+                                   std::string_view response) noexcept {
+    (void)prompt;
+    if (response.empty() || response.starts_with("[ZVD-VETO]")) {
+        return false;
+    }
+    return ::zvd_ai_module_evaluate(response, 0, 0.0) >= 0;
+}
 
 } // namespace zvd::agent
 // === END OF SECTION 4 ===
 // ============================================================================
-// SECTION 5: SOVEREIGN AGENT ORCHESTRATOR & MASK TELEMETRY
+// SECTION 5: SOVEREIGN AGENT ORCHESTRATOR & NETWORK BRIDGE
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
@@ -871,6 +1237,7 @@ public:
         if (plan.contour == AgentContour::VETO) {
             out_reply = "[ZVD-VETO] Request blocked by Pythagorean Arbiter";
             out_telem.verified_wave64 = false;
+            out_telem.llm_net_used = false;
             const auto t1 = Clock::now();
             out_telem.total_ms = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
@@ -878,35 +1245,47 @@ public:
         }
 
         char ctx_buf[1024]{};
-        (void)history_.format_recent_context(ctx_buf, sizeof(ctx_buf), &out_telem.context_turns);
+        const size_t ctx_len =
+            history_.format_recent_context(ctx_buf, sizeof(ctx_buf), &out_telem.context_turns);
+        const std::string_view ctx_sv(ctx_buf, ctx_len);
 
         int32_t csum = 0;
         const uint64_t ops = bridge_.run_polar_zero_pass(
             bounded_prompt, plan, cfg_.active_threads, csum);
         out_telem.ops_executed = ops;
 
-        const char* weights_tag =
-            bridge_.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
-        const char* mask_name =
-            ZvdCognitiveDispatcher::commedia_mask_name(plan.mask_id);
-        char reply_buf[512];
-        const int n = std::snprintf(
-            reply_buf, sizeof(reply_buf),
-            "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u mask=%s "
-            "ctx=%u window=%s threads=%u weights=%s ops=%llu csum=%d",
-            static_cast<int>(plan.directive.size()), plan.directive.data(),
-            static_cast<unsigned>(plan.target_sector),
-            static_cast<unsigned>(plan.captain_block),
-            mask_name,
-            static_cast<unsigned>(out_telem.context_turns),
-            plan.active_captain_window ? "50%%" : "100%%",
-            static_cast<unsigned>(cfg_.active_threads),
-            weights_tag,
-            static_cast<unsigned long long>(ops),
-            csum);
-        out_reply.assign(reply_buf, (n > 0) ? static_cast<size_t>(n) : 0u);
+        std::string net_reply{};
+        const bool llm_ok = bridge_.query_llm_network(
+            cfg_, plan, ctx_sv, bounded_prompt, net_reply);
 
-        const bool ok = ZvdModelBridge::verify_response_wave64(bounded_prompt, out_reply);
+        if (llm_ok) {
+            out_reply = std::move(net_reply);
+            out_telem.llm_net_used = true;
+        } else {
+            const char* weights_tag =
+                bridge_.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
+            const char* mask_name =
+                ZvdCognitiveDispatcher::commedia_mask_name(plan.mask_id);
+            char reply_buf[512];
+            const int n = std::snprintf(
+                reply_buf, sizeof(reply_buf),
+                "[ZVD-POLAR-CORE] directive=%.*s sector=%u captain=%u mask=%s "
+                "ctx=%u window=%s threads=%u weights=%s backend=offline ops=%llu csum=%d",
+                static_cast<int>(plan.directive.size()), plan.directive.data(),
+                static_cast<unsigned>(plan.target_sector),
+                static_cast<unsigned>(plan.captain_block),
+                mask_name,
+                static_cast<unsigned>(out_telem.context_turns),
+                plan.active_captain_window ? "50%%" : "100%%",
+                static_cast<unsigned>(cfg_.active_threads),
+                weights_tag,
+                static_cast<unsigned long long>(ops),
+                csum);
+            out_reply.assign(reply_buf, (n > 0) ? static_cast<size_t>(n) : 0u);
+            out_telem.llm_net_used = false;
+        }
+
+        const bool ok = verify_response_wave64(bounded_prompt, out_reply);
         out_telem.verified_wave64 = ok;
         dispatcher_.commit_feedback(plan.branch_idx, ok);
 
@@ -948,7 +1327,7 @@ inline const char* contour_name(AgentContour c) noexcept {
 } // namespace zvd::agent
 // === END OF SECTION 5 ===
 // ============================================================================
-// SECTION 6: STANDALONE SELFTEST, INTERACTIVE CHAT & ENTRYPOINT
+// SECTION 6: STANDALONE SELFTEST, INTERACTIVE CHAT, HTTP GATEWAY & ENTRYPOINT
 // PROJECT  : ZVD-120D SOVEREIGN LOCAL AI AGENT (13.12)
 // FILENAME : 13.12_zvd_sovereign_local_agent.cpp
 // Author   : Vladimir Zavodiuk, Root-Architect (Varna, Bulgaria)
@@ -962,6 +1341,95 @@ namespace {
 
 extern "C" void zvd_agent_signal_handler(int /*sig*/) noexcept {
     g_zvd_global_shutdown.store(true, std::memory_order_release);
+}
+
+void gw_append_json_escaped(std::string& dst, std::string_view src) {
+    for (char c : src) {
+        switch (c) {
+            case '\"': dst += "\\\""; break;
+            case '\\': dst += "\\\\"; break;
+            case '\n': dst += "\\n"; break;
+            case '\r': dst += "\\r"; break;
+            case '\t': dst += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) >= 0x20u) {
+                    dst.push_back(c);
+                }
+                break;
+        }
+    }
+}
+
+bool gw_extract_json_string_at(std::string_view json, size_t key_pos,
+                               std::string_view key, std::string& out) {
+    size_t pos = key_pos + key.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+           json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != ':') {
+        return false;
+    }
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+           json[pos] == '\r' || json[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '\"') {
+        return false;
+    }
+    ++pos;
+
+    std::string tmp;
+    while (pos < json.size()) {
+        const char c = json[pos++];
+        if (c == '\"') {
+            out = std::move(tmp);
+            return true;
+        }
+        if (c == '\\') {
+            if (pos >= json.size()) return false;
+            const char esc = json[pos++];
+            switch (esc) {
+                case '\"': tmp.push_back('\"'); break;
+                case '\\': tmp.push_back('\\'); break;
+                case '/':  tmp.push_back('/'); break;
+                case 'n':  tmp.push_back('\n'); break;
+                case 'r':  tmp.push_back('\r'); break;
+                case 't':  tmp.push_back('\t'); break;
+                default:   tmp.push_back(esc); break;
+            }
+        } else {
+            tmp.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool gw_extract_last_prompt(std::string_view body, std::string& out_prompt) {
+    constexpr std::array<std::string_view, 2> kKeys{
+        "\"content\"", "\"prompt\""
+    };
+    size_t best_pos = std::string_view::npos;
+    std::string_view best_key{};
+
+    for (std::string_view key : kKeys) {
+        size_t search_from = 0u;
+        while (search_from < body.size()) {
+            const size_t p = body.find(key, search_from);
+            if (p == std::string_view::npos) break;
+            std::string candidate{};
+            if (gw_extract_json_string_at(body, p, key, candidate) && !candidate.empty()) {
+                if (best_pos == std::string_view::npos || p > best_pos) {
+                    best_pos = p;
+                    best_key = key;
+                    out_prompt = std::move(candidate);
+                }
+            }
+            search_from = p + key.size();
+        }
+    }
+    return (best_pos != std::string_view::npos) && !best_key.empty() && !out_prompt.empty();
 }
 
 int run_selftest(zvd::agent::ZvdSovereignAgent& agent) {
@@ -1052,7 +1520,7 @@ int run_chat_loop(zvd::agent::ZvdSovereignAgent& agent) {
         std::string reply{};
         ZvdTurnTelemetry telem{};
         (void)agent.handle_turn(sv, reply, telem);
-        std::printf("%s\n[%s | Sector=%u | Captain=%u | Mask=%s | Threads=%u | Cache=%u | %llums]\n",
+        std::printf("%s\n[%s | Sector=%u | Captain=%u | Mask=%s | Threads=%u | Cache=%u | Net=%u | %llums]\n",
                     reply.c_str(),
                     contour_name(telem.contour),
                     static_cast<unsigned>(telem.target_sector),
@@ -1060,8 +1528,238 @@ int run_chat_loop(zvd::agent::ZvdSovereignAgent& agent) {
                     ZvdCognitiveDispatcher::commedia_mask_name(telem.mask_id),
                     static_cast<unsigned>(telem.threads_used),
                     telem.cache_hit ? 1u : 0u,
+                    telem.llm_net_used ? 1u : 0u,
                     static_cast<unsigned long long>(telem.total_ms));
     }
+    return 0;
+}
+
+int run_http_gateway(zvd::agent::ZvdSovereignAgent& agent) {
+    using namespace zvd::agent;
+    const ZvdAgentConfig& cfg = agent.config();
+
+#if defined(_WIN32)
+    WSADATA wsa_data{};
+    if (::WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+        std::fprintf(stderr, "[ZVD-API] WSAStartup failed\n");
+        return 1;
+    }
+    using socket_t = SOCKET;
+    constexpr socket_t kInvalidSock = INVALID_SOCKET;
+#else
+    using socket_t = int;
+    constexpr socket_t kInvalidSock = -1;
+#endif
+
+    auto close_sock = [](socket_t s) noexcept {
+        if (s != kInvalidSock) {
+#if defined(_WIN32)
+            ::closesocket(s);
+#else
+            ::close(s);
+#endif
+        }
+    };
+
+    const socket_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv == kInvalidSock) {
+        std::fprintf(stderr, "[ZVD-API] Failed to create listen socket\n");
+#if defined(_WIN32)
+        ::WSACleanup();
+#endif
+        return 1;
+    }
+
+    const int reuse = 1;
+#if defined(_WIN32)
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    const DWORD rcv_ms = 1000u;
+    ::setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO,
+                 reinterpret_cast<const char*>(&rcv_ms), sizeof(rcv_ms));
+#else
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    timeval rcv_tv{};
+    rcv_tv.tv_sec = 1;
+    rcv_tv.tv_usec = 0;
+    ::setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(cfg.listen_port);
+
+    if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::fprintf(stderr, "[ZVD-API] Failed to bind 0.0.0.0:%u\n",
+                     static_cast<unsigned>(cfg.listen_port));
+        close_sock(srv);
+#if defined(_WIN32)
+        ::WSACleanup();
+#endif
+        return 1;
+    }
+
+    if (::listen(srv, 16) != 0) {
+        std::fprintf(stderr, "[ZVD-API] Failed to listen on port %u\n",
+                     static_cast<unsigned>(cfg.listen_port));
+        close_sock(srv);
+#if defined(_WIN32)
+        ::WSACleanup();
+#endif
+        return 1;
+    }
+
+    std::printf("[ZVD-API] Listening on http://0.0.0.0:%u\n",
+                static_cast<unsigned>(cfg.listen_port));
+    std::fflush(stdout);
+
+    auto send_http_json = [&](socket_t cli, int status_code, const char* status_text,
+                              const std::string& json_body) {
+        char hdr[256]{};
+        const int hn = std::snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+            status_code, status_text, json_body.size());
+        if (hn <= 0) return;
+        std::string packet;
+        packet.reserve(static_cast<size_t>(hn) + json_body.size());
+        packet.append(hdr, static_cast<size_t>(hn));
+        packet += json_body;
+
+        size_t sent = 0u;
+        while (sent < packet.size()) {
+            int flags = 0;
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+            flags |= MSG_NOSIGNAL;
+#endif
+#if defined(_WIN32)
+            const int n = ::send(cli, packet.data() + sent,
+                                 static_cast<int>(packet.size() - sent), flags);
+#else
+            const ssize_t n = ::send(cli, packet.data() + sent,
+                                     packet.size() - sent, flags);
+#endif
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
+    };
+
+    while (!g_zvd_global_shutdown.load(std::memory_order_acquire)) {
+        const socket_t cli = ::accept(srv, nullptr, nullptr);
+        if (cli == kInvalidSock) {
+            continue;
+        }
+
+        std::string req;
+        char buf[4096]{};
+        size_t hdr_end = std::string::npos;
+        size_t content_len = 0u;
+
+        for (;;) {
+#if defined(_WIN32)
+            const int n = ::recv(cli, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+            const ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+#endif
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+            if (hdr_end == std::string::npos) {
+                hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    const std::string_view hdr_sv(req.data(), hdr_end);
+                    const size_t cl_pos = hdr_sv.find("Content-Length:");
+                    if (cl_pos != std::string_view::npos) {
+                        const char* p = req.data() + cl_pos + 15u;
+                        content_len = static_cast<size_t>(std::strtoull(p, nullptr, 10));
+                    }
+                }
+            }
+            if (hdr_end != std::string::npos &&
+                req.size() >= hdr_end + 4u + content_len) {
+                break;
+            }
+            if (req.size() > kMaxPromptBytes * 4u) {
+                break;
+            }
+        }
+
+        if (hdr_end == std::string::npos) {
+            close_sock(cli);
+            continue;
+        }
+
+        const std::string_view req_line(req.data(), req.find("\r\n"));
+        const size_t sp1 = req_line.find(' ');
+        const size_t sp2 = (sp1 == std::string_view::npos)
+            ? std::string_view::npos
+            : req_line.find(' ', sp1 + 1u);
+
+        const std::string_view method = (sp1 == std::string_view::npos)
+            ? std::string_view{} : req_line.substr(0u, sp1);
+        const std::string_view target = (sp1 == std::string_view::npos || sp2 == std::string_view::npos)
+            ? std::string_view{} : req_line.substr(sp1 + 1u, sp2 - (sp1 + 1u));
+
+        if (method == "GET" && target == "/health") {
+            std::string body;
+            body.reserve(192u);
+            body += "{\"status\":\"ok\",\"model\":\"";
+            gw_append_json_escaped(body, cfg.model_name_cstr());
+            char tail[64]{};
+            std::snprintf(tail, sizeof(tail), "\",\"port\":%u}",
+                          static_cast<unsigned>(cfg.listen_port));
+            body += tail;
+            send_http_json(cli, 200, "OK", body);
+        } else if (method == "POST" &&
+                   (target == "/v1/chat/completions" || target == "/ask")) {
+            const std::string_view req_body(
+                req.data() + hdr_end + 4u,
+                req.size() - (hdr_end + 4u));
+            std::string user_prompt{};
+            if (!gw_extract_last_prompt(req_body, user_prompt)) {
+                send_http_json(cli, 400, "Bad Request",
+                               "{\"error\":\"missing content or prompt\"}");
+            } else {
+                std::string reply{};
+                ZvdTurnTelemetry telem{};
+                (void)agent.handle_turn(user_prompt, reply, telem);
+
+                std::string json;
+                json.reserve(512u + reply.size());
+                json += "{\"id\":\"zvd-120d\",\"object\":\"chat.completion\","
+                        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+                gw_append_json_escaped(json, reply);
+                json += "\"}}],\"zvd_telemetry\":{";
+
+                char meta[320]{};
+                std::snprintf(
+                    meta, sizeof(meta),
+                    "\"contour\":\"%s\",\"sector\":%u,\"captain\":%u,"
+                    "\"mask\":\"%s\",\"kirchhoff\":%d,"
+                    "\"cache_hit\":%s,\"llm_net\":%s,\"ops\":%llu}}",
+                    contour_name(telem.contour),
+                    static_cast<unsigned>(telem.target_sector),
+                    static_cast<unsigned>(telem.captain_block),
+                    ZvdCognitiveDispatcher::commedia_mask_name(telem.mask_id),
+                    telem.kirchhoff_balance,
+                    telem.cache_hit ? "true" : "false",
+                    telem.llm_net_used ? "true" : "false",
+                    static_cast<unsigned long long>(telem.ops_executed));
+                json += meta;
+                send_http_json(cli, 200, "OK", json);
+            }
+        } else {
+            send_http_json(cli, 404, "Not Found", "{\"error\":\"not found\"}");
+        }
+
+        close_sock(cli);
+    }
+
+    close_sock(srv);
+#if defined(_WIN32)
+    ::WSACleanup();
+#endif
     return 0;
 }
 
@@ -1086,6 +1784,34 @@ int main(int argc, char** argv) {
             if (v > 0ul && v <= 1024ul) {
                 cfg.active_threads = static_cast<uint32_t>(v);
             }
+        } else if (arg == "--port" && (i + 1) < argc && argv[i + 1] != nullptr) {
+            const unsigned long v = std::strtoul(argv[++i], nullptr, 10);
+            if (v > 0ul && v <= 65535ul) {
+                cfg.listen_port = static_cast<uint16_t>(v);
+            }
+        } else if (arg == "--backend" && (i + 1) < argc && argv[i + 1] != nullptr) {
+            const std::string_view spec(argv[++i]);
+            const size_t colon = spec.rfind(':');
+            if (colon != std::string_view::npos && colon > 0u && colon + 1u < spec.size()) {
+                const std::string_view host_sv = spec.substr(0u, colon);
+                const std::string_view port_sv = spec.substr(colon + 1u);
+                std::snprintf(cfg.backend_host.data(), cfg.backend_host.size(),
+                              "%.*s", static_cast<int>(host_sv.size()), host_sv.data());
+                std::string port_str(port_sv);
+                const unsigned long v = std::strtoul(port_str.c_str(), nullptr, 10);
+                if (v > 0ul && v <= 65535ul) {
+                    cfg.backend_port = static_cast<uint16_t>(v);
+                }
+            }
+        } else if (arg == "--backend-host" && (i + 1) < argc && argv[i + 1] != nullptr) {
+            std::snprintf(cfg.backend_host.data(), cfg.backend_host.size(), "%s", argv[++i]);
+        } else if (arg == "--backend-port" && (i + 1) < argc && argv[i + 1] != nullptr) {
+            const unsigned long v = std::strtoul(argv[++i], nullptr, 10);
+            if (v > 0ul && v <= 65535ul) {
+                cfg.backend_port = static_cast<uint16_t>(v);
+            }
+        } else if (arg == "--api-key" && (i + 1) < argc && argv[i + 1] != nullptr) {
+            std::snprintf(cfg.api_key.data(), cfg.api_key.size(), "%s", argv[++i]);
         } else if (arg == "--chat" || arg == "--selftest" || arg == "--api") {
             mode = argv[i];
         }
@@ -1099,15 +1825,17 @@ int main(int argc, char** argv) {
 
     const char* weights_status =
         agent.has_real_weights() ? "GGUF/BANK" : "CANON62-63-64";
-    std::printf("[ZVD-AGENT] Threads=%u | Model=%s | Weights=%s\n",
+    std::printf("[ZVD-AGENT] Threads=%u | Model=%s | Weights=%s | Listen=0.0.0.0:%u | Backend=%s:%u\n",
                 static_cast<unsigned>(cfg.active_threads),
                 cfg.model_name_cstr(),
-                weights_status);
+                weights_status,
+                static_cast<unsigned>(cfg.listen_port),
+                cfg.backend_host_cstr(),
+                static_cast<unsigned>(cfg.backend_port));
 
     const std::string_view mode_sv(mode);
     if (mode_sv == "--api") {
-        std::printf("[ZVD-AGENT] --api mode reserved for local gateway; running --selftest\n");
-        return run_selftest(agent);
+        return run_http_gateway(agent);
     }
     if (mode_sv == "--chat") {
         return run_chat_loop(agent);
